@@ -106,9 +106,14 @@ if(_io_t_ocio AND _io_t_oiio AND _io_t_ffmpeg)
     target_compile_definitions(io_tests_ofx INTERFACE OFX_IO_USING_LIBRAW)
     target_link_libraries(io_tests_ofx INTERFACE PkgConfig::LIBRAW)
   endif()
-  # Work around a oneTBB 2023.2 exit crash: libtbb dlopen()s libtbbmalloc and frees
-  # memory through it from a static destructor at exit, after it was unloaded, in programs that link TBB (through
-  # OpenImageIO) but never use it. Linking libtbbmalloc keeps it loaded. Only if it is installed next to libtbb.
+  # Work around a oneTBB 2023.2 exit crash on macOS (https://github.com/uxlfoundation/oneTBB/pull/1849; patched in
+  # Natron's port tree by https://github.com/NatronGitHub/Natron/pull/1253: patch-onetbb-tbbmalloc-pin-macos.diff and
+  # patch-onetbb-release-before-unlink.diff; remove this once oneTBB ships the fix): libtbbmalloc's dlopen() of itself,
+  # which keeps it loaded, fails outside the dyld search path, and libtbb frees memory through it from a static
+  # destructor at exit, after it was unloaded, in programs that link TBB (through OpenImageIO). Linking libtbbmalloc
+  # keeps it loaded. Only if it is installed next to libtbb. The hosts of the bundles (io_hostdemo_program) link it too:
+  # the bundle is unloaded before exit. (macOS: ld64 keeps the unreferenced library; elsewhere the linker may drop it,
+  # e.g. GNU ld's --as-needed on Linux and MSYS2, and the crash was only seen on macOS.)
   if(PKG_CONFIG_FOUND)
     pkg_get_variable(_io_tbb_libdir tbb libdir)
     if(_io_tbb_libdir)
@@ -529,9 +534,16 @@ if(TARGET io_tests_ofx)
   if(TARGET OfxHost AND IO_BASH)
     set(_io_hd "${S}/openfx/HostSupport/examples")
     # io_hostdemo_program(<name> <source> [LIBS <lib>...]): a host built on HostSupport (OfxHost) and hostDemo's host
-    # classes
+    # classes. It links libtbbmalloc if found (see io_tests_ofx): when the host unloads the bundle, the bundle no
+    # longer keeps libtbbmalloc loaded, but libtbb may stay loaded (with a library that can't be unloaded, such as
+    # OpenVDB, which MacPorts' OpenImageIO links), and its static destructor frees through the unmapped libtbbmalloc
+    # at exit. (Only on macOS, where ld64 keeps the unreferenced library: GNU ld's --as-needed drops it on Linux and
+    # MSYS2.)
     function(io_hostdemo_program name src)
       cmake_parse_arguments(PARSE_ARGV 2 P "" "" "LIBS")
+      if(IO_TESTS_TBBMALLOC_LIBRARY)
+        list(APPEND P_LIBS "${IO_TESTS_TBBMALLOC_LIBRARY}")
+      endif()
       add_executable(${name} ${src} "${_io_hd}/hostDemoClipInstance.cpp" "${_io_hd}/hostDemoEffectInstance.cpp"
                      "${_io_hd}/hostDemoHostDescriptor.cpp" "${_io_hd}/hostDemoParamInstance.cpp")
       target_compile_options(${name} PRIVATE -O0 -g)
@@ -579,12 +591,7 @@ if(TARGET io_tests_ofx)
     set_tests_properties(test-reader-window-host PROPERTIES SKIP_RETURN_CODE 77)
     # test-exit-without-unload: a host that renders ReadOIIO, destroys its instance and exits without
     # kOfxActionUnload, 10 times, must exit (#250); linked with OpenImageIO, whose pool it also checks
-    set(_io_ewu_libs OpenImageIO::OpenImageIO)
-    if(IO_TESTS_TBBMALLOC_LIBRARY)
-      # (the oneTBB exit crash of programs that link OpenImageIO, see io_tests_ofx)
-      list(APPEND _io_ewu_libs "${IO_TESTS_TBBMALLOC_LIBRARY}")
-    endif()
-    io_hostdemo_program(exit_without_unload ${T}/hostdemo/exit_without_unload.cpp LIBS ${_io_ewu_libs})
+    io_hostdemo_program(exit_without_unload ${T}/hostdemo/exit_without_unload.cpp LIBS OpenImageIO::OpenImageIO)
     add_dependencies(exit_without_unload io_reader_window_plugins)
     io_test(test-exit-without-unload ENV "${_io_ocio_env}"
             COMMAND "${IO_BASH}" "${T}/hostdemo/exit_without_unload.sh" $<TARGET_FILE:exit_without_unload>
@@ -592,8 +599,8 @@ if(TARGET io_tests_ofx)
     set_tests_properties(test-exit-without-unload PROPERTIES SKIP_RETURN_CODE 77)
     # test-raw-unload: a host that renders a DNG file with ReadOIIO (LibRaw: OpenMP on Linux and MS Windows), unloads
     # the plug-ins, keeps running, then exits, 5 times: the OpenMP runtime loaded after the render must still be loaded
-    # after the unload, and no run may crash (#239); not linked with OpenImageIO, LibRaw or OpenMP, so that nothing
-    # else keeps them loaded
+    # after the unload, and no run may crash (#239); not linked with OpenImageIO, LibRaw or OpenMP (only libtbbmalloc,
+    # see io_hostdemo_program), so that nothing else keeps them loaded
     io_hostdemo_program(raw_unload ${T}/hostdemo/raw_unload.cpp)
     add_dependencies(raw_unload io_reader_window_plugins)
     io_test(test-raw-unload ENV "${_io_ocio_env}"
