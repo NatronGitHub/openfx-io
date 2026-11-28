@@ -613,6 +613,45 @@ jobs:
           # the tests of tests/ (tests/CMakeLists.txt), io-load, io-icons, io-load-installed and io-hostdemo (on the
           # installed, deployed bundle), run by ctest
           ctest --test-dir build --output-on-failure
+      - name: "[diagnostic, do not merge] the unload crash after #502"
+        if: always()
+        run: |
+          export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+          set +e
+          for f in /opt/local/lib/libOpenImageIO.dylib /opt/local/lib/libopenvdb.dylib /opt/local/lib/libjemalloc.dylib \
+            /opt/local/lib/libjemalloc.2.dylib; do
+            [ -e "$f" ] && { echo "== otool -L $f"; otool -L "$f"; } || echo "== $f: not present"
+          done
+          for f in Bundle/IO.ofx.bundle/Contents/MacOS/IO.ofx build/tests/.reader_window_host/plugins/ReaderWindow.ofx.bundle/Contents/MacOS/ReaderWindow.ofx; do
+            echo "== otool -L $f"; otool -L "$f"
+          done
+          echo "== libraries of the bundles"; ls Bundle/IO.ofx.bundle/Contents/Libraries build/tests/.reader_window_host/plugins/*/Contents/Libraries 2>&1
+          echo "== jemalloc symbols"; nm -gU /opt/local/lib/libjemalloc.dylib 2>/dev/null | grep -iE 'zone|malloc$' | head -20
+          R=~/Library/Logs/DiagnosticReports
+          echo "== crash reports"; ls -lt "$R" 2>&1 | head -20
+          for f in $(ls -t "$R"/raw_unload* "$R"/reader_window_host* 2>/dev/null | head -2) $(ls -t "$R"/*.ips 2>/dev/null | head -2); do
+            echo "== $f"; head -c 60000 "$f"; echo
+          done
+          W=$(mktemp -d)
+          export OFX_PLUGIN_PATH=$PWD/build/tests/.reader_window_host/plugins HOME=$W XDG_CACHE_HOME=$W OCIO=$PWD/tests/test.ocio
+          export OMP_NUM_THREADS=4 OMP_WAIT_POLICY=active
+          unset MallocStackLogging
+          build/tests/raw_unload --write-dng "$W/bayer.dng" 640 480
+          echo "== raw_unload with DYLD_PRINT_LIBRARIES (loads and unloads)"
+          DYLD_PRINT_LIBRARIES=1 build/tests/raw_unload fr.inria.openfx.ReadOIIO 2 --sleep 1 "filename=$W/bayer.dng" 2>&1 | grep -v '/System/Library\|/usr/lib/' | tail -150
+          echo "status $?"
+          if command -v lldb > /dev/null; then
+            echo "== raw_unload under lldb"
+            lldb --batch -o run -o "thread backtrace all" -o "image list" -k "thread backtrace all" -k "image list" -k quit -- \
+              build/tests/raw_unload fr.inria.openfx.ReadOIIO 2 --sleep 1 "filename=$W/bayer.dng" < /dev/null 2>&1 | tail -400
+            oiiotool --pattern constant:color=0.5,0.2,0.1 61x47 3 -d uint8 -o "$W/rgb.png"
+            echo "== reader_window_host under lldb"
+            lldb --batch -o run -o "thread backtrace all" -k "thread backtrace all" -k quit -- \
+              build/tests/reader_window_host fr.inria.openfx.ReadPNG 1 "filename=$W/rgb.png" filePremult=0 < /dev/null 2>&1 | tail -200
+          else
+            echo "no lldb"
+          fi
+          exit 0
       - name: Upload the hostDemo test outputs
         if: failure()
         uses: actions/upload-artifact@v4.3.1
