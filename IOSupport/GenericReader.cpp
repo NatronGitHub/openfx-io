@@ -32,13 +32,8 @@
 #include <cstring> // memset
 #include <iterator> // std::advance
 #include <memory>
-#include <new> // std::bad_alloc
 #include <sstream>
-#include <system_error>
 #include <vector>
-#ifndef _WIN32
-#include <pthread.h>
-#endif
 #if defined(DEBUG) && defined(DEBUG_READER)
 #include <cstdio>
 #define DBG(x) x
@@ -51,6 +46,7 @@
 #include "ofxsFileOpen.h"
 #include "ofxsLog.h"
 #include "ofxsMacros.h"
+#include "ofxsMultiThread.h" // ThreadScope
 
 #ifdef OFX_EXTENSIONS_TUTTLE
 #include <tuttle/ofxReadWrite.h>
@@ -1510,85 +1506,9 @@ public:
 };
 
 namespace {
-// The innermost Scope (RenderTimeSetter or DecodedWindowScope, below) of the calling thread, or nullptr. Not a
-// thread_local on macOS and Linux: macOS's dyld never unloads an image that has thread-local variables, so the
-// plug-in binary stayed loaded after the host unloaded it (#264). (MS Windows unloads a DLL that has them.)
-template <class Scope>
-class InnermostScope
-{
-public:
-    static Scope* get()
-    {
-#ifdef _WIN32
-        return slot();
-#else
-        return static_cast<Scope*>(pthread_getspecific(key().key));
-#endif
-    }
-
-    // Makes scope the innermost one, and returns the previous one, for pop(). Throws std::bad_alloc if the thread's
-    // storage could not be allocated (only possible the first time a thread sets it), before any change.
-    static Scope* push(Scope* scope)
-    {
-        Scope* previous = get();
-#ifdef _WIN32
-        slot() = scope;
-#else
-        if (pthread_setspecific(key().key, scope) != 0) {
-            throw std::bad_alloc();
-        }
-#endif
-
-        return previous;
-    }
-
-    // Restores the scope that push() returned (the thread's storage exists: this cannot fail)
-    static void pop(Scope* previous) noexcept
-    {
-#ifdef _WIN32
-        slot() = previous;
-#else
-        pthread_setspecific(key().key, previous);
-#endif
-    }
-
-private:
-#ifdef _WIN32
-    static Scope*& slot()
-    {
-        static thread_local Scope* scope = nullptr;
-
-        return scope;
-    }
-#else
-    // a pthread key, deleted when the binary is unloaded (each scope resets its thread's value on exit: there is no
-    // value left to destroy, so the key has no destructor function)
-    struct Key {
-        Key()
-        {
-            const int err = pthread_key_create(&key, nullptr);
-            if (err != 0) {
-                throw std::system_error(err, std::generic_category(), "pthread_key_create");
-            }
-        }
-        // (at exit without kOfxActionUnload, #250, this may run while a host thread is in a decode: its
-        // pthread_getspecific() then returns nullptr, so getRenderTime() is 0, and its pop() fails, harmlessly)
-        ~Key() { pthread_key_delete(key); }
-        Key(const Key&) = delete;
-        Key& operator=(const Key&) = delete;
-
-        pthread_key_t key;
-    };
-
-    // (created at the first use: an exception there propagates to the action, and the next use tries again)
-    static const Key& key()
-    {
-        static const Key k;
-
-        return k;
-    }
-#endif
-};
+// The scopes below are per-thread with openfx's ThreadScope, not thread_local: macOS's dyld never unloads an image
+// that has thread-local variables, so the plug-in binary stayed loaded after the host unloaded it (#264). They are in
+// the anonymous namespace (internal linkage), so their ThreadScope statics are this binary's own.
 
 // The time of the render action being processed by this thread, for its duration (see
 // GenericReaderPlugin::getRenderTime()); the enclosing one is restored on exit, including on exceptions.
@@ -1597,29 +1517,24 @@ class RenderTimeSetter
 public:
     explicit RenderTimeSetter(double t)
         : _time(t)
-        , _previous(InnermostScope<RenderTimeSetter>::push(this))
+        , _scope(this)
     {
     }
-
-    ~RenderTimeSetter() { InnermostScope<RenderTimeSetter>::pop(_previous); }
-
-    RenderTimeSetter(const RenderTimeSetter&) = delete;
-    RenderTimeSetter& operator=(const RenderTimeSetter&) = delete;
 
     double time() const { return _time; }
 
 private:
     const double _time;
-    RenderTimeSetter* const _previous;
+    OFX::MultiThread::ThreadScope<RenderTimeSetter> _scope; // last: pushed once _time is set
 };
 }
 
 double
 GenericReaderPlugin::getRenderTime()
 {
-    const RenderTimeSetter* scope = InnermostScope<RenderTimeSetter>::get();
+    const RenderTimeSetter* s = OFX::MultiThread::ThreadScope<RenderTimeSetter>::current();
 
-    return scope ? scope->time() : 0.;
+    return s ? s->time() : 0.;
 }
 
 namespace {
@@ -1634,14 +1549,9 @@ public:
     explicit DecodedWindowScope(const OfxRectI& renderWindow)
         : _renderWindow(renderWindow)
         , _decodedWindow(renderWindow)
-        , _previous(InnermostScope<DecodedWindowScope>::push(this))
+        , _scope(this)
     {
     }
-
-    ~DecodedWindowScope() { InnermostScope<DecodedWindowScope>::pop(_previous); }
-
-    DecodedWindowScope(const DecodedWindowScope&) = delete;
-    DecodedWindowScope& operator=(const DecodedWindowScope&) = delete;
 
     void setDecodedWindow(const OfxRectI& window) { _decodedWindow = window; }
 
@@ -1651,15 +1561,15 @@ public:
 private:
     const OfxRectI _renderWindow;
     OfxRectI _decodedWindow;
-    DecodedWindowScope* const _previous;
+    OFX::MultiThread::ThreadScope<DecodedWindowScope> _scope; // last: pushed once the windows are set
 };
 }
 
 void
 GenericReaderPlugin::setDecodedWindow(const OfxRectI& window)
 {
-    if (DecodedWindowScope* scope = InnermostScope<DecodedWindowScope>::get()) {
-        scope->setDecodedWindow(window);
+    if (DecodedWindowScope* s = OFX::MultiThread::ThreadScope<DecodedWindowScope>::current()) {
+        s->setDecodedWindow(window);
     }
 }
 
