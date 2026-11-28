@@ -9,7 +9,7 @@ with the compiler, C++ standard (`OFX_CXX_STANDARD`) and FFmpeg (`FFMPEG_PKG_CON
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ...   # from the repository root
 cmake --build build -j4
-ctest --test-dir build --output-on-failure          # everything (with io-load, io-icons, io-hostdemo: ../README.md)
+ctest --test-dir build --output-on-failure          # everything (with io-load, io-icons, io-no-tlv, io-hostdemo: ../README.md)
 ctest --test-dir build -R '^test-ofx-actions$'        # one test
 ctest --test-dir build -R '^test-ofx14(-11|-gl|-resolve|-full|-scale075|-scale05)?$'   # the runs of test-ofx14
 cmake --build build --target ofx_render_test          # one test program
@@ -878,9 +878,10 @@ outlive the render: ReadOIIO keeps the OpenMP runtime loaded (`pinOpenMPRuntime(
   static state, and the runtime stays loaded whatever the pin does. The bundle exports only the OFX entry points, with
   the export list of the real ones: on Linux, GCC's GNU unique symbols (the static variables of inline functions and
   templates) in the dynamic symbol table make `dlclose()` a no-op. On macOS, dyld never unloads an image that has
-  thread-local variables (the `MH_HAS_TLV_DESCRIPTORS` header flag): while the binary has some (openfx's Support
-  library), the check prints a `SKIPPED: ` line instead of failing. The PR that bumps the submodules past them deletes
-  that branch.
+  thread-local variables (the `MH_HAS_TLV_DESCRIPTORS` header flag): the per-thread values of GenericReader, of
+  openfx's Support library and of SupportExt's overlays use `OFX::MultiThread::ThreadScope` (ofxsMultiThread.h).
+  This test unloads the test bundle, which has only the readers; `io-no-tlv` (CMake, macOS) checks that the real
+  IO.ofx has no thread-local variables either (`otool -hv`, `check_no_tlv.cmake`).
 
 It also prints the thread counts (Linux, MS Windows). macOS does not exercise the pin: MacPorts' LibRaw has no OpenMP,
 so the test bundle links no OpenMP runtime.
@@ -986,10 +987,10 @@ MacPorts tree) includes the SeExpr plug-ins.
 Load and Describe, then they all get Unload, as in the plug-in scan of a host that unloads the binary after it (the
 default of openfx's HostSupport since [openfx #174](https://github.com/NatronGitHub/openfx/pull/174), whose hostDemo
 keeps it loaded with `OFX_HOSTDEMO_KEEP_LOADED=1`). Each test then loads, describes and uses its plug-in again, in the
-same process, as a host does when the binary stays in memory (on macOS, a binary with thread-local variables is never
-unmapped): the plug-ins' global state must survive Unload and be initialised again by Load and Describe. After the
-scan, the Support library must have forgotten the host description, and the plug-ins must not have stopped OpenEXR's
-global thread pool, which they did not start. `test-ofx14-scan-asan` runs the same with
+same process, as a host that keeps the binary loaded does (`OFX_HOSTDEMO_KEEP_LOADED=1`): the plug-ins' global state
+must survive Unload and be initialised again by Load and Describe. After the scan, the Support library must have
+forgotten the host description, and the plug-ins must not have stopped OpenEXR's global thread pool, which they did
+not start. `test-ofx14-scan-asan` runs the same with
 [AddressSanitizer](https://clang.llvm.org/docs/AddressSanitizer.html). The real unload of the binary (`dlclose`) is
 tested by `io-hostdemo` (CMake, `IO_HOSTDEMO_TESTS`), whose hostDemo unloads it after its scan.
 
@@ -1767,6 +1768,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `hostdemo/run.sh`           | Renders every plug-in of the installed bundle with a host with hostDemo's command line: openfx's Python host, `ofxhost.hostdemo` (ctest `io-hostdemo`), or the C++ hostDemo (CI's Linux testing-bundle check). |
 | `verify_plugin_loads.cpp`   | Loads an `IO.ofx` with openfx's HostSupport and lists its plug-ins (ctest `io-load`, the CI load checks, `tools/compare_bundles.sh`); linked with a copy of openfx's `ofxhBinary.cpp` that uses `RTLD_NOW` instead of `RTLD_LAZY`, so that a missing symbol makes loading fail. |
 | `check_icons.cmake`         | Every plug-in of the CMake build tree's bundle has its icon, `Contents/Resources/<identifier>.png` (ctest `io-icons`). |
+| `check_no_tlv.cmake`        | macOS: the CMake build tree's `IO.ofx` has no thread-local variables (no `MH_HAS_TLV_DESCRIPTORS` in `otool -hv`), which dyld never unloads (ctest `io-no-tlv`, #264). |
 | `hostdemo/compare.py`       | Compares a reader's images with its writer's, from hostDemo's `--report` files (for `run.sh`). |
 | `CMakeLists.txt`            | The test programs and their runs, as ctest tests of the CMake build (`test-*`), and the `bench-exr` target. |
 | `run_test.cmake`            | ctest helper: empties a work directory, then runs a test program (`test-exr`, `test-ofx14`, ...). |
