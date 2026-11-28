@@ -3,6 +3,8 @@ openfx-io [![GPL2 License](http://img.shields.io/:license-gpl2-blue.svg?style=fl
 
 A set of Readers/Writers plugins written using the [OpenFX](https://openfx.readthedocs.io/) standard.
 
+To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 License
 -------
 
