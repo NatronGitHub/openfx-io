@@ -167,16 +167,9 @@ testInstanceChangedAtScale(OfxPlugin* p,
     };
     const auto secret = [&paramInt](const char* name) { return paramInt(name, kOfxParamPropSecret); };
     const auto enabled = [&paramInt](const char* name) { return paramInt(name, kOfxParamPropEnabled); };
-    const double rs[2] = { scale, scale };
     const auto changed = [&](const char* name) {
-        PropSet a;
-        pSetString(PH(&a), kOfxPropType, 0, kOfxTypeParameter);
-        pSetString(PH(&a), kOfxPropName, 0, name);
-        pSetString(PH(&a), kOfxPropChangeReason, 0, kOfxChangeUserEdited);
-        pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
-        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
         gPersistentError.clear();
-        const OfxStatus st = p->mainEntry(kOfxActionInstanceChanged, EH(inst), PH(&a), nullptr);
+        const OfxStatus st = instanceChanged(p, inst, name, OfxPointD { scale, scale });
         check(ok(st) && gPersistentError.empty(), "InstanceChanged(%s) = %d, error \"%s\"", name, st, gPersistentError.c_str());
     };
     check(secret("type1") == 1, "with 0 parameters, type1 is hidden");
@@ -193,6 +186,7 @@ testInstanceChangedAtScale(OfxPlugin* p,
     {
         PropSet a;
         pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
+        const double rs[2] = { scale, scale };
         pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
         const double roi[4] = { 0., 0., (double)kW, (double)kH };
         pSetDoubleN(PH(&a), kOfxImageEffectPropRegionOfInterest, 4, roi);

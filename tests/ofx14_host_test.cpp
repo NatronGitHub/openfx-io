@@ -115,7 +115,7 @@ struct Variant {
     const char* skipParams = nullptr; // OFX14_SKIPPARAMS: the params without an InstanceChanged (comma-separated)
     const char* setInt = nullptr;     // OFX14_SETINT: name=value of int params (comma-separated)
     bool forceScale = false;          // OFX14_FORCESCALE: OFX14_SCALE also for the plug-ins without multi-resolution
-    bool scaleWriters1 = false;       // OFX14_SCALE_WRITERS1: the writers render at scale 1
+                                      // and for the writers
     bool noContexts = false;          // OFX14_NOCTX: no instance in every context
     // (for the banner only: initHost() reads them)
     const char* noSuite = nullptr;    // OFX14_NOSUITE
@@ -137,7 +137,6 @@ readVariant()
     v.skipParams = std::getenv("OFX14_SKIPPARAMS");
     v.setInt = std::getenv("OFX14_SETINT");
     v.forceScale = std::getenv("OFX14_FORCESCALE") != nullptr;
-    v.scaleWriters1 = std::getenv("OFX14_SCALE_WRITERS1") != nullptr;
     v.noContexts = std::getenv("OFX14_NOCTX") != nullptr;
     v.noSuite = std::getenv("OFX14_NOSUITE");
     v.depths = std::getenv("OFX14_DEPTHS");
@@ -341,21 +340,25 @@ testOverlay(OfxPluginEntryPoint* entry,
     }
 }
 
-// InstanceChanged on a param (inside Begin/EndInstanceChanged)
+// A user edit of a param at time t, at the render scale gRS (inside Begin/EndInstanceChanged)
 void
 paramChanged(OfxPlugin* p, Effect& inst, const std::string& name, double t)
 {
-    PropSet b; pSetString(PH(&b), kOfxPropChangeReason, 0, kOfxChangeUserEdited);
-    OfxStatus st = p->mainEntry(kOfxActionBeginInstanceChanged, EH(inst), PH(&b), nullptr);
-    if (!ok(st)) fail("BeginInstanceChanged = %d", st);
-    PropSet a = timeArgs(t);
-    pSetString(PH(&a), kOfxPropType, 0, kOfxTypeParameter);
-    pSetString(PH(&a), kOfxPropName, 0, name.c_str());
-    pSetString(PH(&a), kOfxPropChangeReason, 0, kOfxChangeUserEdited);
-    st = p->mainEntry(kOfxActionInstanceChanged, EH(inst), PH(&a), nullptr);
+    const OfxStatus st =
+        instanceChanged(p, inst, name.c_str(), OfxPointD { gRS, gRS }, kOfxChangeUserEdited, kOfxTypeParameter, t);
     if (!ok(st)) fail("InstanceChanged(%s) = %d", name.c_str(), st);
-    st = p->mainEntry(kOfxActionEndInstanceChanged, EH(inst), PH(&b), nullptr);
-    if (!ok(st)) fail("EndInstanceChanged = %d", st);
+}
+
+// The param values of the spec: its strings, then its ints
+void
+applySpecValues(Effect* ctx, const Spec& s)
+{
+    for (const auto& sp : s.strings) {
+        setOverrideString(ctx, sp.first.c_str(), expand(sp.second));
+    }
+    for (const auto& ip : s.ints) {
+        setOverrideInt(ctx, ip.first.c_str(), ip.second);
+    }
 }
 
 // The params of a context descriptor must not depend on the host's defaults (see the comment at the top).
@@ -572,12 +575,12 @@ testPlugin(OfxPlugin* p,
         }
     }
     {
-        // honour the plug-in's kOfxImageEffectPropSupportsMultiResolution (default 1), unless OFX14_FORCESCALE
+        // honour the plug-in's kOfxImageEffectPropSupportsMultiResolution (default 1), unless OFX14_FORCESCALE; the
+        // writers render at scale 1 only (#438, test-writer-render-scale), unless OFX14_FORCESCALE
         int mr = 1;
         auto it = desc.props.props.find(kOfxImageEffectPropSupportsMultiResolution);
         if (it != desc.props.props.end() && !it->second.i.empty()) mr = it->second.i[0];
-        gRS = (mr || gVariant.forceScale) ? gReqScale : 1.;
-        if (s.kind == eWriter && gVariant.scaleWriters1) gRS = 1.;
+        gRS = (gVariant.forceScale || (mr && (s.kind != eWriter))) ? gReqScale : 1.;
         gDepth = kOfxBitDepthFloat;
         if (gRS != 1.) std::printf("  render scale %g\n", gRS);
     }
@@ -644,20 +647,19 @@ testPlugin(OfxPlugin* p,
         }
         setOverrideString(&ctx, kOfxImageEffectFileParamName, file);
     }
-    for (const auto& sp : s.strings) {
-        if (!ctx.params.count(sp.first)) fail("no %s param", sp.first.c_str());
-        setOverrideString(&ctx, sp.first.c_str(), expand(sp.second));
-    }
     if (gVariant.setInt) {
         for (auto& kv : splitc(gVariant.setInt)) {
             size_t q = kv.find('='); std::string n = kv.substr(0, q);
             if (ctx.params.count(n)) { setOverrideInt(&ctx, n.c_str(), std::atoi(kv.c_str() + q + 1)); std::printf("  set %s\n", kv.c_str()); }
         }
     }
+    for (const auto& sp : s.strings) {
+        if (!ctx.params.count(sp.first)) fail("no %s param", sp.first.c_str());
+    }
     for (const auto& ip : s.ints) {
         if (!ctx.params.count(ip.first)) fail("no %s param", ip.first.c_str());
-        setOverrideInt(&ctx, ip.first.c_str(), ip.second);
     }
+    applySpecValues(&ctx, s);
 
     Clip* src = ctx.clips.count(kOfxImageEffectSimpleSourceClipName) ? ctx.clips[kOfxImageEffectSimpleSourceClipName] : nullptr;
     Clip* out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
@@ -713,12 +715,7 @@ testPlugin(OfxPlugin* p,
     if (s.kind == eWriter) {
         paramChanged(p, inst, kOfxImageEffectFileParamName, 1.);
         // (the file may have set params, e.g. the output colour space from the file type: the spec's values win)
-        for (const auto& sp : s.strings) {
-            setOverrideString(&ctx, sp.first.c_str(), expand(sp.second));
-        }
-        for (const auto& ip : s.ints) {
-            setOverrideInt(&ctx, ip.first.c_str(), ip.second);
-        }
+        applySpecValues(&ctx, s);
         // the Manual frame range starts at the time line bounds, here the input's frame range, which may be infinite
         // ("infinite if there are no non optional input clips"): the first and last frames are clamped to +-INT_MAX/2
         // (a conversion of infinity to int is undefined behaviour)
@@ -744,12 +741,7 @@ testPlugin(OfxPlugin* p,
         // the file changed, as when the user sets it: the reader sets up its frame range and format
         paramChanged(p, inst, kOfxImageEffectFileParamName, 1.);
         // (the file may have set params, e.g. the file colour space: the spec's values win)
-        for (const auto& sp : s.strings) {
-            setOverrideString(&ctx, sp.first.c_str(), expand(sp.second));
-        }
-        for (const auto& ip : s.ints) {
-            setOverrideInt(&ctx, ip.first.c_str(), ip.second);
-        }
+        applySpecValues(&ctx, s);
     }
 
     // clip preferences: the components of each clip (the depth is float, which every plug-in supports)
@@ -908,8 +900,7 @@ testPlugin(OfxPlugin* p,
             const std::string w = writtenContents(file);
             if (w != written) fail("%s rows: the file differs from the one written from packed rows (%zu bytes, not %zu)", name, w.size(), written.size());
             else std::printf("  %s rows: the same file\n", name);
-        } else if (packedPixels(out) != output) {
-            const std::vector<uint8_t> o = packedPixels(out);
+        } else if (const std::vector<uint8_t> o = packedPixels(out); o != output) {
             size_t nDiff = 0;
             for (size_t i = 0; i < o.size(); ++i) nDiff += (o[i] != output[i]);
             fail("%s rows: %zu of the %zu output bytes differ from the output with packed rows", name, nDiff, o.size());
@@ -1061,8 +1052,8 @@ main(int argc,
 
     // tolerances: lossless formats (with 8-bit quantization), lossy formats (MOV)
     const double kLossless = 0.003, kLossy = 0.03, kNone = -1.;
-    std::vector<Spec> specs = {
-        // writers first, then the readers of their files
+    // writers first, then the readers of their files, then the filters
+    std::vector<Spec> writers = {
         { "fr.inria.openfx.WritePNG", eWriter, "image.png", kNone, {}, {} },
         // the input format (formatType 0): without kOfxImageClipPropFormat (Natron), the input's RoD
         { "fr.inria.openfx.WritePNG", eWriter, "image-input.png", kNone, {}, { { "formatType", 0 } } },
@@ -1070,13 +1061,16 @@ main(int argc,
         { "fr.inria.openfx.WritePFM", eWriter, "image.pfm", kNone, {}, {} },
         { "fr.inria.openfx.WriteOIIO", eWriter, "image.tif", kNone, {}, {} },
         { "fr.inria.openfx.WriteFFmpeg", eWriter, "movie.mov", kNone, {}, {} },
-        // (OFX14_ROWBYTES: the writers again, inserted here, and the readers again after the readers)
+    };
+    std::vector<Spec> readers = {
         { "fr.inria.openfx.ReadPNG", eReader, "image.png", kLossless, {}, {} },
         { "fr.inria.openfx.ReadEXR", eReader, "image.exr", kLossless, {}, {} },
         { "fr.inria.openfx.ReadPFM", eReader, "image.pfm", kLossless, {}, {} },
         { "fr.inria.openfx.ReadOIIO", eReader, "image.tif", kLossless, {}, {} },
         { "fr.inria.openfx.ReadFFmpeg", eReader, "movie.mov", kLossy, {}, {} },
-        // filters, with default parameters (OCIO: test.ocio, whose colour spaces are identities)
+    };
+    std::vector<Spec> filters = {
+        // with default parameters (OCIO: test.ocio, whose colour spaces are identities)
         { "fr.inria.openfx.OCIOColorSpace", eFilter, "", kLossless, {}, {} },
         { "fr.inria.openfx.OCIODisplay", eFilter, "", kNone, {}, {} },
         { "fr.inria.openfx.OCIOCDLTransform", eFilter, "", kLossless, {}, {} },
@@ -1098,32 +1092,33 @@ main(int argc,
         // the writers again, with the same input and output colour spaces, and an unpremultiplied or opaque input:
         // GenericWriter may then give the input image itself to encode(), whose rows must be packed (GenericWriter.h),
         // except for an opaque input with alpha, whose alpha it sets to 1 (it must not depend on the rows either)
-        const auto readers = std::find_if(specs.begin(), specs.end(), [](const Spec& sp) { return sp.kind == eReader; });
-        std::vector<Spec> writers;
-        for (auto it = specs.begin(); it != readers; ++it) {
-            if (it->ints.empty()) {
+        std::vector<Spec> moreWriters;
+        for (const Spec& sp : writers) {
+            if (sp.ints.empty()) {
                 for (const int premult : { 2 /* UnPreMultiplied */, 0 /* Opaque */ }) {
-                    Spec w = *it;
+                    Spec w = sp;
                     w.file = (premult ? "identity-unpremult-" : "identity-opaque-") + w.file;
                     w.strings = { { "ocioInputSpace", "linear" }, { "ocioOutputSpace", "linear" } };
                     w.ints = { { "inputPremult", premult } };
-                    writers.push_back(w);
+                    moreWriters.push_back(w);
                 }
             }
         }
-        const auto end = specs.insert(readers, writers.begin(), writers.end()) + writers.size();
+        writers.insert(writers.end(), moreWriters.begin(), moreWriters.end());
         // the readers again, with the same file and output colour spaces and an unpremultiplied output: GenericReader
         // then decodes straight into the output image (GenericReader::render())
-        std::vector<Spec> readers2;
-        for (auto it = end; it != specs.end() && it->kind == eReader; ++it) {
-            Spec r = *it;
+        std::vector<Spec> moreReaders;
+        for (const Spec& sp : readers) {
+            Spec r = sp;
             r.strings = { { "ocioInputSpace", "linear" }, { "ocioOutputSpace", "linear" } };
             r.ints = { { "outputPremult", 2 } }; // UnPreMultiplied
-            readers2.push_back(r);
+            moreReaders.push_back(r);
         }
-        const auto filters = std::find_if(end, specs.end(), [](const Spec& sp) { return sp.kind == eFilter; });
-        specs.insert(filters, readers2.begin(), readers2.end());
+        readers.insert(readers.end(), moreReaders.begin(), moreReaders.end());
     }
+    std::vector<Spec> specs = writers;
+    specs.insert(specs.end(), readers.begin(), readers.end());
+    specs.insert(specs.end(), filters.begin(), filters.end());
 
     const int n = OfxGetNumberOfPlugins();
     std::printf("plugins=%d\n", n);

@@ -187,10 +187,7 @@ libraries are not found, unless `OFX_IO_REQUIRE_ALL` is ON. Options:
 | `OFX_PLUGIN_RPATH` | empty | Extra install rpath directories of the plug-in (`;`-separated; ignored on Windows). |
 | `OFX_USE_OPENMP` | ON | Link [OpenMP](https://www.openmp.org) when LibRaw's pkg-config file asks for it. |
 | `BUILD_TESTING` | ON | Build the test programs of [`tests/`](tests) ([`tests/CMakeLists.txt`](tests/CMakeLists.txt)), with this build's compiler, C++ standard and FFmpeg, and run them with `ctest` (`test-*`, besides `io-load`, `io-icons`, `io-no-tlv` (macOS: IO.ofx has no thread-local variables), `io-load-installed`, and `io-cmake-unknown-arch`: configuring for a system without an OFX bundle folder, `ARCHDIR`, must fail). See [tests/README.md](tests/README.md). |
-| `IO_TESTS_WITH_LIBRAW` | ON | The tests that link ReadOIIO also build its RAW support, when the bundle has it. |
-| `IO_TESTS_TIMEOUT` | 1800 | Time limit of each `test-*` test, in seconds (`test-ffmpeg`: twice as much), so that a hung test fails. |
-| `IO_TESTS_FUZZ_OPS` | 2000 | Operations of each short fuzz run of `test-ocio-anim`. |
-| `IO_TESTS_SANITIZERS` | OFF | Also build and run the ThreadSanitizer, AddressSanitizer and UBSan variants of the tests (14 tests, `*-tsan`, `*-asan`, `*-ubsan`...: the list is in [`tests/CMakeLists.txt`](tests/CMakeLists.txt) and [tests/README.md](tests/README.md); not with MinGW). CI's `linux-sanitizers` job builds with it and runs 10 of them, those that are reliable against Ubuntu's libraries, which are not built with TSan ([#471](https://github.com/NatronGitHub/openfx-io/issues/471)). |
+| `IO_TESTS_*` | see [tests/README.md](tests/README.md) | The options of the tests (`IO_TESTS_WITH_LIBRAW`, `IO_TESTS_TIMEOUT`, `IO_TESTS_FUZZ_OPS`, `IO_TESTS_SANITIZERS`): see [tests/README.md](tests/README.md). |
 | `IO_HOSTDEMO_TESTS` | OFF | Build openfx's [Python host](https://github.com/NatronGitHub/openfx/tree/master/HostSupport/examples/python) (the ofxh module: needs Python >= 3.10, [nanobind](https://github.com/wjakob/nanobind) and [NumPy](https://numpy.org); `Python_EXECUTABLE` chooses the Python); `ctest` renders every plug-in of the installed bundle with its hostDemo command line, `ofxhost.hostdemo` (`io-hostdemo`, [`tests/hostdemo/run.sh`](tests/hostdemo/run.sh)), and again in an OFX 1.4-only host, `--ofx14` (`io-hostdemo-ofx14`); it also renders the readers of the installed bundle with render windows partly or entirely out of their RoD (`io-reader-window`, [`tests/hostdemo/reader_window.sh`](tests/hostdemo/reader_window.sh)). Needs `BUILD_TESTING`. |
 
 ## Platform notes
@@ -241,9 +238,7 @@ MSVC and Visual Studio projects are not supported.
 ## Testing
 
 The tests in [`tests/`](tests) link the plug-in sources with a minimal in-process host and need no OFX host
-application. The CMake build builds them (`BUILD_TESTING`, above), and `ctest` runs them, as CI does:
-`ctest --test-dir build --output-on-failure` (or a subset: `ctest --test-dir build -R '^test-ofx-'`). See
-[tests/README.md](tests/README.md).
+application; [tests/README.md](tests/README.md) says how to build and run them.
 
 ### Natron's testing bundles
 

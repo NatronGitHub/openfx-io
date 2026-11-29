@@ -28,8 +28,8 @@
 #   SEEXPR_HOME             SeExpr 2.11 prefix (SeExpr 1 API: include/SeExpression.h, lib/libSeExpr)
 #   FFMPEG_PKG_CONFIG_PATH  pkg-config directory of the FFmpeg to use (e.g. /opt/local/libexec/ffmpeg8/lib/pkgconfig)
 #   OFX_DEPLOY_BUNDLES      install step that makes the bundle self-contained (macOS: osxDeploy.sh)
-#   BUILD_TESTING           build the tests of tests/ (tests/CMakeLists.txt), and run
-#                           them with ctest; IO_TESTS_WITH_LIBRAW, IO_TESTS_FUZZ_OPS, IO_TESTS_SANITIZERS: see there
+#   BUILD_TESTING           build the tests of tests/ (tests/CMakeLists.txt), and run them with ctest; IO_TESTS_*:
+#                           see tests/README.md
 #   OFX_IO_WITH_<group>     build the group if its libraries are found (default ON): OCIO EXR FFMPEG OIIO LIBRAW
 #                           PNG SEEXPR RUNSCRIPT
 #   OFX_IO_REQUIRE_ALL      fail if a group that is not disabled can't be built (default OFF; for packagers)
@@ -75,8 +75,8 @@ foreach(_sub openfx/include SupportExt/ofxsMacros.h IOSupport/SequenceParsing/Se
   endif()
 endforeach()
 
-# OFX_CXX_STANDARD follows CMAKE_CXX_STANDARD (default 17), also in an existing build directory, unless it was
-# set explicitly
+# OFX_CXX_STANDARD follows CMAKE_CXX_STANDARD (default 17), also in an existing build directory, unless it was set
+# explicitly
 if(DEFINED CMAKE_CXX_STANDARD)
   set(_io_std ${CMAKE_CXX_STANDARD})
 else()
@@ -120,8 +120,7 @@ endforeach()
 # silently building a bundle without it
 option(OFX_IO_REQUIRE_ALL "Fail if the libraries of a plug-in group that is not disabled (OFX_IO_WITH_<group>) are not found" OFF)
 
-# Link -lGL (Linux, FreeBSD), -weak_framework OpenGL, -lopengl32: the legacy libGL, not GLVND's
-# libOpenGL + libGLX
+# Link -lGL (Linux, FreeBSD), -weak_framework OpenGL, -lopengl32: the legacy libGL, not GLVND's libOpenGL + libGLX
 if(NOT DEFINED OpenGL_GL_PREFERENCE)
   set(OpenGL_GL_PREFERENCE LEGACY)
 endif()
@@ -232,8 +231,8 @@ else()
   endif()
 endif()
 
-# FFmpeg: PkgConfig::FFMPEG. FFMPEG_PKG_CONFIG_PATH selects another FFmpeg; the imported
-# target links the libraries by full path, so another -L on the link line cannot pick a different FFmpeg.
+# FFmpeg: PkgConfig::FFMPEG. FFMPEG_PKG_CONFIG_PATH selects another FFmpeg; the imported target links the libraries by
+# full path, so another -L on the link line cannot pick a different FFmpeg.
 set(FFMPEG_PKG_CONFIG_PATH "" CACHE PATH
     "pkg-config directory of FFmpeg (e.g. /opt/local/libexec/ffmpeg8/lib/pkgconfig for MacPorts' ffmpeg8); empty: the default search path")
 if(OFX_IO_WITH_FFMPEG AND NOT CMAKE_DISABLE_FIND_PACKAGE_FFmpeg AND PKG_CONFIG_FOUND)
@@ -269,9 +268,9 @@ if(OFX_IO_WITH_FFMPEG AND NOT CMAKE_DISABLE_FIND_PACKAGE_FFmpeg AND PKG_CONFIG_F
   set(ENV{PKG_CONFIG_PATH} "${_io_saved_pkg_config_path}")
 endif()
 
-# macOS guard: if OpenImageIO and the plug-ins link two different FFmpeg builds with the same
-# file name (e.g. MacPorts' ffmpeg8 in /opt/local/libexec/ffmpeg8 and Natron's ffmpeg in /opt/local/lib, both
-# libavcodec.62.dylib), osxDeploy.sh, which copies libraries by name, silently bundles only one of them. Fail instead.
+# macOS guard: if OpenImageIO and the plug-ins link two different FFmpeg builds with the same file name (e.g. MacPorts'
+# ffmpeg8 in /opt/local/libexec/ffmpeg8 and Natron's ffmpeg in /opt/local/lib, both libavcodec.62.dylib), osxDeploy.sh,
+# which copies libraries by name, silently bundles only one of them. Fail instead.
 if(APPLE AND TARGET PkgConfig::FFMPEG AND TARGET OpenImageIO::OpenImageIO)
   set(_io_oiio_lib "")
   get_target_property(_io_oiio_type OpenImageIO::OpenImageIO TYPE)
@@ -409,11 +408,11 @@ endif()
 foreach(_g SEEXPR OCIO EXR FFMPEG OIIO PNG RUNSCRIPT)
   set(_io_src_${_g} "")
 endforeach()
-# OpenGL, also without the OpenGL sources, linked as openfx's plug-ins are (openfx#171): weak-linked on
-# macOS (-weak_framework OpenGL; also weak if OpenGL::GL adds -framework OpenGL), and --as-needed on ELF
-# platforms (-Wl,--as-needed -lGL), so that the bundle loads on a machine without OpenGL when it makes no OpenGL
-# call. LINK_OPTIONS come before the libraries on the link line: --as-needed applies to all of the IO target's
-# shared libraries, as with the default of many Linux distributions' toolchains.
+# OpenGL, also without the OpenGL sources, linked as openfx's plug-ins are (openfx#171): weak-linked on macOS
+# (-weak_framework OpenGL; also weak if OpenGL::GL adds -framework OpenGL), and --as-needed on ELF platforms
+# (-Wl,--as-needed -lGL), so that the bundle loads on a machine without OpenGL when it makes no OpenGL call.
+# LINK_OPTIONS come before the libraries on the link line: --as-needed applies to all of the IO target's shared
+# libraries, as with the default of many Linux distributions' toolchains.
 target_link_libraries(IO PRIVATE OpenGL::GL)
 if(APPLE)
   target_link_options(IO PRIVATE "LINKER:-weak_framework,OpenGL")

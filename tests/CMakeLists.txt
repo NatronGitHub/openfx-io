@@ -4,21 +4,11 @@
 # (FFMPEG_PKG_CONFIG_PATH).
 # The programs are built in build/tests, by the default target; they run there (their output files too).
 #
-# The build type doesn't apply to the test programs: -O0 -g for the tests that link the plug-ins,
-# -O2 -g -Wall for the others, and assert() is enabled (no NDEBUG, no DEBUG).
+# The build type doesn't apply to the test programs: -O0 -g for the tests that link the plug-ins, -O2 -g -Wall for the
+# others, and assert() is enabled (no NDEBUG, no DEBUG).
 #
-# Options:
-#   IO_TESTS_WITH_LIBRAW  the tests that link ReadOIIO also build its RAW support (OFX_IO_USING_LIBRAW), when the bundle
-#                         has it; default ON
-#   IO_TESTS_TIMEOUT      time limit of each test, in seconds (test-ffmpeg: twice as much); default 1800
-#   IO_TESTS_FUZZ_OPS     operations of each short fuzz run of test-ocio-anim; default 2000
-#   IO_TESTS_SANITIZERS   also build and run the sanitizer variants (the tests registered under
-#                         if(IO_TESTS_SANITIZERS ...) below): test-readffmpeg-views-concurrent-tsan,
-#                         test-writeffmpeg-codec-edit-during-begin-tsan, test-ocio-processor-cache[-renders]-tsan,
-#                         test-oiio-threads-tsan, test-oiio-layer-menu-tsan, test-ofx14-scan-asan[-full],
-#                         test-exr[-multiplanar]-tsan, test-exr[-multiplanar]-ubsan, test-exr-tsan-debug,
-#                         test-reader-hooks-tsan-debug (needs a compiler with -fsanitize=thread,undefined; not on MS
-#                         Windows: MinGW has neither); default OFF
+# Options (IO_TESTS_WITH_LIBRAW, IO_TESTS_TIMEOUT, IO_TESTS_FUZZ_OPS, IO_TESTS_SANITIZERS, and the tests that
+# IO_TESTS_SANITIZERS adds): see tests/README.md.
 # bench-exr is not a test: cmake --build <dir> --target bench-exr.
 
 option(IO_TESTS_WITH_LIBRAW "Build ReadOIIO's RAW support in the tests that link it, when the bundle has it" ON)
@@ -63,21 +53,13 @@ endforeach()
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 
-# AddressSanitizer, except with MinGW (MS Windows), which doesn't have it
-if(WIN32)
-  set(_io_asan "")
-else()
-  set(_io_asan -fsanitize=address -fno-omit-frame-pointer)
-endif()
+# AddressSanitizer (io_test_program drops the SANITIZE flags on MS Windows: MinGW has no sanitizer runtime)
+set(_io_asan -fsanitize=address -fno-omit-frame-pointer)
 
-# UBSan's float-cast-overflow and signed-integer-overflow checks, stopping at the first error, except with MinGW (MS
-# Windows), which has no UBSan runtime: test-writer-int-ranges and reader_hooks_test (#184)
-if(WIN32)
-  set(_io_int_ubsan "")
-else()
-  set(_io_int_ubsan -fsanitize=float-cast-overflow,signed-integer-overflow
-                    -fno-sanitize-recover=float-cast-overflow,signed-integer-overflow)
-endif()
+# UBSan's float-cast-overflow and signed-integer-overflow checks, stopping at the first error: test-writer-int-ranges
+# and reader_hooks_test (#184)
+set(_io_int_ubsan -fsanitize=float-cast-overflow,signed-integer-overflow
+                  -fno-sanitize-recover=float-cast-overflow,signed-integer-overflow)
 
 # the OFX C++ Support library (host-facing plug-in runtime): ofxsDrawContextOpenGL.cpp
 # (DrawArgs::isOpenGLContextCurrent, used by SupportExt's OverlayDraw) loads OpenGL at run time
@@ -88,8 +70,8 @@ set(_io_ofx_support
   ${S}/openfx/Support/Library/ofxsProperty.cpp ${S}/openfx/Support/Library/ofxsPropertyValidation.cpp
   ${S}/openfx/Support/Library/ofxsDrawContextOpenGL.cpp)
 
-# the libraries of the OFX tests: OpenColorIO, OpenImageIO, FFmpeg (and
-# OpenEXR: IOSupport/ExrThreads.cpp includes <IlmThreadPool.h>), the plug-ins' defines and in-repo include paths
+# the libraries of the OFX tests: OpenColorIO, OpenImageIO, FFmpeg (and OpenEXR: IOSupport/ExrThreads.cpp includes
+# <IlmThreadPool.h>), the plug-ins' defines and in-repo include paths
 if(_io_t_ocio AND _io_t_oiio AND _io_t_ffmpeg)
   add_library(io_tests_ofx INTERFACE)
   target_compile_definitions(io_tests_ofx INTERFACE OFX_EXTENSIONS_VEGAS OFX_EXTENSIONS_NUKE OFX_EXTENSIONS_TUTTLE
@@ -127,9 +109,9 @@ endif()
 
 # io_test_program(<name> [OFX] [THREADS] SOURCES <file>... [DEFINITIONS <def>...] [INCLUDES <dir>...]
 #                 [SANITIZE <flag>...] [LIBS <lib>...])
-# A test program, built from its sources only, each compiled with the flags of the
-# program. OFX: one that links the plug-ins (_io_ofx_support, io_tests_ofx, -O0 -g); otherwise -O2 -g -Wall.
-# THREADS: -pthread. SANITIZE: compile and link flags.
+# A test program, built from its sources only, each compiled with the flags of the program. OFX: one that links the
+# plug-ins (_io_ofx_support, io_tests_ofx, -O0 -g); otherwise -O2 -g -Wall. THREADS: -pthread. SANITIZE: compile and
+# link flags, ignored on MS Windows (MinGW has no sanitizer runtime).
 function(io_test_program name)
   cmake_parse_arguments(PARSE_ARGV 1 P "OFX;THREADS" "" "SOURCES;DEFINITIONS;INCLUDES;SANITIZE;LIBS")
   if(P_OFX)
@@ -146,7 +128,7 @@ function(io_test_program name)
   set_target_properties(${name} PROPERTIES CXX_STANDARD ${OFX_CXX_STANDARD} CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   target_compile_definitions(${name} PRIVATE ${P_DEFINITIONS})
   target_include_directories(${name} PRIVATE ${P_INCLUDES})
-  if(P_SANITIZE)
+  if(P_SANITIZE AND NOT WIN32)
     target_compile_options(${name} PRIVATE ${P_SANITIZE})
     target_link_options(${name} PRIVATE ${P_SANITIZE})
   endif()
@@ -216,14 +198,9 @@ endif()
 
 # ---- test-sequence-parsing: SequenceParsing's own test (patterns, views, UTF-8 file names, negative frames, %d,
 # padding, int limits, extensions), and test-sequence-parsing-utf8 (UTF-8 cases it doesn't cover) (#357). No library.
-# With UBSan, except on MS Windows (MinGW has no UBSan runtime), for SequenceParsing's own arithmetic (INT_MIN,
-# negation, stringToInt): UBSan can't detect #357, since the <cctype> preconditions are not core-language UB and the
-# glibc and UCRT tables accept -128..255.
-if(WIN32)
-  set(_io_sp_ubsan "")
-else()
-  set(_io_sp_ubsan -fsanitize=undefined -fno-sanitize-recover=all)
-endif()
+# With UBSan (not on MS Windows), for SequenceParsing's own arithmetic (INT_MIN, negation, stringToInt): UBSan can't
+# detect #357, since the <cctype> preconditions are not core-language UB and the glibc and UCRT tables accept -128..255.
+set(_io_sp_ubsan -fsanitize=undefined -fno-sanitize-recover=all)
 io_test_program(sequence_parsing_test SOURCES ${S}/IOSupport/SequenceParsing/tests/SequenceParsingTest.cpp
                 ${S}/IOSupport/SequenceParsing/SequenceParsing.cpp INCLUDES ${S}/IOSupport/SequenceParsing
                 SANITIZE ${_io_sp_ubsan})
@@ -244,14 +221,13 @@ if(TARGET io_tests_ofx)
     ${S}/SupportExt/ofxsMultiPlane.cpp ${S}/SupportExt/ofxsThreadSuite.cpp
     ${S}/SupportExt/ofxsFileOpen.cpp ${S}/SupportExt/ofxsLut.cpp
     ${S}/RunScript/RunScript.cpp ${S}/RunScript/RunScriptWin32.cpp)
-  # GenericReader and its in-repo dependencies only (READER_HOOKS_SRCS)
+  # GenericReader and its in-repo dependencies only
   set(_io_reader_srcs
     ${S}/IOSupport/GenericReader.cpp ${S}/IOSupport/ExrThreads.cpp ${S}/IOSupport/GenericOCIO.cpp ${S}/IOSupport/SequenceParsing/SequenceParsing.cpp
     ${S}/SupportExt/ofxsMultiPlane.cpp ${S}/SupportExt/ofxsThreadSuite.cpp
     ${S}/SupportExt/ofxsFileOpen.cpp ${S}/SupportExt/ofxsLut.cpp)
-  # OpenGL render support, as in the bundle (OCIOPluginBase.cpp needs it): its define, include paths and OpenGL
-  # sources; libraries: OpenGL, and libdl (glad's loaders use dlopen(), in libdl before
-  # glibc 2.34)
+  # OpenGL render support, as in the bundle (OCIOPluginBase.cpp needs it): its define, include paths and OpenGL sources;
+  # libraries: OpenGL, and libdl (glad's loaders use dlopen(), in libdl before glibc 2.34)
   set(_io_gl_defs OFX_SUPPORTS_OPENGLRENDER)
   set(_io_gl_incs ${S}/OCIO ${S}/SupportExt/glad ${S}/openfx/Support/Plugins/include)
   set(_io_gl_srcs ${S}/IOSupport/GenericOCIOOpenGL.cpp ${S}/IOSupport/glsl.cpp ${S}/SupportExt/glad/glad.cpp
@@ -275,117 +251,135 @@ if(TARGET io_tests_ofx)
   endif()
   io_test_program(ofx_render_test OFX SOURCES ${_io_render_srcs} LIBS ${_io_render_libs})
   io_test(test-render ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov")
+  # io_render_test(<name> <option> [OUT <file>] [PROGRAM <program>] [TIMEOUT <seconds>] [ENV <var=value>...]): a run
+  # of PROGRAM (default ofx_render_test) with the option, the output file OUT (default ${B}/.render_out.mov; the tests
+  # derive the names of their files from it) and OCIO=test.ocio
+  function(io_render_test name option)
+    cmake_parse_arguments(PARSE_ARGV 2 P "" "OUT;PROGRAM;TIMEOUT" "ENV")
+    if(NOT P_OUT)
+      set(P_OUT "${B}/.render_out.mov")
+    endif()
+    if(NOT P_PROGRAM)
+      set(P_PROGRAM ofx_render_test)
+    endif()
+    set(_timeout)
+    if(P_TIMEOUT)
+      set(_timeout TIMEOUT ${P_TIMEOUT})
+    endif()
+    io_test(${name} ${_timeout} ENV "${_io_ocio_env}" ${P_ENV} COMMAND ${P_PROGRAM} "${P_OUT}" ${option})
+  endfunction()
   # test-dnxhr444-noise (#267): DNxHR 444 on binary RGB noise, FFmpeg's dnxhd encoder must not abort
-  io_test(test-dnxhr444-noise ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov.i267.dnxhr444.mov" --dnxhr444-noise)
+  io_render_test(test-dnxhr444-noise --dnxhr444-noise OUT "${B}/.render_out.mov.i267.dnxhr444.mov")
   # test-writeffmpeg-begin-failure (#289): a beginSequenceRender that fails after a render of the same instance, then
   # endSequenceRender: no crash, and the next render works
-  io_test(test-writeffmpeg-begin-failure ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --begin-failure)
+  io_render_test(test-writeffmpeg-begin-failure --begin-failure)
   # test-readffmpeg-destroy-closes-file (#290): DestroyInstance closes the movie file, before Unload
-  io_test(test-readffmpeg-destroy-closes-file ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov.i290.mov" --destroy-closes-file)
+  io_render_test(test-readffmpeg-destroy-closes-file --destroy-closes-file OUT "${B}/.render_out.mov.i290.mov")
   # test-readffmpeg-views-concurrent (#291): concurrent renders of the views of a movie with one video stream per view
   # (written by the ffmpeg CLI): each render gets its own view
-  io_test(test-readffmpeg-views-concurrent ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov.i291.mov" --views-concurrent)
+  io_render_test(test-readffmpeg-views-concurrent --views-concurrent OUT "${B}/.render_out.mov.i291.mov")
   if(IO_TESTS_SANITIZERS AND NOT WIN32)
     # test-readffmpeg-views-concurrent-tsan: the same with ThreadSanitizer
     io_test_program(ofx_render_test_tsan OFX THREADS SOURCES ${T}/ofx_render_test.cpp ${_io_plugin_srcs} SANITIZE -fsanitize=thread)
-    io_test(test-readffmpeg-views-concurrent-tsan ENV "${_io_ocio_env}" "${_io_tsan_env}"
-            COMMAND ofx_render_test_tsan "${B}/.render_out.mov.i291.tsan.mov" --views-concurrent)
+    io_render_test(test-readffmpeg-views-concurrent-tsan --views-concurrent OUT "${B}/.render_out.mov.i291.tsan.mov"
+                   PROGRAM ofx_render_test_tsan ENV "${_io_tsan_env}")
   endif()
   # test-writeffmpeg-dnxhd-profiles (#305): each DNxHD/DNxHR Codec Profile in 1080p and 720p at 23.976 to 60 fps: the
   # expected compression ID, or a clear error where the profile does not exist; DNxHR below 256x120 (#248): a clear error
-  io_test(test-writeffmpeg-dnxhd-profiles TIMEOUT 600 ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --dnxhd-profiles)
+  io_render_test(test-writeffmpeg-dnxhd-profiles --dnxhd-profiles TIMEOUT 600)
   # test-writeffmpeg-encode-failure (#288): frame 1 is aborted or fails a check of encode() while other threads wait
   # for their turn: they fail instead of waiting forever (the test exits after 60 s; the ctest time limit is a backstop)
-  io_test(test-writeffmpeg-encode-failure TIMEOUT 300 ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov.i288.mov" --encode-failure)
+  io_render_test(test-writeffmpeg-encode-failure --encode-failure OUT "${B}/.render_out.mov.i288.mov" TIMEOUT 300)
   if(NOT WIN32)
     # test-writeffmpeg-encode-failure-disk-full (#288): the same, frame 1 fails to be written (RLIMIT_FSIZE: not on MS
     # Windows, where it would always be skipped)
-    io_test(test-writeffmpeg-encode-failure-disk-full TIMEOUT 300 ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov.i288-disk-full.mov" --encode-failure-disk-full)
+    io_render_test(test-writeffmpeg-encode-failure-disk-full --encode-failure-disk-full
+                   OUT "${B}/.render_out.mov.i288-disk-full.mov" TIMEOUT 300)
     # test-writeoiio-disk-full (#292, #362): WriteOIIO, the file can not grow beyond 16 KB (RLIMIT_FSIZE, as on a full
     # disk): the render fails, and the process survives (not on MS Windows)
-    io_test(test-writeoiio-disk-full ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.i292" --writeoiio-disk-full)
+    io_render_test(test-writeoiio-disk-full --writeoiio-disk-full OUT "${B}/.render_out.i292")
   endif()
   # test-writeoiio-files (#362, #171, #476): WriteOIIO, a 2-view multi-part EXR and an htj2k JPEG 2000 (OpenJPH), which
   # OpenImageIO writes by name, are written and read back; a zstd EXR must warn if the file is not zstd; a PFM file of
   # more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is lossless
-  io_test(test-writeoiio-files ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.i362" --writeoiio-files)
+  io_render_test(test-writeoiio-files --writeoiio-files OUT "${B}/.render_out.i362")
   # test-writer-remove-partial-file (#251): a failed or aborted render of an image file leaves no partial file (a test
   # writer; WritePNG and RLIMIT_FSIZE, except on MS Windows and without libpng), and a render that fails before the
   # file is written keeps the previous one
-  io_test(test-writer-remove-partial-file ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out" --writer-remove-partial-file)
+  io_render_test(test-writer-remove-partial-file --writer-remove-partial-file OUT "${B}/.render_out")
   # test-swscale-exact (#207, #220, #316): the conversions between Y'CbCr and RGB of ReadFFmpeg and WriteFFmpeg give
   # exact values (rawvideo written and decoded without swscale)
-  io_test(test-swscale-exact ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --swscale-exact)
+  io_render_test(test-swscale-exact --swscale-exact)
   # test-writeffmpeg-param-change (#304): param and clip changes (kOfxActionInstanceChanged) and
   # kOfxActionSyncPrivateData between the frames of a render: every frame is encoded
-  io_test(test-writeffmpeg-param-change ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov.i304.mov" --param-change)
+  io_render_test(test-writeffmpeg-param-change --param-change OUT "${B}/.render_out.mov.i304.mov")
   # test-writeffmpeg-codec-params (#343): the settings that WriteFFmpeg shows and the pixel format it selects for each
   # encoder of its Codec menu, and each encoder encodes with them
-  io_test(test-writeffmpeg-codec-params ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.i343" --codec-params)
+  io_render_test(test-writeffmpeg-codec-params --codec-params OUT "${B}/.render_out.i343")
   # test-writeffmpeg-codec-edit-during-begin (#319): the Codec edited on the main thread while beginSequenceRender runs
   # on a render thread: every frame is encoded
-  io_test(test-writeffmpeg-codec-edit-during-begin ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov.i319.mov" --codec-edit-during-begin)
+  io_render_test(test-writeffmpeg-codec-edit-during-begin --codec-edit-during-begin OUT "${B}/.render_out.mov.i319.mov")
   if(IO_TESTS_SANITIZERS AND NOT WIN32)
     # test-writeffmpeg-codec-edit-during-begin-tsan: the same with ThreadSanitizer (ofx_render_test_tsan, above), no
     # data race in WriteFFmpeg
-    io_test(test-writeffmpeg-codec-edit-during-begin-tsan ENV "${_io_ocio_env}" "${_io_tsan_env}"
-            COMMAND ofx_render_test_tsan "${B}/.render_out.mov.i319tsan.mov" --codec-edit-during-begin)
+    io_render_test(test-writeffmpeg-codec-edit-during-begin-tsan --codec-edit-during-begin
+                   OUT "${B}/.render_out.mov.i319tsan.mov" PROGRAM ofx_render_test_tsan ENV "${_io_tsan_env}")
   endif()
   # test-writeffmpeg-pixfmt-choice (#218): the pixel format that WriteFFmpeg selects fits the Pref. Pixel Coding
   # (FFV1: yuv422p, not yuv440p, for 4:2:2)
-  io_test(test-writeffmpeg-pixfmt-choice ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.i218" --pixfmt-choice)
+  io_render_test(test-writeffmpeg-pixfmt-choice --pixfmt-choice OUT "${B}/.render_out.i218")
   if(NOT WIN32)
     # test-pfm-write-errors (#294): WritePFM fails the render when the file can not grow (RLIMIT_FSIZE), and keeps an
     # unreadable file when "Overwrite" is unchecked (not on MS Windows)
-    io_test(test-pfm-write-errors ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --pfm-write-errors)
+    io_render_test(test-pfm-write-errors --pfm-write-errors)
   endif()
   # test-pfm-read-errors (#296): ReadPFM's getRegionOfDefinition fails on a header with an empty, negative or huge size
-  io_test(test-pfm-read-errors ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --pfm-read-errors)
+  io_render_test(test-pfm-read-errors --pfm-read-errors)
   # test-writer-render-scale (#438): a writer (WritePFM) at a render scale other than 1: beginSequenceRender and render
   # fail with an error message, getRegionOfDefinition fails without one; endSequenceRender succeeds, and ends a
   # WriteFFmpeg movie
-  io_test(test-writer-render-scale ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --writer-render-scale)
+  io_render_test(test-writer-render-scale --writer-render-scale)
   # test-writer-no-overwrite (#470): WriteFFmpeg with "Overwrite" unchecked writes a new movie; for an existing one,
   # beginSequenceRender fails with an error, and the movie is kept
-  io_test(test-writer-no-overwrite ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --writer-no-overwrite)
+  io_render_test(test-writer-no-overwrite --writer-no-overwrite)
   # test-writer-image-overlapping-begins (#470): two overlapping one-frame sequence renders on one WritePFM instance
   # (as Natron renders image files) both succeed and write their files
-  io_test(test-writer-image-overlapping-begins ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out" --writer-image-overlapping-begins)
+  io_render_test(test-writer-image-overlapping-begins --writer-image-overlapping-begins OUT "${B}/.render_out")
   # test-writer-file-change-during-render (#470): WriteFFmpeg, the file changes from a movie to an image during a
   # render: the next sequence render of the movie begins
-  io_test(test-writer-file-change-during-render ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out" --writer-file-change-during-render)
+  io_render_test(test-writer-file-change-during-render --writer-file-change-during-render OUT "${B}/.render_out")
   # test-writeffmpeg-interactive (#460): WriteFFmpeg writes a movie of several frames when the host sets
   # kOfxPropIsInteractive, and refuses a single-frame interactive render
-  io_test(test-writeffmpeg-interactive ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --writeffmpeg-interactive)
+  io_render_test(test-writeffmpeg-interactive --writeffmpeg-interactive)
   # test-writer-input-connect (#457): connecting the input sets a writer's Input Premult, unless the user set it (also
   # in a loaded project)
-  io_test(test-writer-input-connect ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --writer-input-connect)
+  io_render_test(test-writer-input-connect --writer-input-connect)
   # test-spec-statuses (#473, #474): the writers fail render and beginSequenceRender with kOfxStatFailed (the failure
   # that the OFX spec lists for them) and an error message; the test host brackets instanceChanged with
   # Begin/EndInstanceChanged
-  io_test(test-spec-statuses ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --spec-statuses)
+  io_render_test(test-spec-statuses --spec-statuses)
   # test-writer-int-ranges (#184): GenericWriter's Project format and WriteFFmpeg's frame range, step, frames and fps,
-  # with host values out of the range of int (or NaN): built with UBSan's float-cast-overflow and signed-integer-overflow
-  # checks, stopping at the first error (ofx_render_test_ubsan); on MS Windows (MinGW has no UBSan runtime),
-  # ofx_render_test.
+  # with host values out of the range of int (or NaN): built with UBSan's float-cast-overflow and
+  # signed-integer-overflow checks, stopping at the first error (ofx_render_test_ubsan); on MS Windows (MinGW has no
+  # UBSan runtime), ofx_render_test.
   if(WIN32)
-    io_test(test-writer-int-ranges ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --int-ranges)
+    io_render_test(test-writer-int-ranges --int-ranges)
   else()
     io_test_program(ofx_render_test_ubsan OFX SOURCES ${_io_render_srcs} LIBS ${_io_render_libs} SANITIZE ${_io_int_ubsan})
-    io_test(test-writer-int-ranges ENV "${_io_ocio_env}" COMMAND ofx_render_test_ubsan "${B}/.render_out.mov" --int-ranges)
+    io_render_test(test-writer-int-ranges --int-ranges PROGRAM ofx_render_test_ubsan)
   endif()
   # test-writeffmpeg-selected-encoder (#348): WriteFFmpeg encodes with the encoder selected in the Codec menu, not with
   # the default encoder of its codec ID; skipped (exit status 77) if the FFmpeg build has no such encoder to check
-  io_test(test-writeffmpeg-selected-encoder ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.i348" --selected-encoder)
+  io_render_test(test-writeffmpeg-selected-encoder --selected-encoder OUT "${B}/.render_out.i348")
   set_tests_properties(test-writeffmpeg-selected-encoder PROPERTIES SKIP_RETURN_CODE 77)
   # test-writeffmpeg-missing-encoder (#388): WriteFFmpeg fails the render when the encoder of the selected Codec menu
   # entry is missing from the FFmpeg build (prores_ks, hidden by OFX_IO_TEST_HIDE_ENCODERS; needs a shared libavcodec)
-  io_test(test-writeffmpeg-missing-encoder ENV "${_io_ocio_env}" "OFX_IO_TEST_HIDE_ENCODERS=prores_ks"
-          COMMAND ofx_render_test "${B}/.render_out.i388" --missing-encoder)
+  io_render_test(test-writeffmpeg-missing-encoder --missing-encoder OUT "${B}/.render_out.i388"
+                 ENV "OFX_IO_TEST_HIDE_ENCODERS=prores_ks")
   # test-writeffmpeg-format-from-filename (#382): WriteFFmpeg sets the Format menu from the output filename with
-  # av_guess_format(); for each extension it declares, the file is written in the expected container
+  # av_guess_format(); for each extension it declares, the file is written in the expected container;
   # skipped (exit status 77) if no row of its table is checkable in this FFmpeg build
-  io_test(test-writeffmpeg-format-from-filename ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.i382" --format-from-filename)
+  io_render_test(test-writeffmpeg-format-from-filename --format-from-filename OUT "${B}/.render_out.i382")
   set_tests_properties(test-writeffmpeg-format-from-filename PROPERTIES SKIP_RETURN_CODE 77)
 
   # test-layers: ReadOIIO's EXR channel name -> view/layer mapping (the test includes ReadOIIO.cpp)
@@ -486,11 +480,8 @@ if(TARGET io_tests_ofx)
     set(_io_rw_libs io_png)
   endif()
   # also UBSan's signed-integer-overflow check, stopping at the first error (PNG offsets near the limits of an int at
-  # scales 1/2 and 1/4, #371; tiled data windows that end near INT_MAX, #466), except with MinGW, as AddressSanitizer
-  set(_io_rw_sanitize ${_io_asan})
-  if(NOT WIN32)
-    list(APPEND _io_rw_sanitize -fsanitize=signed-integer-overflow -fno-sanitize-recover=signed-integer-overflow)
-  endif()
+  # scales 1/2 and 1/4, #371; tiled data windows that end near INT_MAX, #466), not on MS Windows
+  set(_io_rw_sanitize ${_io_asan} -fsanitize=signed-integer-overflow -fno-sanitize-recover=signed-integer-overflow)
   io_test_program(reader_window_test OFX THREADS SOURCES ${T}/reader_window_test.cpp ${_io_rw_srcs} ${_io_reader_srcs}
                   DEFINITIONS ${_io_rw_defs} INCLUDES ${S}/PFM ${S}/PNG SANITIZE ${_io_rw_sanitize} LIBS ${_io_rw_libs})
   io_test(test-reader-window DIR "${B}/.reader_window" ENV "${_io_ocio_env}" "${_io_asan_env}"
@@ -517,11 +508,7 @@ if(TARGET io_tests_ofx)
   # AddressSanitizer report, no leak); an image offset out of range and a huge image (#276, #297). With
   # AddressSanitizer and UBSan's signed-integer-overflow check, which aborts (not on MS Windows)
   if(_io_t_png)
-    if(WIN32)
-      set(_io_png_san "")
-    else()
-      set(_io_png_san ${_io_asan} -fsanitize=signed-integer-overflow -fno-sanitize-recover=signed-integer-overflow)
-    endif()
+    set(_io_png_san ${_io_asan} -fsanitize=signed-integer-overflow -fno-sanitize-recover=signed-integer-overflow)
     io_test_program(png_corrupt_test OFX THREADS SOURCES ${T}/png_corrupt_test.cpp ${S}/PNG/ReadPNG.cpp ${S}/PNG/WritePNG.cpp
                     ${S}/IOSupport/GenericWriter.cpp ${_io_reader_srcs} INCLUDES ${S}/PNG SANITIZE ${_io_png_san} LIBS io_png)
     io_test(test-png-corrupt DIR "${B}/.png_corrupt" ENV "${_io_ocio_env}" "${_io_asan_env}"
@@ -564,7 +551,7 @@ if(TARGET io_tests_ofx)
     if(_io_libraw_openmp)
       ofx_target_openmp(io_reader_window_plugins)
     endif()
-    # only the OFX entry points are exported, with the export list of the real bundles (add_ofx_plugin, which also
+    # only the OFX entry points are exported, the same two that add_ofx_plugin exports from the real bundles (it also
     # compiles with hidden visibility; the export list alone is enough here): with GCC, the GNU unique symbols (the
     # static variables of inline functions and templates) in the dynamic symbol table make dlclose() a no-op on Linux,
     # so the binary stayed loaded after the unload (#264)
@@ -674,9 +661,9 @@ if(TARGET io_tests_ofx)
             COMMAND ${_p} "${B}/.ofx14-resolve")
     io_test(test-ofx14-full DIR "${B}/.ofx14full" ENV "${_io_ocio_env}" COMMAND ${_p} --full "${B}/.ofx14full")
     # render scales 0.75 (not a power of two) and 0.5, the writers at scale 1 (#194)
-    io_test(test-ofx14-scale075 DIR "${B}/.ofx14-scale075" ENV "${_io_ocio_env}" OFX14_SCALE=0.75 OFX14_SCALE_WRITERS1=1
+    io_test(test-ofx14-scale075 DIR "${B}/.ofx14-scale075" ENV "${_io_ocio_env}" OFX14_SCALE=0.75
             COMMAND ${_p} "${B}/.ofx14-scale075")
-    io_test(test-ofx14-scale05 DIR "${B}/.ofx14-scale05" ENV "${_io_ocio_env}" OFX14_SCALE=0.5 OFX14_SCALE_WRITERS1=1
+    io_test(test-ofx14-scale05 DIR "${B}/.ofx14-scale05" ENV "${_io_ocio_env}" OFX14_SCALE=0.5
             COMMAND ${_p} "${B}/.ofx14-scale05")
     # after a plug-in scan (Load and Describe every plug-in, then Unload them all), in the OFX 1.4-only and full hosts
     io_test(test-ofx14-scan DIR "${B}/.ofx14scan" ENV "${_io_ocio_env}" COMMAND ${_p} --scan "${B}/.ofx14scan")
@@ -686,11 +673,7 @@ if(TARGET io_tests_ofx)
     # kOfxImagePropRowBytes; OFX14_ROWBYTES) and must give the same output in each layout (#456), in the OFX 1.4-only and
     # full hosts; with AddressSanitizer and UBSan's pointer-overflow check, stopping at the first error (none with MinGW,
     # which has neither)
-    if(WIN32)
-      set(_io_rowbytes_san "")
-    else()
-      set(_io_rowbytes_san ${_io_asan} -fsanitize=pointer-overflow -fno-sanitize-recover=pointer-overflow)
-    endif()
+    set(_io_rowbytes_san ${_io_asan} -fsanitize=pointer-overflow -fno-sanitize-recover=pointer-overflow)
     io_test_program(ofx14_host_test_rowbytes OFX THREADS SOURCES ${_io_ofx14_srcs}
                     DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_ofx14_incs} SANITIZE ${_io_rowbytes_san} LIBS ${_io_ofx14_libs})
     set(_p $<TARGET_FILE:ofx14_host_test_rowbytes>)

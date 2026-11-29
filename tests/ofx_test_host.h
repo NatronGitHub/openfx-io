@@ -51,6 +51,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -289,10 +290,17 @@ inline OfxPropertySetHandle PH(PropSet* ps) { return reinterpret_cast<OfxPropert
 inline OfxImageEffectHandle EH(Effect& e) { return reinterpret_cast<OfxImageEffectHandle>(&e); }
 
 // ------------------------------------------------------------------ property suite
+// v[idx] = x, v grown to idx + 1 values if it has fewer
+template <class T>
+void setAt(std::vector<T>& v, int idx, T x)
+{
+    if ((int)v.size() <= idx) v.resize(idx + 1);
+    v[idx] = x;
+}
 OfxStatus pSetPointer(OfxPropertySetHandle h, const char* n, int idx, void* v)
-{ HostWrite lock; CHECK_PROP_KNOWN(n); auto& a = PS(h)->props[n]; if ((int)a.p.size() <= idx) a.p.resize(idx + 1); a.p[idx] = v; return kOfxStatOK; }
+{ HostWrite lock; CHECK_PROP_KNOWN(n); setAt(PS(h)->props[n].p, idx, v); return kOfxStatOK; }
 OfxStatus pSetString(OfxPropertySetHandle h, const char* n, int idx, const char* v)
-{ HostWrite lock; CHECK_PROP_KNOWN(n); auto& a = PS(h)->props[n]; if ((int)a.s.size() <= idx) a.s.resize(idx + 1); a.s[idx] = v ? v : ""; return kOfxStatOK; }
+{ HostWrite lock; CHECK_PROP_KNOWN(n); setAt(PS(h)->props[n].s, idx, std::string(v ? v : "")); return kOfxStatOK; }
 // gResetDisplayRangeOnSetRange: the display property that setting the range property n of ps resets, or nullptr
 inline const char* resetDisplayRange(const PropSet* ps, const char* n)
 {
@@ -302,12 +310,12 @@ inline const char* resetDisplayRange(const PropSet* ps, const char* n)
     return nullptr;
 }
 OfxStatus pSetDouble(OfxPropertySetHandle h, const char* n, int idx, double v)
-{ HostWrite lock; CHECK_PROP_KNOWN(n); auto& a = PS(h)->props[n]; if ((int)a.d.size() <= idx) a.d.resize(idx + 1); a.d[idx] = v;
-  if (const char* display = resetDisplayRange(PS(h), n)) { auto& b = PS(h)->props[display]; if ((int)b.d.size() <= idx) b.d.resize(idx + 1); b.d[idx] = v; }
+{ HostWrite lock; CHECK_PROP_KNOWN(n); setAt(PS(h)->props[n].d, idx, v);
+  if (const char* display = resetDisplayRange(PS(h), n)) setAt(PS(h)->props[display].d, idx, v);
   return kOfxStatOK; }
 OfxStatus pSetInt(OfxPropertySetHandle h, const char* n, int idx, int v)
-{ HostWrite lock; CHECK_PROP_KNOWN(n); auto& a = PS(h)->props[n]; if ((int)a.i.size() <= idx) a.i.resize(idx + 1); a.i[idx] = v;
-  if (const char* display = resetDisplayRange(PS(h), n)) { auto& b = PS(h)->props[display]; if ((int)b.i.size() <= idx) b.i.resize(idx + 1); b.i[idx] = v; }
+{ HostWrite lock; CHECK_PROP_KNOWN(n); setAt(PS(h)->props[n].i, idx, v);
+  if (const char* display = resetDisplayRange(PS(h), n)) setAt(PS(h)->props[display].i, idx, v);
   return kOfxStatOK; }
 // (setting N values sets the dimension of the property to N, e.g. 0 to empty a choice param's options)
 OfxStatus pSetPointerN(OfxPropertySetHandle h, const char* n, int c, void* const* v) { HostWrite lock; CHECK_PROP_KNOWN(n); PS(h)->props[n].p.resize(c); for (int k = 0; k < c; ++k) pSetPointer(h, n, k, v[k]); return kOfxStatOK; }
@@ -866,12 +874,13 @@ int loadAndDescribe(OfxPlugin* p, Effect& describeEffect, Effect& ctxEffect, con
 }
 
 // kOfxActionInstanceChanged on the param (or, with type kOfxTypeClip, the clip) name, as the host calls it on its
-// main thread: by default a user edit at time 1, at render scale 1. It is bracketed by kOfxActionBeginInstanceChanged
-// and kOfxActionEndInstanceChanged, as the spec asks ("are bracketed by a pair of kOfxActionBeginInstanceChanged and
-// kOfxActionEndInstanceChanged actions", ofxCore.h). The status of kOfxActionInstanceChanged, or else the first failure
-// of the other two.
-inline OfxStatus instanceChanged(OfxPlugin* p, Effect& inst, const char* name, const char* reason = kOfxChangeUserEdited,
-                                 const char* type = kOfxTypeParameter, double t = 1.)
+// main thread: by default a user edit at time 1, at the given render scale (default 1). It is bracketed by
+// kOfxActionBeginInstanceChanged and kOfxActionEndInstanceChanged, as the spec asks ("are bracketed by a pair of
+// kOfxActionBeginInstanceChanged and kOfxActionEndInstanceChanged actions", ofxCore.h). The status of
+// kOfxActionInstanceChanged, or else the first failure of the other two.
+inline OfxStatus instanceChanged(OfxPlugin* p, Effect& inst, const char* name, OfxPointD scale,
+                                 const char* reason = kOfxChangeUserEdited, const char* type = kOfxTypeParameter,
+                                 double t = 1.)
 {
     PropSet b;
     pSetString(PH(&b), kOfxPropChangeReason, 0, reason);
@@ -881,12 +890,18 @@ inline OfxStatus instanceChanged(OfxPlugin* p, Effect& inst, const char* name, c
     pSetString(ap, kOfxPropName, 0, name);
     pSetString(ap, kOfxPropChangeReason, 0, reason);
     pSetDouble(ap, kOfxPropTime, 0, t);
-    double rs[2] = { 1., 1. };
+    const double rs[2] = { scale.x, scale.y };
     pSetDoubleN(ap, kOfxImageEffectPropRenderScale, 2, rs);
     const OfxStatus begin = p->mainEntry(kOfxActionBeginInstanceChanged, EH(inst), PH(&b), nullptr);
     const OfxStatus st = p->mainEntry(kOfxActionInstanceChanged, EH(inst), ap, nullptr);
     const OfxStatus end = p->mainEntry(kOfxActionEndInstanceChanged, EH(inst), PH(&b), nullptr);
     return !ok(st) ? st : !ok(begin) ? begin : !ok(end) ? end : st;
+}
+// the same at render scale 1
+inline OfxStatus instanceChanged(OfxPlugin* p, Effect& inst, const char* name, const char* reason = kOfxChangeUserEdited,
+                                 const char* type = kOfxTypeParameter, double t = 1.)
+{
+    return instanceChanged(p, inst, name, OfxPointD { 1., 1. }, reason, type, t);
 }
 
 // A Natron-like host: dynamic choices (e.g. the output-layer menu of ReadOIIO, the Parts and Views params of
@@ -896,6 +911,24 @@ inline void setMultiPlanarHost()
     pSetInt(PH(&gHostProps), kNatronOfxParamHostPropSupportsDynamicChoices, 0, 1);
     pSetInt(PH(&gHostProps), kFnOfxImageEffectPropMultiPlanar, 0, 1);
 }
+
+// Removes the files when it goes out of scope, on every return of a test (C++ Core Guidelines R.1)
+class ScopedRemove {
+public:
+    explicit ScopedRemove(std::initializer_list<std::string> files)
+        : _files(files)
+    {
+    }
+    ScopedRemove(const ScopedRemove&) = delete;
+    ScopedRemove& operator=(const ScopedRemove&) = delete;
+    ~ScopedRemove()
+    {
+        for (const std::string& f : _files) std::remove(f.c_str());
+    }
+
+private:
+    std::vector<std::string> _files;
+};
 
 // The size of the file, or -1 if there is none
 inline long fileSize(const std::string& path)

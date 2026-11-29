@@ -40,15 +40,10 @@ a comment. The existing cases are listed in [#335](https://github.com/NatronGitH
 
 ## Tests
 
-The tests are in [`tests/`](tests): they link the plug-in sources with a minimal in-process host, so they need no OFX
-host application. The CMake build builds them, and [`ctest`](https://cmake.org/cmake/help/latest/manual/ctest.1.html)
-runs them:
-
-    ctest --test-dir build --output-on-failure      # all of them
-    ctest --test-dir build -R '^test-ofx-actions$'  # one test
+The tests are in [`tests/`](tests); [tests/README.md](tests/README.md) says how to build and run them.
 
 To add a test, declare it in [`tests/CMakeLists.txt`](tests/CMakeLists.txt) (`io_test_program()` for the program,
-`io_test()` for the ctest test), and describe it in [tests/README.md](tests/README.md), which lists every test and
+`io_test()` for the ctest test, or `io_render_test()` for a mode of `ofx_render_test`), and describe it in [tests/README.md](tests/README.md), which lists every test and
 its options. The tests will be split into `functional/`, `regression/` and `common/`, as the guide's [Tests][tests]
 section asks ([#499](https://github.com/NatronGitHub/openfx-io/issues/499)); until that lands, new tests go in
 `tests/` as now.
