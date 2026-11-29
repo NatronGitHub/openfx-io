@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
 #include <list>
 #include <locale>
@@ -315,6 +316,39 @@ private:
         // last seek), for a decoded frame without a timestamp (e.g. the last frame of an AVI with B-frames); and, in a
         // stream whose timestamps may shift, for a frame whose timestamp is too low (see placeShiftedFrame())
         bool _timestampsMayShift; // set at open, see FFmpegFile::timestampsMayShift() and placeShiftedFrame()
+        // _timestampsMayShift, and the packets are in presentation order (set at open, see
+        // FFmpegFile::packetsInPresentationOrder()): the runs of packets whose timestamps are one frame too high are
+        // corrected before they are decoded (see FFmpegFile::readDecodePacket()); turned off for the lifetime of the stream
+        // when a decoded frame is a B-frame (see demuxAndDecode())
+        bool _correctHighRuns;
+        // readDecodePacket(): the packets of the stream read ahead and not given to demuxAndDecode() yet, in decoding
+        // order, each with whether the demuxer was at the end of the file when it was read (see demuxAndDecode()), and
+        // whether it was checked as the possible start of a run of timestamps one frame too high. Emptied by
+        // resetSeekState().
+        struct PacketFree
+        {
+            void operator()(AVPacket* p) const { av_packet_free(&p); }
+        };
+        struct LookaheadPacket
+        {
+            std::unique_ptr<AVPacket, PacketFree> pkt;
+            bool atEnd;
+            bool checked;
+        };
+        std::deque<LookaheadPacket> _lookahead;
+        // Moves pkt to the end of _lookahead (false if out of memory: pkt is unchanged)
+        bool pushLookahead(AVPacket* pkt, bool atEnd)
+        {
+            std::unique_ptr<AVPacket, PacketFree> p(av_packet_alloc());
+            if (!p) {
+                return false;
+            }
+            av_packet_move_ref(p.get(), pkt);
+            _lookahead.push_back({ std::move(p), atEnd, false });
+            return true;
+        }
+        // the DTS (else PTS) of the last packet that readDecodePacket() gave (AV_NOPTS_VALUE if none since the last seek)
+        int64_t _lastDeliveredTs;
         // A packet of a stream without timestamps: its byte position, and the rank of its frame (0-based, in decoding
         // order, from the first keyframe; the two fields of a frame have the same rank)
         struct UntimedPacket
@@ -456,6 +490,9 @@ private:
             , _tooManyDroppedPackets(false)
             , _nextDecodedPts(AV_NOPTS_VALUE)
             , _timestampsMayShift(false)
+            , _correctHighRuns(false)
+            , _lookahead()
+            , _lastDeliveredTs(AV_NOPTS_VALUE)
             , _untimedPackets()
             , _untimedFrames(0)
             , _seekFallsBackToStart(false)
@@ -797,6 +834,8 @@ private:
             if (_pendingPacket) {
                 av_packet_unref(_pendingPacket);
             }
+            _lookahead.clear();
+            _lastDeliveredTs = AV_NOPTS_VALUE;
             _heldFrameIsLast = false;
             _drainedEarly = false;
             _decodingFromStart = false;
@@ -842,10 +881,18 @@ private:
                 _seekFirstTs = firstTs;
             }
         }
-        // The timestamp of the seek for the 0-based frame (see armResync())
+        // The timestamp of the seek for the 0-based frame. In a stream whose packets have no PTS
+        // (_startFromDecodedFrame, e.g. AVI, or a raw H.264 or HEVC stream, see FFmpegFile::indexUntimedPackets()), the
+        // index is on the DTS, and the decoded frames are later by the decoder delay (_startPTS - _startDTS, see
+        // FFmpegFile::getStreamStartTime()): the seek is that much earlier, so that it does not land on a keyframe up
+        // to that delay after the frame, which decoded nothing before it and sought again (issue #490). With timestamps
+        // that may shift, kSeekBackSeconds earlier (see armResync()).
         int64_t seekTs(int frame) const
         {
-            const int64_t ts = frameToPts(frame);
+            int64_t ts = frameToPts(frame);
+            if (_startFromDecodedFrame) {
+                ts = av_sat_sub64(ts, (std::max)(int64_t(0), _startPTS - _startDTS));
+            }
             return _timestampsMayShift ? av_sat_sub64(ts, secondsToTicks(kSeekBackSeconds)) : ts;
         }
 
@@ -1054,18 +1101,13 @@ private:
             return static_cast<int>(denominator ? av_rescale_rnd(pts - _startPTS, numerator, denominator, AV_ROUND_NEAR_INF) : (pts - _startPTS) * numerator);
         }
 
-        bool isRec709Format()
+        // The usual Y'CbCr matrix of an untagged stream (see getSwsColorspace()): Rec. 709 from 720 lines (HD), else
+        // Rec. 601, as in step 5 of QuickTimeCodecReader::setPreferredMetadata. Not for JPEG, without a codec name
+        // (#341): the MJPEG decoder (also MJPEG-B and JPEG-LS) gives its frames the JFIF matrix, BT.470BG
+        // (ff_mjpeg_decode_init(), libavcodec/mjpegdec.c:145 in FFmpeg n9.0.2), which libavcodec copies to the frames
+        // (libavcodec/decode.c:582-583), so they never get here.
+        bool isRec709Format() const
         {
-            // First check for codecs which require special handling:
-            //  * JPEG codecs always use Rec 601.
-            AVCodecID codecID = _codecContext->codec_id;
-
-            if (codecID == AV_CODEC_ID_MJPEG) {
-                return false;
-            }
-
-            // Using method described in step 5 of QuickTimeCodecReader::setPreferredMetadata
-            // #cristian: height >= 720 (HD); height < 720 (SD)
             return (_height >= 720);
         }
 
@@ -1180,6 +1222,11 @@ private:
     template <class Pred>
     bool anyOfNextStreamPackets(const Stream& stream, int maxStreamPackets, Pred pred);
     bool timestampsMayShift(const Stream& stream);
+    bool packetsInPresentationOrder(const Stream& stream);
+    // The next packet for demuxAndDecode(), with *atEnd set if the demuxer was at the end of the file when it was read
+    // (av_read_frame()'s result; see FFmpegFile.cpp)
+    int readDecodePacket(Stream& stream, AVPacket* pkt, bool* atEnd);
+    void correctHighRun(Stream& stream);
     int seekToStreamStart(const Stream& stream);
     void indexUntimedPackets(Stream& stream);
     // av_read_frame(), which gives a packet of stream without timestamps the DTS of its rank, and skips the packets of
@@ -1252,6 +1299,10 @@ public:
     // The OCIO colorspace name written by WriteFFmpeg (or Nuke) in the kMetaKeyColorspace metadata of the file, or
     // an empty string. Thread safe (takes _lock: decode() may update the metadata).
     std::string getColorspaceMetadata() const;
+
+    // The timecode of the first frame (the "timecode" metadata of the first video stream, else of the file, see
+    // FFmpegFile.cpp), or an empty string. Thread safe (takes _lock, as getColorspaceMetadata()).
+    std::string getTimecode() const;
 
     // The properties of the first stream, which the other ones (the views) match (see CheckStreamPropertiesMatch())
     int getBitDepth() const

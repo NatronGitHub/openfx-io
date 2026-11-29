@@ -113,6 +113,14 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kParamColorRangeOptionVideo "Video", "Video (legal, limited) range: 16-235 in 8 bits (64-940 in 10 bits) for Y'.", "video"
 #define kParamColorRangeOptionFull "Full", "Full range: 0-255 in 8 bits (0-1023 in 10 bits).", "full"
 
+#define kParamTimecode "timecode"
+#define kParamTimecodeLabel "Start Timecode"
+#define kParamTimecodeHint                                                                                                  \
+    "Set when the file name changes (read-only): the timecode of the first frame of the file, as the file has it (e.g. "   \
+    "the tmcd track of a QuickTime file, or the timecode of a Matroska or MXF file), as ffprobe shows it in the timecode " \
+    "tag of the video stream or of the file. Empty if the file has none, or if the file name has not changed since the "  \
+    "project was saved by a version of the reader without this parameter."
+
 #define kParamLibraryInfo "libraryInfo"
 #define kParamLibraryInfoLabel "FFmpeg Info...", "Display information about the underlying library."
 
@@ -128,6 +136,7 @@ class ReadFFmpegPlugin
     BooleanParam* _firstTrackOnly;
     ChoiceParam* _colorMatrix;
     ChoiceParam* _colorRange;
+    StringParam* _timecode;
 
 public:
     ReadFFmpegPlugin(FFmpegFileManager& manager, OfxImageEffectHandle handle, const vector<string>& extensions);
@@ -152,6 +161,9 @@ public:
     virtual void restoreStateFromParams() OVERRIDE FINAL;
 
 private:
+    // Sets the Start Timecode param from the file (see ReadFFmpeg.cpp)
+    void refreshTimecode();
+
     // The stream of a view: the view, or the first stream if kParamFirstTrackOnly (which does not animate)
     int streamIndexForView(int view) const
     {
@@ -194,6 +206,7 @@ ReadFFmpegPlugin::ReadFFmpegPlugin(FFmpegFileManager& manager,
     , _firstTrackOnly(NULL)
     , _colorMatrix(NULL)
     , _colorRange(NULL)
+    , _timecode(NULL)
 {
     // also on the instance: Resolve and Nuke ignore it on the descriptor (see describe)
     getPropertySet().propSetInt(kOfxImageEffectInstancePropSequentialRender, 2, false);
@@ -202,6 +215,8 @@ ReadFFmpegPlugin::ReadFFmpegPlugin(FFmpegFileManager& manager,
     _colorMatrix = fetchChoiceParam(kParamColorMatrix);
     _colorRange = fetchChoiceParam(kParamColorRange);
     assert(_colorMatrix && _colorRange);
+    _timecode = fetchStringParam(kParamTimecode);
+    assert(_timecode);
     int originalFrameRangeMin, originalFrameRangeMax;
     _originalFrameRange->getValue(originalFrameRangeMin, originalFrameRangeMax);
     if (originalFrameRangeMin == 0) {
@@ -304,6 +319,32 @@ ReadFFmpegPlugin::changedParam(const InstanceChangedArgs& args,
         sendMessage(Message::eMessageMessage, "", ffmpeg_versions());
     } else {
         GenericReaderPlugin::changedParam(args, paramName);
+        if ((paramName == kOfxImageEffectFileParamName) && (args.reason != eChangeTime)) {
+            refreshTimecode();
+        }
+    }
+}
+
+// The Start Timecode param shows the timecode of the file (FFmpegFile::getTimecode()), empty if it has none or cannot be
+// opened. Set from instanceChanged only (paramSetValue "should only be called from within a kOfxActionInstanceChanged
+// or interact action", openfx/include/ofxParam.h:1509), when the file name changes: the param is saved with the
+// project.
+void
+ReadFFmpegPlugin::refreshTimecode()
+{
+    string filename;
+    _fileParam->getValue(filename);
+    string timecode;
+    if (!filename.empty()) {
+        auto file = _manager.getOrCreate(this, filename);
+        if (file && !file->isInvalid()) {
+            timecode = file->getTimecode();
+        }
+    }
+    string current;
+    _timecode->getValue(current);
+    if (timecode != current) {
+        _timecode->setValue(timecode);
     }
 }
 
@@ -1059,6 +1100,18 @@ ReadFFmpegPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         param->setDefault((int)FFmpegFile::eColorRangeAuto);
         param->setAnimates(false);
         param->setLayoutHint(eLayoutHintDivider);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        // a label (not editable, kOfxParamStringIsLabel), set by refreshTimecode() when the file name changes, and saved
+        // with the project
+        StringParamDescriptor* param = desc.defineStringParam(kParamTimecode);
+        param->setLabelAndHint(kParamTimecodeLabel, kParamTimecodeHint);
+        param->setStringType(eStringTypeLabel);
+        param->setAnimates(false);
+        param->setEvaluateOnChange(false);
         if (page) {
             page->addChild(*param);
         }

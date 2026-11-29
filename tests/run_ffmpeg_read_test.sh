@@ -1463,7 +1463,8 @@ RAMP_SIZE=128x96 check ramp_mpeg2_96.vob "VOB (MPEG-2 video, 128x96, no B-frames
 # (see Stream::armResync()): every frame must be that of the reference in every order (with 1 and 8 decoder threads,
 # which MPEG-1/2 decoders only use as slice threads), and each request of an order with backward jumps, the first one
 # in a newly opened file, and one in the first second of the file, must seek at most once (SEEK_REFERENCE_MAX_SEEKS
-# times, if set). SEEK_REFERENCE_FILTER: filters appended to the source (starting with a comma). SEEK_REFERENCE_CUT=N:
+# times, if set). SEEK_REFERENCE_FILTER: filters appended to the source (starting with a comma). SEEK_REFERENCE_RATE: its
+# frame rate (default 24). SEEK_REFERENCE_CUT=N:
 # the file starts at its (N+1)th video packet (cut with ffprobe's positions, as a capture that starts in a GOP), and the
 # reader must count the SEEK_REFERENCE_FRAMES frames (default 240) that the ffmpeg CLI decodes from it.
 check_seek_reference() {
@@ -1478,7 +1479,7 @@ check_seek_reference() {
         skip "no ffprobe CLI"
         return
     fi
-    if ! ffmpeg -y -loglevel error -f lavfi -i "color=c=gray:s=128x96:r=24,format=gray,geq=lum='16+mod(N*3\,200)':cb=128:cr=128,format=yuv420p${SEEK_REFERENCE_FILTER:-}" \
+    if ! ffmpeg -y -loglevel error -f lavfi -i "color=c=gray:s=128x96:r=${SEEK_REFERENCE_RATE:-24},format=gray,geq=lum='16+mod(N*3\,200)':cb=128:cr=128,format=yuv420p${SEEK_REFERENCE_FILTER:-}" \
         -frames:v 240 "$@" "$tmp/$name" ||
         { [ "$cut" -gt 0 ] && { ! mv "$tmp/$name" "$tmp/whole_$name" ||
             ! cutpos=$(ffprobe -v error -select_streams v:0 -show_entries packet=pos -of csv=p=0 "$tmp/whole_$name" | sed -n "$((cut + 1))p") ||
@@ -1501,10 +1502,20 @@ check_seek_reference() {
     # shellcheck disable=SC2086
     "$bin" "$tmp/$name" --frames "$frames" --order 200,120,60,180,90,10 --order-max-seeks "${SEEK_REFERENCE_MAX_SEEKS:-1}" ${FFMPEG_READ_TEST_ARGS:-} || rc=1
 }
-# (No B-frames and 128x96 for the VOBs: see ramp_mpeg2_96.vob above. Not here: MPEG-1 PS and low-delay MPEG-2 PS without
-# B-frames, whose runs of timestamps one frame too high are still wrong, issue #481.)
+# (No B-frames and 128x96 for the VOBs: see ramp_mpeg2_96.vob above.)
 check_seek_reference seek_mpeg1.mpg "MPEG-PS (MPEG-1 video, B-frames, 240 frames): every frame after seeks" mpeg1video \
     -c:v mpeg1video -bf 2 -g 8 -q:v 2 -f mpeg
+# MPEG-1 PS and low-delay MPEG-2 PS without B-frames (issue #481): a picture whose end is in the next packet of the
+# demuxer got the timestamps of the next picture, and the pictures after it were one frame late up to the next PTS (in
+# order too: frames 58-66 of the MPEG-1 clip, and 24-32 of the MPEG-2 one, showed the previous picture).
+check_seek_reference seek_mpeg1_nob.mpg "MPEG-PS (MPEG-1 video, no B-frames, 240 frames): every frame after seeks" mpeg1video \
+    -c:v mpeg1video -bf 0 -q:v 2 -f mpeg
+check_seek_reference seek_mpeg2_lowdelay.mpg "MPEG-PS (low-delay MPEG-2 video, no B-frames, 240 frames): every frame after seeks" \
+    mpeg2video -c:v mpeg2video -bf 0 -flags +low_delay -q:v 2 -f mpeg
+# The same at 29.97 fps, whose frame duration (3003 ticks of 1/90000 s) the timestamps are compared to within half a
+# frame, not rounded to frames
+SEEK_REFERENCE_RATE=30000/1001 check_seek_reference seek_mpeg1_nob_2997.mpg \
+    "MPEG-PS (MPEG-1 video, 29.97 fps, no B-frames, 240 frames): every frame after seeks" mpeg1video -c:v mpeg1video -bf 0 -q:v 2 -f mpeg
 check_seek_reference seek_mpeg2.vob "VOB (MPEG-2 video, no B-frames, 240 frames): every frame after seeks" mpeg2video \
     -c:v mpeg2video -q:v 2 -f vob
 # MPEG-4 Part 2 without B-frames: libavformat interpolates the PTS of every packet (no reordering delay), and the
@@ -1547,7 +1558,7 @@ check ramp_mpeg2_bf.mxf "MXF (MPEG-2, B-frames)" mpeg2video 24 -c:v mpeg2video -
 # fails all the same (also with ffmpeg -ss). Each was counted as 1 frame. Every frame must be counted and decoded, in
 # every order, also in 240-frame clips, compared with the frames that the ffmpeg CLI decodes in order. The packets of
 # raw H.264 and HEVC are numbered in decoding order, and the frames are placed as in AVI (DTS without PTS): with
-# B-frames, a request for one of the frames just before a keyframe seeks twice (issue #490). A PNG pipe decodes from the
+# B-frames, a request for one of the frames just before a keyframe sought twice (issue #490). A PNG pipe decodes from the
 # start of the file for each request that seeks (issue #491). (Field-coded H.264, whose two fields are two packets of
 # one frame, is not tested: no encoder of the ffmpeg CLI writes it.)
 check ramp_bframes.h264 "H.264 elementary stream (B-frames)" libx264 24 $X264 -f h264
@@ -1555,16 +1566,16 @@ check ramp_nob.h264 "H.264 elementary stream (no B-frames)" libx264 24 -c:v libx
 check ramp_bframes.hevc "HEVC elementary stream (B-frames, open GOPs)" libx265 24 \
     -c:v libx265 -x265-params log-level=error:keyint=8 -pix_fmt yuv420p -f hevc
 check ramp_png.pipe "PNG image pipe" png 24 -c:v png -f image2pipe
-SEEK_REFERENCE_MAX_SEEKS=2 check_seek_reference seek_h264.h264 "H.264 elementary stream (B-frames, 240 frames): every frame after seeks" \
+check_seek_reference seek_h264.h264 "H.264 elementary stream (B-frames, 240 frames): every frame after seeks" \
     libx264 -c:v libx264 -g 24 -bf 2 -pix_fmt yuv420p -f h264
-SEEK_REFERENCE_MAX_SEEKS=2 check_seek_reference seek_hevc.hevc "HEVC elementary stream (open GOPs, 240 frames): every frame after seeks" \
+check_seek_reference seek_hevc.hevc "HEVC elementary stream (open GOPs, 240 frames): every frame after seeks" \
     libx265 -c:v libx265 -x265-params log-level=error:keyint=24 -pix_fmt yuv420p -f hevc
 check_seek_reference seek_png.pipe "PNG image pipe (240 frames): every frame after seeks" png -c:v png -f image2pipe
 SEEK_REFERENCE_FILTER=",noise=alls=30:allf=t" check_seek_reference seek_png_large.pipe \
     "PNG image pipe (240 frames of about 30 KB, with byte positions): every frame after seeks" png -c:v png -f image2pipe
 # A raw H.264 stream cut at its 6th packet (a capture that starts in a GOP; the keyframes repeat the parameter sets): the
 # packets before its first keyframe cannot be decoded, and are not counted (216 frames, as ffprobe -count_frames).
-SEEK_REFERENCE_CUT=5 SEEK_REFERENCE_FRAMES=216 SEEK_REFERENCE_MAX_SEEKS=2 check_seek_reference cut.h264 \
+SEEK_REFERENCE_CUT=5 SEEK_REFERENCE_FRAMES=216 check_seek_reference cut.h264 \
     "H.264 elementary stream cut in its first GOP (240 frames, 216 from the first keyframe): every frame after seeks" \
     libx264 -c:v libx264 -g 24 -bf 2 -x264-params repeat-headers=1 -pix_fmt yuv420p -f h264
 # The cost of the open: the packets of a raw H.264 stream are read once (the file was read twice), plus what
@@ -1602,6 +1613,11 @@ check ramp_bframes.avi "AVI (MPEG-4 with B-frames, no PTS)" mpeg4 24 -c:v mpeg4 
 # 2 frames, which the frame count must not lose.
 check ramp_h264.avi "AVI (H.264 without B-frames, no PTS)" libx264 24 -c:v libx264 -g 8 -bf 0 -pix_fmt yuv420p
 check ramp_h264_bframes.avi "AVI (H.264 with B-frames, no PTS)" libx264 24 $X264
+# 240 frames of H.264 with B-frames in AVI, whose index is on the DTS: a request for a frame just before a keyframe
+# sought twice, the first seek landing on that keyframe (issue #490); every frame must be that of the ffmpeg CLI, with
+# at most one seek per request.
+check_seek_reference seek_h264.avi "AVI (H.264 with B-frames, 240 frames): every frame after seeks" libx264 \
+    -c:v libx264 -g 24 -bf 2 -pix_fmt yuv420p
 check ramp_mpeg2_bframes.avi "AVI (MPEG-2 with B-frames, no PTS)" mpeg2video 24 -c:v mpeg2video -bf 2 -g 8 -q:v 2
 check ramp_utvideo.avi "AVI (UtVideo)" utvideo 24 -c:v utvideo -pix_fmt yuv420p
 check ramp_dv.dv "DV (PAL)" dvvideo 25 -vf scale=720:576 -c:v dvvideo -pix_fmt yuv420p
@@ -1610,22 +1626,31 @@ check ramp_dv.dv "DV (PAL)" dvvideo 25 -vf scale=720:576 -c:v dvvideo -pix_fmt y
 # probes again after a seek (see FFmpegFile::getStreamStartTime()). With and without B-frames.
 check ramp_mpeg1_bframes.avi "AVI (MPEG-1 with B-frames, no PTS)" mpeg1video 24 -c:v mpeg1video -g 8 -bf 2 -q:v 2
 check ramp_mpeg1.avi "AVI (MPEG-1 without B-frames, no PTS)" mpeg1video 24 -c:v mpeg1video -g 8 -bf 0 -q:v 2
-# That probe of the next packets reads at most 1024 packets of the file: one MPEG-1 picture in AVI with 120 s of PCM
-# audio (11.5 MB) was read to its end at open (openfx-io#510). The 4 MB limit: 1024 packets of about 2 KB of PCM, plus
-# what avformat_find_stream_info() reads.
-desc="AVI (one MPEG-1 picture, 120 s of PCM audio): bytes read at open"
-if ! have_encoder mpeg1video; then
-    echo "== $desc =="
-    skip "no mpeg1video encoder in the ffmpeg CLI"
-elif ! ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=160x120:r=24 -frames:v 1 -c:v mpeg1video "$tmp/still.m1v" ||
-    ! ffmpeg -y -loglevel error -i "$tmp/still.m1v" -f lavfi -t 120 -i sine=sample_rate=48000 -map 0:v -map 1:a \
-        -c:v copy -c:a pcm_s16le "$tmp/still_audio.avi"; then
-    echo "== $desc =="
-    echo "FAIL: could not generate still_audio.avi"
-    rc=1
-else
-    check_open still_audio.avi "$desc" 1 4000000
-fi
+# The probes at open read at most 1024 packets of the file: one MPEG-1 picture in AVI with 120 s of PCM audio (11.5 MB)
+# was read to its end at open by the probe of the packets after the first one (openfx-io#510), and one MPEG-4 Part 2
+# picture encoded with B-frames by the decode of the first packets, whose decoder waits for a second picture (issue
+# #511). The 4 MB limit: 1024 packets of about 2 KB of PCM, plus what avformat_find_stream_info() reads.
+check_still_audio() {
+    # check_still_audio NAME ENCODER ES_MUXER DESCRIPTION [ENCODER_ARGS...]: the picture is written as an ES_MUXER
+    # elementary stream, then copied to AVI
+    local name="$1" encoder="$2" format="$3" desc="$4"
+    shift 4
+    if ! have_encoder "$encoder"; then
+        echo "== $desc =="
+        skip "no $encoder encoder in the ffmpeg CLI"
+    elif ! ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=160x120:r=24 -frames:v 1 -c:v "$encoder" "$@" -f "$format" "$tmp/$name.es" ||
+        ! ffmpeg -y -loglevel error -i "$tmp/$name.es" -f lavfi -t 120 -i sine=sample_rate=48000 \
+            -map 0:v -map 1:a -c:v copy -c:a pcm_s16le "$tmp/$name"; then
+        echo "== $desc =="
+        echo "FAIL: could not generate $name"
+        rc=1
+    else
+        check_open "$name" "$desc" 1 4000000
+    fi
+}
+check_still_audio still_audio.avi mpeg1video mpeg1video "AVI (one MPEG-1 picture, 120 s of PCM audio): bytes read at open"
+check_still_audio still_mpeg4_audio.avi mpeg4 m4v "AVI (one MPEG-4 Part 2 picture with -bf 2, 120 s of PCM audio): bytes read at open" \
+    -bf 2
 # APNG (#162): in RGBA (opaque testsrc2), the encoder writes partial frames, blended over the previous one (blend op OVER) or over
 # the one before it (dispose op PREVIOUS), so that a frame depends on the earlier ones: after seeks, in reverse
 # and in a random order, every frame must be the sequential one, with 1 and 8 decoder threads.
@@ -1698,6 +1723,13 @@ CHECK_OPEN_GOP_ORDERS="$(seq 96 -1 70 | paste -sd, -) 90,75,95,72,80" check_open
 check_open_gop_seek open_gop_seek_hevc_g2.mp4 "MP4 (HEVC, open GOPs of 2 frames): every frame after seeks" libx265 \
     "--order-no-start-seek --order-max-seeks 2" \
     -c:v libx265 -x265-params "keyint=2:min-keyint=2:scenecut=0:open-gop=1:log-level=error"
+# The same in MPEG-TS (#437), whose index is not used: at 1 thread, requests for leading pictures failed with "no frame
+# could be decoded at or before this frame", until the retries from earlier timestamps of #432. Those retries reach the
+# start of this 4 s file for the frames of its first 2 s (Stream::earlierRestartTs()), so only the number of seeks is
+# bounded.
+check_open_gop_seek open_gop_seek_hevc_g2.ts "MPEG-TS (HEVC, open GOPs of 2 frames): every frame after seeks" libx265 \
+    "--order-max-seeks 2" \
+    -c:v libx265 -x265-params "keyint=2:min-keyint=2:scenecut=0:open-gop=1:log-level=error" -f mpegts
 # H.264 with intra refresh in MP4 (libx264 -intra-refresh 1, 240 frames, 320x240, GOP 24, no B-frames): only the first
 # keyframe is an IDR frame, the others are recovery points with a recovery frame count, which the MP4 muxer flags as sync
 # samples, and whose frames the decoder only outputs from the recovery point on. After a seek to the ones whose
@@ -2295,6 +2327,70 @@ check_color color_override_bt2020.mp4 "Y'CbCr matrix: SD H.264 tagged bt2020nc, 
     -colorspace bt2020nc -color_range pc -- --matrix 2 --range 1
 check_color color_override_601.mp4 "Y'CbCr matrix: 720p H.264 tagged bt709, read as Rec. 601 (param), Auto range" libx264 1280 720 8 $CY $CB $CR 601 tv \
     -colorspace bt709 -color_range tv -- --matrix 1
+
+# The default colorspace of ProRes (FFmpegFile::getColorspace(), which only the info line of the harness shows, #341):
+# a file tagged with a transfer characteristic gets the colorspace of its tag (it got Gamma 1.8 for 4444 and Gamma 2.2
+# for 4:2:2 whatever the tag); an untagged one keeps QuickTime's convention.
+check_colorspace() {
+    # check_colorspace NAME DESC EXPECTED PROFILE PIX_FMT [TRC]
+    local name="$1" desc="$2" expected="$3" profile="$4" pixfmt="$5" trc="${6:-}" filter
+    echo "== $desc =="
+    if ! have_encoder prores_ks; then
+        skip "no prores_ks encoder in the ffmpeg CLI"
+        return
+    fi
+    filter="format=$pixfmt"
+    if [ -n "$trc" ]; then
+        filter="$filter,setparams=color_trc=$trc:colorspace=bt709:color_primaries=bt709"
+    fi
+    if ! ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=64x48:r=24 -frames:v 1 -vf "$filter" -c:v prores_ks \
+        -profile:v "$profile" "$tmp/$name"; then
+        echo "FAIL: could not generate $name"
+        rc=1
+        return
+    fi
+    check_info "$name" colorspace "$expected"
+}
+# check_info NAME KEY EXPECTED: the KEY=value of the info line of the harness (--open-only) must be EXPECTED
+check_info() {
+    local name="$1" key="$2" expected="$3" got
+    # shellcheck disable=SC2086
+    got="$("$bin" "$tmp/$name" --open-only ${FFMPEG_READ_TEST_ARGS:-} 2>/dev/null | sed -n "s/.* $key=\([^ ]*\).*/\1/p")"
+    if [ "$got" = "$expected" ]; then
+        echo "PASS"
+    else
+        echo "FAIL: $key '$got', expected '$expected'"
+        rc=1
+    fi
+}
+check_colorspace prores_4444_bt709.mov "Colorspace: ProRes 4444 tagged bt709" rec709 4444 yuva444p10le bt709
+check_colorspace prores_422_linear.mov "Colorspace: ProRes 422 tagged linear" linear 2 yuv422p10le linear
+check_colorspace prores_4444.mov "Colorspace: untagged ProRes 4444 (Gamma 1.8)" Gamma1.8 4444 yuva444p10le
+check_colorspace prores_422.mov "Colorspace: untagged ProRes 422 (Gamma 2.2)" Gamma2.2 2 yuv422p10le
+# The timecode of the first frame (FFmpegFile::getTimecode(), #206): MOV gives the timecode of its tmcd track to the video
+# stream, Matroska and MXF to the file, as the ffmpeg CLI writes them with -timecode; also drop-frame at 29.97 fps. A file
+# without one has none.
+check_timecode() {
+    # check_timecode NAME DESC EXPECTED RATE FFMPEG_OUTPUT_ARGS...
+    local name="$1" desc="$2" expected="$3" rate="$4"
+    shift 4
+    echo "== $desc =="
+    if ! have_encoder mpeg2video; then
+        skip "no mpeg2video encoder in the ffmpeg CLI"
+        return
+    fi
+    if ! ffmpeg -y -loglevel error -f lavfi -i "testsrc2=s=64x48:r=$rate" -frames:v 2 -c:v mpeg2video "$@" "$tmp/$name"; then
+        echo "FAIL: could not generate $name"
+        rc=1
+        return
+    fi
+    check_info "$name" timecode "$expected"
+}
+check_timecode timecode.mov "Timecode: MOV (tmcd track)" 01:00:00:00 24 -timecode 01:00:00:00
+check_timecode timecode_df.mov "Timecode: MOV, drop-frame at 29.97 fps" "00:59:59;28" 30000/1001 -timecode "00:59:59;28"
+check_timecode timecode.mkv "Timecode: Matroska (TIMECODE tag)" 10:20:30:12 25 -timecode 10:20:30:12
+check_timecode timecode.mxf "Timecode: MXF" 01:02:03:04 25 -timecode 01:02:03:04
+check_timecode notimecode.mov "Timecode: MOV without a timecode" - 24
 
 # Bit depth (issue #213): 3 frames of a horizontal gray ramp, one code value per column (876x64, BITS-bit luma
 # (64 + X) * 2^(BITS - 10) in video range, neutral chroma; 8 bits: 16 + X / 4), in PIXFMT. The reader must report BITS

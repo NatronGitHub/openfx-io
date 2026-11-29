@@ -88,6 +88,7 @@ test-writeffmpeg-pixfmt-choice # WriteFFmpeg: the selected pixel format fits the
 test-writeffmpeg-selected-encoder # WriteFFmpeg encodes with the encoder selected in the Codec menu (#348)
 test-writeffmpeg-missing-encoder # WriteFFmpeg fails the render if the selected encoder is missing (#388)
 test-writeffmpeg-format-from-filename # WriteFFmpeg: the Format menu entry chosen from the output filename (#382)
+test-readffmpeg-timecode # ReadFFmpeg: the Start Timecode param shows the timecode of the file (#206)
 test-readffmpeg-destroy-closes-file # ReadFFmpeg: DestroyInstance closes the movie, before Unload (#290)
 test-pfm-write-errors # WritePFM fails the render on a full disk (#294; not on MS Windows)
 test-pfm-read-errors # ReadPFM's RoD fails on a header with an invalid size (#296)
@@ -527,6 +528,12 @@ to stay open until Unload). Twice, with the movie rewritten at another size in b
 may get the address of the first one (the test prints whether it does), must have the region of definition of the new
 movie. "Open" is a file descriptor of the process on the same device and inode (`/proc/self/fd` on Linux, `/dev/fd`
 on macOS), or, on MS Windows, a sharing violation when the test opens the file with `DELETE` access.
+
+`test-readffmpeg-timecode` (issue #206) runs `ofx_render_test OUT --readffmpeg-timecode`: the ffmpeg CLI writes a MOV
+with the timecode 01:02:03:04 (a tmcd track, which the demuxer gives to the video stream) and one without; the Start Timecode
+param of a ReadFFmpeg instance must show the timecode of the file after each change of the file name (with, without,
+then with again), and be empty for the one without. The timecode found in MOV, Matroska and MXF files and in drop-frame
+MOV is checked by `test-ffmpeg` (`check_timecode`).
 
 `test-pfm-write-errors` (issue #294) runs `ofx_render_test OUT --pfm-write-errors`: WritePFM writes a 512x512 file
 that can not grow beyond 16 KB (`RLIMIT_FSIZE`, as on a full disk): the render must fail with an error that names the
@@ -1380,9 +1387,11 @@ Frame counts and timestamps of the other clips:
   also for the first request in a newly opened file and for one in the first second. The VOBs are 128x96 without
   B-frames because the frame count of a 128x128 VOB without B-frames (41 for 40) and of a 240-frame VOB with B-frames
   (238) is still wrong: its end is read from the last packets, whose timestamps are shifted too
-  ([#336](https://github.com/NatronGitHub/openfx-io/issues/336)). Not tested yet: MPEG-1 PS and low-delay MPEG-2 PS
-  without B-frames, where the parser gives a picture the PTS of the next one, so that runs of frames are one frame late,
-  also in order ([#481](https://github.com/NatronGitHub/openfx-io/issues/481));
+  ([#336](https://github.com/NatronGitHub/openfx-io/issues/336)). The same for an MPEG-1 PS and a low-delay MPEG-2 PS
+  without B-frames, where the parser gave a picture that ends in the next demuxer packet the timestamps of the next
+  picture, so that runs of frames up to the next PTS were one frame late, also in order
+  ([#481](https://github.com/NatronGitHub/openfx-io/issues/481)), also at 29.97 fps (MPEG-1, 3003 ticks of 1/90000 s per
+  frame: the reader compares the distances between timestamps in ticks, within half a frame);
 - an MPEG-TS whose PES packets each hold one frame, with one PES header without a PTS (as after damage), must give the
   frames of the clean file in every order, with at most 2 seeks per request, as the clean file: one such packet does not
   make the reader treat the stream's timestamps as shifting;
@@ -1396,8 +1405,9 @@ Frame counts and timestamps of the other clips:
   after seeks, and in 240-frame clips (H.264 with a GOP of 24, HEVC with open GOPs, PNG with small frames and with 30 KB
   frames, which have byte positions but still decode from the start for each seek,
   [#491](https://github.com/NatronGitHub/openfx-io/issues/491)) every frame must be the one that the ffmpeg CLI decodes
-  in order, in every order, with 1 and 8 decoder threads, with at most 2 seeks per request for H.264 and HEVC (a request
-  just before a keyframe seeks twice, [#490](https://github.com/NatronGitHub/openfx-io/issues/490)) and 1 for PNG; an
+  in order, in every order, with 1 and 8 decoder threads, with at most 1 seek per request (a request just before a
+  keyframe of H.264 or HEVC sought twice: the index is on the DTS, and the frames are later by the decoder delay,
+  [#490](https://github.com/NatronGitHub/openfx-io/issues/490); the same for 240 frames of H.264 with B-frames in AVI); an
   H.264 stream cut at its 6th packet must count and give the 216 frames from its first keyframe, as the ffmpeg CLI;
   opening a 15 MB 1920x1080 H.264 elementary stream must read it once, plus what `avformat_find_stream_info()` reads (at
   most 7/4 of its size; the file was read twice). Field-coded H.264 (two packets per frame, and unpaired fields) is not
@@ -1419,7 +1429,9 @@ and H.264 (with and without B-frames), MPEG-2 with B-frames and MPEG-1 in AVI mu
 H.264 B-pyramids the decoded frames are 2 frames behind the DTS, and the frame count must not lose the last 2; with
 MPEG-1, only the first packet buffered at open has a PTS, and the reader probes again after a seek); an AVI with one
 MPEG-1 picture and 120 s of PCM audio must read at most 4 MB at open (the probe of the packets after the first one
-read the whole file, [#510](https://github.com/NatronGitHub/openfx-io/pull/510)).
+read the whole file, [#510](https://github.com/NatronGitHub/openfx-io/pull/510)), and so must one with an MPEG-4 Part 2
+picture encoded with `-bf 2` (the decode of the first packets, whose decoder waits for a second picture, read the whole
+file, [#511](https://github.com/NatronGitHub/openfx-io/issues/511)).
 An APNG of `testsrc2` in RGBA (opaque, [#162](https://github.com/NatronGitHub/openfx-io/issues/162)) has partial
 frames blended over the previous ones (blend op OVER, dispose op PREVIOUS). After seeks, in reverse and in a random
 order, with 1 and 8 decoder threads, every frame must be the sequential one.
@@ -1458,7 +1470,11 @@ intervals). The script first checks with
 `ffprobe` that each clip has leading pictures (a keyframe packet followed by a lower PTS).
 HEVC in MP4 with a CRA every 2 frames ([#162](https://github.com/NatronGitHub/openfx-io/issues/162)) has a leading
 picture before each CRA, which the decoder drops after a seek to that CRA. In the same orders, every frame must be
-the sequential one, with at most 2 seeks per request and none to the start of the file.
+the sequential one, with at most 2 seeks per request and none to the start of the file. The same clip in MPEG-TS
+([#437](https://github.com/NatronGitHub/openfx-io/issues/437): at 1 thread, requests for leading pictures failed with
+"no frame could be decoded", until [#432](https://github.com/NatronGitHub/openfx-io/pull/432)) must give the
+sequential frames too, with at most 2 seeks per request (without an index to trust, the retries of the frames of its
+first 2 s reach the start of the file).
 H.264 with intra refresh in MP4 (libx264 `-intra-refresh 1`, 240 frames, 320x240, GOP 24, no B-frames; issue
 [#442](https://github.com/NatronGitHub/openfx-io/issues/442)): after the first IDR frame, the keyframes are recovery points with a recovery frame count, which the
 MP4 muxer flags as sync samples, and whose frames the decoder only outputs from the recovery point on. After a seek to
@@ -1632,6 +1648,15 @@ bt470bg, smpte170m, bt2020nc, fcc and smpte240m, in video and full range, and un
 the matrix (ITU-T H.273) and from the range, not with FFmpeg (each clip is first checked to
 decode to the samples it was encoded from): Auto uses the tags, else Rec. 601 below 720
 lines and Rec. 709 from 720 lines, in video range, and `--matrix`/`--range` override them.
+The default colorspace of ProRes, as the info line of `ffmpeg_read_test` shows it (`FFmpegFile::getColorspace()`, which
+ReadFFmpeg does not use; `check_colorspace`, [#341](https://github.com/NatronGitHub/openfx-io/issues/341)):
+ProRes 4444 tagged bt709 and ProRes 422 tagged linear must report the colorspace of their transfer characteristic
+(`rec709`, `linear`), which they ignored (Gamma 1.8 and Gamma 2.2), and untagged ones keep QuickTime's Gamma 1.8 (4444)
+and Gamma 2.2 (422). The timecode of the first frame (`check_timecode`,
+[#206](https://github.com/NatronGitHub/openfx-io/issues/206), the `timecode=` of the info line of `ffmpeg_read_test`,
+`-` if none): MOV (the tmcd track, which the demuxer gives to the video stream), drop-frame MOV at 29.97 fps
+(`00:59:59;28`), Matroska (a TIMECODE tag of the file) and MXF (the file) written by the ffmpeg CLI with `-timecode`
+must give their timecode, and a MOV without one none.
 
 Note on the `frameToPts` fix: the harness shows the reader is frame-accurate
 with and without that fix (a mis-targeted seek is recovered by the forward scan in
