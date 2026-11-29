@@ -60,13 +60,6 @@
 #endif
 #include "IOUtility.h"
 
-// The frame params (first/last frame, ...) get their INT_MIN..INT_MAX range and display range from the Support
-// library (the spec's defaults): frames may be negative, and Resolve clamps a param without a range to 0..0. A stale
-// openfx would silently lose them.
-#ifndef OFXS_SUPPORT_HAS_SPEC_PARAM_DEFAULTS
-#error "openfx Support must set the spec's default param ranges (OFXS_SUPPORT_HAS_SPEC_PARAM_DEFAULTS, openfx 96a53ac4)"
-#endif
-
 #ifdef OFX_IO_USING_OCIO
 namespace OCIO = OCIO_NAMESPACE;
 #endif
@@ -1507,15 +1500,15 @@ public:
 
 namespace {
 // The scopes below are per-thread with openfx's ThreadScope, not thread_local: macOS's dyld never unloads an image
-// that has thread-local variables, so the plug-in binary stayed loaded after the host unloaded it (#264). They are in
-// the anonymous namespace (internal linkage), so their ThreadScope statics are this binary's own.
+// that has thread-local variables, so the plug-in binary stayed loaded after the host unloaded it (#264). The anonymous
+// namespace keeps each kind private to GenericReader (ThreadScope is per binary anyway, ofxsMultiThread.h).
 
 // The time of the render action being processed by this thread, for its duration (see
 // GenericReaderPlugin::getRenderTime()); the enclosing one is restored on exit, including on exceptions.
-class RenderTimeSetter
+class RenderTimeScope
 {
 public:
-    explicit RenderTimeSetter(double t)
+    explicit RenderTimeScope(double t)
         : _time(t)
         , _scope(this)
     {
@@ -1525,14 +1518,14 @@ public:
 
 private:
     const double _time;
-    OFX::MultiThread::ThreadScope<RenderTimeSetter> _scope; // last: pushed once _time is set
+    OFX::MultiThread::ThreadScope<RenderTimeScope> _scope; // last: pushed once _time is set
 };
 }
 
 double
 GenericReaderPlugin::getRenderTime()
 {
-    const RenderTimeSetter* s = OFX::MultiThread::ThreadScope<RenderTimeSetter>::current();
+    const RenderTimeScope* s = OFX::MultiThread::ThreadScope<RenderTimeScope>::current();
 
     return s ? s->time() : 0.;
 }
@@ -1541,7 +1534,7 @@ namespace {
 // Around a call to decode() or decodePlane() with the given render window, on this thread: the decoded window is the
 // whole render window, unless decode() reports a smaller one (GenericReaderPlugin::setDecodedWindow(), outside such
 // a call, does nothing). decodedWindow() is the part of renderWindow that comes from the file (returns false if it is
-// empty). The enclosing scope is restored on exit (including on exceptions), as in RenderTimeSetter, for a render
+// empty). The enclosing scope is restored on exit (including on exceptions), as in RenderTimeScope, for a render
 // nested in a decode() on the same thread.
 class DecodedWindowScope
 {
@@ -1645,7 +1638,7 @@ setOpaqueAlpha(const OfxRectI& renderWindow,
 void
 GenericReaderPlugin::render(const RenderArguments& args)
 {
-    RenderTimeSetter renderTimeSetter(args.time); // for getRenderTime(), used by decode()/decodePlane()
+    RenderTimeScope renderTimeScope(args.time); // for getRenderTime(), used by decode()/decodePlane()
     if (!_outputClip) {
         throwSuiteStatusException(kOfxStatFailed);
 

@@ -669,10 +669,7 @@ WritePNGPlugin::encode(const string& filename,
     PNGWriteFile f; // closed and freed on every path
     string error;
     if (!f.open(filename, &error)) {
-        setPersistentMessage(Message::eMessageError, "", error);
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*this, error);
     }
 
     int compressionLevelParam;
@@ -708,10 +705,7 @@ WritePNGPlugin::encode(const string& filename,
     _ocio->getOutputColorspace(ocioColorspace);
 #endif
     if (!writePNGHeader(f.png, f.info, f.file, compressionLevel, compressionStrategy, color_type, bounds.x1, bounds.y1, bounds.x2 - bounds.x1, bounds.y2 - bounds.y1, pixelAspectRatio, pngGammaFromColorspace(ocioColorspace), pngDepth)) {
-        setPersistentMessage(Message::eMessageError, "", "WritePNG: cannot write " + filename + ": " + f.error.text());
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*this, "WritePNG: cannot write " + filename + ": " + f.error.text());
     }
 
     int bitDepthSize = ((pngDepth == ePNGBitDepthUShort) ? sizeof(unsigned short) : sizeof(unsigned char));
@@ -781,16 +775,10 @@ WritePNGPlugin::encode(const string& filename,
     }
 
     if (!writePNGRows(f.png, f.info, scratchBuffer.getData(), pngRowBytes, bounds.y2 - bounds.y1)) {
-        setPersistentMessage(Message::eMessageError, "", "WritePNG: cannot write " + filename + ": " + f.error.text());
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*this, "WritePNG: cannot write " + filename + ": " + f.error.text());
     }
     if (!f.close()) {
-        setPersistentMessage(Message::eMessageError, "", "WritePNG: cannot write " + filename + ": error closing the file");
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*this, "WritePNG: cannot write " + filename + ": error closing the file");
     }
 } // WritePNGPlugin::encode
 

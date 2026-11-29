@@ -36,7 +36,6 @@
 #include <cerrno>
 #include <cstdlib> // mkostemp (glibc)
 #include <memory>
-#include <sstream>
 #include <stdio.h> // for snprintf & _snprintf
 #include <string>
 #if defined(_WIN32) || defined(__WIN32__) || defined(WIN32)
@@ -346,21 +345,13 @@ RunScriptPlugin::render(const RenderArguments& args)
         // only the render action says why (#438): getRegionOfDefinition and getRegionsOfInterest fail silently,
         // because a host may call them at another scale to find out whether the plug-in supports render scales
         // (Natron calls getRegionOfDefinition at scale 0.5, then never renders it at a scale other than 1)
-        std::ostringstream ss;
-        ss << "RunScript renders at full resolution only (render scale 1), but the host asked for a render scale of " << args.renderScale.x << " x " << args.renderScale.y << '.';
-        setPersistentMessage(Message::eMessageError, "", ss.str());
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        OFX::IO::renderScaleError(*this, "RunScript renders", args.renderScale);
     }
 
     bool validated;
     _validate->getValue(validated);
     if (!validated) {
-        setPersistentMessage(Message::eMessageError, "", "Validate the script before rendering/running.");
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        OFX::IO::persistentErrorAndThrow(*this, "Validate the script before rendering/running.");
     }
 
     // fetch images corresponding to all connected inputs,
@@ -406,9 +397,8 @@ RunScriptPlugin::render(const RenderArguments& args)
     // close-on-exec: a script spawned by a concurrent render must not inherit it (exec() would fail with ETXTBSY)
     RunScriptPosix::UniqueFd fd(mkostemp(scriptname, O_CLOEXEC)); // modifies template
     if (fd.get() < 0) {
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        const int err = errno;
+        OFX::IO::persistentErrorAndThrow(*this, string("RunScript: cannot create the script file in /tmp: ") + RunScriptPosix::errorString(err));
     }
     const ScriptFileRemover scriptRemover(scriptname);
     string script;
@@ -427,11 +417,9 @@ RunScriptPlugin::render(const RenderArguments& args)
     }
 
     // make the script executable
-    int stat = chmod(scriptname, S_IRWXU);
-    if (stat != 0) {
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+    if (chmod(scriptname, S_IRWXU) != 0) {
+        const int err = errno;
+        OFX::IO::persistentErrorAndThrow(*this, string("RunScript: cannot make the script ") + scriptname + " executable: " + RunScriptPosix::errorString(err));
     }
 
     // build the command-line
@@ -509,10 +497,7 @@ RunScriptPlugin::render(const RenderArguments& args)
             return;
         }
         if (r != RunScriptWin32::eRunOK) {
-            setPersistentMessage(Message::eMessageError, "", "RunScript: " + error);
-            throwSuiteStatusException(kOfxStatFailed);
-
-            return;
+            OFX::IO::persistentErrorAndThrow(*this, "RunScript: " + error);
         }
         DBG(for (size_t i = 0; i < errors.size(); ++i) std::cout << "output: " << errors[i] << std::endl);
         DBG(std::cout << "exit code: " << exitCode << std::endl);
@@ -536,10 +521,7 @@ RunScriptPlugin::render(const RenderArguments& args)
         if (err == ENOENT) {
             msg += " (check the interpreter on the first line of the script)";
         }
-        setPersistentMessage(Message::eMessageError, "", msg);
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        OFX::IO::persistentErrorAndThrow(*this, msg);
     }
     {
         // not std::getline(): a lone '\r' (progress output) starts the line again, and a long line is cut

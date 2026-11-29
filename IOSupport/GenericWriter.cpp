@@ -52,13 +52,6 @@
 #include "GenericOCIO.h"
 #endif
 
-// The frame params (first/last frame, ...) get their INT_MIN..INT_MAX range and display range from the Support
-// library (the spec's defaults): frames may be negative, and Resolve clamps a param without a range to 0..0. A stale
-// openfx would silently lose them.
-#ifndef OFXS_SUPPORT_HAS_SPEC_PARAM_DEFAULTS
-#error "openfx Support must set the spec's default param ranges (OFXS_SUPPORT_HAS_SPEC_PARAM_DEFAULTS, openfx 96a53ac4)"
-#endif
-
 #ifdef OFX_IO_USING_OCIO
 namespace OCIO = OCIO_NAMESPACE;
 #endif
@@ -365,6 +358,30 @@ GenericWriterPlugin::InputImagesHolder::~InputImagesHolder()
     }
 }
 
+// The row bytes of packed float pixels with nComps components over rect (every buffer of the writer is float)
+static int
+packedRowBytes(const OfxRectI& rect,
+               int nComps)
+{
+    return (rect.x2 - rect.x1) * nComps * getComponentBytes(eBitDepthFloat);
+}
+
+float*
+GenericWriterPlugin::allocatePacked(InputImagesHolder* holder,
+                                    const OfxRectI& rect,
+                                    int rowBytes)
+{
+    // owned until holder owns it (addMemory() may throw)
+    std::unique_ptr<ImageMemory> mem(new ImageMemory((size_t)(rect.y2 - rect.y1) * (size_t)rowBytes, this));
+    holder->addMemory(mem.get());
+    float* data = (float*)mem.release()->lock();
+    if (!data) {
+        throwSuiteStatusException(kOfxStatErrMemory);
+    }
+
+    return data;
+}
+
 static int
 getPixelsComponentsCount(const string& rawComponents,
                          PixelComponentEnum* mappedComponents)
@@ -415,7 +432,6 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                                               const bool alphaOK,
                                               InputImagesHolder* srcImgsHolder, // must be deleted by caller
                                               OfxRectI* bounds,
-                                              ImageMemory** tmpMem, // owned by srcImgsHolder
                                               const Image** inputImage, // owned by srcImgsHolder
                                               float** tmpMemPtr, // owned by srcImgsHolder
                                               int* rowBytes,
@@ -423,7 +439,6 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                                               int* mappedComponentsCount)
 {
     *inputImage = 0;
-    *tmpMem = 0;
     *tmpMemPtr = 0;
     *mappedComponentsCount = 0;
 
@@ -485,7 +500,7 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
     bool renderWindowIsBounds = renderWindow.x1 == bounds->x1 && renderWindow.y1 == bounds->y1 && renderWindow.x2 == bounds->x2 && renderWindow.y2 == bounds->y2;
     // encode() and encodePart() take packed bottom-up rows (GenericWriter.h): a host may give padded rows, or top-down
     // rows with a negative rowBytes ("row bytes can be negative", ofxImageEffect.h kOfxImagePropRowBytes, #456)
-    const bool srcRowsPacked = srcRowBytes == (bounds->x2 - bounds->x1) * srcMappedComponentsCount * getComponentBytes(bitDepth);
+    const bool srcRowsPacked = srcRowBytes == packedRowBytes(*bounds, srcMappedComponentsCount);
     // an Opaque input with an alpha channel: the copy below forces alpha to 1 (copyPixelsOpaque), so the input image
     // can't be used as is
     const bool forceOpaqueAlpha = (userPremult == eImageOpaque) && ((srcMappedComponents == ePixelComponentRGBA) || (srcMappedComponents == ePixelComponentAlpha));
@@ -529,24 +544,15 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
         // generic case: some conversions are needed.
 
         // allocate
-        int pixelBytes = srcMappedComponentsCount * getComponentBytes(bitDepth);
-        int tmpRowBytes = (renderWindow.x2 - renderWindow.x1) * pixelBytes;
+        const int tmpRowBytes = packedRowBytes(renderWindow, srcMappedComponentsCount);
+        *tmpMemPtr = allocatePacked(srcImgsHolder, renderWindow, tmpRowBytes);
         *rowBytes = tmpRowBytes;
-        size_t memSize = (size_t)(renderWindow.y2 - renderWindow.y1) * (size_t)tmpRowBytes;
-        *tmpMem = new ImageMemory(memSize, this);
-        srcImgsHolder->addMemory(*tmpMem);
-        *tmpMemPtr = (float*)(*tmpMem)->lock();
-        if (!*tmpMemPtr) {
-            throwSuiteStatusException(kOfxStatErrMemory);
-
-            return;
-        }
 
         float* tmpPixelData = *tmpMemPtr;
 
         // Set to black and transparent so that outside the portion defined by the image there's nothing.
         if (!renderWindowIsBounds) {
-            std::memset(tmpPixelData, 0, memSize);
+            std::memset(tmpPixelData, 0, (size_t)(renderWindow.y2 - renderWindow.y1) * (size_t)tmpRowBytes);
         }
 
         // Clip the render window to the bounds of the source image.
@@ -557,7 +563,7 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                 // bypass OCIO
 
                 if (noPremult || (userPremult == pluginExpectedPremult)) {
-                    if ((userPremult == eImageOpaque) && ((srcMappedComponents == ePixelComponentRGBA) || (srcMappedComponents == ePixelComponentAlpha))) {
+                    if (forceOpaqueAlpha) {
                         // Opaque: force the alpha channel to 1
                         copyPixelsOpaque(*this, renderWindowClipped, renderScale,
                                          srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes,
@@ -609,7 +615,7 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
 
                 // OCIO expects unpremultiplied input
                 if (noPremult || (userPremult == eImageUnPreMultiplied)) {
-                    if ((userPremult == eImageOpaque) && ((srcMappedComponents == ePixelComponentRGBA) || (srcMappedComponents == ePixelComponentAlpha))) {
+                    if (forceOpaqueAlpha) {
                         // Opaque: force the alpha channel to 1
                         copyPixelsOpaque(*this, renderWindowClipped, renderScale,
                                          srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes,
@@ -724,17 +730,8 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
     const bool packingIsIdentity = doAnyPacking && packingContiguous && ((int)packingMapping.size() == srcMappedComponentsCount) &&
                                    ((packingMapping[0] == 0) || (srcMappedComponentsCount == 1));
     if (doAnyPacking && !packingIsIdentity) {
-        int pixelBytes = packingMapping.size() * getComponentBytes(bitDepth);
-        int tmpRowBytes = (renderWindow.x2 - renderWindow.x1) * pixelBytes;
-        size_t memSize = (size_t)(renderWindow.y2 - renderWindow.y1) * (size_t)tmpRowBytes;
-        ImageMemory* packingBufferMem = new ImageMemory(memSize, this);
-        srcImgsHolder->addMemory(packingBufferMem);
-        float* packingBufferData = (float*)packingBufferMem->lock();
-        if (!packingBufferData) {
-            throwSuiteStatusException(kOfxStatErrMemory);
-
-            return;
-        }
+        const int tmpRowBytes = packedRowBytes(renderWindow, (int)packingMapping.size());
+        float* packingBufferData = allocatePacked(srcImgsHolder, renderWindow, tmpRowBytes);
 
         packPixelBuffer(renderWindow, renderScale, *tmpMemPtr, *bounds, bitDepth, *rowBytes, srcMappedComponents, packingMapping, tmpRowBytes, packingBufferData);
 
@@ -852,17 +849,10 @@ fileStamp(const string& filename)
 } // namespace
 
 // The render actions (render, beginSequenceRender) at a render scale other than 1 fail with an error message (#438): a
-// writer writes full-resolution images. getRegionOfDefinition and isIdentity fail silently instead, because a host may
-// call them at another scale to find out whether the plug-in supports render scales (Natron calls
-// getRegionOfDefinition at scale 0.5, then never renders this plug-in at a scale other than 1).
-[[noreturn]] static void
-renderScaleError(ImageEffect& effect,
-                 const OfxPointD& renderScale)
-{
-    stringstream ss;
-    ss << "Writers render at full resolution only (render scale 1), but the host asked for a render scale of " << renderScale.x << " x " << renderScale.y << '.';
-    persistentErrorAndThrow(effect, ss.str());
-}
+// writer writes full-resolution images. getRegionOfDefinition fails silently instead, because a host may call it at
+// another scale to find out whether the plug-in supports render scales (Natron calls getRegionOfDefinition at scale
+// 0.5, then never renders this plug-in at a scale other than 1). isIdentity and endSequenceRender fetch no image, and
+// accept any scale.
 
 void
 GenericWriterPlugin::render(const RenderArguments& args)
@@ -919,7 +909,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
     const double time = args.time;
 
     if (!kSupportsRenderScale && ((args.renderScale.x != 1.) || (args.renderScale.y != 1.))) {
-        renderScaleError(*this, args.renderScale);
+        renderScaleError(*this, "Writers render", args.renderScale);
     }
 
     if (!_inputClip) {
@@ -935,8 +925,9 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
         }
     }
 
-    // If "Overwrite" is not checked, and the file already exists, render does nothing (and outputs a black image)
-    if (keepsExistingFile(time, filename)) {
+    // If "Overwrite" is not checked, and the image file already exists, render does nothing (and outputs a black
+    // image). A movie: beginSequenceRender failed instead (#470).
+    if (keepsExistingFile(filename)) {
         if (_outputClip && _outputClip->isConnected()) {
             std::unique_ptr<Image> dstImg(_outputClip->fetchImage(time));
             // fill output with black
@@ -1109,12 +1100,11 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
     if ((viewNames.size() == 1) && (args.planes.size() == 1)) {
         // Regular case, just do a simple part
         int viewIndex = viewNames.begin()->first;
-        InputImagesHolder dataHolder; // owns srcImg and tmpMem
+        InputImagesHolder dataHolder; // owns srcImg and the temporary buffers
         const Image* srcImg; // owned by dataHolder, no need to delete
-        ImageMemory* tmpMem; // owned by dataHolder, no need to delete
         ImageData data;
         // NOTE: failIfNoSrcImg=true causes the writer to fail if the src RoD is empty, see https://github.com/MrKepzie/Natron/issues/1617
-        fetchPlaneConvertAndCopy(args.planes.front(), /*failIfNoSrcImg=*/false, viewIndex, args.renderView, time, args.renderWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &tmpMem, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
+        fetchPlaneConvertAndCopy(args.planes.front(), /*failIfNoSrcImg=*/false, viewIndex, args.renderView, time, args.renderWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
 
         int dstNComps = doAnyPacking ? packingMapping.size() : data.pixelComponentsCount;
         int dstNCompsStartIndex = 0; // fetchPlaneConvertAndCopy() packed the selected channels at the start of each pixel (#90)
@@ -1146,18 +1136,10 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                 persistentErrorAndThrow(*this, "Input image could not be fetched");
             }
             data.bounds = args.renderWindow;
-            data.rowBytes = (args.renderWindow.x2 - args.renderWindow.x1) * dstNComps * getComponentBytes(eBitDepthFloat);
             data.pixelComponentsCount = dstNComps;
-            const size_t memSize = (size_t)(args.renderWindow.y2 - args.renderWindow.y1) * (size_t)data.rowBytes;
-            ImageMemory* blackMem = new ImageMemory(memSize, this);
-            dataHolder.addMemory(blackMem);
-            data.srcPixelData = (float*)blackMem->lock();
-            if (!data.srcPixelData) {
-                throwSuiteStatusException(kOfxStatErrMemory);
-
-                return;
-            }
-            std::memset(data.srcPixelData, 0, memSize);
+            data.rowBytes = packedRowBytes(args.renderWindow, dstNComps);
+            data.srcPixelData = allocatePacked(&dataHolder, args.renderWindow, data.rowBytes);
+            std::memset(data.srcPixelData, 0, (size_t)(args.renderWindow.y2 - args.renderWindow.y1) * (size_t)data.rowBytes);
 
             // the writer is a no-op: the output image is black too
             if (_outputClip && _outputClip->isConnected()) {
@@ -1203,7 +1185,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                We have to aggregate all views/layers into a single buffer and write it all at once.
              */
             int nChannels = 0;
-            InputImagesHolder dataHolder; // owns all tmpMem and srcImg
+            InputImagesHolder dataHolder; // owns all srcImg and the temporary buffers
             std::list<ImageData> planesData;
 
             // The list of actual planes that could be fetched
@@ -1219,10 +1201,9 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                 }
 
                 for (std::list<string>::const_iterator plane = planesToFetch->begin(); plane != planesToFetch->end(); ++plane) {
-                    ImageMemory* tmpMem; // owned by dataHolder, no need to delete
                     const Image* srcImg; // owned by dataHolder, no need to delete
                     ImageData data;
-                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, args.renderWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &tmpMem, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
+                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, args.renderWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
                     if (!data.srcPixelData) {
                         continue;
                     }
@@ -1244,19 +1225,11 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                 }
                 persistentErrorAndThrow(*this, "Failed to fetch input layers");
             }
-            int pixelBytes = nChannels * getComponentBytes(eBitDepthFloat);
-            int tmpRowBytes = (args.renderWindow.x2 - args.renderWindow.x1) * pixelBytes;
-            size_t memSize = (size_t)(args.renderWindow.y2 - args.renderWindow.y1) * (size_t)tmpRowBytes;
-            ImageMemory interleavedMem(memSize, this);
-            float* tmpMemPtr = (float*)interleavedMem.lock();
-            if (!tmpMemPtr) {
-                throwSuiteStatusException(kOfxStatErrMemory);
-
-                return;
-            }
+            const int tmpRowBytes = packedRowBytes(args.renderWindow, nChannels);
+            float* tmpMemPtr = allocatePacked(&dataHolder, args.renderWindow, tmpRowBytes);
 
             /// Set to 0 everywhere since the render window might be bigger than the src img bounds
-            std::memset(tmpMemPtr, 0, memSize);
+            std::memset(tmpMemPtr, 0, (size_t)(args.renderWindow.y2 - args.renderWindow.y1) * (size_t)tmpRowBytes);
 
             int interleaveIndex = 0;
             for (std::list<ImageData>::iterator it = planesData.begin(); it != planesData.end(); ++it) {
@@ -1313,14 +1286,13 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                 }
 
                 int nChannels = 0;
-                InputImagesHolder dataHolder; // owns all tmpMem and srcImg
+                InputImagesHolder dataHolder; // owns all srcImg and the temporary buffers
 
                 std::list<ImageData> planesData;
                 for (std::list<string>::const_iterator plane = planesToFetch->begin(); plane != planesToFetch->end(); ++plane) {
-                    ImageMemory* tmpMem; // owned by dataHolder, no need to delete
                     const Image* srcImg; // owned by dataHolder, no need to delete
                     ImageData data;
-                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, args.renderWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &tmpMem, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
+                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, args.renderWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
                     if (!data.srcPixelData) {
                         continue;
                     }
@@ -1342,19 +1314,11 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                     }
                     persistentErrorAndThrow(*this, "Failed to fetch input layers");
                 }
-                int pixelBytes = nChannels * getComponentBytes(eBitDepthFloat);
-                int tmpRowBytes = (args.renderWindow.x2 - args.renderWindow.x1) * pixelBytes;
-                size_t memSize = (size_t)(args.renderWindow.y2 - args.renderWindow.y1) * (size_t)tmpRowBytes;
-                ImageMemory interleavedMem(memSize, this);
-                float* tmpMemPtr = (float*)interleavedMem.lock();
-                if (!tmpMemPtr) {
-                    throwSuiteStatusException(kOfxStatErrMemory);
-
-                    return;
-                }
+                const int tmpRowBytes = packedRowBytes(args.renderWindow, nChannels);
+                float* tmpMemPtr = allocatePacked(&dataHolder, args.renderWindow, tmpRowBytes);
 
                 /// Set to 0 everywhere since the render window might be bigger than the src img bounds
-                std::memset(tmpMemPtr, 0, memSize);
+                std::memset(tmpMemPtr, 0, (size_t)(args.renderWindow.y2 - args.renderWindow.y1) * (size_t)tmpRowBytes);
 
                 int interleaveIndex = 0;
                 for (std::list<ImageData>::iterator it = planesData.begin(); it != planesData.end(); ++it) {
@@ -1408,7 +1372,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
 
             int partIndex = 0;
             for (map<int, string>::const_iterator view = viewNames.begin(); view != viewNames.end(); ++view) {
-                InputImagesHolder dataHolder; // owns all tmpMem and srcImg
+                InputImagesHolder dataHolder; // owns all srcImg and the temporary buffers
                 vector<ImageData> datas;
 
                 // The first view determines the planes that could be fetched. Other views just attempt to fetch the exact same planes.
@@ -1420,10 +1384,9 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                 }
 
                 for (std::list<string>::const_iterator plane = planesToFetch->begin(); plane != planesToFetch->end(); ++plane) {
-                    ImageMemory* tmpMem; // owned by dataHolder, no need to delete
                     const Image* srcImg; // owned by dataHolder, no need to delete
                     ImageData data;
-                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, args.renderWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &tmpMem, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
+                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, args.renderWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
                     if (!data.srcPixelData) {
                         continue;
                     }
@@ -1457,16 +1420,20 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
 } // GenericWriterPlugin::renderFile
 
 bool
-GenericWriterPlugin::keepsExistingFile(double time,
-                                       const string& filename) const
+GenericWriterPlugin::existsWithoutOverwrite(const string& filename) const
 {
-    if (!isImageFile(extension(filename))) {
-        // a movie: beginSequenceRender fails if it exists and "Overwrite" is unchecked, and otherwise beginEncode()
-        // created the file, which this render writes (#470)
-        return false;
-    }
-    // exists_utf8(), not fopen(): a file that can not be read exists too, and the writers remove an existing file
-    return !_overwrite->getValueAtTime(time) && OFX::exists_utf8(filename.c_str());
+    // getValue(): the param does not animate (setAnimates(false)), and the time of beginSequenceRender may be anything
+    // (e.g. NaN). exists_utf8(), not fopen(): a file that can not be read exists too, and the writers remove an
+    // existing file.
+    return !_overwrite->getValue() && OFX::exists_utf8(filename.c_str());
+}
+
+bool
+GenericWriterPlugin::keepsExistingFile(const string& filename) const
+{
+    // a movie: beginSequenceRender fails if it exists and "Overwrite" is unchecked, and otherwise beginEncode() created
+    // the file, which this render writes (#470)
+    return isImageFile(extension(filename)) && existsWithoutOverwrite(filename);
 }
 
 class PackPixelsProcessorBase
@@ -1583,9 +1550,9 @@ packPixelBufferForDepth(ImageEffect* instance,
         srcNComps = 4;
         break;
     default:
-        // Unsupported components
-        throwSuiteStatusException(kOfxStatFailed);
-        break;
+        // Unsupported components: GenericWriter passes 1 to 4 components
+        assert(false);
+        persistentErrorAndThrow(*instance, "unsupported pixel format");
     };
 
     p->setSrcImg(srcPixelData, bounds, srcPixelComponents, srcNComps, bitDepth, srcRowBytes, 0);
@@ -1621,9 +1588,9 @@ GenericWriterPlugin::packPixelBuffer(const OfxRectI& renderWindow,
         packPixelBufferForDepth<unsigned short, 65535>(this, renderWindow, renderScale, (const unsigned short*)srcPixelData, bounds, bitDepth, srcRowBytes, srcPixelComponents, channelsMapping, dstRowBytes, (unsigned short*)dstPixelData);
         break;
     default:
-        // unknown pixel depth
-        throwSuiteStatusException(kOfxStatFailed);
-        break;
+        // unknown pixel depth: GenericWriter passes float only
+        assert(false);
+        persistentErrorAndThrow(*this, "unsupported pixel format");
     }
 }
 
@@ -1738,9 +1705,9 @@ interleavePixelBuffersForDepth(ImageEffect* instance,
         p.reset(new InterleaveProcessor<PIX, maxValue, 4>(*instance));
         break;
     default:
-        // Unsupported components
-        throwSuiteStatusException(kOfxStatFailed);
-        break;
+        // Unsupported components: GenericWriter passes 1 to 4 components
+        assert(false);
+        persistentErrorAndThrow(*instance, "unsupported pixel format");
     };
     p->setSrcImg(srcPixelData, bounds, srcPixelComponents, srcPixelComponentCount, bitDepth, srcRowBytes, 0);
     p->setDstImg(dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, bitDepth, dstRowBytes);
@@ -1782,26 +1749,48 @@ GenericWriterPlugin::interleavePixelBuffers(const OfxRectI& renderWindow,
         interleavePixelBuffersForDepth<unsigned short, 65535>(this, renderWindow, renderScale, (const unsigned short*)srcPixelData, bounds, srcPixelComponents, srcPixelComponentCount, srcNCompsStartIndex, desiredSrcNComps, bitDepth, srcRowBytes, dstBounds, dstPixelComponents, dstPixelComponentStartIndex, dstPixelComponentCount, dstRowBytes, (unsigned short*)dstPixelData);
         break;
     default:
-        // unknown pixel depth
-        throwSuiteStatusException(kOfxStatFailed);
-        break;
+        // unknown pixel depth: GenericWriter passes float only
+        assert(false);
+        persistentErrorAndThrow(*this, "unsupported pixel format");
     }
 }
+
+namespace {
+// Clears an atomic flag when it goes out of scope, unless dismissed (a final_action, C++ Core Guidelines E.19)
+class ClearOnExit
+{
+public:
+    explicit ClearOnExit(std::atomic<bool>* flag)
+        : _flag(flag)
+    {
+    }
+    ClearOnExit(const ClearOnExit&) = delete;
+    ClearOnExit& operator=(const ClearOnExit&) = delete;
+    ~ClearOnExit()
+    {
+        if (_flag) {
+            *_flag = false;
+        }
+    }
+    void dismiss() { _flag = nullptr; }
+
+private:
+    std::atomic<bool>* _flag;
+};
+} // namespace
 
 void
 GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& args)
 {
     if (!kSupportsRenderScale && ((args.renderScale.x != 1.) || (args.renderScale.y != 1.))) {
-        renderScaleError(*this, args.renderScale);
+        renderScaleError(*this, "Writers render", args.renderScale);
     }
 
     string filename;
     _fileParam->getValue(filename);
-    {
-        string ext = extension(filename);
-        if (!checkExtension(ext)) {
-            persistentErrorAndThrow(*this, string("Unsupported file extension: ") + ext);
-        }
+    const string ext = extension(filename);
+    if (!checkExtension(ext)) {
+        persistentErrorAndThrow(*this, string("Unsupported file extension: ") + ext);
     }
 
     // A movie holds all the frames of one sequence render: one at a time on an instance, and an overlapping one must
@@ -1809,27 +1798,16 @@ GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& arg
     // endSequenceRender, or below if this beginSequenceRender fails. Not for image files: a host calls
     // beginSequenceRender(t, t) and endSequenceRender around each frame of a writer that is not sequential, and may
     // render frames concurrently (Natron does), so these sequence renders overlap.
-    const bool movie = !isImageFile(extension(filename));
+    const bool movie = !isImageFile(ext);
     if (movie && _sequenceRenderActive.exchange(true)) {
         persistentErrorAndThrow(*this, "Another render is currently active");
     }
-    struct ReleaseOnFailure {
-        std::atomic<bool>& active;
-        const bool claimed;
-        bool started = false;
-        ~ReleaseOnFailure()
-        {
-            if (claimed && !started) {
-                active = false;
-            }
-        }
-    } release { _sequenceRenderActive, movie };
+    ClearOnExit release(movie ? &_sequenceRenderActive : nullptr); // dismissed once beginEncode() succeeded
 
     // #470: with "Overwrite" unchecked, a sequence render of an existing movie fails, before beginEncode(), which
     // removes or truncates the file it opens (e.g. WriteFFmpeg's): the file is not changed. Unlike an image sequence, a
     // movie can't be completed frame by frame, so the render fails rather than doing nothing.
-    // (getValue(), as for the file name: the param does not animate, and the frame range may be anything, e.g. NaN)
-    if (movie && !_overwrite->getValue() && OFX::exists_utf8(filename.c_str())) {
+    if (movie && existsWithoutOverwrite(filename)) {
         persistentErrorAndThrow(*this, string("The movie file \"") + filename + "\" exists and \"Overwrite\" is unchecked: nothing was rendered, and the file was not changed. Check \"Overwrite\" to replace it.");
     }
 
@@ -1843,7 +1821,7 @@ GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& arg
     Coords::toPixelEnclosing(rod, args.renderScale, par, &rodPixel);
 
     beginEncode(filename, rodPixel, par, args);
-    release.started = true;
+    release.dismiss();
     // only once a sequence render has started: a beginSequenceRender that beginEncode() rejects (e.g. an
     // interactive one, or one while another render is active) must not change the view of the active render
     _sequenceView = args.view;
@@ -1858,17 +1836,12 @@ GenericWriterPlugin::endSequenceRender(const EndSequenceRenderArguments& args)
     // unconditionally, not from the file name: the file may have changed since beginSequenceRender (e.g. from a movie
     // to an image file, which would leave the flag set). That is safe, because only a movie sets the flag, and the
     // writer of a movie (WriteFFmpeg) is sequential: no image-file sequence render runs alongside its movie render.
-    struct Release {
-        std::atomic<bool>& active;
-        ~Release() { active = false; }
-    } release { _sequenceRenderActive };
+    const ClearOnExit release(&_sequenceRenderActive);
 
-    if (!kSupportsRenderScale && ((args.renderScale.x != 1.) || (args.renderScale.y != 1.))) {
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
-    }
-
+    // Any render scale: this action fetches no image (as isIdentity, #194), and endEncode() frees the resources of the
+    // sequence render (e.g. WriteFFmpeg's open movie), which a failure here would keep until the next begin. ("It is
+    // there to allow an effect to free resources after a long sequence of frame renders", ofxImageEffect.h,
+    // kOfxImageEffectActionEndSequenceRender.)
     endEncode(args);
 }
 
@@ -2107,10 +2080,11 @@ GenericWriterPlugin::getRegionsOfInterest(const OFX::RegionsOfInterestArguments&
     // A writer does not support tiled rendering, but still does not ask for the full
     // RoD of its inputs. We just ask for the renderwindow.
 
-    // If "Overwrite" is not checked, and the file already exists, render does nothing (and outputs a black image)
+    // If "Overwrite" is not checked, and the image file already exists, render does nothing (and outputs a black
+    // image). A movie: beginSequenceRender failed instead (#470).
     string filename;
     _fileParam->getValueAtTime(time, filename);
-    if (!keepsExistingFile(time, filename)) { // as in renderFile()
+    if (!keepsExistingFile(filename)) { // as in renderFile()
         // set the RoI, since the default is the full input RoD
         rois.setRegionOfInterest(*_inputClip, args.regionOfInterest);
     } else {

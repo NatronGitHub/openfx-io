@@ -89,7 +89,7 @@ test-writeffmpeg-format-from-filename # WriteFFmpeg: the Format menu entry chose
 test-readffmpeg-destroy-closes-file # ReadFFmpeg: DestroyInstance closes the movie, before Unload (#290)
 test-pfm-write-errors # WritePFM fails the render on a full disk (#294; not on MS Windows)
 test-pfm-read-errors # ReadPFM's RoD fails on a header with an invalid size (#296)
-test-writer-render-scale # a writer at render scales 0.5 and 0.75 fails with an error message (#438, #194)
+test-writer-render-scale # a writer at render scales 0.5 and 0.75 fails with an error message (#438, #194); its end succeeds
 test-writer-no-overwrite # WriteFFmpeg, Overwrite unchecked: a new movie is written; an existing one fails the render and is kept (#470)
 test-writer-image-overlapping-begins # two overlapping one-frame sequence renders of an image writer both succeed (#470)
 test-writer-file-change-during-render # WriteFFmpeg: a file change from .mov to .png during a render doesn't block the next one (#470)
@@ -539,11 +539,14 @@ the file, instead of giving the host that RoD; a valid 3x2 header gives the RoD 
 `test-writer-render-scale` (issues #438, #194) runs `ofx_render_test OUT --writer-render-scale`: WritePFM
 (GenericWriter) at render scales 0.5 and 0.75. `beginSequenceRender` and `render` must fail with an error message
 that says why, and write no file; `isIdentity` must say "not an identity", without a message (it used to fail with no
-message, #194); `getRegionOfDefinition` must fail without a message, since Natron calls it at scale 0.5 to find out
-whether a plug-in supports render scales. At scale 1, the same instance writes the file. `test-runscript` checks the
-same message for RunScript's render (`runscript_render_test`, POSIX only), which also checks that a short write of the
-script file (RLIMIT_FSIZE of 64 bytes) fails the render with an error message instead of running the truncated script,
-and that InstanceChanged ("Number of Parameters", "Validate") and getRegionsOfInterest at render scales 0.75 and 0.5
+message, #194); `endSequenceRender` must succeed, without a message (it fetches no image either), and end WriteFFmpeg's
+movie, which must have all its frames before the instance is destroyed (the end used to fail with no message, and
+leave the movie open); `getRegionOfDefinition` must fail without a message, since Natron calls it at scale 0.5 to find
+out whether a plug-in supports render scales. At scale 1, the same instance writes the file. `test-runscript` checks
+the same message for RunScript's render (`runscript_render_test`, POSIX only), which also checks that a short write of
+the script file (RLIMIT_FSIZE of 64 bytes) fails the render with an error message instead of running the truncated
+script, that a script file that can't be created (mkostemp() fails with EMFILE, RLIMIT_NOFILE at the lowest free file
+descriptor) fails the render with an error message (it had none), and that InstanceChanged ("Number of Parameters", "Validate") and getRegionsOfInterest at render scales 0.75 and 0.5
 succeed, and update RunScript's params (they used to fail with no message, #194: they fetch no image).
 
 `test-writer-no-overwrite` (issue #470) runs `ofx_render_test OUT --writer-no-overwrite`: WriteFFmpeg with
@@ -1749,7 +1752,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ocio_anim_fuzz.cpp`        | Random user actions on the same host, checking invariants (`test-ocio-anim`). |
 | `ofx14_host_test.cpp`       | Every plug-in in an OFX 1.4-only host, and in the full host (`test-ofx14`, `test-ofx14-rowbytes`). |
 | `runscript_output_test.cpp` | RunScript's stderr line splitting (`test-runscript`, all systems). |
-| `runscript_render_test.cpp` | RunScript's render: an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), a short write of the script file (RLIMIT_FSIZE of 64 bytes) fails the render with "cannot write the script" instead of running the truncated script (`test-runscript`, POSIX only). |
+| `runscript_render_test.cpp` | RunScript's render: an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), a short write of the script file (RLIMIT_FSIZE of 64 bytes) fails the render with "cannot write the script" instead of running the truncated script, and a script file that can't be created (RLIMIT_NOFILE) with "cannot create the script file" (`test-runscript`, POSIX only). |
 | `runscript_win32_test.cpp`  | RunScript on MS Windows: quoting, program/batch/shebang launch, abort (`test-runscript`, MS Windows only). |
 | `hostdemo/exit_without_unload.cpp`, `hostdemo/exit_without_unload.sh` | A host that renders ReadOIIO, destroys the instance and exits without kOfxActionUnload (`test-exit-without-unload`, #250). |
 | `hostdemo/raw_unload.cpp`, `hostdemo/raw_unload.sh` | A host that renders a DNG file with ReadOIIO (LibRaw, OpenMP), unloads the plug-ins and keeps running; the binary must be unmapped (`test-raw-unload`, #239, #264). |

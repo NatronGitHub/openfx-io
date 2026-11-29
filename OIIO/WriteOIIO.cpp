@@ -867,6 +867,24 @@ WriteOIIOPlugin::supportsAlpha(const std::string& filename) const
     return kSupportsRGBA && output && output->supports("alpha");
 }
 
+// The formats with a quality (and a single compression type, named after the format). OIIO has no generic query (#335):
+// search for uses of decode_compression_metadata() in OIIO source code. output->supports("quality") still returns false
+// for all formats, but may be implemented someday, see https://github.com/OpenImageIO/oiio/issues/3859
+// (jpegxl: jxloutput.cpp, OpenImageIO 2.6.2 and later; quality 100 is lossless)
+static const char* const kQualityFormats[] = { "jpeg", "jpegxl", "webp", "heic", "avif" };
+
+static bool
+isQualityFormat(const char* formatName)
+{
+    for (const char* f : kQualityFormats) {
+        if (strcmp(formatName, f) == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void
 WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
 {
@@ -875,16 +893,8 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         _tileSize->setIsSecretAndDisabled(!output->supports("tiles"));
         //_outputLayers->setIsSecretAndDisabled(!output->supports("nchannels"));
 
-        // hasQuality: search for uses of decode_compression_metadata() in OIIO source code.
-        // output->supports("quality") still returns false for all formats, but may
-        // be implemented someday, see https://github.com/OpenImageIO/oiio/issues/3859
-        // (jpegxl: jxloutput.cpp, OpenImageIO 2.6.2 and later; quality 100 is lossless)
-        bool hasQuality = (strcmp(output->format_name(), "jpeg") == 0 ||
-                           strcmp(output->format_name(), "jpegxl") == 0 ||
-                           strcmp(output->format_name(), "webp") == 0 ||
-                           strcmp(output->format_name(), "heic") == 0 ||
-                           strcmp(output->format_name(), "avif") == 0 ||
-                           output->supports("quality"));
+        // hasQuality: see kQualityFormats
+        bool hasQuality = isQualityFormat(output->format_name()) || output->supports("quality");
         bool hasDWA = false;
         bool hasZIP = false;
         bool hasZSTD = false;
@@ -1190,14 +1200,9 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
 
     switch ((EParamCompression)compression_i) {
     case eParamCompressionAuto: {
-        // Set compression string for formats that only have a single compression type.
-        // (the formats with a quality, see hasQuality in refreshParamsVisibility(): OIIO has no generic query)
-        static const char* formats[] = {"jpeg", "jpegxl", "webp", "heic", "avif", nullptr};
-        for (int i = 0; formats[i] != nullptr; ++i) {
-            if (strcmp(data->output->format_name(), formats[i]) == 0) {
-                compression = formats[i];
-                break;
-            }
+        // Set compression string for formats that only have a single compression type: the formats with a quality
+        if (isQualityFormat(data->output->format_name())) {
+            compression = data->output->format_name();
         }
     } break;
     case eParamCompressionNone: // EXR, TIFF, IFF
@@ -1698,28 +1703,29 @@ WriteOIIOPlugin::encodePart(void* user_data,
 {
     assert(user_data);
     WriteOIIOEncodePlanesData* data = (WriteOIIOEncodePlanesData*)user_data;
+    const ImageSpec& spec = data->specs[planeIndex];
+    const char* firstRow = (const char*)pixelData + (ptrdiff_t)(spec.height - 1) * (ptrdiff_t)rowBytes; // invert y
     if (data->makeTexture) {
         assert(planeIndex == 0);
-        const ImageSpec& outSpec = data->specs[planeIndex];
-        ImageSpec srcSpec(outSpec.width, outSpec.height, outSpec.nchannels, TypeDesc::FLOAT);
-        srcSpec.x = outSpec.x;
-        srcSpec.y = outSpec.y;
-        srcSpec.full_x = outSpec.full_x;
-        srcSpec.full_y = outSpec.full_y;
-        srcSpec.full_width = outSpec.full_width;
-        srcSpec.full_height = outSpec.full_height;
-        srcSpec.channelnames = outSpec.channelnames;
-        srcSpec.alpha_channel = outSpec.alpha_channel;
+        ImageSpec srcSpec(spec.width, spec.height, spec.nchannels, TypeDesc::FLOAT);
+        srcSpec.x = spec.x;
+        srcSpec.y = spec.y;
+        srcSpec.full_x = spec.full_x;
+        srcSpec.full_y = spec.full_y;
+        srcSpec.full_width = spec.full_width;
+        srcSpec.full_height = spec.full_height;
+        srcSpec.channelnames = spec.channelnames;
+        srcSpec.alpha_channel = spec.alpha_channel;
         ImageBuf src(srcSpec);
         // do not use auto-stride as the buffer may have more components that what we want to write
         if (!src.set_pixels(src.roi(), TypeDesc::FLOAT,
-                            (const char*)pixelData + (ptrdiff_t)(outSpec.height - 1) * (ptrdiff_t)rowBytes, // invert y
+                            firstRow,
                             sizeof(float) * pixelDataNComps, // xstride
                             -rowBytes)) { // ystride
             persistentErrorAndThrow(*this, src.geterror());
         }
         // The output spec carries the data format, tile size, compression and metadata.
-        ImageSpec config = outSpec;
+        ImageSpec config = spec;
         if (config.tile_width == 0 || config.tile_height == 0) {
             config.tile_width = 64;
             config.tile_height = 64;
@@ -1745,8 +1751,6 @@ WriteOIIOPlugin::encodePart(void* user_data,
     }
 
     TypeDesc format = TypeDesc::FLOAT;
-    const ImageSpec& spec = data->specs[planeIndex];
-    const char* firstRow = (const char*)pixelData + (ptrdiff_t)(spec.height - 1) * (ptrdiff_t)rowBytes; // invert y
 
     // do not use auto-stride as the buffer may have more components that what we want to write
     std::size_t xStride = format.size() * pixelDataNComps;

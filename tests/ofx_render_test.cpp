@@ -329,6 +329,16 @@ avcodec_find_encoder_by_name(const char* name)
 
 namespace {
 
+// expect(cond, what) prints "PASS: what" or "FAIL: what", and counts the failures
+struct Expect {
+    int& failures;
+    void operator()(bool cond, const std::string& what) const
+    {
+        std::printf("  %s: %s\n", cond ? "PASS" : "FAIL", what.c_str());
+        failures += cond ? 0 : 1;
+    }
+};
+
 // Extra param values for a WriteFFmpeg test.
 struct WriterParams {
     std::vector<std::pair<std::string, std::string>> strings;
@@ -2935,7 +2945,7 @@ public:
     void setInteractive(bool interactive) { _interactive = interactive; }
 
     OfxStatus begin(int nFrames, double renderScale = 1.) { return sequenceAction(kOfxImageEffectActionBeginSequenceRender, 1., nFrames, 1., renderScale); }
-    OfxStatus end(int nFrames) { return sequenceAction(kOfxImageEffectActionEndSequenceRender, 1., nFrames, 1.); }
+    OfxStatus end(int nFrames, double renderScale = 1.) { return sequenceAction(kOfxImageEffectActionEndSequenceRender, 1., nFrames, 1., renderScale); }
     // the same with the host's frame range and frame step
     OfxStatus begin(double first, double last, double step) { return sequenceAction(kOfxImageEffectActionBeginSequenceRender, first, last, step); }
     OfxStatus end(double first, double last, double step) { return sequenceAction(kOfxImageEffectActionEndSequenceRender, first, last, step); }
@@ -3929,7 +3939,9 @@ int testWritePFMDiskFull(const std::string& outFile)
 
 // #438: a writer (GenericWriter, here WritePFM) at a render scale other than 1 (0.5, and 0.75, which is not a power of
 // two, #194). beginSequenceRender and render fail with an error message that says why (they used to fail with no
-// message), and write no file. isIdentity returns "not an identity" (it used to fail with no message, #194).
+// message), and write no file. isIdentity returns "not an identity" (it used to fail with no message, #194), and so
+// does endSequenceRender, which fetches no image either: it succeeds at any scale, and ends the sequence render (a
+// WriteFFmpeg movie is complete before the instance is destroyed; the end used to fail, and leave it open).
 // getRegionOfDefinition fails with no message: Natron calls it at scale 0.5 to find out whether the plug-in supports
 // render scales (Engine/OfxEffectInstance.cpp), then renders it at scale 1 only. At scale 1, the same instance writes
 // the file.
@@ -3937,10 +3949,7 @@ int testWriterRenderScale(const std::string& outFile)
 {
     const std::string file = outFile + ".i438.pfm";
     int failures = 0;
-    auto expect = [&failures](bool cond, const std::string& what) {
-        std::printf("  %s: %s\n", cond ? "PASS" : "FAIL", what.c_str());
-        failures += cond ? 0 : 1;
-    };
+    const Expect expect { failures };
     auto exists = [&file]() { return fileSize(file) >= 0; };
     for (double scale : { 0.5, 0.75 }) {
         char at[32];
@@ -3964,7 +3973,11 @@ int testWriterRenderScale(const std::string& outFile)
         error = persistentError();
         expect(!ok(st) && error.find("render scale") != std::string::npos,
               std::string("beginSequenceRender ") + at + " fails (" + std::to_string(st) + ") with a message: \"" + error + "\"");
-        s.end(1);
+        msgClear(nullptr);
+        st = s.end(1, scale);
+        error = persistentError();
+        expect(ok(st) && error.empty(),
+               std::string("endSequenceRender ") + at + " succeeds (" + std::to_string(st) + "), without a message: \"" + error + "\"");
         msgClear(nullptr);
         st = s.render(1, scale);
         error = persistentError();
@@ -3976,6 +3989,27 @@ int testWriterRenderScale(const std::string& outFile)
         error = persistentError();
         expect(error.empty(), std::string("after the failures ") + at + ", the render at scale 1 leaves no error: \"" + error + "\"");
         std::remove(file.c_str());
+    }
+    {
+        std::printf("==== WriteFFmpeg: an endSequenceRender at scale 0.5 ends the movie ====\n");
+        const int N = 2;
+        const std::string movie = outFile + ".i438.mov";
+        std::remove(movie.c_str());
+        WriterSession s;
+        if (s.create(movie, 64, 48, N, WriterParams())) return failures + 1;
+        msgClear(nullptr);
+        int failed = ok(s.begin(N)) ? 0 : 1;
+        for (int t = 1; t <= N; ++t) failed += ok(s.render(t)) ? 0 : 1;
+        expect(!failed, "beginSequenceRender and the renders at scale 1 succeed (error: \"" + persistentError() + "\")");
+        msgClear(nullptr);
+        const OfxStatus st = s.end(N, 0.5);
+        const std::string error = persistentError();
+        expect(ok(st) && error.empty(), "endSequenceRender at scale 0.5 succeeds (" + std::to_string(st) + "), without a message: \"" + error + "\"");
+        // (before the instance is destroyed, which also closes the movie)
+        int nFrames = 0, nIFrames = 0;
+        expect(!probeVideoFrames(movie, &nFrames, &nIFrames) && (nFrames == N),
+               "the movie is complete: " + std::to_string(nFrames) + " frames");
+        std::remove(movie.c_str());
     }
     if (!failures) std::printf("  PASS\n");
     return failures;
@@ -3993,10 +4027,7 @@ int testWriterRenderScale(const std::string& outFile)
 int testWriterIntRanges(const std::string& outFile)
 {
     int failures = 0;
-    auto expect = [&failures](bool cond, const std::string& what) {
-        std::printf("  %s: %s\n", cond ? "PASS" : "FAIL", what.c_str());
-        failures += cond ? 0 : 1;
-    };
+    const Expect expect { failures };
     // a frame that never comes to encode() would wait forever (a fielded render did, before #184): fail instead
     std::thread([] {
         std::this_thread::sleep_for(std::chrono::minutes(5));
@@ -6184,10 +6215,7 @@ int testWriterNoOverwrite(const std::string& outFile)
     std::printf("==== WriteFFmpeg, Overwrite unchecked: a new movie is written, an existing one fails the render and is kept (issue #470) ====\n");
     std::remove(file.c_str());
     int failures = 0;
-    auto expect = [&failures](bool cond, const std::string& what) {
-        std::printf("  %s: %s\n", cond ? "PASS" : "FAIL", what.c_str());
-        failures += cond ? 0 : 1;
-    };
+    const Expect expect { failures };
     // the first component (Y') of pixel (8, 8) of the first frame of the movie, or -1
     auto firstY = [&file]() {
         int w = 0, h = 0, depth = 0;
@@ -6261,10 +6289,7 @@ int testWriterImageOverlappingBegins(const std::string& outFile)
     std::remove(frameFile(1.).c_str());
     std::remove(frameFile(2.).c_str());
     int failures = 0;
-    auto expect = [&failures](bool cond, const std::string& what) {
-        std::printf("  %s: %s\n", cond ? "PASS" : "FAIL", what.c_str());
-        failures += cond ? 0 : 1;
-    };
+    const Expect expect { failures };
     {
         WriterSession s;
         if (s.create(outFile + ".i470.#.pfm", W, H, 2, WriterParams(), "fr.inria.openfx.WritePFM")) return 1;
@@ -6300,10 +6325,7 @@ int testWriterFileChangeDuringRender(const std::string& outFile)
     std::printf("==== WriteFFmpeg, the file changes from a movie to an image during a render: the next movie render begins (issue #470) ====\n");
     std::remove(movie.c_str());
     int failures = 0;
-    auto expect = [&failures](bool cond, const std::string& what) {
-        std::printf("  %s: %s\n", cond ? "PASS" : "FAIL", what.c_str());
-        failures += cond ? 0 : 1;
-    };
+    const Expect expect { failures };
     {
         WriterSession s;
         if (s.create(movie, W, H, N, WriterParams())) return 1;
@@ -6340,10 +6362,7 @@ int testWriteFFmpegInteractive(const std::string& outFile)
     std::printf("==== WriteFFmpeg, kOfxPropIsInteractive set: a render of several frames writes the movie (issue #460) ====\n");
     std::remove(file.c_str());
     int failures = 0;
-    auto expect = [&failures](bool cond, const std::string& what) {
-        std::printf("  %s: %s\n", cond ? "PASS" : "FAIL", what.c_str());
-        failures += cond ? 0 : 1;
-    };
+    const Expect expect { failures };
     {
         WriterSession s;
         if (s.create(file, W, H, N, WriterParams())) return 1;
@@ -6380,10 +6399,7 @@ int testWriterInputConnect(const std::string& outFile)
     const std::string file = outFile + ".i457.pfm";
     std::printf("==== WritePFM: connecting the input sets Input Premult, unless the user set it (issue #457) ====\n");
     int failures = 0;
-    auto expect = [&failures](bool cond, const std::string& what) {
-        std::printf("  %s: %s\n", cond ? "PASS" : "FAIL", what.c_str());
-        failures += cond ? 0 : 1;
-    };
+    const Expect expect { failures };
     // the user connects the Source clip, with premultiplication premult (Input Premult: 0 Opaque, 1 PreMultiplied,
     // 2 UnPreMultiplied)
     auto connect = [](WriterSession& s, const char* premult) {
@@ -6427,10 +6443,7 @@ int testWriterStatusCodes(const std::string& outFile)
 {
     std::printf("==== Writers: render and beginSequenceRender fail with kOfxStatFailed and an error message (issue #473) ====\n");
     int failures = 0;
-    auto expect = [&failures](bool cond, const std::string& what) {
-        std::printf("  %s: %s\n", cond ? "PASS" : "FAIL", what.c_str());
-        failures += cond ? 0 : 1;
-    };
+    const Expect expect { failures };
     {
         // GenericWriter (WritePFM): a file extension that the writer does not support
         const std::string file = outFile + ".i473.xyz";
