@@ -172,10 +172,7 @@ WritePFMPlugin::encode(const string& filename,
 
     std::FILE* const nfile = fopen_utf8(filename.c_str(), "wb");
     if (!nfile) {
-        setPersistentMessage(Message::eMessageError, "", "Cannot open file \"" + filename + "\"");
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*this, "Cannot open file \"" + filename + "\"");
     }
 
     // A failed write (e.g. a full disk) must fail the render, or the host takes the truncated file for a written one
@@ -200,8 +197,7 @@ WritePFMPlugin::encode(const string& filename,
     }
     // (fclose() writes what is left in the buffer: it may fail too)
     if ((std::fclose(nfile) != 0) || !written) {
-        setPersistentMessage(Message::eMessageError, "", "Cannot write file \"" + filename + "\"");
-        throwSuiteStatusException(kOfxStatFailed);
+        persistentErrorAndThrow(*this, "Cannot write file \"" + filename + "\"");
     }
 }
 

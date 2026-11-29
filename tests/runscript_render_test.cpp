@@ -3,7 +3,8 @@
  * render must be killed, and the render must return (kOfxStatFailed) soon after the abort, instead of waiting for the
  * script to exit. Also: a script that floods its standard error, and one that ends normally, still render; a render
  * at a render scale other than 1 fails with an error message (issue #438), and so does a render whose script file can
- * only be written in part (a short write, provoked with RLIMIT_FSIZE: the truncated script was run). InstanceChanged
+ * only be written in part (a short write, provoked with RLIMIT_FSIZE: the truncated script was run), or not created
+ * (mkostemp() fails, provoked with RLIMIT_NOFILE: the render failed with no message). InstanceChanged
  * and getRegionsOfInterest at render scales 0.75 and 0.5 succeed, and update the params (they used to fail with no
  * message, issue #194).
  * ofxImageEffect.h, abort(): "This function indicates whether a plugin should stop whatever processing it is doing."
@@ -252,7 +253,7 @@ main()
     std::printf("a script that can only be written in part (RLIMIT_FSIZE 64 bytes):\n");
     std::fflush(stdout);
     {
-        struct rlimit oldLimit;
+        struct rlimit oldLimit {};
         const bool limited = ::getrlimit(RLIMIT_FSIZE, &oldLimit) == 0;
         struct rlimit limit = oldLimit;
         limit.rlim_cur = 64;
@@ -267,6 +268,50 @@ main()
         std::signal(SIGXFSZ, oldHandler);
         check(set, "RLIMIT_FSIZE set to 64 bytes");
         check(st == kOfxStatFailed && gPersistentError.find("cannot write the script") != std::string::npos,
+              "fails, with an error message: \"" + gPersistentError + "\"");
+    }
+
+    // The script file can't be created (here, mkostemp() fails with EMFILE: RLIMIT_NOFILE is the lowest free file
+    // descriptor, so that no other one can be opened): the render fails with an error message (it had none).
+    std::printf("a script file that can not be created (RLIMIT_NOFILE):\n");
+    std::fflush(stdout);
+    {
+        const int lowestFree = ::dup(1); // the lowest free file descriptor: the ones below it are open
+        if (lowestFree >= 0) {
+            ::close(lowestFree);
+        }
+        struct rlimit oldLimit {};
+        const bool limited = (lowestFree >= 0) && ::getrlimit(RLIMIT_NOFILE, &oldLimit) == 0;
+        struct rlimit limit = oldLimit;
+        limit.rlim_cur = (rlim_t)lowestFree;
+        gPersistentError.clear();
+        st = kOfxStatOK;
+        if (limited && ::setrlimit(RLIMIT_NOFILE, &limit) == 0) {
+            // (no thread, unlike renderScript(): the render fails before the script runs)
+            Effect ctx, inst;
+            PropSet inArgs;
+            pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
+            const bool described = ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr));
+            setOverrideString(&ctx, "script", "#!/bin/sh\nexit 0\n");
+            setOverrideInt(&ctx, "paramCount", 0);
+            setOverrideInt(&ctx, "validate", 1);
+            ctx.clips[kOfxImageEffectSimpleSourceClipName]->connected = true;
+            ctx.clips[kOfxImageEffectOutputClipName]->connected = true;
+            setupClipImage(ctx.clips[kOfxImageEffectSimpleSourceClipName], kW, kH, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+            setupClipImage(ctx.clips[kOfxImageEffectOutputClipName], kW, kH, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+            inst.delegate = &ctx;
+            setInstanceProps(inst, kW, kH, 1, kOfxImageEffectContextFilter);
+            if (described && ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+                PropSet a = makeRenderInArgs(1., kW, kH);
+                st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+                p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+            }
+            (void)::setrlimit(RLIMIT_NOFILE, &oldLimit);
+            check(described, "describeInContext");
+        } else {
+            check(false, "RLIMIT_NOFILE set to the lowest free file descriptor");
+        }
+        check(st == kOfxStatFailed && gPersistentError.find("cannot create the script file") != std::string::npos,
               "fails, with an error message: \"" + gPersistentError + "\"");
     }
 

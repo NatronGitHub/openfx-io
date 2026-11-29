@@ -337,7 +337,8 @@ if(TARGET io_tests_ofx)
   # test-pfm-read-errors (#296): ReadPFM's getRegionOfDefinition fails on a header with an empty, negative or huge size
   io_test(test-pfm-read-errors ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --pfm-read-errors)
   # test-writer-render-scale (#438): a writer (WritePFM) at a render scale other than 1: beginSequenceRender and render
-  # fail with an error message, getRegionOfDefinition fails without one
+  # fail with an error message, getRegionOfDefinition fails without one; endSequenceRender succeeds, and ends a
+  # WriteFFmpeg movie
   io_test(test-writer-render-scale ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov" --writer-render-scale)
   # test-writer-no-overwrite (#470): WriteFFmpeg with "Overwrite" unchecked writes a new movie; for an existing one,
   # beginSequenceRender fails with an error, and the movie is kept

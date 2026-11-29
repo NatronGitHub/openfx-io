@@ -286,10 +286,7 @@ WriteEXRPlugin::encode(const string& filename,
             outputFile.writePixels(1);
         }
     } catch (const std::exception& e) {
-        setPersistentMessage(Message::eMessageError, "", string("OpenEXR error") + ": " + e.what());
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*this, string("OpenEXR error") + ": " + e.what());
     }
 } // WriteEXRPlugin::encode
 

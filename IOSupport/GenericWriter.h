@@ -168,7 +168,7 @@ namespace IO {
          * @param pixelDataNComps The number of components per pixel in pixelData
          * @param dstNCompsStartIndex The start index where the first component of dstNComps is to be read (in the range of pixelDataNComps)
          * @param dstNComps The desired number of components in the written file
-         * @param rowBytes The number of bytes in a row of pixelData.
+         * @param rowBytes The number of bytes in a row of pixelData: the rows are packed, bottom-up (rowBytes > 0).
          * The following assert should hold true:
          * assert(((bounds.x2 - bounds.x1) * pixelDataNComps * sizeof(float)) == rowBytes);
          *
@@ -214,6 +214,8 @@ namespace IO {
                                       const OfxRectI& bounds);
         virtual void endEncodeParts(void* /*user_data*/) { }
 
+        // Writes part planeIndex of the file begun by beginEncodeParts(); pixelData has the same layout as in encode()
+        // (packed bottom-up rows, rowBytes > 0), and covers its bounds.
         virtual void encodePart(void* user_data, const std::string& filename, const float* pixelData, int pixelDataNComps, int planeIndex, int rowBytes);
 
         /**
@@ -318,9 +320,11 @@ namespace IO {
         // overlapping one fails (#470)
         std::atomic<bool> _sequenceRenderActive { false };
 
-        // Whether the render at time leaves filename as it is: an image file that exists, with "Overwrite" unchecked (a
-        // movie never: beginSequenceRender fails instead, #470)
-        bool keepsExistingFile(double time, const std::string& filename) const;
+        // Whether "Overwrite" is unchecked and filename exists
+        bool existsWithoutOverwrite(const std::string& filename) const;
+        // Whether the render leaves filename as it is: an image file that exists, with "Overwrite" unchecked (a movie
+        // never: beginSequenceRender fails instead, #470)
+        bool keepsExistingFile(const std::string& filename) const;
 
         class InputImagesHolder {
             std::list<const OFX::Image*> _imgs;
@@ -333,6 +337,10 @@ namespace IO {
             ~InputImagesHolder();
         };
 
+        // A buffer of float pixels covering rect, with rowBytes per row (packedRowBytes()), owned by holder; fails the
+        // action with kOfxStatErrMemory if it can't be allocated. Not initialized.
+        float* allocatePacked(InputImagesHolder* holder, const OfxRectI& rect, int rowBytes);
+
         /*
          * @brief Fetch the given plane for the given view at the given time and convert into suited color-space
          * using OCIO if needed.
@@ -343,8 +351,8 @@ namespace IO {
          * Post-condition:
          * - srcImgsHolder had the srcImg appended to it so it gets correctly released when it is
          * destroyed.
-         * - tmpMemPtr is never NULL and points to either srcImg buffer or tmpMem buffer
-         * - If a color-space conversion occurred, tmpMem/tmpMemPtr is non-null and tmpMem was added to srcImgsHolder
+         * - tmpMemPtr is never NULL and points to either srcImg buffer or a temporary buffer
+         * - If a conversion or a packing occurred, tmpMemPtr points to a temporary buffer owned by srcImgsHolder,
          * so it gets correctly released upon destruction.
          *
          * This function MAY throw exceptions aborting the action, that is why we use the InputImagesHolder RAII style class
@@ -367,7 +375,6 @@ namespace IO {
                                       const bool alphaOK,
                                       InputImagesHolder* srcImgsHolder,
                                       OfxRectI* bounds,
-                                      OFX::ImageMemory** tmpMem,
                                       const OFX::Image** inputImage,
                                       float** tmpMemPtr,
                                       int* rowBytes,

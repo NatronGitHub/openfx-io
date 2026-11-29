@@ -1435,20 +1435,15 @@ GenericOCIO::apply(double time,
     }
     // are we in the image bounds
     if ((renderWindow.x1 < bounds.x1) || (renderWindow.x1 >= bounds.x2) || (renderWindow.y1 < bounds.y1) || (renderWindow.y1 >= bounds.y2) || (renderWindow.x2 <= bounds.x1) || (renderWindow.x2 > bounds.x2) || (renderWindow.y2 <= bounds.y1) || (renderWindow.y2 > bounds.y2)) {
-        _parent->setPersistentMessage(Message::eMessageError, "", "OCIO: render window outside of image bounds");
-        throwSuiteStatusException(kOfxStatFailed);
+        persistentErrorAndThrow(*_parent, "OCIO: render window outside of image bounds");
     }
     if ((pixelComponents != ePixelComponentRGBA) && (pixelComponents != ePixelComponentRGB)) {
-        _parent->setPersistentMessage(Message::eMessageError, "", "OCIO: invalid components (only RGB and RGBA are supported)");
-        throwSuiteStatusException(kOfxStatFailed);
+        persistentErrorAndThrow(*_parent, "OCIO: invalid components (only RGB and RGBA are supported)");
     }
 
     OCIO::ConstProcessorRcPtr proc = getOrCreateProcessor(time);
     if (!proc) {
-        _parent->setPersistentMessage(Message::eMessageError, "", "Cannot create OCIO processor");
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*_parent, "Cannot create OCIO processor");
     }
 
     OCIOProcessor processor(*_parent);

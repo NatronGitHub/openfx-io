@@ -2009,10 +2009,7 @@ ReadOIIOPlugin::decodePlane(const string& filename,
     // of the decode window to the tiles below in the range of int.
     if ((spec.tile_width != 0)
         && ((tileGridEnd(spec.x, spec.width, spec.tile_width) > INT_MAX) || (tileGridEnd(spec.y, spec.height, spec.tile_height) > INT_MAX))) {
-        setPersistentMessage(Message::eMessageError, "", string("ReadOIIO: cannot read the tiles of this file, its data window ends too close to the largest int for its tile size: ") + filename);
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*this, string("ReadOIIO: cannot read the tiles of this file, its data window ends too close to the largest int for its tile size: ") + filename);
     }
 
     const int pixelBytes = numChannels * getComponentBytes(eBitDepthFloat);

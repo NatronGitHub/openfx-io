@@ -47,12 +47,20 @@
 #include <cstdint>
 #include <functional>
 #include <locale>
+#include <sstream>
 #include <string>
 
 #include <cfloat> // DBL_MAX
 
 #include "ofxsImageEffect.h"
 #include "ofxsMacros.h" // OFXS_LN2
+
+// The frame params (first/last frame, ...) and the plug-ins' other params with no range of their own (RunScript,
+// OIIOText) get their range and display range from the Support library (the spec's defaults, e.g. INT_MIN..INT_MAX):
+// frames may be negative, and Resolve clamps a param without a range to 0..0. A stale openfx would silently lose them.
+#ifndef OFXS_SUPPORT_HAS_SPEC_PARAM_DEFAULTS
+#error "openfx Support must set the spec's default param ranges (OFXS_SUPPORT_HAS_SPEC_PARAM_DEFAULTS, openfx 96a53ac4)"
+#endif
 
 #define NAMESPACE_OFX_ENTER namespace OFX {
 #define NAMESPACE_OFX_EXIT }
@@ -294,6 +302,21 @@ persistentErrorAndThrow(OFX::ImageEffect& effect,
     OFX::throwSuiteStatusException(kOfxStatFailed);
     // not reached (throwSuiteStatusException() isn't declared [[noreturn]])
     throw OFX::Exception::Suite(kOfxStatFailed);
+}
+
+/**
+ * @brief Fails a render action at a render scale other than 1 with an error message that says why (#438), e.g.
+ * renderScaleError(*this, "Writers render", args.renderScale): "Writers render at full resolution only (render scale
+ * 1), but the host asked for a render scale of 0.5 x 0.5."
+ **/
+[[noreturn]] inline void
+renderScaleError(OFX::ImageEffect& effect,
+                 const char* whoRenders,
+                 const OfxPointD& renderScale)
+{
+    std::ostringstream ss;
+    ss << whoRenders << " at full resolution only (render scale 1), but the host asked for a render scale of " << renderScale.x << " x " << renderScale.y << '.';
+    persistentErrorAndThrow(effect, ss.str());
 }
 
 /**
