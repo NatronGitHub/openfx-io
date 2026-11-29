@@ -26,6 +26,7 @@
 #include <cfloat> // DBL_MAX
 #include <climits> // INT_MAX
 #include <cctype>
+#include <cstring> // strcmp
 #include <map>
 #include <memory>
 #include <limits>
@@ -271,7 +272,11 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "The frames fetched by cpixel/apixel to render a given output frame are computed automatically, for every call, even in a branch that is not taken:\n\n" \
     "- The frames of a call are computed if its `frame` argument (and its input index) is made only of `frame`, numbers, operators, `?:` and the usual math functions (e.g. floor, round, abs, min, max, clamp, sqrt, pow, sin...).\n" \
     "- Local variables computed the same way are followed, also through if blocks (`f = frame - 1; cpixel(1, f, x, y)`).\n" \
-    "- If the `frame` argument of a call depends on anything else (another variable, the color or alpha of a pixel, the result of another call to cpixel/apixel), or if a value it computes is out of the domain of a function or operator (e.g. `sqrt(frame - 20)` at frame 10, a division by 0) or larger than 1e100, or if it uses angle, up, hsi or midhsi, or a curve or ccurve whose control points are not constants at distinct integer positions, the frames of the Input Frame Range parameter are asked for that input, in addition to the frames computed for it."
+    "- For the input of a call, the frames of the Input Frame Range parameter are asked, in addition to the frames computed for it, if the `frame` argument of that call:\n" \
+    "    - depends on anything else (another variable, the color or alpha of a pixel, the result of another call to cpixel/apixel);\n" \
+    "    - computes a value out of the domain of a function or operator (e.g. `sqrt(frame - 20)` at frame 10, a division by 0), or larger than 1e100;\n" \
+    "    - uses angle, up, hsi or midhsi;\n" \
+    "    - uses a curve or ccurve whose control points are not constants at distinct integer positions."
 #define kPluginDescription kPluginDescriptionHead kPluginDescriptionMid kPluginDescriptionFoot
 #define kPluginDescriptionSimple kPluginDescriptionHead kPluginDescriptionMidSimple kPluginDescriptionFoot
 
@@ -1275,6 +1280,12 @@ stubGuardedArgsAreValid(const string& name,
         // v[index]: int(index)
         return (args.size() == 2) && stubIsInGuardRange(args[1][0], -kStubGuardLimit);
     }
+    const bool isPick = (name == "pick");
+    if ((isPick || (name == "cycle")) && (args.size() < 3)) {
+        // pick(index, lo, hi, weights...), cycle(index, lo, hi): before args[0] is read for pick (SeExpr's prep
+        // already rejects fewer arguments, SeExprNode.cpp SeExprFuncNode::prep())
+        return false;
+    }
     const bool nonNegative = (name == "cellnoise") || (name == "ccellnoise");
     double maxP = 0.;
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -1288,8 +1299,8 @@ stubGuardedArgsAreValid(const string& name,
             }
         }
     }
-    if ((name == "hash") || (name == "pick")) {
-        const std::size_t n = (name == "hash") ? args.size() : (std::size_t)1;
+    if ((name == "hash") || isPick) {
+        const std::size_t n = isPick ? (std::size_t)1 : args.size();
         for (std::size_t i = 0; i < n; ++i) {
             for (int c = 0; c < 3; ++c) {
                 if (args[i][c] < 0.) {
@@ -1298,14 +1309,10 @@ stubGuardedArgsAreValid(const string& name,
             }
         }
     }
-    if ((name == "pick") || (name == "cycle")) {
-        // pick(index, lo, hi, weights...), cycle(index, lo, hi)
-        if (args.size() < 3) {
-            return false;
-        }
+    if (isPick || (name == "cycle")) {
         for (int c = 0; c < 3; ++c) {
             const int range = (int)args[2][c] - (int)args[1][c];
-            if ((name == "pick") ? (range > 4096) : (range >= (int)kStubGuardLimit)) {
+            if (isPick ? (range > 4096) : (range >= (int)kStubGuardLimit)) {
                 return false;
             }
         }
@@ -1348,30 +1355,22 @@ stubGuardedArgsAreValid(const string& name,
     return true;
 }
 
-static bool stubIsPureExpression(const SeExprNode* node, vector<const SeExprVarNode*>* vars);
-
 // Is curve(param, pos0, val0, interp0, pos1, ...) or ccurve() defined and finite (SeExprBuiltins.cpp CurveFuncX,
 // SeCurve.cpp)? Its control points are read at the prep (CurveFuncX::prep()): they must be constants (no variable in
-// their subtrees), so that their values here are those of the prep. The positions must be pairwise distinct integers
-// in [-2^24, 2^24] (exact in float, and at least 1 apart: preparePoints() and getValue() divide by their differences),
-// the interpolations in 0..4, and each component of the parameter at most kStubMaxCurveParam in magnitude (the spline
-// of the last segment, up to FLT_MAX). The values are bounded (at most 1e100): the derivatives are at most 2e100, and
-// every term of the spline is finite.
+// their subtrees), so that their values here are those of the prep; the caller checks it
+// (StubFrameAnalysis::_nonConstantCurves). The positions must be pairwise distinct integers in [-2^24, 2^24] (exact in
+// float, and at least 1 apart: preparePoints() and getValue() divide by their differences), the interpolations in
+// 0..4, and each component of the parameter at most kStubMaxCurveParam in magnitude (the spline of the last segment,
+// up to FLT_MAX). The values are bounded (at most 1e100): the derivatives are at most 2e100, and every term of the
+// spline is finite.
 static bool
-stubCurveIsDefined(const SeExprFuncNode* func,
-                   const vector<SeVec3d>& args)
+stubCurveIsDefined(const vector<SeVec3d>& args)
 {
     if ((args.size() < 1) || ((args.size() - 1) % 3 != 0)) {
         return false;
     }
     for (int c = 0; c < 3; ++c) {
         if (std::fabs(args[0][c]) > kStubMaxCurveParam) {
-            return false;
-        }
-    }
-    for (std::size_t i = 1; i < args.size(); ++i) {
-        vector<const SeExprVarNode*> vars;
-        if (!stubIsPureExpression(func->child((int)i), &vars) || !vars.empty()) {
             return false;
         }
     }
@@ -1391,16 +1390,94 @@ stubCurveIsDefined(const SeExprFuncNode* func,
     return true;
 }
 
+// The domain of a scalar builtin of SeExpr 2.11, for one component of its arguments a[0..4] (0 past the last one)
+using StubScalarDomain = bool (*)(const double a[5]);
+
+// The domains shared by several builtins
+static bool
+stubIsPositive(const double a[5])
+{
+    return a[0] > 0.;
+}
+
+static bool
+stubIsInUnitInterval(const double a[5])
+{
+    return (-1. <= a[0]) && (a[0] <= 1.);
+}
+
+static bool
+stubAbsIsBelowExpOverflow(const double a[5])
+{
+    return std::fabs(a[0]) <= 709.; // cosh(), sinh(): exp(709.79) overflows
+}
+
+// The domain of a scalar function of stubIsPureMathFunction() whose result may be NaN or infinite for bounded arguments
+// (SeExprBuiltins.cpp, SeExprBuiltins.h), by name; NULL for the other functions, which are defined (and finite) for all
+// bounded arguments.
+// contrast(x, c) is not here: it is 0.5 for c <= 0; otherwise x is clamped to [0, 1], and its pow() has a base in
+// [0, 1] and an exponent in [0, +inf] (the log of 0, for x = 0 or 1, is -inf): it is in [0, 1], never NaN.
+static StubScalarDomain
+stubScalarDomain(const string& name)
+{
+    static const struct {
+        const char* name;
+        StubScalarDomain defined;
+    } domains[] = {
+        { "sqrt", [](const double a[5]) { return a[0] >= 0.; } },
+        { "log", stubIsPositive },
+        { "log10", stubIsPositive },
+        { "acos", stubIsInUnitInterval },
+        { "asin", stubIsInUnitInterval },
+        { "acosd", stubIsInUnitInterval },
+        { "asind", stubIsInUnitInterval },
+        { "acosh", [](const double a[5]) { return a[0] >= 1.; } },
+        { "atanh", [](const double a[5]) { return (-1. < a[0]) && (a[0] < 1.); } },
+        { "exp", [](const double a[5]) { return a[0] <= 709.; } }, // exp(709.79) overflows
+        { "cosh", stubAbsIsBelowExpOverflow },
+        { "sinh", stubAbsIsBelowExpOverflow },
+        { "fmod", [](const double a[5]) { return a[1] != 0.; } },
+        { "pow", [](const double a[5]) { return stubPowIsFinite(a[0], a[1]); } },
+        // expand(x, lo, hi): lo == hi ? (x < lo ? 0 : 1) : (x - lo) / (hi - lo)
+        { "expand",
+          [](const double a[5]) { return (a[1] == a[2]) || stubQuotientIsBounded(a[0] - a[1], a[2] - a[1]); } },
+        // fit(x, a1, b1, a2, b2) = (x * (b2 - a2) - a1 * b2 + b1 * a2) / (b1 - a1): the bound of the numerator,
+        // whatever the rounding of its terms
+        { "fit",
+          [](const double a[5]) {
+              return stubQuotientIsBounded(std::fabs(a[0] * (a[4] - a[3])) + std::fabs(a[1] * a[4]) + std::fabs(a[2] * a[3]),
+                                           a[2] - a[1]);
+          } },
+        // gamma(x, g) = pow(max(x, 0), 1 / g)
+        { "gamma",
+          [](const double a[5]) {
+              return (std::fabs(a[1]) >= kStubMinGamma) && stubPowIsFinite((std::max)(a[0], 0.), 1. / a[1]);
+          } },
+        // bias(x, b) = pow(max(x, 0), log(b) / log(0.5))
+        { "bias",
+          [](const double a[5]) {
+              return (a[1] > 0.) && stubPowIsFinite((std::max)(a[0], 0.), std::log(a[1]) * (1. / std::log(0.5)));
+          } },
+    };
+    for (const auto& d : domains) {
+        if (name == d.name) {
+            return d.defined;
+        }
+    }
+
+    return NULL;
+}
+
 // Is a function of stubIsPureMathFunction() or stubIsGuardedFunction() defined, with a finite result, for the values of
 // its arguments (bounded, see stubIsBounded(); a scalar argument is broadcast)? The domains of the builtins of SeExpr
 // 2.11 (SeExprBuiltins.cpp, SeExprBuiltins.h), checked for each component (a scalar function is evaluated for each
 // component of a vector result); the other functions are defined (and finite) for all bounded arguments. Only the
-// arguments are tested, never a result.
+// arguments are tested, never a result. (For curve() and ccurve(), the caller also checks that the control points are
+// constants: see stubCurveIsDefined().)
 static bool
-stubFunctionIsDefined(const SeExprFuncNode* func,
+stubFunctionIsDefined(const string& name,
                       const vector<SeVec3d>& args)
 {
-    const string name = func->name();
     if (stubIsGuardedFunction(name)) {
         return stubGuardedArgsAreValid(name, args);
     }
@@ -1424,7 +1501,11 @@ stubFunctionIsDefined(const SeExprFuncNode* func,
         return maxA * maxB <= 1e150;
     }
     if ((name == "curve") || (name == "ccurve")) {
-        return stubCurveIsDefined(func, args);
+        return stubCurveIsDefined(args);
+    }
+    const StubScalarDomain defined = stubScalarDomain(name);
+    if (!defined) {
+        return true;
     }
     for (int c = 0; c < 3; ++c) {
         // the arguments of a scalar function, for component c
@@ -1432,43 +1513,7 @@ stubFunctionIsDefined(const SeExprFuncNode* func,
         for (std::size_t i = 0; (i < args.size()) && (i < 5); ++i) {
             a[i] = args[i][c];
         }
-        const double x = a[0];
-        bool defined = true;
-        if (name == "sqrt") {
-            defined = x >= 0.;
-        } else if ((name == "log") || (name == "log10")) {
-            defined = x > 0.;
-        } else if ((name == "acos") || (name == "asin") || (name == "acosd") || (name == "asind")) {
-            defined = (-1. <= x) && (x <= 1.);
-        } else if (name == "acosh") {
-            defined = x >= 1.;
-        } else if (name == "atanh") {
-            defined = (-1. < x) && (x < 1.);
-        } else if (name == "exp") {
-            defined = x <= 709.; // exp(709.79) overflows
-        } else if ((name == "cosh") || (name == "sinh")) {
-            defined = std::fabs(x) <= 709.;
-        } else if (name == "fmod") {
-            defined = a[1] != 0.;
-        } else if (name == "pow") {
-            defined = stubPowIsFinite(x, a[1]);
-        } else if (name == "expand") {
-            // expand(x, lo, hi): lo == hi ? (x < lo ? 0 : 1) : (x - lo) / (hi - lo)
-            defined = (a[1] == a[2]) || stubQuotientIsBounded(x - a[1], a[2] - a[1]);
-        } else if (name == "fit") {
-            // fit(x, a1, b1, a2, b2) = (x * (b2 - a2) - a1 * b2 + b1 * a2) / (b1 - a1): the bound of the numerator,
-            // whatever the rounding of its terms
-            defined = stubQuotientIsBounded(std::fabs(x * (a[4] - a[3])) + std::fabs(a[1] * a[4]) + std::fabs(a[2] * a[3]), a[2] - a[1]);
-        } else if (name == "gamma") {
-            // gamma(x, g) = pow(max(x, 0), 1 / g)
-            defined = (std::fabs(a[1]) >= kStubMinGamma) && stubPowIsFinite((std::max)(x, 0.), 1. / a[1]);
-        } else if (name == "bias") {
-            // bias(x, b) = pow(max(x, 0), log(b) / log(0.5))
-            defined = (a[1] > 0.) && stubPowIsFinite((std::max)(x, 0.), std::log(a[1]) * (1. / std::log(0.5)));
-        }
-        // contrast(x, c) is 0.5 for c <= 0; otherwise x is clamped to [0, 1], and its pow() has a base in [0, 1]
-        // and an exponent in [0, +inf] (the log of 0, for x = 0 or 1, is -inf): it is in [0, 1], never NaN
-        if (!defined) {
+        if (!defined(a)) {
             return false;
         }
     }
@@ -1476,9 +1521,18 @@ stubFunctionIsDefined(const SeExprFuncNode* func,
     return true;
 }
 
+// The base of a ^ b in SeExpr 2.11 (SeExprNode.cpp SeExprExpNode::eval(), for each component): 0 if a < 0 and b is
+// not an integer, a otherwise
+static double
+stubExpBase(double a,
+            double b)
+{
+    return ((a < 0.) && (std::floor(b) != b)) ? 0. : a;
+}
+
 // Is a binary operator of SeExpr 2.11 (SeExprNode.cpp) finite for bounded operands a and b (a component)? Not for
 // a / b with a b of 0 or too small, a % b (niceMod(): a - floor(a / b) * b, 0 if b is 0) with a too large for b, and
-// a ^ b (std::pow(), with a set to 0 if a < 0 and b is not an integer) outside of stubPowIsFinite(). The other
+// a ^ b (std::pow() of stubExpBase(a, b) and b) outside of stubPowIsFinite(). The other
 // operators are finite: their results are at most 1e200 in magnitude.
 static bool
 stubOperatorIsDefined(const SeExprNode* node,
@@ -1492,7 +1546,7 @@ stubOperatorIsDefined(const SeExprNode* node,
         return (b == 0.) || stubQuotientIsBounded(a, b);
     }
     if (dynamic_cast<const SeExprExpNode*>(node)) {
-        return stubPowIsFinite(((a < 0.) && (std::floor(b) != b)) ? 0. : a, b);
+        return stubPowIsFinite(stubExpBase(a, b), b);
     }
 
     return true;
@@ -1552,15 +1606,6 @@ stubRoundingFunction(const string& name)
     }
 
     return NULL;
-}
-
-// The name of a guarded node for stubGuardedArgsAreValid()
-static string
-stubGuardedName(const SeExprNode* node)
-{
-    const SeExprFuncNode* func = dynamic_cast<const SeExprFuncNode*>(node);
-
-    return func ? string(func->name()) : string("[]");
 }
 
 // The variables other than frame, in the stub expression: their values are not known. Reading one (eval()) sets the
@@ -1979,7 +2024,7 @@ stubAddFrame(int input,
     }
 }
 
-#define kStubMaxValues 64 // above, the values of a variable are not exact
+constexpr int kStubMaxValues = 64; // above, the values of a variable are not exact
 
 // The values that a variable may have at a point of the expression. known: the variable has one of these values (a
 // superset); otherwise, it may also have other values (not known): its values, if any, are used, and the default
@@ -2044,17 +2089,22 @@ struct StubValues
 
 typedef map<string, StubValues> StubState; // the values of the local variables, by name (without '$')
 
-#define kStubMaxCombinations 1024 // the combinations of the values of the variables of an expression evaluated
-#define kStubMaxIterations 8 // the evaluations of the statements to find the values that the locals keep between pixels
-#define kStubMaxWork 100000. // the maximum of (the number of nodes of the parse tree) * (the number of locals + 1)
-#define kStubMaxDepth 256 // the maximum depth of the parse tree (the analysis is recursive: its stack grows with it)
-#define kStubMaxWalk 1000000. // the maximum of (the sum of the sizes of the subtrees of all the nodes) * (the number of locals + 1)
+// the combinations of the values of the variables of an expression evaluated
+constexpr std::size_t kStubMaxCombinations = 1024;
+// the evaluations of the statements to find the values that the locals keep between pixels
+constexpr int kStubMaxIterations = 8;
+// the maximum of (the number of nodes of the parse tree) * (the number of locals + 1)
+constexpr double kStubMaxWork = 100000.;
+// the maximum depth of the parse tree (the analysis is recursive: its stack grows with it)
+constexpr std::size_t kStubMaxDepth = 256;
+// the maximum of (the sum of the sizes of the subtrees of all the nodes) * (the number of locals + 1)
+constexpr double kStubMaxWalk = 1000000.;
 // The maximum number of nodes that SeExpr evaluates in the whole evaluations of the analysis (evaluateChecked(): each
 // node->eval() evaluates its subtree, after its children were checked, so a whole evaluation costs the sum of its
 // subtree sizes, for each combination of the values of the locals, and again for the subtrees of the partial
 // evaluation). Above, every whole evaluation is unknown, and so are the frames that depend on it: their inputs use the
 // default frame range (the frames of the partial evaluation, e.g. 0 or 1 for a comparison, are still a superset).
-#define kStubMaxEvalWork 5000000.
+constexpr double kStubMaxEvalWork = 5000000.;
 
 // The variables assigned in the text of an expression, in order (without '$'), found with the rules of the lexer of
 // SeExpr 2.11 (SeExprParserLex.l): the tokens are skipped up to each variable (VAR, $name or $name::name, or NAME,
@@ -2179,6 +2229,10 @@ stubAssignedVariables(const string& text,
  * are unknown. Unlike before #176 (bc4c45c evaluated the expression with NaN for the other variables), a frame that depends
  * on another variable (e.g. frame + (x != x) * 5, or frame + max(x, 0)) gives the default range, not the frame
  * computed with NaN.
+ * Every operand that SeExpr evaluates in the analysis is bounded (at most kStubValueLimit, 1e100, in magnitude; a
+ * result, e.g. a frame, may be larger), and evaluateChecked() checks that the values of the children of each node are
+ * in its domain before SeExpr evaluates it, so that no NaN or infinite value is ever computed: a value out of a domain
+ * is unknown. The whole evaluations are capped (kStubMaxEvalWork): above, they are unknown.
  *
  * SeExpr 2.11 does not give the variable of an assignment node (SeExprAssignNode::_name is private): it is found in
  * the text of the expression (stubAssignedVariables()), without evaluating anything. If that fails, all the local
@@ -2196,9 +2250,9 @@ class StubFrameAnalysis
     map<const SeExprNode*, string> _assignmentNames;
     map<const SeExprNode*, std::size_t> _order; // the position of each node in the parse tree (preorder)
     map<const SeExprNode*, std::size_t> _subtreeSize; // the number of nodes of the subtree of each node
+    // the curve() and ccurve() calls whose control points are not constants (see stubCurveIsDefined())
+    std::set<const SeExprFuncNode*> _nonConstantCurves;
     mutable double _evalWork; // the nodes evaluated by SeExpr in evaluateChecked() (see kStubMaxEvalWork)
-    mutable bool _overBudget; // _evalWork went above kStubMaxEvalWork: the whole evaluations are unknown
-    mutable vector<vector<SeVec3d>> _argBuffers; // the values of the children in evaluateChecked(), by depth
     map<string, std::size_t> _firstAssignmentEnd; // the position after the first assignment of each local variable
     std::set<const SeExprNode*> _analyzedCalls;
 
@@ -2216,9 +2270,8 @@ public:
         , _assignmentNames()
         , _order()
         , _subtreeSize()
+        , _nonConstantCurves()
         , _evalWork(0.)
-        , _overBudget(false)
-        , _argBuffers()
         , _firstAssignmentEnd()
         , _analyzedCalls()
     {
@@ -2347,6 +2400,22 @@ private:
             numberNodes(node->child(i), position);
         }
         _subtreeSize[node] = *position - start;
+        const SeExprFuncNode* func = dynamic_cast<const SeExprFuncNode*>(node);
+        if (func && ((std::strcmp(func->name(), "curve") == 0) || (std::strcmp(func->name(), "ccurve") == 0))) {
+            for (int i = 1; i < func->numChildren(); ++i) {
+                vector<const SeExprVarNode*> vars;
+                if (!stubIsPureExpression(func->child(i), &vars) || !vars.empty()) {
+                    _nonConstantCurves.insert(func);
+                    break;
+                }
+            }
+        }
+    }
+
+    // the work budget of the whole evaluations is spent: they are unknown
+    bool overBudget() const
+    {
+        return _evalWork > kStubMaxEvalWork;
     }
 
     std::size_t subtreeSize(const SeExprNode* node) const
@@ -2780,11 +2849,7 @@ private:
             return (b == 0) ? 0. : (a - std::floor(a / b) * b);
         }
         // SeExprExpNode
-        if ((a < 0) && (std::floor(b) != b)) {
-            a = 0.;
-        }
-
-        return std::pow(a, b);
+        return std::pow(stubExpBase(a, b), b);
     }
 
     // Evaluates a pure subtree (stubIsPureExpression()) with SeExpr, for the current values of the local variables, if
@@ -2794,17 +2859,15 @@ private:
     // its children are bounded (stubIsBounded()) and in its domain (stubOperatorIsDefined(), stubFunctionIsDefined(),
     // stubGuardedArgsAreValid()). Its value is finite, but it may be larger than kStubValueLimit. A scalar value is
     // broadcast. Nothing (std::nullopt) if it is not defined, reads an unknown variable, or the work budget of the
-    // analysis (kStubMaxEvalWork) is spent. depth: the depth of node below the subtree evaluated (an index of
-    // _argBuffers, the values of the children at each depth, reused).
-    std::optional<SeVec3d> evaluateChecked(const SeExprNode* node,
-                                           std::size_t depth = 0) const
+    // analysis (kStubMaxEvalWork) is spent.
+    std::optional<SeVec3d> evaluateChecked(const SeExprNode* node) const
     {
         if (dynamic_cast<const SeExprCondNode*>(node) && (node->numChildren() == 3)) {
-            const std::optional<SeVec3d> c = evaluateChecked(node->child(0), depth + 1);
+            const std::optional<SeVec3d> c = evaluateChecked(node->child(0));
             if (!c) {
                 return std::nullopt;
             }
-            std::optional<SeVec3d> v = evaluateChecked((*c)[0] ? node->child(1) : node->child(2), depth + 1);
+            std::optional<SeVec3d> v = evaluateChecked((*c)[0] ? node->child(1) : node->child(2));
             if (v && !node->isVec()) {
                 // (SeExprCondNode::eval() broadcasts a scalar branch, as evaluateChecked())
                 (*v)[1] = (*v)[2] = (*v)[0];
@@ -2814,14 +2877,14 @@ private:
         }
         const bool isAnd = dynamic_cast<const SeExprAndNode*>(node) != NULL;
         if ((isAnd || dynamic_cast<const SeExprOrNode*>(node)) && (node->numChildren() == 2)) {
-            const std::optional<SeVec3d> a = evaluateChecked(node->child(0), depth + 1);
+            const std::optional<SeVec3d> a = evaluateChecked(node->child(0));
             if (!a) {
                 return std::nullopt;
             }
             if (isAnd ? !(*a)[0] : ((*a)[0] != 0.)) {
                 return SeVec3d(isAnd ? 0. : 1.);
             }
-            const std::optional<SeVec3d> b = evaluateChecked(node->child(1), depth + 1);
+            const std::optional<SeVec3d> b = evaluateChecked(node->child(1));
             if (!b) {
                 return std::nullopt;
             }
@@ -2830,29 +2893,24 @@ private:
         }
         if (dynamic_cast<const SeExprVecNode*>(node) && !node->isVec() && (node->numChildren() > 0)) {
             // SeExprVecNode::eval() of a scalar: its first component only
-            return evaluateChecked(node->child(0), depth + 1);
+            return evaluateChecked(node->child(0));
         }
         const int n = node->numChildren();
         if (n > 0) {
-            if (depth >= _argBuffers.size()) {
-                _argBuffers.resize(depth + 1);
-            }
-            // (_argBuffers[depth] is indexed again after each call: a deeper call may resize _argBuffers)
-            _argBuffers[depth].resize(n);
+            vector<SeVec3d> args(n);
             for (int i = 0; i < n; ++i) {
-                const std::optional<SeVec3d> arg = evaluateChecked(node->child(i), depth + 1);
+                const std::optional<SeVec3d> arg = evaluateChecked(node->child(i));
                 if (!arg || !stubIsBounded(*arg)) {
                     return std::nullopt;
                 }
-                _argBuffers[depth][i] = *arg;
+                args[i] = *arg;
             }
-            const vector<SeVec3d>& args = _argBuffers[depth];
             if (const SeExprFuncNode* func = dynamic_cast<const SeExprFuncNode*>(node)) {
-                if (!stubFunctionIsDefined(func, args)) {
+                if ((_nonConstantCurves.count(func) != 0) || !stubFunctionIsDefined(func->name(), args)) {
                     return std::nullopt;
                 }
             } else if (dynamic_cast<const SeExprSubscriptNode*>(node)) {
-                if (!stubGuardedArgsAreValid(stubGuardedName(node), args)) {
+                if (!stubGuardedArgsAreValid("[]", args)) {
                     return std::nullopt;
                 }
             } else if (n == 2) {
@@ -2865,9 +2923,7 @@ private:
         }
         // node->eval() evaluates the whole subtree again: its size is charged to the work budget
         _evalWork += (double)subtreeSize(node);
-        if (_evalWork > kStubMaxEvalWork) {
-            _overBudget = true;
-
+        if (overBudget()) {
             return std::nullopt;
         }
         SeVec3d v;
@@ -2892,7 +2948,7 @@ private:
                              bool allowLarge) const
     {
         vector<const SeExprVarNode*> varNodes;
-        if (_overBudget || !stubIsPureExpression(node, &varNodes)) {
+        if (overBudget() || !stubIsPureExpression(node, &varNodes)) {
             return StubValues();
         }
         // the local variables read, and their values
