@@ -45,7 +45,11 @@
  *  - ReadOIIO, tiled data windows that end near INT_MAX, in a synthetic OpenImageIO format: the windows are the ones
  *    of the same pixels at x = y = 128 if the last tile ends at INT_MAX, and the renders fail with an error message
  *    if it ends past it (#466: the rounding to the tiles overflowed an int, and so does OpenImageIO's read_tiles()
- *    before 3.1.19 and 3.2.2)
+ *    before 3.1.19 and 3.2.2); windows at the limits of int (ends past INT_MAX, an X offset of 2^31, a y flip past
+ *    INT_MAX, a negative size): the RoD and the renders fail with an error message, and windows that end at INT_MAX
+ *    (also 300 rows, more than a block of scanlines) read the same pixels as at the origin (#485: these overflowed)
+ *  - ReadOIIO's display window params (Edge Pixels, Offset Negative Display Window): shown for the formats that have
+ *    a display window (EXR, DPX), hidden for TIFF (#335: they were shown for the ".exr" extension only)
  *  - render scales that are not a power of two (0.75, 1/3), not the same in x and y (0.5 x 0.75, 1 x 0.5), or above 1
  *    (2): the file's image, scaled (the mean of the pixels that each pixel covers, premultiplied after the mean for an
  *    UnPreMultiplied file), and the windows as above (#194); and the PNG offsets above at scale 0.75
@@ -69,10 +73,10 @@
 #include <png.h>
 #endif
 
-#include <atomic>
-#include <chrono>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdarg>
@@ -80,6 +84,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1066,12 +1071,14 @@ testLargeOffsets(OfxPlugin* p,
 }
 #endif
 
-// A synthetic tiled image format for testTiledNearIntMax() (#466), registered with OIIO::declare_imageio_format(): a
-// file "*.rw466tile" holds two integers, the origin of the data window (x = y, also the display window) and the tile
-// size; the image is kTiledW x kTiledH, 3 float channels, with the pixel values floatValue(x - origin, y - origin, c).
+// A synthetic image format for testTiledNearIntMax() (#466) and testWindowIntLimits() (#485), registered with
+// OIIO::declare_imageio_format(): a file "*.rw466tile" holds the origin of the data window in x and y, the tile size
+// (0: a scanline image), and optionally the height of the image (default kTiledH), its display window (full_x,
+// full_y, full_width, full_height; default: the data window) and its "tiff:RowsPerStrip" attribute. The image is kTiledW wide, 3 float channels, with the
+// pixel values floatValue(x - x origin, y - y origin, c).
 // No real format can carry such an origin on every OpenImageIO: OpenEXR rejects data windows beyond INT_MAX / 2, the
 // TIFF reader drops origins of 2^30 or more from OpenImageIO 3.1.18, and check_open() rejects origin + size >
-// INT_MAX from 3.1.19 and 3.2.2.
+// INT_MAX from 3.1.19 and 3.2.2 (this reader doesn't call it).
 const int kTiledW = 37, kTiledH = 9, kTiledNch = 3;
 
 class NearIntMaxInput : public OIIO::ImageInput {
@@ -1084,33 +1091,65 @@ public:
         if (!file) {
             return false;
         }
-        const bool read = std::fscanf(file, "%d %d", &_origin, &_tile) == 2;
+        int full[4];
+        int rowsPerStrip = 0;
+        const int n = std::fscanf(file, "%d %d %d %d %d %d %d %d %d", &_x, &_y, &_tile, &_h, &full[0], &full[1], &full[2], &full[3], &rowsPerStrip);
         std::fclose(file);
-        if (!read || (_tile <= 0)) {
+        if (((n != 3) && (n != 4) && (n != 8) && (n != 9)) || (_tile < 0) || (_h < 0)) {
             return false;
         }
-        m_spec = OIIO::ImageSpec(kTiledW, kTiledH, kTiledNch, OIIO::TypeDesc::FLOAT);
-        m_spec.x = m_spec.y = m_spec.full_x = m_spec.full_y = _origin;
-        m_spec.tile_width = m_spec.tile_height = _tile;
-        m_spec.tile_depth = 1;
+        if (n == 3) {
+            _h = kTiledH;
+        }
+        m_spec = OIIO::ImageSpec(kTiledW, _h, kTiledNch, OIIO::TypeDesc::FLOAT);
+        m_spec.x = m_spec.full_x = _x;
+        m_spec.y = m_spec.full_y = _y;
+        if (n >= 8) {
+            m_spec.full_x = full[0];
+            m_spec.full_y = full[1];
+            m_spec.full_width = full[2];
+            m_spec.full_height = full[3];
+        }
+        if (n == 9) {
+            // (the attribute that OpenImageIO's read_scanlines() rounds its chunks up to, for every format)
+            m_spec.attribute("tiff:RowsPerStrip", rowsPerStrip);
+        }
+        if (_tile > 0) {
+            m_spec.tile_width = m_spec.tile_height = _tile;
+            m_spec.tile_depth = 1;
+        }
         newspec = m_spec;
 
         return true;
     }
     bool close() override { return true; }
-    bool read_native_scanline(int, int, int, int, void*) override { return false; } // a tiled image
+    bool read_native_scanline(int subimage, int miplevel, int y, int /*z*/, void* data) override
+    {
+        if ((subimage != 0) || (miplevel != 0) || (_tile > 0)) {
+            return false;
+        }
+        const std::int64_t fy = (std::int64_t)y - _y;
+        float* out = static_cast<float*>(data);
+        for (int i = 0; i < kTiledW; ++i) {
+            for (int c = 0; c < kTiledNch; ++c) {
+                *out++ = (fy >= 0 && fy < _h) ? floatValue(i, (int)fy, c) : 0.f;
+            }
+        }
+
+        return true;
+    }
     bool read_native_tile(int subimage, int miplevel, int x, int y, int /*z*/, void* data) override
     {
-        if ((subimage != 0) || (miplevel != 0)) {
+        if ((subimage != 0) || (miplevel != 0) || (_tile == 0)) {
             return false;
         }
         // (in 64 bits: past the data window, x + i and y + j may be past INT_MAX)
         float* out = static_cast<float*>(data);
         for (int j = 0; j < _tile; ++j) {
             for (int i = 0; i < _tile; ++i) {
-                const std::int64_t fx = (std::int64_t)x + i - _origin;
-                const std::int64_t fy = (std::int64_t)y + j - _origin;
-                const bool in = fx >= 0 && fx < kTiledW && fy >= 0 && fy < kTiledH;
+                const std::int64_t fx = (std::int64_t)x + i - _x;
+                const std::int64_t fy = (std::int64_t)y + j - _y;
+                const bool in = fx >= 0 && fx < kTiledW && fy >= 0 && fy < _h;
                 for (int c = 0; c < kTiledNch; ++c) {
                     *out++ = in ? floatValue((int)fx, (int)fy, c) : 0.f;
                 }
@@ -1121,7 +1160,7 @@ public:
     }
 
 private:
-    int _origin = 0, _tile = 1;
+    int _x = 0, _y = 0, _tile = 0, _h = kTiledH;
 };
 
 OIIO::ImageInput*
@@ -1130,9 +1169,22 @@ createNearIntMaxInput()
     return new NearIntMaxInput;
 }
 
+// (once: OpenImageIO keeps the formats it was told)
+void
+declareNearIntMaxFormat()
+{
+    static const bool declared = []() {
+        static const char* extensions[] = { "rw466tile", nullptr };
+        OIIO::declare_imageio_format("rw466tile", createNearIntMaxInput, extensions, nullptr, nullptr, "1");
+
+        return true;
+    }();
+    (void)declared;
+}
+
 // Tiled data windows that end near INT_MAX (#466), in x and in y, read through the synthetic format above. The display
 // window is the data window, which ReadOIIO shifts to the origin.
-//  - origin INT_MAX - 128, tiles of 128: the last tile ends at INT_MAX. The renders of the narrow windows and of the
+//  - origin INT_MAX - 128, tiles of 128: the last tile ends at INT_MAX (the data window at INT_MAX - 91). The renders of the narrow windows and of the
 //    RoD are the ones of the same pixels at x = y = 128, bit for bit.
 //  - origin INT_MAX - 128, tiles of 129: the last tile ends past INT_MAX. ReadOIIO rounded a render window that is not
 //    on the tile grid to the tiles in int, which overflowed (undefined behaviour: this test is built with
@@ -1147,8 +1199,7 @@ testTiledNearIntMax(OfxPlugin* p,
         return;
     }
     std::printf("==== %s ====\n", title.c_str());
-    static const char* extensions[] = { "rw466tile", nullptr };
-    OIIO::declare_imageio_format("rw466tile", createNearIntMaxInput, extensions, nullptr, nullptr, "1");
+    declareNearIntMaxFormat();
     struct TiledFile {
         const char* name;
         int origin, tile;
@@ -1162,7 +1213,7 @@ testTiledNearIntMax(OfxPlugin* p,
     for (int k = 0; k < 3; ++k) {
         const std::string path = dir + "/" + files[k].name + ".rw466tile";
         std::FILE* file = std::fopen(path.c_str(), "w");
-        const bool written = file && (std::fprintf(file, "%d %d\n", files[k].origin, files[k].tile) > 0);
+        const bool written = file && (std::fprintf(file, "%d %d %d\n", files[k].origin, files[k].origin, files[k].tile) > 0);
         if (!file || (std::fclose(file) != 0) || !written) {
             check(false, "write %s", path.c_str());
 
@@ -1218,6 +1269,219 @@ testTiledNearIntMax(OfxPlugin* p,
     check(succeeded == 0 && noError == 0 && written == 0,
           "tiles of 129, ending past INT_MAX: %d renders, %d succeeded, %d without an error message, %d values written", (int)wins.size(),
           succeeded, noError, written);
+}
+
+// Windows at the limits of int (#485), read through the synthetic format above. ReadOIIO computed the windows in OFX
+// coordinates in int (x + width, full_y + full_height - y, -full_x, ...), and read the scanlines in blocks whose ends
+// went past the last one, which overflowed (undefined behaviour: this test is built with
+// -fsanitize=signed-integer-overflow -fno-sanitize-recover, so it stopped on master). The rule is now: the windows of
+// the file end at INT_MAX at most, and its sizes are not negative; the X offset and the format fit in an int; the
+// data window in OFX coordinates is strictly inside (INT_MIN, INT_MAX), for the one-pixel black border.
+//  - The files that break it: the RoD and the render fail, with an error message, and the render writes nothing.
+//  - The files at the limit: the RoD is the one of the same image at the origin, and so are the pixels of the
+//    renders of the RoD and of narrow windows (which read the scanlines in blocks), bit for bit. With OpenImageIO
+//    before 3.1.19 and 3.2.2, whose read_scanlines() overflows if a chunk of rows that starts on the last row ends past
+//    INT_MAX, the render of those files fails with an error message (the chunk is rounded up to "tiff:RowsPerStrip").
+void
+testWindowIntLimits(OfxPlugin* p,
+                    const std::string& dir)
+{
+    // (each file is a test of its own: "ReadOIIO windows at the limits of int, <name>")
+    const std::string title = "ReadOIIO windows at the limits of int";
+    declareNearIntMaxFormat();
+    // OpenImageIO's read_scanlines() steps safely near INT_MAX from 3.1.19 and 3.2.2 (OpenImageIO#5494): before, ReadOIIO
+    // refuses to read the scanlines of a file if a chunk of read_scanlines() that starts on its last row ends past
+    // INT_MAX. The chunk of the 37-pixel RGB float lines of these files, as read_scanlines() computes it (see
+    // oiioScanlineReadChunk() in ReadOIIO.cpp): 2^26 bytes of lines, at least "read_chunk", rounded up to 64 rows.
+    const int oiioVersion = OIIO::openimageio_version();
+    const bool oiioReadsScanlinesNearIntMax = (oiioVersion >= 30202) || ((oiioVersion >= 30119) && (oiioVersion < 30200));
+    int readChunk = 256;
+    (void)OIIO::getattribute("read_chunk", readChunk);
+    const int chunk = ((std::max)((1 << 26) / (kTiledW * kTiledNch * (int)sizeof(float)), readChunk) + 63) / 64 * 64;
+    const auto num = [](long long v) { return std::to_string(v); };
+    struct WindowFile {
+        std::string name;
+        std::string contents; // x y tile [height [full_x full_y full_width full_height [rows per strip]]] (see NearIntMaxInput)
+        const char* reference; // a file with the same image at the origin, or nullptr: the file can't be read
+        bool limit = false; // at the limit of OpenImageIO's read_scanlines() before 3.1.19 and 3.2.2: its render fails there
+        bool offsetNegative = true; // Offset Negative Display Window
+    };
+    // (kTiledW = 37, and a height of kTiledH = 9 unless given)
+    const WindowFile files[] = {
+        // the windows end 21 and 5 pixels past INT_MAX, scanline and tiled
+        { "scanline-x-past-intmax", num(INT_MAX - 16) + " 0 0", nullptr },
+        { "scanline-y-past-intmax", "0 " + num(INT_MAX - 4) + " 0", nullptr },
+        { "tiled-x-past-intmax", num(INT_MAX - 16) + " 0 16", nullptr },
+        { "tiled-y-past-intmax", "0 " + num(INT_MAX - 4) + " 16", nullptr },
+        // full_x = INT_MIN: the X offset (-full_x, with Offset Negative Display Window, the default) is 2^31
+        { "offset-intmin", num(INT_MIN) + " 0 0", nullptr },
+        // x = INT_MIN and full_x = 5: OFX x1 = x - full_x is below INT_MIN
+        { "data-x1-below-intmin", num(INT_MIN) + " 0 0 9 5 0 10 9", nullptr },
+        // a data window that ends at INT_MAX, with the display window at 0: OFX x2 = INT_MAX leaves no room for the
+        // black border of the edge pixels mode
+        { "ofx-x2-at-intmax", num(INT_MAX - 37) + " 0 0 9 0 0 37 9", nullptr },
+        // a data window far below the display window: OFX y2 = full_y + full_height - y is past INT_MAX
+        { "flip-past-intmax", "0 " + num(INT_MIN + 8) + " 0 9 0 0 37 100", nullptr },
+        // a negative display window height (refused as a negative size; full_y + full_height overflowed on master)
+        { "negative-full-height", "0 " + num(INT_MIN + 5) + " 0 9 0 " + num(INT_MIN + 5) + " 37 -10", nullptr },
+        // full_x near INT_MIN without Offset Negative Display Window: the format is shrunk on both sides, its x2 =
+        // full_width + 2 * full_x is below INT_MIN
+        { "format-below-intmin", "0 0 0 9 " + num(INT_MIN + 10) + " 0 37 9", nullptr, false, false },
+        // a data window that ends at INT_MAX, and so does the display window (shifted to the origin): read
+        { "scanline-at-intmax", num(INT_MAX - 37) + " " + num(INT_MAX - 9) + " 0", "0 0 0", true },
+        // 300 rows that end at INT_MAX (more than a block of 256 rows): read
+        { "scanline-300-at-intmax", "0 " + num(INT_MAX - 300) + " 0 300", "0 0 0 300", true },
+        // the last row plus a chunk of read_scanlines() ends at INT_MAX: read, also with OpenImageIO before 3.1.19
+        { "chunk-ends-at-intmax", "0 " + num((long long)INT_MAX - chunk + 1 - 9) + " 0", "0 0 0" },
+        // one row later: the chunk ends past INT_MAX
+        { "chunk-ends-past-intmax", "0 " + num((long long)INT_MAX - chunk + 2 - 9) + " 0", "0 0 0", true },
+        // far from INT_MAX for a chunk of about 2^26 bytes, but read_scanlines() rounds the chunk up to a rows per strip
+        // of 2^27 rows. (OpenImageIO 3.1.19 and 3.2.2, which read it, clamp the chunk to the image height,
+        // scanline_read_chunk() at imageinput.cpp:73 of v3.2.2.0 and :56 of v3.1.19.0: no 2^27-row buffer.)
+        { "rows-per-strip", "0 " + num((long long)INT_MAX - (1 << 26) - 100) + " 0 9 0 " + num((long long)INT_MAX - (1 << 26) - 100) + " 37 9 " + num(1 << 27), "0 0 0", true },
+        // a rows per strip of INT_MAX - 1000: OpenImageIO's rounding of the chunk to it (chunk + rows per strip - 1)
+        // overflows an int, although the last row plus the rows per strip still fits (y = -2^30)
+        { "rows-per-strip-rounding-overflow", "0 " + num(-(1 << 30)) + " 0 9 0 " + num(-(1 << 30)) + " 37 9 " + num(INT_MAX - 1000), "0 0 0", true },
+    };
+    for (const WindowFile& f : files) {
+        const std::string& name = f.name;
+        const char* const reference = f.reference;
+        if (!selected(title + ", " + name)) {
+            continue;
+        }
+        std::printf("==== %s, %s ====\n", title.c_str(), name.c_str());
+        Reader r, r0;
+        bool created = true;
+        for (int j = 0; j < (reference ? 2 : 1); ++j) {
+            const std::string path = dir + "/" + name + (j ? "-ref" : "") + ".rw466tile";
+            std::FILE* file = std::fopen(path.c_str(), "w");
+            const bool written = file && (std::fprintf(file, "%s\n", j ? reference : f.contents.c_str()) > 0);
+            if (!file || (std::fclose(file) != 0) || !written) {
+                check(false, "write %s", path.c_str());
+                created = false;
+            } else if (!(j ? r0 : r).create(p, path, 0)) {
+                check(false, "create %s", path.c_str());
+                created = false;
+            }
+        }
+        if (!created) {
+            continue;
+        }
+        if (!f.offsetNegative) {
+            setOverrideInt(&r.ctx, "offsetNegativeDispWindow", 0);
+        }
+        gPersistentError.clear();
+        OfxStatus st = r.getRoD(1.);
+        if (!reference) {
+            check(st == kOfxStatFailed && !gPersistentError.empty(), "%s: RoD fails with an error message (status %d%s%s)", name.c_str(), st,
+                  gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+            const OfxRectI win = { 0, 0, kTiledW, kTiledH };
+            r.setImage(win, 1., true);
+            gPersistentError.clear();
+            st = r.render(win, 1., false);
+            int writtenValues = 0;
+            const size_t n = (size_t)kTiledW * kTiledH * 4;
+            for (size_t i = 0; i < n; ++i) {
+                writtenValues += isUnwrittenBits(&r.data[i]) ? 0 : 1;
+            }
+            check(st == kOfxStatFailed && !gPersistentError.empty() && writtenValues == 0,
+                  "%s: render fails with an error message and writes nothing (status %d, %d values written%s%s)", name.c_str(), st, writtenValues,
+                  gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+            continue;
+        }
+        const OfxStatus st0 = r0.getRoD(1.);
+        const bool rodOK = ok(st) && ok(st0) && (r.rod.x1 == r0.rod.x1) && (r.rod.y1 == r0.rod.y1) && (r.rod.x2 == r0.rod.x2) && (r.rod.y2 == r0.rod.y2);
+        check(rodOK, "%s: RoD %d,%d,%d,%d (status %d), expected %d,%d,%d,%d%s%s", name.c_str(), r.rod.x1, r.rod.y1, r.rod.x2, r.rod.y2, st,
+              r0.rod.x1, r0.rod.y1, r0.rod.x2, r0.rod.y2, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+        if (!rodOK) {
+            continue;
+        }
+        if (f.limit && !oiioReadsScanlinesNearIntMax) {
+            // OpenImageIO's read_scanlines() overflows on these files (see decodePlane()): the render fails instead
+            r.setImage(r0.rod, 1., true);
+            gPersistentError.clear();
+            st = r.render(r0.rod, 1., false);
+            int writtenValues = 0;
+            const size_t n = (size_t)(r0.rod.x2 - r0.rod.x1) * (r0.rod.y2 - r0.rod.y1) * 4;
+            for (size_t i = 0; i < n; ++i) {
+                writtenValues += isUnwrittenBits(&r.data[i]) ? 0 : 1;
+            }
+            check(st == kOfxStatFailed && !gPersistentError.empty() && writtenValues == 0,
+                  "%s, OpenImageIO older than 3.1.19 or 3.2.2: render fails with an error message and writes nothing (status %d, %d values written%s%s)",
+                  name.c_str(), st, writtenValues, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+            continue;
+        }
+        std::vector<OfxRectI> wins = windows(r0.rod);
+        wins.push_back(r0.rod);
+        int failed = 0, bad = 0;
+        for (const OfxRectI& win : wins) {
+            r.setImage(win, 1., true);
+            r0.setImage(win, 1., true);
+            gPersistentError.clear();
+            failed += (ok(r.render(win, 1., false)) && ok(r0.render(win, 1., false)) && gPersistentError.empty()) ? 0 : 1;
+            for (int y = win.y1; y < win.y2; ++y) {
+                for (int x = win.x1; x < win.x2; ++x) {
+                    for (int c = 0; c < 4; ++c) {
+                        bad += sameBits(&r.pixel(x, y)[c], &r0.pixel(x, y)[c]) ? 0 : 1;
+                    }
+                }
+            }
+        }
+        check(failed == 0 && bad == 0, "%s: %d renders, %d failed, %d values differ from the file at the origin", name.c_str(), (int)wins.size(), failed, bad);
+    }
+}
+
+// ReadOIIO's Edge Pixels and Offset Negative Display Window params are shown for the formats that have a display
+// window, which ReadOIIO now asks OpenImageIO (ImageOutput::supports("displaywindow"), #335) instead of testing the
+// ".exr" extension: hidden for TIFF, shown for EXR and DPX (DPX has a display window, and the params were hidden).
+void
+testDisplayWindowParams(OfxPlugin* p,
+                        const std::string& dir,
+                        const File& tiff,
+                        const File& exr)
+{
+    const std::string title = "ReadOIIO display window params";
+    if (!selected(title)) {
+        return;
+    }
+    std::printf("==== %s ====\n", title.c_str());
+    const std::string tiffPath = dir + "/dispwin" + extension(tiff.kind);
+    const std::string exrPath = dir + "/dispwin" + extension(exr.kind);
+    const std::string dpxPath = dir + "/dispwin.dpx";
+    bool written = writeFile(tiffPath, tiff) && writeFile(exrPath, exr);
+    {
+        std::unique_ptr<OIIO::ImageOutput> out(OIIO::ImageOutput::create(dpxPath));
+        OIIO::ImageSpec spec(8, 8, 3, OIIO::TypeDesc::UINT16);
+        std::vector<unsigned short> pixels(8 * 8 * 3, 1000);
+        written = written && out && out->open(dpxPath, spec) && out->write_image(OIIO::TypeDesc::UINT16, pixels.data()) && out->close();
+        (void)OIIO::geterror();
+    }
+    if (!written) {
+        check(false, "write the files");
+
+        return;
+    }
+    const struct {
+        const std::string& path;
+        bool shown;
+    } cases[] = { { tiffPath, false }, { exrPath, true }, { dpxPath, true } };
+    for (const auto& c : cases) {
+        Reader r;
+        if (!r.create(p, c.path, 0)) {
+            check(false, "create %s", c.path.c_str());
+
+            continue;
+        }
+        for (const char* name : { "edgePixels", "offsetNegativeDispWindow" }) {
+            const auto it = r.ctx.params.find(name);
+            int secret = -1;
+            if (it != r.ctx.params.end()) {
+                pGetInt(PH(it->second.props), kOfxParamPropSecret, 0, &secret);
+            }
+            check(secret == (c.shown ? 0 : 1), "%s: %s is %s (expected %s)", c.path.c_str() + dir.size() + 1, name,
+                  (secret < 0) ? "missing" : (secret ? "hidden" : "shown"), c.shown ? "shown" : "hidden");
+        }
+    }
 }
 
 // An RGB or grey file (no alpha) read as RGBA with every filePremult, without and with an OCIO conversion (#234): the
@@ -1670,6 +1934,10 @@ main(int argc,
     testFile(oiio, dir, "datawindow-tiled", exrTiled);
     // a tiled data window that ends near INT_MAX (#466)
     testTiledNearIntMax(oiio, dir);
+    // data windows that end past INT_MAX (#485)
+    testWindowIntLimits(oiio, dir);
+    // the display window params, for the formats that have one (#335)
+    testDisplayWindowParams(oiio, dir, tiffRGB, exr);
     // grey (R = G = B: the duplicated channels), and a data window with a negative origin that extends past the
     // display window (overscan)
     const File tiffGrey = { "fr.inria.openfx.ReadOIIO", eTIFF, 61, 47, 1, 0, 0, 0, 0 };

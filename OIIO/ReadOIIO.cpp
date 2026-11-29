@@ -885,19 +885,11 @@ ReadOIIOPlugin::restoreStateFromParams()
     int height = /*spec.height == 0 ? spec.full_height :*/ spec.height;
     setSupportsTiles(spec.tile_width != 0 && spec.tile_width != width && spec.tile_height != 0 && spec.tile_height != height);
 
-    // Show these parameters only for exr
-    string ext;
-    {
-        std::locale l;
-        std::size_t foundDot = filename.find_last_of(".");
-        if (foundDot != string::npos) {
-            ext = filename.substr(foundDot + 1);
-        }
-        for (std::size_t i = 0; i < ext.size(); ++i) {
-            ext[i] = std::tolower(ext[i], l);
-        }
-    }
-    bool supportsDisplayWindow = ext == "exr";
+    // Show these parameters only for the formats that have a display window. ImageInput has no supports() query for
+    // it, ImageOutput has one (#335): EXR, DPX and RLA (OpenImageIO 3.1.17 exroutput.cpp:525, dpxoutput.cpp:37,
+    // rlaoutput.cpp:120).
+    const std::unique_ptr<ImageOutput> output = createFormatOutput(filename);
+    const bool supportsDisplayWindow = output && output->supports("displaywindow");
     _edgePixels->setIsSecretAndDisabled(!supportsDisplayWindow);
     _offsetNegativeDispWindow->setIsSecretAndDisabled(!supportsDisplayWindow);
 }
@@ -915,6 +907,7 @@ colorSpaceFromBitDepth(const string& filename,
         return "sRGB";
     case TypeDesc::USHORT:
     case TypeDesc::SHORT:
+        // (by extension: OpenImageIO has no query for the usual transfer function of a format, #335)
         if (endsWith(filename, ".cin") || endsWith(filename, ".dpx") || endsWith(filename, ".CIN") || endsWith(filename, ".DPX")) {
             // Cineon or DPX file
             return "KodakLog";
@@ -1639,6 +1632,43 @@ sameLayout(const ImageSpec& a,
         && a.alpha_channel == b.alpha_channel && a.channelnames == b.channelnames && a.deep == b.deep;
 }
 
+// Whether OpenImageIO's ImageInput::read_scanlines() steps from chunk to chunk without overflowing near INT_MAX: from
+// 3.1.19 and 3.2.2 (AcademySoftwareFoundation/OpenImageIO#5494, imageinput.cpp:456-459 in v3.1.19.0)
+static bool
+oiioReadsScanlinesNearIntMax()
+{
+    const int v = openimageio_version();
+
+    return (v >= 30202) || ((v >= 30119) && (v < 30200));
+}
+
+// The rows of the chunks in which OpenImageIO before 3.1.19 and 3.2.2 reads the scanlines of spec that it converts, as
+// its ImageInput::read_scanlines() computes them (3.1.17 imageinput.cpp:36-40 and :425-427; v2.5.19.1 :315 and
+// :357-359; v2.4.17.0 :285 and :327-329): about 64 MB of scanlines, at least the "read_chunk" attribute (default
+// 256), rounded up to the "tiff:RowsPerStrip" attribute (64 if it is not positive). Every reader may set that
+// attribute, which the ImageInput base class reads for every format (it is not a format-name test), and the TIFF
+// reader sets it unclamped, so it may exceed the height. In 64 bits; past INT_MAX if OpenImageIO's own rounding
+// overflows.
+static std::int64_t
+oiioScanlineReadChunk(const ImageSpec& spec)
+{
+    int readChunk = 256;
+    (void)OIIO::getattribute("read_chunk", readChunk);
+    std::int64_t rowsPerStrip = spec.get_int_attribute("tiff:RowsPerStrip", 64);
+    if (rowsPerStrip <= 0) {
+        rowsPerStrip = 64;
+    }
+    // (OpenImageIO converts scanline_bytes() to int: a larger line gives 0 rows, then 1)
+    const std::int64_t scanlineBytes = (std::min)((std::int64_t)spec.scanline_bytes(true), (std::int64_t)INT_MAX);
+    std::int64_t chunk = (scanlineBytes > 0) ? (std::max)((std::int64_t)1, ((std::int64_t)1 << 26) / scanlineBytes) : 1;
+    chunk = (std::max)(chunk, (std::int64_t)readChunk);
+    // OpenImageIO's round_to_multiple() adds rowsPerStrip - 1 in int: past INT_MAX, that overflows in OpenImageIO, and
+    // the sum (past INT_MAX) is returned
+    const std::int64_t roundingSum = chunk + rowsPerStrip - 1;
+
+    return (roundingSum > INT_MAX) ? roundingSum : roundingSum / rowsPerStrip * rowsPerStrip;
+}
+
 // The end of the tiles of size tile, in a grid that starts at origin, that cover [origin, origin + length) (length
 // >= 0): in 64 bits, because it may be past INT_MAX for a data window that ends near it (#466).
 static std::int64_t
@@ -1649,27 +1679,125 @@ tileGridEnd(int origin,
     return (tile > 0) ? origin + ((std::int64_t)length + tile - 1) / tile * tile : (std::int64_t)origin + length;
 }
 
-// The data window of a subimage in OFX pixel coordinates (y up), without the black border of the edge pixels mode,
-// and the X offset of the data (dataOffset, also used to read it): with offsetNegativeDisplayWindow, or a positive
-// display window origin, the data and the display window are shifted so that the display window starts at x = 0.
-static OfxRectI
-specDataWindow(const ImageSpec& spec,
-               bool offsetNegativeDisplayWindow,
-               int* dataOffset)
+// The windows of a subimage in OFX pixel coordinates (y up), in 64 bits (#485): a file's windows may end past
+// INT_MAX, and -full_x may be 2^31. The data window has no black border of the edge pixels mode yet; dataOffset is the
+// X offset of the data (also used to read it): with offsetNegativeDisplayWindow, or a positive display window origin,
+// the data and the display window are shifted so that the display window starts at x = 0. The format starts at
+// (0, 0). specWindows() is the only place that computes them, and specWindowsInt() the only place that converts them
+// to int, after specWindowsFitInt() checked them.
+struct SpecWindows64 {
+    std::int64_t dataOffset;
+    std::int64_t x1, y1, x2, y2; // the data window
+    std::int64_t formatX2, formatY2;
+};
+
+static SpecWindows64
+specWindows(const ImageSpec& spec,
+            bool offsetNegativeDisplayWindow)
 {
-    *dataOffset = 0;
-    if ((spec.full_x != 0) && (offsetNegativeDisplayWindow || (spec.full_x >= 0))) {
-        *dataOffset = -spec.full_x;
-    }
+    SpecWindows64 w;
+    w.dataOffset = ((spec.full_x != 0) && (offsetNegativeDisplayWindow || (spec.full_x >= 0))) ? -(std::int64_t)spec.full_x : 0;
     // Remember that exr boxes start at top left, and OpenFX at bottom left
     // so we need to flip the bbox relative to the frame.
-    OfxRectI specBounds;
-    specBounds.x1 = spec.x + *dataOffset;
-    specBounds.y1 = spec.full_y + spec.full_height - (spec.y + spec.height);
-    specBounds.x2 = spec.x + spec.width + *dataOffset;
-    specBounds.y2 = spec.full_y + spec.full_height - spec.y;
+    const std::int64_t fullY2 = (std::int64_t)spec.full_y + spec.full_height;
+    w.x1 = spec.x + w.dataOffset;
+    w.y1 = fullY2 - ((std::int64_t)spec.y + spec.height);
+    w.x2 = (std::int64_t)spec.x + spec.width + w.dataOffset;
+    w.y2 = fullY2 - spec.y;
+    // OpenFX requires format to start at 0,0 but EXR does not. User has choice to offset both
+    // data window + display window over by the negative amount or to consider the negative display window
+    // area as overscan and remove it from the format on all sides.
+    if ((spec.full_x < 0) && !offsetNegativeDisplayWindow) {
+        // Leave data where it is and shrink the format by the negative
+        // amount on both sides so that it starts at (0,0)
+        w.formatX2 = (std::int64_t)spec.full_width + 2 * (std::int64_t)spec.full_x;
+    } else {
+        // the display window shifted to x = 0 (by the data offset, if full_x is not 0)
+        w.formatX2 = spec.full_width;
+    }
+    // EXR origin is top left, but OpenFX expects lower left
+    // keep data where it is and set spec.full_height at y = 0
+    w.formatY2 = spec.full_height;
 
-    return specBounds;
+    return w;
+}
+
+// Whether ReadOIIO can read a subimage in int coordinates (#485):
+// - its sizes are not negative, and its data and display windows end at INT_MAX at most (OpenImageIO's
+//   ImageInput::check_open() rejects the others from 3.1.19 and 3.2.2, OpenImageIO#5494, but not before, and not for
+//   every format reader): decodePlane() computes in int with the file's coordinates;
+// - the data offset and the windows of specWindows() fit in an int, the data window strictly inside (INT_MIN,
+//   INT_MAX), for the one-pixel black border of the edge pixels mode.
+static bool
+specWindowsFitInt(const ImageSpec& spec,
+                  bool offsetNegativeDisplayWindow)
+{
+    if ((spec.width < 0) || (spec.height < 0) || (spec.full_width < 0) || (spec.full_height < 0)) {
+        return false;
+    }
+    // (the starts are ints, and the sizes are not negative: only the ends may be out of the range of int)
+    const std::int64_t fileEnds[] = {
+        (std::int64_t)spec.x + spec.width,
+        (std::int64_t)spec.y + spec.height,
+        (std::int64_t)spec.full_x + spec.full_width,
+        (std::int64_t)spec.full_y + spec.full_height,
+    };
+    for (std::int64_t v : fileEnds) {
+        if (v > INT_MAX) {
+            return false;
+        }
+    }
+    const SpecWindows64 w = specWindows(spec, offsetNegativeDisplayWindow);
+    // (formatY2 is full_height, not negative: it fits)
+    for (std::int64_t v : { w.dataOffset, w.formatX2 }) {
+        if ((v < INT_MIN) || (v > INT_MAX)) {
+            return false;
+        }
+    }
+    for (std::int64_t v : { w.x1, w.y1, w.x2, w.y2 }) {
+        if ((v <= INT_MIN) || (v >= INT_MAX)) { // (room for the black border)
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// The error message if ReadOIIO can't read every subimage of specs in int coordinates (see specWindowsFitInt()),
+// else an empty string
+static string
+subimagesWindowsError(const vector<ImageSpec>& specs,
+                      bool offsetNegativeDisplayWindow,
+                      const string& filename)
+{
+    for (const ImageSpec& spec : specs) {
+        if (!specWindowsFitInt(spec, offsetNegativeDisplayWindow)) {
+            return "ReadOIIO: cannot read this file, its data or display window is out of the range of int: " + filename;
+        }
+    }
+
+    return string();
+}
+
+// The windows of specWindows(), converted to int: the data window, without the black border of the edge pixels
+// mode, the format and the data offset. The conversions are exact: every caller checked specWindowsFitInt() first.
+static void
+specWindowsInt(const ImageSpec& spec,
+               bool offsetNegativeDisplayWindow,
+               OfxRectI* dataWindow,
+               OfxRectI* format,
+               int* dataOffset)
+{
+    assert(specWindowsFitInt(spec, offsetNegativeDisplayWindow));
+    const SpecWindows64 w = specWindows(spec, offsetNegativeDisplayWindow);
+    *dataOffset = static_cast<int>(w.dataOffset);
+    dataWindow->x1 = static_cast<int>(w.x1);
+    dataWindow->y1 = static_cast<int>(w.y1);
+    dataWindow->x2 = static_cast<int>(w.x2);
+    dataWindow->y2 = static_cast<int>(w.y2);
+    format->x1 = format->y1 = 0;
+    format->x2 = static_cast<int>(w.formatX2);
+    format->y2 = static_cast<int>(w.formatY2);
 }
 
 // The frame bounds and the format of an image whose subimages are specs (see ReadOIIOPlugin::getFrameBounds()): the
@@ -1687,30 +1815,9 @@ getFrameBoundsOfSpecs(const vector<ImageSpec>& specs,
     OfxRectI formatIntersection = { 0, 0, 0, 0 };
     for (std::size_t i = 0; i < specs.size(); ++i) {
         const ImageSpec& spec = specs[i];
-        OfxRectI specFormat;
-        // OpenFX requires format to start at 0,0 but EXR does not. User has choice to offset both
-        // data window + display window over by the negative amount or to consider the negative display window
-        // area as overscan and remove it from the format on all sides.
-        specFormat.x1 = specFormat.y1 = 0;
-        specFormat.x2 = spec.full_x + spec.full_width;
-
-        // EXR origin is top left, but OpenFX expects lower left
-        // keep data where it is and set spec.full_height at y = 0
-        specFormat.y2 = spec.full_height;
-
-        if (spec.full_x != 0) {
-            if (!offsetNegativeDisplayWindow && (spec.full_x < 0)) {
-                // Leave data where it is and shrink the format by the negative
-                // amount on both sides so that it starts at (0,0)
-                specFormat.x2 = spec.full_width + spec.full_x - (-spec.full_x);
-            } else {
-                // Shift both to get dispwindow over to 0,0 (the data is shifted by specDataWindow()).
-                specFormat.x2 = spec.full_width;
-            }
-        }
-
+        OfxRectI specBounds, specFormat;
         int dataOffset;
-        OfxRectI specBounds = specDataWindow(spec, offsetNegativeDisplayWindow, &dataOffset);
+        specWindowsInt(spec, offsetNegativeDisplayWindow, &specBounds, &specFormat, &dataOffset);
 
         switch (edgePixelsMode) {
         case eEdgePixelsAuto:
@@ -1791,10 +1898,7 @@ ReadOIIOPlugin::decodePlane(const string& filename,
     // we only support RGBA, RGB or Alpha output clip on the color plane
     if ((pixelComponents != ePixelComponentRGBA) && (pixelComponents != ePixelComponentRGB) && (pixelComponents != ePixelComponentXY) && (pixelComponents != ePixelComponentAlpha)
         && (pixelComponents != ePixelComponentCustom)) {
-        setPersistentMessage(Message::eMessageError, "", "OIIO: can only read RGBA, RGB, RG, Alpha or custom components images");
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
+        persistentErrorAndThrow(*this, "OIIO: can only read RGBA, RGB, RG, Alpha or custom components images");
     }
 
     // After a RAW file was read (with LibRaw, which uses OpenMP), on every exit of this function, including the error
@@ -1968,13 +2072,21 @@ ReadOIIOPlugin::decodePlane(const string& filename,
 
     bool offsetNegativeDisplayWindow;
     _offsetNegativeDispWindow->getValue(offsetNegativeDisplayWindow);
+    {
+        // the windows of all the subimages: getFrameBoundsOfSpecs() below uses them all
+        const string error = subimagesWindowsError(subimages, offsetNegativeDisplayWindow, filename);
+        if (!error.empty()) {
+            persistentErrorAndThrow(*this, error);
+        }
+    }
 
     // Non const because ImageSpec::valid_tile_range is not const...
     ImageSpec& spec = subimages[subImageIndex];
 
     // The data window and the X offset, as in getFrameBounds()
     int dataOffset;
-    const OfxRectI specBounds = specDataWindow(spec, offsetNegativeDisplayWindow, &dataOffset);
+    OfxRectI specBounds, specFormat;
+    specWindowsInt(spec, offsetNegativeDisplayWindow, &specBounds, &specFormat, &dataOffset);
 
     // Where to write the data in the buffer, everything outside of that is black (including the extra padding we
     // added in getFrameBounds). The render window may be any part of bounds (e.g. a few columns or rows), and may not
@@ -2010,6 +2122,16 @@ ReadOIIOPlugin::decodePlane(const string& filename,
     if ((spec.tile_width != 0)
         && ((tileGridEnd(spec.x, spec.width, spec.tile_width) > INT_MAX) || (tileGridEnd(spec.y, spec.height, spec.tile_height) > INT_MAX))) {
         persistentErrorAndThrow(*this, string("ReadOIIO: cannot read the tiles of this file, its data window ends too close to the largest int for its tile size: ") + filename);
+    }
+    // A scanline file whose data window ends near INT_MAX (#485): OpenImageIO before 3.1.19 and 3.2.2 reads scanlines
+    // that it converts in chunks, and steps from chunk to chunk in int (ImageInput::read_scanlines(): `ybegin + chunk`,
+    // `ybegin += chunk`, OpenImageIO 3.1.17 imageinput.cpp:434-435), which overflows, and then writes out of the buffer,
+    // on the last chunk. Refuse the file if a chunk that starts on its last row ends past INT_MAX, or if the chunk itself
+    // is past INT_MAX (its rounding to the rows per strip overflows in OpenImageIO, whatever the window).
+    const std::int64_t scanlineReadChunk = (spec.tile_width == 0) ? oiioScanlineReadChunk(spec) : 0;
+    if ((spec.tile_width == 0) && !oiioReadsScanlinesNearIntMax()
+        && ((scanlineReadChunk > INT_MAX) || ((std::int64_t)spec.y + spec.height - 1 + scanlineReadChunk > INT_MAX))) {
+        persistentErrorAndThrow(*this, string("ReadOIIO: cannot read the scanlines of this file with OpenImageIO older than 3.1.19 or 3.2.2, its data window ends too close to the largest int: ") + filename);
     }
 
     const int pixelBytes = numChannels * getComponentBytes(eBitDepthFloat);
@@ -2121,8 +2243,9 @@ ReadOIIOPlugin::decodePlane(const string& filename,
                 const int blockLines = (std::max)(1, (int)(std::min)((std::size_t)(std::min)(kBlockLines, yendClamped - ybeginClamped), kBlockBytes / (lineFloats * sizeof(float))));
                 vector<float> lines(lineFloats * blockLines);
                 char* dstLine = (char*)topScanLineDataStartPtr; // the line ybeginClamped (the top line)
-                for (int yb = ybeginClamped; yb < yendClamped; yb += blockLines) {
-                    const int ye = (std::min)(yb + blockLines, yendClamped);
+                // (ye is computed without going past yendClamped, which may be INT_MAX, #485)
+                for (int yb = ybeginClamped, ye = yb; yb < yendClamped; yb = ye) {
+                    ye = yb + (std::min)(blockLines, yendClamped - yb);
                     if (!img->read_scanlines(subImageIndex, 0, yb, ye, zbegin, chbegin, chend, TypeDesc::FLOAT, &lines.front(), AutoStride, AutoStride)) {
                         setPersistentMessage(Message::eMessageError, "", img->geterror());
                         throwSuiteStatusException(kOfxStatFailed);
@@ -2267,7 +2390,7 @@ ReadOIIOPlugin::getFrameBounds(const string& filename,
                                OfxRectI* bounds,
                                OfxRectI* format,
                                double* par,
-                               string* /*error*/,
+                               string* error,
                                int* tile_width,
                                int* tile_height)
 {
@@ -2285,6 +2408,12 @@ ReadOIIOPlugin::getFrameBounds(const string& filename,
         edgePixelsMode = (EdgePixelsEnum)edgeMode_i;
     }
 
+    const string windowsError = subimagesWindowsError(specs, offsetNegativeDisplayWindow, filename);
+    if (!windowsError.empty()) {
+        *error = windowsError;
+
+        return false;
+    }
     getFrameBoundsOfSpecs(specs, offsetNegativeDisplayWindow, edgePixelsMode, bounds, format);
     if (specs.size() > 0) {
         *tile_width = specs[0].tile_width;

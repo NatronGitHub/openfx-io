@@ -309,3 +309,17 @@ oiioLibraryInfo()
 
     return oss.str();
 }
+
+std::unique_ptr<ImageOutput>
+createFormatOutput(const std::string& filename)
+{
+    if (filename.empty()) {
+        return nullptr;
+    }
+    std::unique_ptr<ImageOutput> output(ImageOutput::create(filename));
+    if (!output) {
+        (void)OIIO::geterror();
+    }
+
+    return output;
+}

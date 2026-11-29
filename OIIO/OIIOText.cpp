@@ -197,8 +197,11 @@ OIIOTextPlugin::~OIIOTextPlugin()
 {
 }
 
+// (render() checks the bit depth and components first. If they are not supported anyway, the render of effect fails
+// with kOfxStatFailed and an error message, #494)
 static OIIO::ImageSpec
-imageSpecFromOFXImage(const OfxRectI& rod,
+imageSpecFromOFXImage(OFX::ImageEffect& effect,
+                      const OfxRectI& rod,
                       const OfxRectI& bounds,
                       PixelComponentEnum pixelComponents,
                       BitDepthEnum bitDepth)
@@ -218,8 +221,7 @@ imageSpecFromOFXImage(const OfxRectI& rod,
         format = OIIO::TypeDesc::FLOAT;
         break;
     default:
-        throwSuiteStatusException(kOfxStatErrFormat);
-        break;
+        OFX::IO::persistentErrorAndThrow(effect, string("OIIOText: unsupported bit depth: ") + mapBitDepthEnumToStr(bitDepth) + '.');
     }
     int nchannels = 0, alpha_channel = -1;
     switch (pixelComponents) {
@@ -235,8 +237,7 @@ imageSpecFromOFXImage(const OfxRectI& rod,
         alpha_channel = 3;
         break;
     default:
-        throwSuiteStatusException(kOfxStatErrFormat);
-        break;
+        OFX::IO::persistentErrorAndThrow(effect, string("OIIOText: unsupported image components: ") + mapPixelComponentEnumToStr(pixelComponents) + '.');
     }
     OIIO::ImageSpec spec(format);
     spec.x = bounds.x1;
@@ -305,26 +306,28 @@ OIIOTextPlugin::render(const RenderArguments& args)
     checkBadRenderScaleOrField(dstImg, args);
 
     BitDepthEnum dstBitDepth = dstImg->getPixelDepth();
+    // (the render failures post a message and return kOfxStatFailed: the OFX spec lists no other code for them, #494)
     if ((dstBitDepth != eBitDepthFloat) || (srcImg.get() && (dstBitDepth != srcImg->getPixelDepth()))) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
+        string depths = string("output: ") + mapBitDepthEnumToStr(dstBitDepth);
+        if (srcImg.get()) {
+            depths += string(", source: ") + mapBitDepthEnumToStr(srcImg->getPixelDepth());
+        }
+        OFX::IO::persistentErrorAndThrow(*this, "OIIOText: the source and output images must both be float images (" + depths + ").");
     }
 
     PixelComponentEnum dstComponents = dstImg->getPixelComponents();
     if (((dstComponents != ePixelComponentRGBA) && (dstComponents != ePixelComponentRGB) && (dstComponents != ePixelComponentAlpha)) || (srcImg.get() && (dstComponents != srcImg->getPixelComponents()))) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
+        string components = string("output: ") + mapPixelComponentEnumToStr(dstComponents);
+        if (srcImg.get()) {
+            components += string(", source: ") + mapPixelComponentEnumToStr(srcImg->getPixelComponents());
+        }
+        OFX::IO::persistentErrorAndThrow(*this, "OIIOText: the source and output images must both be RGBA, RGB or Alpha images, with the same components (" + components + ").");
     }
 
     // are we in the image bounds
     OfxRectI dstBounds = dstImg->getBounds();
     if ((args.renderWindow.x1 < dstBounds.x1) || (args.renderWindow.x1 >= dstBounds.x2) || (args.renderWindow.y1 < dstBounds.y1) || (args.renderWindow.y1 >= dstBounds.y2) || (args.renderWindow.x2 <= dstBounds.x1) || (args.renderWindow.x2 > dstBounds.x2) || (args.renderWindow.y2 <= dstBounds.y1) || (args.renderWindow.y2 > dstBounds.y2)) {
-        throwSuiteStatusException(kOfxStatErrValue);
-
-        return;
-        // throw std::runtime_error("render window outside of image bounds");
+        OFX::IO::persistentErrorAndThrow(*this, "OIIOText: the render window is not in the output image.");
     }
 
     OfxRectI srcRod;
@@ -346,7 +349,7 @@ OIIOTextPlugin::render(const RenderArguments& args)
         pixelComponents = srcImg->getPixelComponents();
         pixelComponentCount = srcImg->getPixelComponentCount();
         bitDepth = srcImg->getPixelDepth();
-        srcSpec = imageSpecFromOFXImage(srcRod, srcBounds, pixelComponents, bitDepth);
+        srcSpec = imageSpecFromOFXImage(*this, srcRod, srcBounds, pixelComponents, bitDepth);
         // the host's row bytes, which may be padded or negative (top-down rows, #456). (OpenImageIO < 3.1 computes a
         // negative stride's offset as a size_t (ImageBufImpl::pixeladdr): it wraps around, UB in OpenImageIO but the
         // right address on flat targets)
@@ -401,7 +404,7 @@ OIIOTextPlugin::render(const RenderArguments& args)
     ImageMemory mem(memSize, this);
     float* tmpPixelData = (float*)mem.lock();
     const bool flipit = true;
-    OIIO::ImageSpec tmpSpec = imageSpecFromOFXImage(srcImg.get() ? srcRod : args.renderWindow, args.renderWindow, pixelComponents, bitDepth);
+    OIIO::ImageSpec tmpSpec = imageSpecFromOFXImage(*this, srcImg.get() ? srcRod : args.renderWindow, args.renderWindow, pixelComponents, bitDepth);
     assert(tmpSpec.width == args.renderWindow.x2 - args.renderWindow.x1);
     assert(tmpSpec.width == args.renderWindow.x2 - args.renderWindow.x1);
     assert(tmpSpec.height == args.renderWindow.y2 - args.renderWindow.y1);
@@ -442,7 +445,7 @@ OIIOTextPlugin::render(const RenderArguments& args)
             throwSuiteStatusException(kOfxStatFailed);
         }
     }
-    OIIO::ImageSpec dstSpec = imageSpecFromOFXImage(dstRod, dstBounds, pixelComponents, bitDepth);
+    OIIO::ImageSpec dstSpec = imageSpecFromOFXImage(*this, dstRod, dstBounds, pixelComponents, bitDepth);
     // (row bytes: see srcBuf)
     OIIO::ImageBuf dstBuf(dstSpec, dstImg->getPixelData(), OIIO::AutoStride, dstImg->getRowBytes());
 

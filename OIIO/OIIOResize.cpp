@@ -185,6 +185,13 @@ private:
     template <typename PIX, int nComps>
     void renderInternal(const RenderArguments& args, TypeDesc srcType, const Image* srcImg, TypeDesc dstType, Image* dstImg);
 
+    // Fails the render with kOfxStatFailed and an error message (the OFX spec lists no other code for a bad image,
+    // #494): the output image has a bit depth that this plug-in did not declare.
+    [[noreturn]] void unsupportedBitDepth(BitDepthEnum bitDepth)
+    {
+        OFX::IO::persistentErrorAndThrow(*this, string("OIIOResize: unsupported bit depth of the output image: ") + mapBitDepthEnumToStr(bitDepth));
+    }
+
     void fillWithBlack(PixelProcessorFilterBase& processor,
                        const OfxRectI& renderWindow,
                        const OfxPointD& renderScale,
@@ -289,9 +296,7 @@ OIIOResizePlugin::render(const RenderArguments& args)
         BitDepthEnum srcBitDepth = src->getPixelDepth();
         PixelComponentEnum srcComponents = src->getPixelComponents();
         if ((srcBitDepth != dstBitDepth) || (srcComponents != dstComponents)) {
-            throwSuiteStatusException(kOfxStatErrImageFormat);
-
-            return;
+            OFX::IO::persistentErrorAndThrow(*this, "OIIOResize: the source and output images have different bit depths or components.");
         }
 
         if (dstComponents == ePixelComponentRGBA) {
@@ -309,9 +314,7 @@ OIIOResizePlugin::render(const RenderArguments& args)
                 break;
             }
             default:
-                throwSuiteStatusException(kOfxStatErrUnsupported);
-
-                return;
+                unsupportedBitDepth(dstBitDepth);
             }
         } else if (dstComponents == ePixelComponentRGB) {
             switch (dstBitDepth) {
@@ -328,9 +331,7 @@ OIIOResizePlugin::render(const RenderArguments& args)
                 break;
             }
             default:
-                throwSuiteStatusException(kOfxStatErrUnsupported);
-
-                return;
+                unsupportedBitDepth(dstBitDepth);
             }
         } else {
             assert(dstComponents == ePixelComponentAlpha);
@@ -348,9 +349,7 @@ OIIOResizePlugin::render(const RenderArguments& args)
                 break;
             }
             default:
-                throwSuiteStatusException(kOfxStatErrUnsupported);
-
-                return;
+                unsupportedBitDepth(dstBitDepth);
             }
         }
     } else { //! src.get()
@@ -382,9 +381,7 @@ OIIOResizePlugin::render(const RenderArguments& args)
                 break;
             }
             default:
-                throwSuiteStatusException(kOfxStatErrUnsupported);
-
-                return;
+                unsupportedBitDepth(dstBitDepth);
             }
         } else if (dstComponents == ePixelComponentRGB) {
             switch (dstBitDepth) {
@@ -404,9 +401,7 @@ OIIOResizePlugin::render(const RenderArguments& args)
                 break;
             }
             default:
-                throwSuiteStatusException(kOfxStatErrUnsupported);
-
-                return;
+                unsupportedBitDepth(dstBitDepth);
             }
         } else {
             assert(dstComponents == ePixelComponentAlpha);
@@ -427,9 +422,7 @@ OIIOResizePlugin::render(const RenderArguments& args)
                 break;
             }
             default:
-                throwSuiteStatusException(kOfxStatErrUnsupported);
-
-                return;
+                unsupportedBitDepth(dstBitDepth);
             }
         }
     }

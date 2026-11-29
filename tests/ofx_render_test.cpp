@@ -163,6 +163,10 @@
  *     - a PFM file of more than 64 MiB (issue #476): its rows are in order
  *     - a JPEG XL file (Natron#980; skipped without OpenImageIO's jpegxl plug-in): the Quality param is visible, quality
  *       100 (the default) is lossless, and quality 50 is lossy and smaller
+ *     - EXR and TIFF textures (issue #81): the Texture Format param is visible for both (it was EXR-only), the file is
+ *       tiled and MIP-mapped, and the Wrap Mode param is written as its "wrapmodes" attribute
+ *     - a PNG file in a Display P3 color space with a Color Interop ID (issue #82; skipped without OpenColorIO 2.5,
+ *       OpenImageIO 3.1 or a libpng with cICP): the file has the cICP chunk of Display P3, not the sRGB chunk
  *
  *   A writer of image files removes the partial file of a failed or aborted render (issue #251), with the option
  *   --writer-remove-partial-file (only this test):
@@ -252,6 +256,9 @@
 #include "tuttle/ofxReadWrite.h" // kTuttleOfxImageEffectPropSupportedExtensions
 
 #include <OpenImageIO/imageio.h>
+#ifdef OFX_IO_USING_OCIO
+#include <OpenColorIO/OpenColorABI.h> // OCIO_VERSION_HEX, the test of #82
+#endif
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -3789,6 +3796,133 @@ int testWriteOIIOJpegXL(const std::string& outFile)
     return failures;
 }
 
+// true if the param name of the instance of s is secret (or missing)
+bool paramIsSecret(WriterSession& s, const char* name)
+{
+    const Effect& ctx = s.context();
+    const auto it = ctx.params.find(name);
+    int secret = 1;
+    return (it == ctx.params.end()) || (pGetInt(PH(it->second.props), kOfxParamPropSecret, 0, &secret) != kOfxStatOK) || secret;
+}
+
+// #81: WriteOIIO's Texture Format in every format that OpenImageIO writes tiled and MIP-mapped (ImageOutput::supports()
+// "tiles", and "mipmap" or "multiimage"), not only EXR: the param is visible for a TIFF file, which is then written as a tiled,
+// MIP-mapped texture (it was hidden, and the file written as a plain image); and the Wrap Mode param, visible once a
+// Texture Format is chosen, written as the "wrapmodes" attribute of the texture (the default, black, is what
+// OpenImageIO's make_texture() wrote before the param).
+int testWriteOIIOTextures(const std::string& outFile)
+{
+    const int W = 64, H = 48;
+    std::printf("==== WriteOIIO textures: EXR and TIFF, Wrap Mode (issue #81) ====\n");
+    struct Case {
+        const char* ext;
+        const char* wrapMode; // the label of the Wrap Mode option (nullptr: the default)
+        const char* wrapmodes; // the expected attribute
+    };
+    const Case cases[] = {
+        { "exr", nullptr, "black,black" },
+        { "exr", "Clamp", "clamp,clamp" },
+        { "tif", "Periodic", "periodic,periodic" },
+        { "tif", "Mirror", "mirror,mirror" },
+    };
+    int failures = 0;
+    for (const Case& c : cases) {
+        const std::string file = outFile + ".i81." + c.ext;
+        const std::string label = std::string(c.ext) + ", Wrap Mode " + (c.wrapMode ? c.wrapMode : "(default)");
+        std::remove(file.c_str());
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+        if (paramIsSecret(s, "textureFormat")) { std::printf("  FAIL: %s: the Texture Format param is not visible\n", label.c_str()); ++failures; continue; }
+        if (!paramIsSecret(s, "wrapMode")) { std::printf("  FAIL: %s: the Wrap Mode param is visible without a Texture Format\n", label.c_str()); ++failures; }
+        if (!s.setChoice("textureFormat", "Plain Texture")) { ++failures; continue; }
+        s.instanceChanged(kOfxTypeParameter, "textureFormat");
+        if (paramIsSecret(s, "wrapMode")) { std::printf("  FAIL: %s: the Wrap Mode param is not visible with a Texture Format\n", label.c_str()); ++failures; continue; }
+        if (c.wrapMode && !s.setChoice("wrapMode", c.wrapMode)) { ++failures; continue; }
+        if (s.renderAll(1)) { std::printf("  FAIL: %s: the render: \"%s\"\n", label.c_str(), persistentError().c_str()); ++failures; continue; }
+        auto in = OIIO::ImageInput::open(file);
+        if (!in) { std::printf("  FAIL: %s: cannot read back %s: %s\n", label.c_str(), file.c_str(), OIIO::geterror().c_str()); ++failures; continue; }
+        const OIIO::ImageSpec spec = in->spec();
+        const std::string wrapmodes = spec.get_string_attribute("wrapmodes");
+        const bool mipmapped = in->seek_subimage(0, 1); // (a second MIP level)
+        (void)in->geterror();
+        in->close();
+        std::remove(file.c_str());
+        std::printf("  %s: tiles %dx%d, %s, wrapmodes \"%s\"\n", label.c_str(), spec.tile_width, spec.tile_height,
+                    mipmapped ? "MIP-mapped" : "not MIP-mapped", wrapmodes.c_str());
+        if ((spec.tile_width <= 0) || !mipmapped || (wrapmodes != c.wrapmodes)) {
+            std::printf("  FAIL: %s: expected a tiled, MIP-mapped texture with wrapmodes \"%s\"\n", label.c_str(), c.wrapmodes);
+            ++failures;
+        }
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #82: WriteOIIO, a PNG file in a color space that the plug-in has no OpenImageIO name for, but that has a Color Interop
+// ID in the OCIO config (OpenColorIO 2.5): the ID is given to OpenImageIO as oiio:ColorSpace, and OpenImageIO 3.1 writes
+// the matching cICP chunk (Display P3: primaries 12, P3-D65, and transfer 13, sRGB). It wrote the sRGB chunk, its
+// default, so that other applications read the file as sRGB. Skipped without OpenColorIO 2.5, OpenImageIO 3.1, or a
+// libpng that writes cICP chunks (ImageOutput::supports("cicp")).
+int testWriteOIIOInteropColorSpace(const std::string& outFile)
+{
+    const int W = 16, H = 8;
+    std::printf("==== WriteOIIO PNG, a Display P3 color space with a Color Interop ID: a cICP chunk (issue #82) ====\n");
+#if !defined(OCIO_VERSION_HEX) || (OCIO_VERSION_HEX < 0x02050000)
+    (void)outFile;
+    std::printf("  SKIPPED: OpenColorIO is older than 2.5 (no Color Interop IDs)\n");
+    return 0;
+#else
+    std::unique_ptr<OIIO::ImageOutput> png(OIIO::ImageOutput::create("png"));
+    if ((OIIO::openimageio_version() < 30100) || !png || !png->supports("cicp")) {
+        (void)OIIO::geterror();
+        std::printf("  SKIPPED: OpenImageIO is older than 3.1, or its PNG writer writes no cICP chunk\n");
+        return 0;
+    }
+    png.reset();
+    const std::string config = outFile + ".i82.ocio";
+    const std::string file = outFile + ".i82.png";
+    const ScopedRemove removeFiles { config, file };
+    {
+        std::FILE* f = std::fopen(config.c_str(), "w");
+        const bool written = f
+            && (std::fputs("ocio_profile_version: 2.5\n"
+                           "roles: {default: raw, scene_linear: linear, data: raw, color_picking: raw, color_timing: raw,"
+                           " compositing_log: raw, matte_paint: raw, texture_paint: raw}\n"
+                           "displays:\n  none:\n    - !<View> {name: Raw, colorspace: raw}\n"
+                           "colorspaces:\n"
+                           "  - !<ColorSpace> {name: raw, isdata: true}\n"
+                           "  - !<ColorSpace> {name: linear}\n"
+                           "  - !<ColorSpace> {name: Display P3 Test, interop_id: srgb_p3d65_display}\n",
+                           f)
+                >= 0);
+        if (!f || (std::fclose(f) != 0) || !written) { std::printf("  FAIL: cannot write %s\n", config.c_str()); return 1; }
+    }
+    std::remove(file.c_str());
+    WriterParams wp;
+    wp.strings = { { "ocioConfigFile", config } }; // (loaded when the instance is created)
+    WriterSession s;
+    if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) return 1;
+    // (after the instance guessed the colorspaces from the file name)
+    s.setString("ocioInputSpace", "linear");
+    s.setString("ocioOutputSpace", "Display P3 Test");
+    if (s.renderAll(1)) { std::printf("  FAIL: the render: \"%s\"\n", persistentError().c_str()); return 1; }
+    auto in = OIIO::ImageInput::open(file);
+    if (!in) { std::printf("  FAIL: cannot read back %s: %s\n", file.c_str(), OIIO::geterror().c_str()); return 1; }
+    const OIIO::ImageSpec spec = in->spec();
+    in->close();
+    int cicp[4] = { -1, -1, -1, -1 };
+    const bool hasCICP = spec.getattribute("CICP", OIIO::TypeDesc(OIIO::TypeDesc::INT, 4), cicp);
+    std::printf("  oiio:ColorSpace \"%s\", CICP %s%d,%d,%d,%d\n", spec.get_string_attribute("oiio:ColorSpace").c_str(),
+                hasCICP ? "" : "(none) ", cicp[0], cicp[1], cicp[2], cicp[3]);
+    if (!hasCICP || (cicp[0] != 12) || (cicp[1] != 13)) {
+        std::printf("  FAIL: expected the cICP chunk of Display P3 (12, 13, 0, 1)\n");
+        return 1;
+    }
+    std::printf("  PASS\n");
+    return 0;
+#endif
+}
+
 // ---- #294, #296: the PFM plug-ins fail on write errors and on invalid headers (options --pfm-write-errors, --pfm-read-errors) ----
 
 // #476: WriteOIIO, a PFM file of more than 64 MiB (4096x1500 RGB float, 73.7 MB). Before OpenImageIO 3.2.1,
@@ -6548,7 +6682,8 @@ main(int argc, char** argv)
         } else if (mode == "--writeoiio-disk-full") {
             failures = testWriteOIIODiskFull(outFile);
         } else if (mode == "--writeoiio-files") {
-            failures = testWriteOIIOFiles(outFile) + testWriteOIIOEXRZstd(outFile) + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile);
+            failures = testWriteOIIOFiles(outFile) + testWriteOIIOEXRZstd(outFile) + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
+                + testWriteOIIOTextures(outFile) + testWriteOIIOInteropColorSpace(outFile);
         } else if (mode == "--writer-remove-partial-file") {
             failures = testWriterRemovePartialFile(outFile);
         } else if (mode == "--swscale-exact") {
