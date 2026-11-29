@@ -533,8 +533,11 @@ main(int argc, char** argv)
     const int nComps = file.getNumberOfComponents();
     const int sizeOfData = static_cast<int>(file.getSizeOfData());
 
-    std::printf("file=%s\n  %dx%d par=%.4f frames=%d fps=%.4f comps=%d bitDepth=%d bytesPerSample=%d colorspace=%s\n",
-                filename.c_str(), w, h, aspect, frames, fps, nComps, file.getBitDepth(), sizeOfData, file.getColorspace());
+    // (timecode: FFmpegFile::getTimecode(), "-" if none)
+    const std::string timecode = file.getTimecode();
+    std::printf("file=%s\n  %dx%d par=%.4f frames=%d fps=%.4f comps=%d bitDepth=%d bytesPerSample=%d colorspace=%s timecode=%s\n",
+                filename.c_str(), w, h, aspect, frames, fps, nComps, file.getBitDepth(), sizeOfData, file.getColorspace(),
+                timecode.empty() ? "-" : timecode.c_str());
 
     if (w <= 0 || h <= 0 || frames <= 0 || (nComps != 3 && nComps != 4)) {
         std::fprintf(stderr, "FAIL: implausible stream info\n");

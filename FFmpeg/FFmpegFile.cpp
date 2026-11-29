@@ -323,7 +323,7 @@ FFmpegFile::isCodecAllowedForWriting(const char* codecName)
 //   n9.0 libavcodec/decode.c:575-585, n8.0 libavcodec/decode.c:556-566), else the one of the stream
 //   (AVCodecParameters.color_space), else, if neither is a matrix that swscale has (see
 //   FFmpeg::swsColorspaceFromAVColorSpace()), the usual one for the picture size (Rec. 709 from 720 lines, else
-//   Rec. 601; JPEG is always Rec. 601: isRec709Format()), as before the tags were used.
+//   Rec. 601, isRec709Format()), as before the tags were used.
 int
 FFmpegFile::Stream::getSwsColorspace(int frameColorSpace)
 {
@@ -701,28 +701,56 @@ raiseTs(int64_t& v,
     }
 }
 
-// Whether the frames with a negative timestamp at the start of the stream are an edit-list pre-roll, which is not
-// displayed: only in MOV/MP4 (the "mov,mp4,m4a,3gp,3g2,mj2" demuxer, libavformat/mov.c:12205 in FFmpeg 9.0), whose
-// edit list starts after the first samples (mov_fix_index(), mov.c:4374, gives them negative timestamps and marks
-// those before the edit as AVINDEX_DISCARD_FRAME, mov.c:4567). Its timestamps have 64 bits (avpriv_set_pts_info(st,
-// 64, ...), mov.c:5353), and the demuxer does not have AVFMT_TS_DISCONT (mov.c:12209).
-// Elsewhere, negative timestamps are frames to display. In particular, libavformat unwraps the timestamps of the
-// streams with pts_wrap_bits < 63 (MPEG-TS and MPEG-PS: 33 bits, the default of avformat_new_stream(),
-// libavformat/options.c:295, and mpegts.c:954; FLV: 32 bits, flvdec.c:208), and when the first timestamp is less
-// than 60 s (or 1/8 of the range) before the wrap, it subtracts the wrap offset from the timestamps before the wrap,
-// which become negative, as does AVStream::start_time (update_wrap_reference() and update_timestamps(),
-// libavformat/demux.c:477-560 in FFmpeg 9.0 and 467-550 in 8.0, utils.c:745-898 in 4.4; wrap_timestamp(),
-// demux.c:53-66; with the correct_ts_overflow option, on by default, libavformat/options_table.h:83). The
-// demuxers with AVFMT_TS_DISCONT (MPEG-TS, MPEG-PS, live FLV: mpegts.c:3871, mpeg.c:707, flvdec.c:2009) may also
-// have timestamp discontinuities. The index entries and the timestamps read by the binary search of a seek are
-// unwrapped in the same way (ff_wrap_timestamp(), libavformat/seek.c:126 and 286).
-static bool
-NegativeStartIsPreroll(const AVFormatContext* context,
-                       const AVStream* avstream)
+// The timestamp of a packet in decoding order: its DTS, else its PTS (AV_NOPTS_VALUE if it has neither)
+static int64_t
+DecodingTs(const AVPacket& pkt)
 {
-    const char* formatName = (context->iformat && context->iformat->name) ? context->iformat->name : "";
-    const bool isMov = std::strstr(formatName, "mov") != nullptr;
-    return isMov && (avstream->pts_wrap_bits >= 63) && !HasTsDiscontinuities(context);
+    return (pkt.dts != int64_t(AV_NOPTS_VALUE)) ? pkt.dts : pkt.pts;
+}
+
+// The number of index entries of the stream marked as discarded (AVINDEX_DISCARD_FRAME)
+static int64_t
+DiscardedIndexEntries(AVStream* avstream)
+{
+    int64_t discarded = 0;
+    const int entries = avformat_index_get_entries_count(avstream);
+    for (int i = 0; i < entries; ++i) {
+        const AVIndexEntry* entry = avformat_index_get_entry(avstream, i);
+        if (entry && (entry->flags & AVINDEX_DISCARD_FRAME)) {
+            ++discarded;
+        }
+    }
+
+    return discarded;
+}
+
+// Whether the frames with a negative timestamp at the start of the stream are an edit-list pre-roll, which is not
+// displayed: the demuxer marks the index entries of the samples before the edit as AVINDEX_DISCARD_FRAME, and returns
+// their packets with AV_PKT_FLAG_DISCARD (libavformat/mov.c:11680-11681 in FFmpeg n9.0.2), which libavcodec copies to
+// their frames (libavcodec/decode.c:1584-1585) and then drops them (decode.c:463-466).
+// In FFmpeg n8.0.1 and n9.0.2, only the MOV/MP4 demuxer does this (mov_fix_index(), libavformat/mov.c:4374 and 4567 in n9.0.2,
+// gives the samples before the edit negative timestamps and that flag; also mov.c:6198 and 6262 for fragments); the
+// flag is what tells, not the name of the demuxer (#341). Elsewhere, negative timestamps are frames to display. In
+// particular, libavformat unwraps the timestamps of the streams with pts_wrap_bits < 63 (MPEG-TS and MPEG-PS: 33 bits,
+// the default of avformat_new_stream(), libavformat/options.c:295, and mpegts.c:954; FLV: 32 bits, flvdec.c:208), and
+// when the first timestamp is less than 60 s (or 1/8 of the range) before the wrap, it subtracts the wrap offset from
+// the timestamps before the wrap, which become negative, as does AVStream::start_time (update_wrap_reference() and
+// update_timestamps(), libavformat/demux.c:477-560 in FFmpeg 9.0 and 467-550 in 8.0; wrap_timestamp(), demux.c:53-66;
+// with the correct_ts_overflow option, on by default, libavformat/options_table.h:83): these demuxers mark no index
+// entry as discarded. The index entries and the timestamps read by the binary search of a seek are unwrapped in the
+// same way (ff_wrap_timestamp(), libavformat/seek.c:126 and 286).
+static bool
+NegativeStartIsPreroll(AVStream* avstream)
+{
+    const int entries = avformat_index_get_entries_count(avstream);
+    for (int i = 0; i < entries; ++i) {
+        const AVIndexEntry* entry = avformat_index_get_entry(avstream, i);
+        if (entry && (entry->flags & AVINDEX_DISCARD_FRAME)) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 // The palette side data (AV_PKT_DATA_PALETTE) of the first packet of each palette stream (AV_PIX_FMT_FLAG_PAL), by
@@ -783,16 +811,17 @@ FFmpegFile::getStreamStartTime(Stream& stream)
     // Read from stream. If the value read isn't valid, get it from the first frame in the stream that provides such a
     // value.
     int64_t startPTS = stream._avstream->start_time;
+    int64_t startDuration = 0; // the duration of the packet of startPTS, if it was searched
 #if TRACE_FILE_OPEN
     if (startPTS != int64_t(AV_NOPTS_VALUE)) {
         std::cout << "        Obtained from AVStream::start_time=";
     }
 #endif
 
-    // A negative start time is only an edit-list pre-roll, whose frames are not displayed, in MOV/MP4 (see
-    // NegativeStartIsPreroll()): elsewhere it is the real start of the stream (e.g. an MPEG-TS whose timestamps
-    // wrap, which libavformat unwraps to negative timestamps), and its frames are counted from it.
-    const bool negativeStart = (startPTS != int64_t(AV_NOPTS_VALUE)) && (startPTS < 0) && !NegativeStartIsPreroll(_context, stream._avstream);
+    // A negative start time is only an edit-list pre-roll, whose frames are not displayed, if the index marks discarded
+    // samples (see NegativeStartIsPreroll()): otherwise it is the real start of the stream (e.g. an MPEG-TS whose
+    // timestamps wrap, which libavformat unwraps to negative timestamps), and its frames are counted from it.
+    const bool negativeStart = (startPTS != int64_t(AV_NOPTS_VALUE)) && (startPTS < 0) && !NegativeStartIsPreroll(stream._avstream);
     if ((startPTS < 0) && !negativeStart) {
 #if TRACE_FILE_OPEN
         std::cout << "        Not specified by AVStream::start_time, searching frames..." << std::endl;
@@ -804,16 +833,24 @@ FFmpegFile::getStreamStartTime(Stream& stream)
         _readAtOpen = true;
         if (av_seek_frame(_context, stream._idx, startPTS, AVSEEK_FLAG_BACKWARD) >= 0) {
 
-            // Read frames until we get one for the video stream that contains a valid PTS.
-            while (readPacket(stream, avPacket.pkt()) >= 0) {
-                if (avPacket->stream_index != stream._idx) {
+            // Read frames until we get one for the video stream that contains a valid PTS, among the first
+            // kMaxOpenScanPackets packets of the file (issue #511: the whole file could be read). Each packet is
+            // unreffed: av_read_frame() may overwrite the packet without unreffing it (ff_packet_list_get(),
+            // libavformat/packet_list.c:95 in FFmpeg n9.0.2).
+            for (int packets = 0; (packets < kMaxOpenScanPackets) && (readPacket(stream, avPacket.pkt()) >= 0); ++packets) {
+                const bool inStream = (avPacket->stream_index == stream._idx);
+                const int64_t pts = avPacket->pts;
+                const int64_t duration = avPacket->duration;
+                av_packet_unref(avPacket.pkt());
+                if (!inStream) {
                     continue;
                 }
                 // Packet read for video stream. Get its PTS.
-                startPTS = avPacket->pts;
+                startPTS = pts;
+                startDuration = duration;
 
                 // Loop will continue if the current packet doesn't end after 0
-                if (startPTS + avPacket->duration > 0) {
+                if (startPTS + duration > 0) {
                     break;
                 }
             }
@@ -842,9 +879,9 @@ FFmpegFile::getStreamStartTime(Stream& stream)
     // frame timestamp is going to match the packet which starts just before 0 and ends after 0 if that exists. Otherwise
     // it will be 0.
     // For more information please have a look at TP 162519
-    // This only applies to MOV/MP4 edit lists (see NegativeStartIsPreroll()): a negative start time of another
-    // container (e.g. an unwrapped MPEG-TS) is kept, and its frames are counted from it.
-    const bool isStartPTSValid = negativeStart || (startPTS + avPacket->duration > 0);
+    // This only applies to edit-list pre-rolls (see NegativeStartIsPreroll()): another negative start time (e.g. of an
+    // unwrapped MPEG-TS) is kept, and its frames are counted from it.
+    const bool isStartPTSValid = negativeStart || (startPTS + startDuration > 0);
     if (!isStartPTSValid) {
 #if TRACE_FILE_OPEN
         std::cout << "        Not found by searching frames, assuming ";
@@ -972,6 +1009,180 @@ FFmpegFile::timestampsMayShift(const Stream& stream)
     return anyOfNextStreamPackets(stream, kShiftScanPackets, [](const AVPacket& pkt) {
         return (pkt.pts == int64_t(AV_NOPTS_VALUE)) && (pkt.dts == int64_t(AV_NOPTS_VALUE));
     });
+}
+
+// Whether the demuxer read up to the end of the file (a packet read then may be the partial last packet of a truncated
+// file, see demuxAndDecode())
+static bool
+DemuxerAtEnd(const AVFormatContext* context)
+{
+    AVIOContext* pb = context->pb;
+    return pb && (avio_size(pb) > 0) && (avio_feof(pb) || (avio_tell(pb) >= avio_size(pb)));
+}
+
+// Whether the packets of a stream whose timestamps may shift (see timestampsMayShift()) are in presentation order: no
+// packet among its first kOrderScanPackets has a PTS more than half a frame before that of an earlier packet (a PTS
+// that a muxer rounded differently from the one libavformat computed is not a reordering). With B-frames, libavformat gives
+// the packets of the B-frames, which are not delayed, PTS = DTS (compute_pkt_fields(), libavformat/demux.c:1131-1137 in
+// FFmpeg n9.0.2, 1115-1121 in n8.0.1), before the PTS of the reference frame decoded before them. Without them (e.g.
+// MPEG-1 without B-frames, or low-delay MPEG-2), the frames are displayed in decoding order. Read with
+// anyOfNextStreamPackets(), from the start of the stream.
+static constexpr int kOrderScanPackets = 64;
+bool
+FFmpegFile::packetsInPresentationOrder(const Stream& stream)
+{
+    if (seekToStreamStart(stream) < 0) {
+        return false;
+    }
+    const int64_t halfFrame = stream.frameTicks() / 2;
+    int64_t maxPts = AV_NOPTS_VALUE;
+    const bool reordered = anyOfNextStreamPackets(stream, kOrderScanPackets, [&maxPts, halfFrame](const AVPacket& pkt) {
+        if (pkt.pts == int64_t(AV_NOPTS_VALUE)) {
+            return false;
+        }
+        if ((maxPts != int64_t(AV_NOPTS_VALUE)) && (pkt.pts < maxPts - halfFrame)) {
+            return true;
+        }
+        raiseTs(maxPts, pkt.pts);
+        return false;
+    });
+
+    return !reordered;
+}
+
+// The next packet for demuxAndDecode(): readPacket()'s, except in a stream whose timestamps may shift and whose packets
+// are in presentation order (Stream::_correctHighRuns), where a run of packets whose timestamps are one frame too high
+// is corrected first (correctHighRun()). The packets of the stream read ahead for that are kept (Stream::_lookahead),
+// and those of the other streams are dropped, as demuxAndDecode() drops them (after notePacketEnd()). *atEnd: the
+// demuxer was at the end of the file when the packet was read (for the truncated last packet, see demuxAndDecode()).
+int
+FFmpegFile::readDecodePacket(Stream& stream,
+                             AVPacket* pkt,
+                             bool* atEnd)
+{
+    // pkt still holds the previous packet of demuxAndDecode() (avcodec_send_packet() took its own reference): neither
+    // av_read_frame(), which needs a packet without data (libavformat/avformat.h:2390-2391 in FFmpeg n9.0.2) and
+    // initializes it over its data (ff_read_packet(), demux.c:634-639; ff_packet_list_get(), packet_list.c:95), nor
+    // av_packet_move_ref() unrefs it
+    av_packet_unref(pkt);
+    // (the packets read ahead are given first, also once _correctHighRuns was turned off, see demuxAndDecode())
+    if (!stream._correctHighRuns && stream._lookahead.empty()) {
+        const int res = readPacket(stream, pkt);
+        *atEnd = DemuxerAtEnd(_context);
+        return res;
+    }
+    if (stream._lookahead.empty()) {
+        const int res = readPacket(stream, pkt);
+        *atEnd = DemuxerAtEnd(_context);
+        if ((res < 0) || (pkt->stream_index != stream._idx)) {
+            return res;
+        }
+        if (!stream.pushLookahead(pkt, *atEnd)) {
+            return 0; // out of memory: pkt is given as it is
+        }
+    }
+    if (stream._correctHighRuns && !stream._lookahead.front().checked) {
+        correctHighRun(stream);
+    }
+    Stream::LookaheadPacket& front = stream._lookahead.front();
+    av_packet_move_ref(pkt, front.pkt.get());
+    *atEnd = front.atEnd;
+    stream._lookahead.pop_front();
+    const int64_t ts = DecodingTs(*pkt);
+    if (ts != int64_t(AV_NOPTS_VALUE)) {
+        stream._lastDeliveredTs = ts;
+    }
+
+    return 0;
+}
+
+// The first packet of Stream::_lookahead, before demuxAndDecode() gets it, in a stream whose timestamps may shift (see
+// timestampsMayShift()) and whose packets are in presentation order (Stream::_correctHighRuns).
+// Cause (issue #481): a frame whose end the parser finds in the next demuxer packet gets the timestamps of that packet,
+// which belong to the first frame that starts in it (H.222.0 section 2.4.3.7), the next frame in decoding order
+// (ff_fetch_timestamp(), libavcodec/parser.c:89-118 in FFmpeg n9.0.2); libavformat counts the timestamps of the next
+// frames from them, up to the next demuxer packet with timestamps (compute_pkt_fields(), libavformat/demux.c:1101-1145
+// in n9.0.2, 1085-1129 in n8.0.1). The DTS then skip a frame, stay one frame too high, and the next PTS repeats the DTS
+// before it (e.g. 56, 58, 59, ..., 66, 66, 67).
+// Detection: the packet is one frame duration after the last packet given (Stream::_lastDeliveredTs) plus one, and a
+// later packet, within kResyncSeconds (a PTS comes every 0.7 s at most, H.222.0 section 2.7.4) and after packets one
+// frame duration apart, repeats the timestamp of the one before it; the distances are compared in ticks, within half
+// a frame. The run then gets one frame less (DTS and PTS).
+// Limits: anything else (a real gap, another skip, the end of the file) is kept as it is. The ffmpeg CLI decodes in
+// order and numbers the frames as they come (-vf setpts=N, as the references of the tests). With B-frames,
+// Stream::placeShiftedFrame() corrects the timestamps that are too low instead.
+void
+FFmpegFile::correctHighRun(Stream& stream)
+{
+    std::deque<Stream::LookaheadPacket>& q = stream._lookahead;
+    q.front().checked = true;
+    // A run that a seek lands in is not corrected (_lastDeliveredTs is unknown after a seek): decode() seeks
+    // kSeekBackSeconds before the requested frame (Stream::seekTs()), more than a run lasts (at most kResyncSeconds).
+    static_assert(Stream::kSeekBackSeconds > Stream::kResyncSeconds, "a seek must land before the run of the requested frame");
+    // The number of frame durations (0, 1 or 2) that the distance d in ticks is within half a frame of, -1 if none
+    const int64_t ticks = stream.frameTicks();
+    auto frameSteps = [ticks](int64_t d) -> int {
+        for (int k = 0; k <= 2; ++k) {
+            if (std::abs(d - k * ticks) * 2 < ticks) {
+                return k;
+            }
+        }
+        return -1;
+    };
+    const int64_t skipTs = DecodingTs(*q.front().pkt);
+    if ((skipTs == int64_t(AV_NOPTS_VALUE)) || (stream._lastDeliveredTs == int64_t(AV_NOPTS_VALUE)) ||
+        (frameSteps(skipTs - stream._lastDeliveredTs) != 2)) {
+        return;
+    }
+    const int64_t window = stream.secondsToTicks(Stream::kResyncSeconds);
+    int64_t prevTs = skipTs;
+    MyAVPacket avPacket;
+    for (size_t i = 1;; ++i) {
+        while (i == q.size()) {
+            if (readPacket(stream, avPacket.pkt()) < 0) {
+                // The end of the file, or a read error, which demuxAndDecode() gets with the next read if it persists
+                // (as the end of the file does): a transient one is lost, which gives no wrong frame.
+                return;
+            }
+            const bool atEnd = DemuxerAtEnd(_context);
+            if (avPacket->stream_index != stream._idx) {
+                notePacketEnd(stream, *avPacket.pkt());
+                av_packet_unref(avPacket.pkt());
+                continue;
+            }
+            if (!stream.pushLookahead(avPacket.pkt(), atEnd)) {
+                av_packet_unref(avPacket.pkt());
+                return;
+            }
+        }
+        const int64_t ts = DecodingTs(*q[i].pkt);
+        if (ts == int64_t(AV_NOPTS_VALUE)) {
+            return;
+        }
+        const int step = frameSteps(ts - prevTs);
+        if (step == 0) {
+            // q[i] repeats the timestamp of q[i - 1]: the run q[0], ..., q[i - 1] is one frame too high
+            for (size_t j = 0; j < i; ++j) {
+                AVPacket* p = q[j].pkt.get();
+                if (p->dts != int64_t(AV_NOPTS_VALUE)) {
+                    p->dts -= ticks;
+                }
+                if (p->pts != int64_t(AV_NOPTS_VALUE)) {
+                    p->pts -= ticks;
+                }
+            }
+            q[i].checked = true;
+            return;
+        }
+        if (step != 1) {
+            return; // (q[i] is checked when it comes first)
+        }
+        q[i].checked = true; // (one frame after the packet before it: not the start of a run)
+        if (ts - skipTs >= window) {
+            return;
+        }
+        prevTs = ts;
+    }
 }
 
 // Seeks to read the first packets of the stream again, never with AVSEEK_FLAG_FRAME, which makes some demuxers (FLV)
@@ -1158,10 +1369,19 @@ FFmpegFile::probeStreamStart(Stream& stream)
     AVFrame* avFrame = av_frame_alloc();
     bool firstPacket = true;
     bool eof = false;
-    // Enough packets for the decoder to output a frame (its delay, with frame threads), but bounded.
+    // Enough packets for the decoder to output a frame (its delay, with frame threads), but bounded. At most
+    // kMaxOpenScanPackets packets of the file are read (e.g. a still picture whose decoder waits for the next one, next
+    // to a long audio track, issue #511): reaching that bound is taken as the end of the stream, and the decoder is
+    // drained, which gives the frames that it holds, so that the first decoded frame is still known (the start of the
+    // stream, see getStreamStartTime()).
     int packetsLeft = stream.getCodecDelay() + 16;
+    int filePackets = 0;
     while (avFrame && !eof && (packetsLeft > 0)) {
-        int res = readPacket(stream, avPacket.pkt());
+        int res = AVERROR_EOF;
+        if (filePackets < kMaxOpenScanPackets) {
+            ++filePackets;
+            res = readPacket(stream, avPacket.pkt());
+        }
         if (res < 0) {
             eof = true;
         } else if (avPacket->stream_index != stream._idx) {
@@ -1211,16 +1431,7 @@ FFmpegFile::probeStreamStart(Stream& stream)
 int64_t
 FFmpegFile::getDiscardedFrames(Stream& stream)
 {
-    int64_t discarded = 0;
-    const int entries = avformat_index_get_entries_count(stream._avstream);
-    for (int i = 0; i < entries; ++i) {
-        const AVIndexEntry* entry = avformat_index_get_entry(stream._avstream, i);
-        if (entry && (entry->flags & AVINDEX_DISCARD_FRAME)) {
-            ++discarded;
-        }
-    }
-
-    return discarded;
+    return DiscardedIndexEntries(stream._avstream);
 }
 
 
@@ -2177,6 +2388,7 @@ FFmpegFile::FFmpegFile(const string& filename)
         }
         stream->_frames = getStreamFrames(*stream);
         stream->_timestampsMayShift = timestampsMayShift(*stream);
+        stream->_correctHighRuns = stream->_timestampsMayShift && packetsInPresentationOrder(*stream);
 
         // save the stream
         _streams.push_back(std::move(stream));
@@ -2258,6 +2470,30 @@ FFmpegFile::getColorspaceMetadata() const
     return (t && t->value) ? std::string(t->value) : std::string();
 }
 
+// The timecode of the first frame of the file (#206): the "timecode" metadata of the first video stream (the one the
+// other streams match, see CheckStreamPropertiesMatch()), else of the format. The MOV demuxer gives the timecode of a
+// tmcd track to the video streams that reference it (mov_parse_tmcd_streams(), FFmpeg n9.0.2 libavformat/mov.c:
+// 11040-11092), and to the format only for a tmcd track that no stream references (export_orphan_timecode(),
+// mov.c:10433-10446); MXF and DV give it to the format (mxfdec.c:2733 and 2750, dv.c:567), MXF also to the stream
+// (mxfdec.c:2481), and Matroska keeps it as a TIMECODE tag of the format (the keys of av_dict_get() are not case
+// sensitive without AV_DICT_MATCH_CASE). The string is given as the file has it (e.g. "01:00:00:00", or "00:59:59;28"
+// in drop-frame), as ffprobe shows it. The timecode of a frame is not given: it would need the frame rate of the tmcd
+// track, and per-frame side data (AV_FRAME_DATA_S12M_TIMECODE) is out of scope.
+std::string
+FFmpegFile::getTimecode() const
+{
+#ifdef OFX_IO_MT_FFMPEG
+    AutoMutex guard(_lock); // (see getColorspaceMetadata())
+#endif
+    const Stream* stream = getStream(0);
+    const AVDictionaryEntry* t = (stream && stream->_avstream->metadata) ? av_dict_get(stream->_avstream->metadata, "timecode", nullptr, 0) : nullptr;
+    if (!t && _context && _context->metadata) {
+        t = av_dict_get(_context->metadata, "timecode", nullptr, 0);
+    }
+
+    return (t && t->value) ? std::string(t->value) : std::string();
+}
+
 const char*
 FFmpegFile::getColorspace() const
 {
@@ -2266,11 +2502,12 @@ FFmpegFile::getColorspace() const
     AutoMutex guard(_lock);
 #endif
 
-    // The preferred colorspace is figured out from a number of sources - initially we look for a number
-    // of different metadata sources that may be present in the file. If these fail we then fall back
-    // to using the codec's underlying storage mechanism - if RGB we default to gamma 1.8, if YCbCr we
-    // default to gamma 2.2 (note prores special case). Note we also ignore the NCLC atom for reading
-    // purposes, as in practise it tends to be incorrect.
+    // The preferred colorspace is figured out from a number of sources - initially we look for a number of different
+    // metadata sources that may be present in the file. If these fail we then fall back to the transfer characteristic
+    // the stream is tagged with (e.g. from the MOV colr atom or the ProRes frame header), then to using the codec's
+    // underlying storage mechanism - if RGB we default to gamma 1.8, if YCbCr we default to gamma 2.2 (note prores
+    // special case). (Only tests/ffmpeg_read_test reports it: ReadFFmpeg guesses the colorspace from the OCIO config
+    // and getColorspaceMetadata().)
 
     // First look for the meta keys that (recent) Nukes would've written, or special cases in Arri meta.
     // Doubles up searching for lower case keys as the ffmpeg searches are case sensitive, and the keys
@@ -2298,34 +2535,36 @@ FFmpegFile::getColorspace() const
         }
     }
 
-    // Special case for prores - the util YUV will report RGB, due to pixel format support, but for
-    // compatibility and consistency with official quicktime, we need to be using 2.2 for 422 material
-    // and 1.8 for 4444. Protected to deal with ffmpeg vagaries.
     // the streams match (see CheckStreamPropertiesMatch()): the first one tells
     const Stream* stream = getStream(0);
-    if (stream && stream->_codecContext && stream->_codecContext->codec_id) {
-        if (stream->_codecContext->codec_id == AV_CODEC_ID_PRORES) {
-            if ((_streams[0]->_codecContext->codec_tag == MKTAG('a', 'p', '4', 'h')) || (_streams[0]->_codecContext->codec_tag == MKTAG('a', 'p', '4', 'x'))) {
-                return "Gamma1.8";
-            } else {
-                return "Gamma2.2";
-            }
-        }
-    }
-    if (stream && stream->_codecContext) {
-        if (stream->_codecContext->color_trc == AVCOL_TRC_BT709 || stream->_codecContext->color_trc == AVCOL_TRC_SMPTE240M) {
+    // The transfer characteristic the stream is tagged with: the one of the stream (AVCodecParameters, from the
+    // container or the frames that avformat_find_stream_info() decoded), not of the codec context, which a decoder may
+    // update from each frame (e.g. the ProRes frame header, libavcodec/proresdec.c:282-284 in FFmpeg n9.0.2), so that
+    // the answer does not depend on the frames decoded so far. When the MOV colour atom and the ProRes frame header
+    // disagree, FFmpeg n8.0.1 reports the header and n9.0.2 the container (libavformat/demux.c:3060-3061 in n8.0.1,
+    // 2584-2597 in n9.0.2).
+    if (stream && stream->_avstream->codecpar) {
+        const AVColorTransferCharacteristic trc = stream->_avstream->codecpar->color_trc;
+        if ((trc == AVCOL_TRC_BT709) || (trc == AVCOL_TRC_SMPTE240M)) {
             return "rec709";
-        } else if (stream->_codecContext->color_trc == AVCOL_TRC_GAMMA22) {
+        } else if (trc == AVCOL_TRC_GAMMA22) {
             return "Gamma2.2";
-        } else if (stream->_codecContext->color_trc == AVCOL_TRC_SMPTE170M) {
+        } else if (trc == AVCOL_TRC_SMPTE170M) {
             return "rec601";
-        } else if (stream->_codecContext->color_trc == AVCOL_TRC_SMPTE2084) {
+        } else if (trc == AVCOL_TRC_SMPTE2084) {
             return "st2084";
-        } else if (stream->_codecContext->color_trc == AVCOL_TRC_IEC61966_2_1) {
+        } else if (trc == AVCOL_TRC_IEC61966_2_1) {
             return "sRGB";
-        } else if (stream->_codecContext->color_trc == AVCOL_TRC_LINEAR) {
+        } else if (trc == AVCOL_TRC_LINEAR) {
             return "linear";
         }
+    }
+    // Untagged ProRes (#341: only a fallback, a tagged file follows its tag, above): for compatibility with QuickTime,
+    // Gamma 2.2 for 4:2:2 material and Gamma 1.8 for 4444. The codec and its 4444 tags are named because this is a
+    // convention of QuickTime, which no property of the stream gives.
+    if (stream && stream->_codecContext && (stream->_codecContext->codec_id == AV_CODEC_ID_PRORES)) {
+        const unsigned tag = stream->_codecContext->codec_tag;
+        return ((tag == MKTAG('a', 'p', '4', 'h')) || (tag == MKTAG('a', 'p', '4', 'x'))) ? "Gamma1.8" : "Gamma2.2";
     }
     // (Stream::isYUV(): the lock is taken above)
     return (stream && stream->isYUV()) ? "Gamma2.2" : "Gamma1.8";
@@ -2414,11 +2653,12 @@ FFmpegFile::isInvalid() const
 }
 
 // Whether the codec only has keyframes: its descriptor has AV_CODEC_PROP_INTRA_ONLY ("Codec uses only intra
-// compression", libavcodec/codec_desc.h:68-72 in FFmpeg 8.0 and 9.0), e.g. ProRes, DNxHD, MJPEG, rawvideo, v210,
-// r210, r10k, HuffYUV, FFVHuff, JPEG-LS, JPEG 2000, Hap, EXR (libavcodec/codec_desc.c), or it is in the list
-// below, which overrides the descriptor: PNG has no AV_CODEC_PROP_INTRA_ONLY (codec_desc.c:470 in FFmpeg 8.0 and 9.0;
-// animated PNG is AV_CODEC_ID_APNG), but each PNG packet is a complete image. The other codecs of the list have
-// AV_CODEC_PROP_INTRA_ONLY in FFmpeg 8.0 and 9.0: they are kept as they were before the descriptor was used.
+// compression", libavcodec/codec_desc.h:68-72 in FFmpeg 8.0 and 9.0), e.g. ProRes, DNxHD, MJPEG, DPX, TIFF, Targa,
+// rawvideo, v210, r210, r10k, HuffYUV, FFVHuff, JPEG-LS, JPEG 2000, Hap, EXR (libavcodec/codec_desc.c), or it is PNG.
+// PNG is the one codec named here, because no generic property tells: its descriptor has no AV_CODEC_PROP_INTRA_ONLY
+// (only AV_CODEC_PROP_LOSSLESS, codec_desc.c:470-475 in FFmpeg n9.0.2; animated PNG is AV_CODEC_ID_APNG),
+// but each PNG packet is a complete image. The other codecs that this list named (ProRes, DNxHD, MJPEG, MJPEG-B, DPX,
+// Targa, TIFF) have the property (codec_desc.c:90, 99, 707, 729, 752, 957 and 1090 in n9.0.2) (#341).
 // AVCodecContext::gop_size does not tell: it is "unused" for decoding (libavcodec/avcodec.h:1016-1021 in FFmpeg 9.0,
 // 1000-1005 in 8.0), and avcodec_alloc_context3() sets it to 12, its default (the "g" option,
 // libavcodec/options_table.h:96 in 9.0, 95 in 8.0, set for video decoders too by init_context_defaults(),
@@ -2428,12 +2668,10 @@ FFmpegFile::isInvalid() const
 static bool
 IsIntraOnly(const AVCodecContext* ctx)
 {
-    const AVCodecID id = ctx->codec_id;
-    if ((id == AV_CODEC_ID_PRORES) || (id == AV_CODEC_ID_DNXHD) || (id == AV_CODEC_ID_MJPEG) || (id == AV_CODEC_ID_MJPEGB) ||
-        (id == AV_CODEC_ID_PNG) || (id == AV_CODEC_ID_DPX) || (id == AV_CODEC_ID_TARGA) || (id == AV_CODEC_ID_TIFF)) {
+    if (ctx->codec_id == AV_CODEC_ID_PNG) {
         return true;
     }
-    const AVCodecDescriptor* desc = avcodec_descriptor_get(id);
+    const AVCodecDescriptor* desc = avcodec_descriptor_get(ctx->codec_id);
 
     return desc && (desc->props & AV_CODEC_PROP_INTRA_ONLY);
 }
@@ -3146,7 +3384,7 @@ FFmpegFile::seekToStart(Stream* stream)
     int64_t ts = 0;
     int seekFlags = AVSEEK_FLAG_FRAME | AVSEEK_FLAG_BACKWARD;
     const int64_t firstTimestamp = (std::min)(stream->_startPTS, stream->_startDTS);
-    if ((firstTimestamp < 0) && !NegativeStartIsPreroll(_context, stream->_avstream)) {
+    if ((firstTimestamp < 0) && !NegativeStartIsPreroll(stream->_avstream)) {
         ts = firstTimestamp;
         seekFlags = AVSEEK_FLAG_BACKWARD;
     }
@@ -3453,6 +3691,12 @@ FFmpegFile::demuxAndDecode(Stream* stream, AVFrame* avFrameOut, int64_t frame, b
             return true; // stop without a picture
         }
         const bool concealsDamage = ConcealsDamage(decodedFrame);
+        if (stream->_correctHighRuns && (decodedFrame->pict_type == AV_PICTURE_TYPE_B)) {
+            // The packets are not in presentation order after all (B-frames that packetsInPresentationOrder() did not
+            // see in the first packets): the runs are not corrected from now on, and placeShiftedFrame() alone places
+            // the frames, as in the streams with B-frames (the packets already corrected keep their timestamps).
+            stream->_correctHighRuns = false;
+        }
         if (!concealsDamage) {
             // (see decode(): the frames decoded without an error, keyframes or not)
             if (IsCleanKeyframe(decodedFrame)) {
@@ -3691,7 +3935,8 @@ FFmpegFile::demuxAndDecode(Stream* stream, AVFrame* avFrameOut, int64_t frame, b
     if (resendPending) {
         av_packet_move_ref(avPacket.pkt(), stream->_pendingPacket);
     }
-    while (resendPending || ((res = readPacket(*stream, avPacket.pkt())) >= 0)) {
+    bool readAtEnd = false; // the demuxer was at the end of the file when the packet was read (readDecodePacket())
+    while (resendPending || ((res = readDecodePacket(*stream, avPacket.pkt(), &readAtEnd)) >= 0)) {
         const bool resending = resendPending;
         resendPending = false;
         if (stream->_restartSingleThread) {
@@ -3714,7 +3959,7 @@ FFmpegFile::demuxAndDecode(Stream* stream, AVFrame* avFrameOut, int64_t frame, b
         // fail, sequentially and after a seek, as before (issue #134).
         // (A packet with a transport error that happens to be the last one of the file, e.g. a TS continuity
         // counter error in the last packet, is also taken as truncated: rare.)
-        if (!resending && (avPacket->flags & AV_PKT_FLAG_CORRUPT) && _context->pb && (avio_size(_context->pb) > 0) && (avio_feof(_context->pb) || (avio_tell(_context->pb) >= avio_size(_context->pb)))) {
+        if (!resending && (avPacket->flags & AV_PKT_FLAG_CORRUPT) && readAtEnd) {
             const int64_t ts = (avPacket->pts != int64_t(AV_NOPTS_VALUE)) ? avPacket->pts : avPacket->dts;
             if (ts != int64_t(AV_NOPTS_VALUE)) {
                 const int truncatedFrame = stream->ptsToFrame(ts);

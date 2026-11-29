@@ -235,6 +235,9 @@
  *       encode with the default encoder of the container
  *     - positive control: an encoder of the menu that is not hidden must render
  *
+ *   ReadFFmpeg, the Start Timecode param (issue #206), with the option --readffmpeg-timecode (only this test): the ffmpeg
+ *   CLI writes a MOV with a timecode and one without; the param must show the timecode of the file after each
+ *   change of the file name (kOfxActionInstanceChanged), empty without one.
  *   ReadFFmpeg, DestroyInstance closes the movie (issue #290), with the option --destroy-closes-file (only this test):
  *     - render a frame, destroy the instance: the movie is no longer open, before Unload; twice, with the movie
  *       rewritten at another size in between: the second instance (maybe at the address of the first one) reads it
@@ -6091,6 +6094,50 @@ int testWriteFFmpegFormatFromFilename(const std::string& outFile)
     return 0;
 }
 
+// Issue #206: the Start Timecode param of ReadFFmpeg shows the timecode of the file (the tmcd track of a MOV, which the
+// demuxer gives to the video stream), set when the file name changes (kOfxActionInstanceChanged), and empty for a file
+// without one. The ffmpeg CLI writes the movies.
+int testReadFFmpegTimecode(const std::string& outFile)
+{
+    std::printf("==== ReadFFmpeg, the Start Timecode param shows the timecode of the file (issue #206) ====\n");
+    const std::string withTc = outFile + ".tc.mov";
+    const std::string withoutTc = outFile + ".notc.mov";
+    // (double quotes: also for cmd.exe, which std::system() uses on MS Windows)
+    const std::string gen = "ffmpeg -y -loglevel error -f lavfi -i \"testsrc2=s=64x48:r=24\" -frames:v 2 -c:v mpeg4 -q:v 2 ";
+    for (const std::string& cmd : { gen + "-timecode 01:02:03:04 \"" + withTc + "\"", gen + "\"" + withoutTc + "\"" }) {
+        if (std::system(cmd.c_str()) != 0) { std::printf("  FAIL: %s\n", cmd.c_str()); return 1; }
+    }
+    OfxPlugin* p = findPlugin("fr.inria.openfx.ReadFFmpeg");
+    if (!p) { std::printf("  FAIL: ReadFFmpeg not found\n"); return 1; }
+    Effect ctx;
+    if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextReader) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+    int failures = 0;
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, 64, 48, 2, kOfxImageEffectContextReader);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); return 1; }
+    const std::pair<std::string, std::string> cases[] = { { withTc, "01:02:03:04" }, { withoutTc, "" }, { withTc, "01:02:03:04" } };
+    for (const auto& c : cases) {
+        setOverrideString(&ctx, kOfxImageEffectFileParamName, c.first);
+        const OfxStatus st = instanceChanged(p, inst, kOfxImageEffectFileParamName);
+        auto it = ctx.params.find("timecode");
+        const std::string got = (it != ctx.params.end() && it->second.hasOv && !it->second.ov.s.empty()) ? it->second.ov.s[0] : std::string();
+        std::printf("  %s: Timecode '%s'\n", c.first.c_str(), got.c_str());
+        if (!ok(st) || (got != c.second)) {
+            std::printf("  FAIL: InstanceChanged = %d, Timecode '%s', expected '%s'\n", st, got.c_str(), c.second.c_str());
+            ++failures;
+        }
+    }
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    std::remove(withTc.c_str());
+    std::remove(withoutTc.c_str());
+    if (!failures) {
+        std::printf("  PASS\n");
+    }
+    return failures;
+}
+
 // Issue #291: the renders of the views of a stereo movie (one video stream per view) share the FFmpegFile of the
 // instance, and ReadFFmpeg is kOfxImageEffectRenderFullySafe. ReadFFmpeg selected the stream of the view, then decoded
 // it in a separate call: a concurrent render of the other view could select its own stream in between, and the render
@@ -6724,6 +6771,8 @@ main(int argc, char** argv)
             failures = testWriterInputConnect(outFile);
         } else if (mode == "--spec-statuses") {
             failures = testWriterStatusCodes(outFile) + testHostInstanceChangedBracketing();
+        } else if (mode == "--readffmpeg-timecode") {
+            failures = testReadFFmpegTimecode(outFile);
         } else if (mode == "--views-concurrent") {
             failures = testReadFFmpegViewsConcurrent(outFile) + testReadFFmpegViewsPixelFormat(outFile + ".pixfmt.mkv");
         } else {

@@ -273,6 +273,8 @@ if(TARGET io_tests_ofx)
   # test-writeffmpeg-begin-failure (#289): a beginSequenceRender that fails after a render of the same instance, then
   # endSequenceRender: no crash, and the next render works
   io_render_test(test-writeffmpeg-begin-failure --begin-failure)
+  # test-readffmpeg-timecode (#206): the Start Timecode param shows the timecode of the file (written by the ffmpeg CLI)
+  io_render_test(test-readffmpeg-timecode --readffmpeg-timecode OUT "${B}/.render_out.i206")
   # test-readffmpeg-destroy-closes-file (#290): DestroyInstance closes the movie file, before Unload
   io_render_test(test-readffmpeg-destroy-closes-file --destroy-closes-file OUT "${B}/.render_out.mov.i290.mov")
   # test-readffmpeg-views-concurrent (#291): concurrent renders of the views of a movie with one video stream per view
