@@ -52,6 +52,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility> // std::move
 #ifdef DEBUG
 #include <cstdio>
@@ -347,7 +348,7 @@ rawvideoFallbackMessage(const AVOutputFormat* fmt,
 
 #define kPluginIdentifier "fr.inria.openfx.WriteFFmpeg"
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 3 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 4 // Increment this when you have fixed a bug or made it faster.
 #define kPluginEvaluation 0 // plugin quality from 0 (bad) to 100 (perfect) or -1 if not evaluated
 
 #define kSupportsRGBA true
@@ -380,6 +381,29 @@ rawvideoFallbackMessage(const AVOutputFormat* fmt,
 #define kParamFPS "fps"
 #define kParamFPSLabel "FPS"
 #define kParamFPSHint "File frame rate"
+
+#define kParamFieldOrder "fieldOrder"
+#define kParamFieldOrderLabel "Field Order"
+#define kParamFieldOrderHint                                                                                                  \
+    "The field order of the video. The images are written as they are: each image holds both fields, interleaved "  \
+    "(WriteFFmpeg does not interlace them). With Top Field First or Bottom Field First, the stream is marked interlaced "   \
+    "(e.g. the 'fiel' atom in QuickTime), and the encoders that can code interlaced pictures (e.g. DNxHD, ProRes, H.264, "  \
+    "MPEG-2) code each image as two fields: the DNxHD Codec Profiles then write their 1080i compression IDs. DNxHR has no " \
+    "interlaced profile. An encoder that can not code interlaced pictures (e.g. mjpeg, mpeg1video, h263p) codes each "   \
+    "image as one picture, and the stream is only marked interlaced: with a warning if it refuses the flags of field "  \
+    "coding, without one if it takes and ignores them (e.g. some HEVC, VP9 and AV1 encoders); png writes Adam7-interlaced " \
+    "images. The images are converted to the pixel format of the encoder (and resized for DNxHD) field by field, so "  \
+    "the number of lines must be even (a multiple of 4 with 4:2:0 chroma). The top field holds the first line of the " \
+    "image (from the top).\n"                               \
+    "If the input is interlaced (its field order is set by the host), the Field Order must not be Progressive."
+#define kParamFieldOrderOptionProgressive "Progressive", "Progressive video (no fields).", "progressive"
+#define kParamFieldOrderOptionTFF "Top Field First", "Interlaced video, the top field first (e.g. 1080i HD).", "tff"
+#define kParamFieldOrderOptionBFF "Bottom Field First", "Interlaced video, the bottom field first (e.g. NTSC DV).", "bff"
+enum FieldOrderEnum {
+    eFieldOrderProgressive = 0,
+    eFieldOrderTFF,
+    eFieldOrderBFF,
+};
 
 #define kParamPrefPixelCoding "prefPixelCoding"
 #define kParamPrefPixelCodingLabel "Pref. Pixel Coding", "Preferred pixel coding."
@@ -613,8 +637,12 @@ enum X26xSpeedEnum {
 
 #define kParamWriteNCLC "writeNCLC"
 #define kParamWriteNCLCLabel "Write NCLC"
-#define kParamWriteNCLCHint \
-    "Write nclc data in the colr atom of the video header. QuickTime only."
+#define kParamWriteNCLCHint                                                                                            \
+    "Write the NCLC codes (color primaries, transfer function and Y'CbCr matrix) of a Y'CbCr stream as the "          \
+    "fn_primaries, fn_transfer_function and fn_matrix metadata of the video stream, which only the containers that "  \
+    "store stream metadata keep (e.g. Matroska and NUT; QuickTime and MP4 only with the movflags use_metadata_tags). " \
+    "The same codes are always written in the stream itself where the container or codec has them (e.g. the colr "   \
+    "atom of QuickTime and MP4, or the VUI of H.264)."
 
 #define kParamOptionsSyntaxHint                                                                                                              \
     "Syntax: a list of key=value pairs, separated by colons or spaces, e.g. \"g=1:bf=0\" or \"g=1 bf=0\". "                                 \
@@ -746,11 +774,12 @@ enum X26xSpeedEnum {
 
 #define kParamDNxHDCodecProfile "DNxHDCodecProfile"
 #define kParamDNxHDCodecProfileLabel "DNxHD Codec Profile"
-#define kParamDNxHDCodecProfileHint "Only for the Avid DNxHD codec, select the target bit rate for the encoded movie. DNxHD only encodes 1920x1080 and 1280x720 (DNxHD 440x and 36: 1920x1080 only), and the stream is resized to 1920x1080 if its size is neither; its bitrate depends on the frame rate. DNxHR is resolution-independent, but FFmpeg's encoder needs at least 256x120 pixels. Writing in thin-raster HDV format (1440x1080) is not supported by this plug-in, although FFmpeg supports it.\nA frame that does not fit in the bit rate (e.g. noise in DNxHR 444) fails to encode. Do not set qmax above 256 in Codec Options: FFmpeg's encoder may crash."
+#define kParamDNxHDCodecProfileHint "Only for the Avid DNxHD codec, select the target bit rate for the encoded movie. DNxHD only encodes 1920x1080 and 1280x720 (DNxHD 440x and 36: 1920x1080 only), and the stream is resized to 1920x1080 if its size is neither; its bitrate depends on the frame rate. With the Field Order Top or Bottom Field First, DNxHD 220x, 220 and 145 write 1920x1080i (1080i/50 at 25 fps, 1080i/59.94 at 29.97 fps). DNxHD 145 also writes the thin-raster HDV sizes 1440x1080 (progressive or interlaced) and 960x720 as they are (their pixel aspect ratio, 4/3, is the one of the input); the other DNxHD profiles resize them to 1920x1080. DNxHR is resolution-independent and progressive, but FFmpeg's encoder needs at least 256x120 pixels.\nA frame that does not fit in the bit rate (e.g. noise in DNxHR 444) fails to encode. Do not set qmax above 256 in Codec Options: FFmpeg's encoder may crash."
 // The smallest image FFmpeg's dnxhd encoder accepts (libavcodec/dnxhdenc.c:406-410 at n9.1, :407-411 at n8.0)
 constexpr int kDNxHRMinWidth = 256;
 constexpr int kDNxHRMinHeight = 120;
 #define kParamDNxHDCodecProfileOptionHR444 "DNxHR 444", "DNxHR 4:4:4 (10 bit, RGB, 4.5:1 compression)", "dnxhr444"
+#define kParamDNxHDCodecProfileOptionHR444YUV "DNxHR 444 Y'CbCr", "DNxHR 4:4:4 (10 bit, Y'CbCr 4:4:4 with the BT.709 matrix, 4.5:1 compression). DNxHR 444 is RGB.", "dnxhr444yuv"
 #define kParamDNxHDCodecProfileOptionHRHQX "DNxHR HQX", "DNxHR High Quality (10 bit, 4:2:2 chroma sub-sampling, 5.5:1 compression)", "dnxhrhqx"
 #define kParamDNxHDCodecProfileOptionHRHQ "DNxHR HQ", "DNxHR High Quality (8 bit, 4:2:2 chroma sub-sampling, 4.5:1 compression)", "dnxhrhq"
 #define kParamDNxHDCodecProfileOptionHRSQ "DNxHR SQ", "DNxHR Standard Quality (8 bit, 4:2:2 chroma sub-sampling, 7:1 compression)", "dnxhrsq"
@@ -772,62 +801,139 @@ enum DNxHDCodecProfileEnum {
     eDNxHDCodecProfile220,
     eDNxHDCodecProfile145,
     eDNxHDCodecProfile36,
+    // #315: after the others, so that the indices of the options of WriteFFmpeg 1.3 do not change
+    eDNxHDCodecProfileHR444YUV,
 };
 
-// #305: the bitrate (in Mbit/s) that makes FFmpeg's dnxhd encoder use the compression ID (CID) of a DNxHD profile in
-// 1920x1080 or 1280x720 (is720p), at the frame rate frameRate (rounded down), or 0 if that profile does not exist in
-// that size (DNxHD 440x and 36 are 1080p only).
-// FFmpeg's encoder only uses the bitrate to choose the CID: ff_dnxhd_find_cid() (libavcodec/dnxhddata.c:1127, the
-// same in n8.0, n9.0.2 and n9.1) returns the first CID of the frame size and bit depth (8 for yuv422p, 10 for
-// yuv422p10) whose bit_rates (dnxhd_cid_table, dnxhddata.c:937) contain bit_rate / 1000000, and avcodec_open2()
-// fails if there is none. It never checks the frame rate: the bitrate of the stream is the frame size of the CID
-// times the frame rate (SMPTE ST 2019-1:2016, section 7.1 and Table C.1). The bitrates below are those of FFmpeg's
-// bit_rates, by frame rate; the hints use Avid's names (the table "Avid DNxHD family of mastering resolutions" in
-// "Avid DNxHD Technology", 2012, p. 9,
-// https://web.archive.org/web/20160304091149/http://www.avid.com/static/resources/US/documents/DNxHD.pdf).
-// FFmpeg lists no 220 for CID 1235 and no 110 for CID 1250 (the 29.97 fps bitrates): another bitrate of the same CID
-// gives the same stream.
-static int
-dnxhdBitrateMbps(DNxHDCodecProfileEnum profile,
-                 bool is720p,
-                 int frameRate)
+// Is the profile one of DNxHR, which is resolution-independent?
+static bool
+isDNxHR(DNxHDCodecProfileEnum profile)
 {
-    // the bitrates at 23.976/24, 25, 29.97/30, 50 and 59.94/60 fps
-    static const std::array<int, 5> cid1235 = { 175, 185, 185, 365, 440 }; // 1920x1080, 10 bit (220 at 29.97 fps)
-    static const std::array<int, 5> cid1238 = { 175, 185, 220, 365, 440 }; // 1920x1080, 8 bit
-    static const std::array<int, 5> cid1237 = { 115, 120, 145, 240, 290 }; // 1920x1080, 8 bit
-    static const std::array<int, 5> cid1253 = { 36, 36, 45, 75, 90 }; // 1920x1080, 8 bit
-    static const std::array<int, 5> cid1250 = { 90, 90, 90, 180, 220 }; // 1280x720, 10 bit (110 at 29.97 fps)
-    static const std::array<int, 5> cid1251 = { 90, 90, 110, 180, 220 }; // 1280x720, 8 bit
-    static const std::array<int, 5> cid1252 = { 60, 60, 75, 120, 145 }; // 1280x720, 8 bit
-    const std::array<int, 5>* mbs = nullptr;
     switch (profile) {
-    case eDNxHDCodecProfile440x:
-        mbs = is720p ? nullptr : &cid1235;
-        break;
-    case eDNxHDCodecProfile220x:
-        mbs = is720p ? &cid1250 : &cid1235;
-        break;
-    case eDNxHDCodecProfile220:
-        mbs = is720p ? &cid1251 : &cid1238;
-        break;
-    case eDNxHDCodecProfile145:
-        mbs = is720p ? &cid1252 : &cid1237;
-        break;
-    case eDNxHDCodecProfile36:
-        mbs = is720p ? nullptr : &cid1253;
-        break;
     case eDNxHDCodecProfileHR444:
+    case eDNxHDCodecProfileHR444YUV:
     case eDNxHDCodecProfileHRHQX:
     case eDNxHDCodecProfileHRHQ:
     case eDNxHDCodecProfileHRSQ:
     case eDNxHDCodecProfileHRLB:
-        // DNxHR is resolution-independent, its CID is chosen by the profile option
+        return true;
+    case eDNxHDCodecProfile440x:
+    case eDNxHDCodecProfile220x:
+    case eDNxHDCodecProfile220:
+    case eDNxHDCodecProfile145:
+    case eDNxHDCodecProfile36:
         break;
     }
-    if (!mbs) {
-        return 0;
+
+    return false;
+}
+
+// The name of a DNxHD profile (not DNxHR), as in the DNxHD Codec Profile menu.
+static const char*
+dnxhdProfileName(DNxHDCodecProfileEnum profile)
+{
+    switch (profile) {
+    case eDNxHDCodecProfile440x:
+        return AVID_DNXHD_422_440X_NAME;
+    case eDNxHDCodecProfile220x:
+        return AVID_DNXHD_422_220X_NAME;
+    case eDNxHDCodecProfile220:
+        return AVID_DNXHD_422_220_NAME;
+    case eDNxHDCodecProfile145:
+        return AVID_DNXHD_422_145_NAME;
+    case eDNxHDCodecProfile36:
+        return AVID_DNXHD_422_36_NAME;
+    case eDNxHDCodecProfileHR444:
+    case eDNxHDCodecProfileHR444YUV:
+    case eDNxHDCodecProfileHRHQX:
+    case eDNxHDCodecProfileHRHQ:
+    case eDNxHDCodecProfileHRSQ:
+    case eDNxHDCodecProfileHRLB:
+        break;
     }
+
+    return "DNxHR";
+}
+
+// #305: the bitrate (in Mbit/s) that makes FFmpeg's dnxhd encoder use the compression ID (CID) of a DNxHD profile.
+// FFmpeg's encoder only uses the bitrate to choose the CID: ff_dnxhd_find_cid() (libavcodec/dnxhddata.c:1127, the
+// same in n8.0, n9.0.2 and n9.1) returns the first CID of the frame size, interlacing (AV_CODEC_FLAG_INTERLACED_DCT)
+// and bit depth (8 for yuv422p, 10 for yuv422p10) whose bit_rates (dnxhd_cid_table, dnxhddata.c:937) contain
+// bit_rate / 1000000, and avcodec_open2() fails if there is none. It never checks the frame rate: the bitrate of the
+// stream is the frame size of the CID times the frame rate (SMPTE ST 2019-1:2016, section 7.1 and Table C.1). The
+// bitrates below are those of FFmpeg's bit_rates, by frame rate; the hints use Avid's names (the table "Avid DNxHD
+// family of mastering resolutions" in "Avid DNxHD Technology", 2012, p. 9,
+// https://web.archive.org/web/20160304091149/http://www.avid.com/static/resources/US/documents/DNxHD.pdf).
+// FFmpeg lists no 220 for CID 1235 and no 110 for CID 1250 (the 29.97 fps bitrates): another bitrate of the same CID
+// gives the same stream. The CIDs of each profile:
+// - 1080p: the full-raster CIDs 1235, 1238, 1237 and 1253; 720p: 1250, 1251 and 1252;
+// - 1080i (#332): 1241 (10 bit), 1243 and 1242 (8 bit), at 25 fps (1080i/50) or 29.97 fps (1080i/59.94);
+// - thin raster (#314, the HDV raster sizes of SMPTE ST 2019-1 Table C.1, whose pixels are 4/3 wide): only the 8-bit
+//   CIDs 1244 (1440x1080i, the same bitrates as 1242), 1259 (1440x1080p) and 1258 (960x720p). They are written by
+//   DNxHD 145, the profile of CID 1244; FFmpeg's encoder only writes CID 1260 (1440x1080i, the other thin-raster
+//   CID) with strict_std_compliance at experimental (DNXHD_MBAFF, dnxhddata.c:1143-1147).
+//   FFmpeg's bit_rates of CID 1259 and 1258 do not follow the frame rate: the closest ones are used.
+struct DNxHDCidEntry {
+    DNxHDCodecProfileEnum profile;
+    int width;
+    int height;
+    bool interlaced;
+    int cid;
+    std::array<int, 5> mbps; // at 23.976/24, 25, 29.97/30, 50 and 59.94/60 fps
+};
+static const DNxHDCidEntry kDNxHDCids[] = {
+    { eDNxHDCodecProfile440x, 1920, 1080, false, 1235, { 175, 185, 185, 365, 440 } },
+    { eDNxHDCodecProfile220x, 1920, 1080, false, 1235, { 175, 185, 185, 365, 440 } },
+    { eDNxHDCodecProfile220x, 1280, 720, false, 1250, { 90, 90, 90, 180, 220 } },
+    { eDNxHDCodecProfile220x, 1920, 1080, true, 1241, { 185, 185, 220, 220, 220 } },
+    { eDNxHDCodecProfile220, 1920, 1080, false, 1238, { 175, 185, 220, 365, 440 } },
+    { eDNxHDCodecProfile220, 1280, 720, false, 1251, { 90, 90, 110, 180, 220 } },
+    { eDNxHDCodecProfile220, 1920, 1080, true, 1243, { 185, 185, 220, 220, 220 } },
+    { eDNxHDCodecProfile145, 1920, 1080, false, 1237, { 115, 120, 145, 240, 290 } },
+    { eDNxHDCodecProfile145, 1280, 720, false, 1252, { 60, 60, 75, 120, 145 } },
+    { eDNxHDCodecProfile145, 1920, 1080, true, 1242, { 120, 120, 145, 145, 145 } },
+    { eDNxHDCodecProfile145, 1440, 1080, true, 1244, { 120, 120, 145, 145, 145 } },
+    { eDNxHDCodecProfile145, 1440, 1080, false, 1259, { 84, 84, 100, 110, 110 } },
+    { eDNxHDCodecProfile145, 960, 720, false, 1258, { 42, 42, 60, 75, 115 } },
+    { eDNxHDCodecProfile36, 1920, 1080, false, 1253, { 36, 36, 45, 75, 90 } },
+};
+
+// The CID of a DNxHD profile in this size and interlacing (see kDNxHDCids), or nullptr if there is none (and for the
+// DNxHR profiles, which are resolution-independent: their CID is chosen by the profile option).
+static const DNxHDCidEntry*
+dnxhdCid(DNxHDCodecProfileEnum profile,
+         int width,
+         int height,
+         bool interlaced)
+{
+    for (const DNxHDCidEntry& e : kDNxHDCids) {
+        if ((e.profile == profile) && (e.width == width) && (e.height == height) && (e.interlaced == interlaced)) {
+            return &e;
+        }
+    }
+
+    return nullptr;
+}
+
+// Does a DNxHD profile have a CID in this interlacing, in any size?
+static bool
+dnxhdHasInterlacing(DNxHDCodecProfileEnum profile,
+                    bool interlaced)
+{
+    for (const DNxHDCidEntry& e : kDNxHDCids) {
+        if ((e.profile == profile) && (e.interlaced == interlaced)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// The bitrate (in Mbit/s) of a CID at the frame rate frameRate (rounded down).
+static int
+dnxhdBitrateMbps(const DNxHDCidEntry& cid,
+                 int frameRate)
+{
     size_t i = 0; // 23.976 or 24 fps
     if (frameRate > 50) {
         i = 4;
@@ -839,7 +945,7 @@ dnxhdBitrateMbps(DNxHDCodecProfileEnum profile,
         i = 1;
     }
 
-    return (*mbs)[i];
+    return cid.mbps[i];
 }
 
 #define kParamDNxHDEncodeVideoRange "DNxHDEncodeVideoRange"
@@ -852,7 +958,7 @@ dnxhdBitrateMbps(DNxHDCodecProfileEnum profile,
     "The pixel values are written in this range, and the stream is tagged with it (in the ACLR atom in QuickTime). " \
     "Full Range writes full-range samples tagged as \"RGB\" in the ACLR atom, which is how FFmpeg reads them back, " \
     "but FFmpeg's DNxHD encoder only declares the legal range, and Avid tools may expect legal-range samples.\n"     \
-    "DNxHR 444 is written as RGB, which is always full range."
+    "DNxHR 444 is written as RGB, which is always full range (DNxHR 444 Y'CbCr is written in this range)."
 #define kParamDNxHDEncodeVideoRangeOptionFull "Full Range", "", "full"
 #define kParamDNxHDEncodeVideoRangeOptionVideo "Video Range", "", "video"
 
@@ -869,10 +975,6 @@ enum HapFormatEnum {
 
 #define STR_HELPER(x) #x
 #define STR(x) STR_HELPER(x)
-
-// The fourccs for MJPEGA, MJPEGB, and Photo JPEG
-static const char* kJpegCodecs[] = { "jpeg", "mjpa", "mjpb" };
-static const int kNumJpegCodecs = sizeof(kJpegCodecs) / sizeof(kJpegCodecs[0]);
 
 // A bitrate in Mbit/s (a param, at least 0) in bit/s, as an int64_t (AVCodecContext::bit_rate, rc_max_rate), clamped to
 // [0, INT_MAX kbit/s] before the conversion: some encoders (e.g. libx264) take the bitrate in kbit/s as an int, and fail
@@ -973,21 +1075,17 @@ parseDigits(const char*& p,
     return true;
 }
 
-// Is the muxer one of the mov family (libavformat/movenc.c), which may write the timecode as a tmcd track?
+// Does the muxer have the private option name (an AVOption of its AVClass, not an AV_OPT_TYPE_CONST)? With
+// AV_OPT_SEARCH_FAKE_OBJ, av_opt_find() searches the class without a muxer instance (see encoderOption()).
 static bool
-isMovMuxer(const AVOutputFormat* fmt)
+muxerHasOption(const AVOutputFormat* fmt,
+               const char* name)
 {
-    if (!fmt || !fmt->name) {
+    if (!fmt || !fmt->priv_class) {
         return false;
     }
-    static const char* const movMuxers[] = { "mov", "mp4", "ipod", "psp", "3gp", "3g2", "ismv", "f4v", "avif" };
-    for (const char* name : movMuxers) {
-        if (!std::strcmp(fmt->name, name)) {
-            return true;
-        }
-    }
 
-    return false;
+    return av_opt_find(const_cast<const AVClass**>(&fmt->priv_class), name, nullptr, 0, AV_OPT_SEARCH_FAKE_OBJ) != nullptr;
 }
 
 // Parse and validate a start timecode, HH:MM:SS:FF (or HH:MM:SS;FF for drop-frame), at the given
@@ -1055,25 +1153,12 @@ parseTimecode(const string& str,
     return true;
 }
 
+// JPEG (Photo JPEG, MJPEG-A and MJPEG-B) is always Rec. 601 (JFIF, https://www.w3.org/Graphics/JPEG/jfif3.pdf, p. 3):
+// tested on the codec ID (#340), which FFmpeg has no property for.
 static bool
-IsJpeg(ChoiceParam* codecParam,
-       int codecValue)
+isJpegCodec(AVCodecID codecId)
 {
-    string strCodec;
-
-    codecParam->getOption(codecValue, strCodec);
-
-    // Check the fourcc for a JPEG codec
-    for (int i = 0; i < kNumJpegCodecs; ++i) {
-        const char* codec = kJpegCodecs[i];
-        // All labels start with the fourcc.
-        const bool startsWithCodec = (strCodec.find(codec) == 0);
-        if (startsWithCodec) {
-            return true;
-        }
-    }
-
-    return false;
+    return (codecId == AV_CODEC_ID_MJPEG) || (codecId == AV_CODEC_ID_MJPEGB);
 }
 
 // check if codec is compatible with format.
@@ -1091,141 +1176,44 @@ codecCompatible(const AVOutputFormat* ofmt,
     return (avformat_query_codec(ofmt, codec_id, FF_COMPLIANCE_NORMAL) == 1 || (fmt == "mxf" && (codec_id == AV_CODEC_ID_MPEG2VIDEO || codec_id == AV_CODEC_ID_DNXHD || codec_id == AV_CODEC_ID_DVVIDEO || codec_id == AV_CODEC_ID_H264)) || (fmt == "mpegts" && (codec_id == AV_CODEC_ID_MPEG1VIDEO || codec_id == AV_CODEC_ID_MPEG2VIDEO || codec_id == AV_CODEC_ID_MPEG4 || codec_id == AV_CODEC_ID_H264 || codec_id == AV_CODEC_ID_HEVC || codec_id == AV_CODEC_ID_CAVS || codec_id == AV_CODEC_ID_DIRAC)) || (fmt == "mpeg" && (codec_id == AV_CODEC_ID_MPEG1VIDEO || codec_id == AV_CODEC_ID_H264)));
 }
 
-// The error when the container does not support the codec (!codecCompatible(ofmt, codec->id)), uncapitalized.
-static string
-codecNotInContainerError(const AVCodec* codec,
-                         const AVOutputFormat* ofmt)
+// The description of an encoder in the Codec menu, if it is not its long name: the QuickTime name of JPEG, and what
+// rawvideo writes, which its long name ("raw video") does not say, and DNxHR, which the long name of the dnxhd encoder
+// ("VC3/DNxHD") does not name although the encoder writes it (the DNxHD Codec Profile menu).
+static const char*
+codecMenuDescription(const AVCodec* codec)
 {
-    return string("codec ") + codec->name + " is not supported in container " + ofmt->name;
+    if (codec->id == AV_CODEC_ID_MJPEG) {
+        return "Photo JPEG";
+    }
+    if (codec->id == AV_CODEC_ID_RAWVIDEO) {
+        return "Uncompressed RGB or Y'CbCr (pixel format from the container and the Pref. params)";
+    }
+    if (codec->id == AV_CODEC_ID_DNXHD) {
+        return "Avid DNxHD / DNxHR / SMPTE VC-3";
+    }
+
+    return codec->long_name ? codec->long_name : codec->name;
 }
 
-typedef map<string, string> CodecMap;
-static CodecMap
-CreateCodecKnobLabelsMap()
+// The label of an encoder in the Codec menu (#344): the FourCC of its codec in QuickTime, or else in AVI (the tag tables
+// of the mov and avi muxers, FFmpeg n9.0.2 libavformat/isom_tags.c:370 and riff.c:649), a tab, its description and its
+// name in brackets, e.g. "avc1\tlibx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 [libx264]". A codec with no tag in
+// either table gets no FourCC.
+static string
+codecMenuLabel(const AVCodec* codec)
 {
-    CodecMap m;
-
-    // Video codecs.
-    m["avrp"] = "AVrp\tAvid 1:1 10-bit RGB Packer";
-    m["ayuv"] = "AYUV\tUncompressed packed MS 4:4:4:4";
-    m["cfhd"] = "CFHD\tGoPro Cineform HD";
-    m["cinepak"] = "cvid\tCinepak";
-    m["dnxhd"] = "AVdn\tAvid DNxHD / DNxHR / SMPTE VC-3";
-    m["dpx"] = "dpx \tDPX (Digital Picture Exchange) image";
-    m["exr"] = "exr \tEXR image";
-    m["ffv1"] = "FFV1\tFFmpeg video codec #1";
-    m["ffvhuff"] = "FFVH\tHuffyuv FFmpeg variant";
-    m["flv"] = "FLV1\tFLV / Sorenson Spark / Sorenson H.263 (Flash Video)";
-    m["gif"] = "gif \tGIF (Graphics Interchange Format)";
-    m["h263p"] = "H263\tH.263+ / H.263-1998 / H.263 version 2";
-    m["hap"] = "Hap1\tVidvox Hap";
-    m["huffyuv"] = "HFYU\tHuffYUV";
-    m["jpeg2000"] = "mjp2\tJPEG 2000";
-    m["jpegls"] = "MJLS\tJPEG-LS";
-    m["libaom-av1"] = "AV1\tlibaom AV1 encoder";
-    m["libopenh264"] = "H264\tCisco libopenh264 H.264/MPEG-4 AVC encoder";
-    m["libopenjpeg"] = "mjp2\tOpenJPEG JPEG 2000";
-    m["librav1e"] = "AV1\trav1e AV1 encoder";
-    m["libschroedinger"] = "drac\tSMPTE VC-2 (previously BBC Dirac Pro)";
-    m["libtheora"] = "theo\tTheora";
-    m["libvpx"] = "VP80\tOn2 VP8"; // write doesn't work yet
-    m["libvpx-vp9"] = "VP90\tGoogle VP9";
-    m["libx264"] = "avc1\tH.264 / AVC / MPEG-4 AVC / MPEG-4 part 10";
-    m["libx264rgb"] = "avc1\tH.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 RGB";
-    m["libx265"] = "hev1\tH.265 / HEVC (High Efficiency Video Coding)";
-    m["libxavs"] = "CAVS\tChinese AVS (Audio Video Standard)"; // disabled in allowlist
-
-    m["libxvid"] = "mp4v\tMPEG-4 part 2";
-    m["ljpeg"] = "LJPG\tLossless JPEG";
-    m["mjpeg"] = "jpeg\tPhoto JPEG";
-    m["mpeg1video"] = "m1v \tMPEG-1 Video"; // disabled in allowlist (random blocks)
-    m["mpeg2video"] = "m2v1\tMPEG-2 Video";
-    m["mpeg4"] = "mp4v\tMPEG-4 part 2";
-    m["msmpeg4v2"] = "MP42\tMPEG-4 part 2 Microsoft variant version 2";
-    m["msmpeg4"] = "3IVD\tMPEG-4 part 2 Microsoft variant version 3";
-    m["png"] = "png \tPNG (Portable Network Graphics) image";
-    m["qtrle"] = "rle \tQuickTime Animation (RLE) video";
-    m["r10k"] = "R10k\tAJA Kona 10-bit RGB Codec"; // disabled in allowlist
-    m["r210"] = "r210\tUncompressed RGB 10-bit"; // disabled in allowlist
-    m["rawvideo"] = "raw \tUncompressed RGB or Y'CbCr (pixel format from the container and the Pref. params)";
-    m["svq1"] = "SVQ1\tSorenson Vector Quantizer 1 / Sorenson Video 1 / SVQ1";
-    m["targa"] = "tga \tTruevision Targa image";
-    m["tiff"] = "tiff\tTIFF image";
-    m["v210"] = "v210\tUncompressed 10-bit 4:2:2";
-    m["v308"] = "v308\tUncompressed 8-bit 4:4:4";
-    m["v408"] = "v408\tUncompressed 8-bit QT 4:4:4:4";
-    m["v410"] = "v410\tUncompressed 4:4:4 10-bit";
-    m["vc2"] = "drac\tSMPTE VC-2 (previously BBC Dirac Pro)";
-
-    // add the FFmpeg encoder name at the end of each codec description
-    for (CodecMap::iterator it = m.begin(); it != m.end(); ++it) {
-        it->second += " [";
-        it->second += it->first;
-        it->second += ']';
+    const AVCodecTag* const movTags[] = { avformat_get_mov_video_tags(), nullptr };
+    const AVCodecTag* const riffTags[] = { avformat_get_riff_video_tags(), nullptr };
+    unsigned int tag = 0;
+    if (!av_codec_get_tag2(movTags, codec->id, &tag) || !tag) {
+        tag = 0;
+        if (!av_codec_get_tag2(riffTags, codec->id, &tag)) {
+            tag = 0;
+        }
     }
+    char fourcc[AV_FOURCC_MAX_STRING_SIZE] = { 0 };
 
-    return m;
-} // CreateCodecKnobLabelsMap
-
-// MPEG-2 codecs (non-SD)
-#if 0
-
-// HDV
-m["hdv1"]          = "MPEG2 HDV 720p30";
-m["hdv2"]          = "MPEG2 HDV 1080i60";
-m["hdv3"]          = "MPEG2 HDV 1080i50";
-m["hdv4"]          = "MPEG2 HDV 720p24";
-m["hdv5"]          = "MPEG2 HDV 720p25";
-m["hdv6"]          = "MPEG2 HDV 1080p24";
-m["hdv7"]          = "MPEG2 HDV 1080p25";
-m["hdv8"]          = "MPEG2 HDV 1080p30";
-m["hdv9"]          = "MPEG2 HDV 720p60 JVC";
-m["hdva"]          = "MPEG2 HDV 720p50";
-
-// XDCAM
-m["xdv1"]          = "XDCAM EX 720p30 35Mb/s";
-m["xdv2"]          = "XDCAM HD 1080i60 35Mb/s";
-m["xdv3"]          = "XDCAM HD 1080i50 35Mb/s";
-m["xdv4"]          = "XDCAM EX 720p24 35Mb/s";
-m["xdv5"]          = "XDCAM EX 720p25 35Mb/s";
-m["xdv6"]          = "XDCAM HD 1080p24 35Mb/s";
-m["xdv7"]          = "XDCAM HD 1080p25 35Mb/s";
-m["xdv8"]          = "XDCAM HD 1080p30 35Mb/s";
-m["xdv9"]          = "XDCAM EX 720p60 35Mb/s";
-m["xdva"]          = "XDCAM EX 720p50 35Mb/s";
-
-m["xdvb"]          = "XDCAM EX 1080i60 50Mb/s CBR";
-m["xdvc"]          = "XDCAM EX 1080i50 50Mb/s CBR";
-m["xdvd"]          = "XDCAM EX 1080p24 50Mb/s CBR";
-m["xdve"]          = "XDCAM EX 1080p25 50Mb/s CBR";
-m["xdvf"]          = "XDCAM EX 1080p30 50Mb/s CBR";
-
-m["xd51"]          = "XDCAM HD422 720p30 50Mb/s CBR";
-m["xd54"]          = "XDCAM HD422 720p24 50Mb/s CBR";
-m["xd55"]          = "XDCAM HD422 720p25 50Mb/s CBR";
-m["xd59"]          = "XDCAM HD422 720p60 50Mb/s CBR";
-m["xd5a"]          = "XDCAM HD422 720p50 50Mb/s CBR";
-m["xd5b"]          = "XDCAM HD422 1080i60 50Mb/s CBR";
-m["xd5c"]          = "XDCAM HD422 1080i50 50Mb/s CBR";
-m["xd5d"]          = "XDCAM HD422 1080p24 50Mb/s CBR";
-m["xd5e"]          = "XDCAM HD422 1080p25 50Mb/s CBR";
-m["xd5f"]          = "XDCAM HD422 1080p30 50Mb/s CBR";
-
-m["xdhd"]          = "XDCAM HD 540p";
-m["xdh2"]          = "XDCAM HD422 540p";
-
-#endif
-
-static const CodecMap kCodecKnobLabels = CreateCodecKnobLabelsMap();
-static const char*
-getCodecKnobLabel(const char* codecShortName)
-{
-    CodecMap::const_iterator it = kCodecKnobLabels.find(string(codecShortName));
-    if (it != kCodecKnobLabels.end()) {
-        return it->second.c_str();
-    } else {
-        return nullptr;
-    }
+    return string(tag ? av_fourcc_make_string(fourcc, tag) : "") + '\t' + codecMenuDescription(codec) + " [" + codec->name + ']';
 }
 
 static const char*
@@ -1994,6 +1982,18 @@ private:
 
     /** @brief the effect is about to be actively edited by a user, called when the first user interface is opened on an instance */
     virtual void beginEdit(void) OVERRIDE FINAL;
+    // The render sets and clears the persistent message from beginSequenceRender to endSequenceRender, also in
+    // GenericWriterPlugin (e.g. "Another render is currently active"): see _shownSettingsMessage.
+    virtual void beginSequenceRender(const BeginSequenceRenderArguments& args) OVERRIDE FINAL
+    {
+        setRenderActive(true);
+        GenericWriterPlugin::beginSequenceRender(args);
+    }
+    virtual void endSequenceRender(const EndSequenceRenderArguments& args) OVERRIDE FINAL
+    {
+        ScopeExit renderInactive([this] { setRenderActive(false); });
+        GenericWriterPlugin::endSequenceRender(args);
+    }
     virtual void beginEncode(const string& filename, const OfxRectI& rodPixel, float pixelAspectRatio, const BeginSequenceRenderArguments& args) OVERRIDE FINAL;
     virtual void endEncode(const EndSequenceRenderArguments& args) OVERRIDE FINAL;
     virtual void encode(const string& filename,
@@ -2034,6 +2034,9 @@ private:
     const AVOutputFormat* initFormat(const string* filename = nullptr) const;
     bool writesTimecodeTrack(const AVOutputFormat* fmt) const;
     bool getStartTimecode(const AVOutputFormat* fmt, string* canonical, string* error) const;
+    string fieldOrderError() const;
+    string fieldOrderWarnings(const AVCodec* videoCodec, AVPixelFormat target) const;
+    bool setFieldCoding(AVCodecContext* avCodecContext, const AVCodec* videoCodec) const;
     string getSettingsErrors() const;
     string getSettingsWarnings() const;
     string encodeWarnings(const AVOutputFormat* fmt,
@@ -2044,6 +2047,8 @@ private:
                           AVPixelFormat target,
                           AVPixelFormat alphaFormat) const;
     void updatePersistentMessage();
+    void forgetShownSettingsMessage();
+    void setRenderActive(bool active);
     const AVCodec* initCodec(const AVOutputFormat* fmt) const;
     string missingEncoderError() const;
 
@@ -2065,10 +2070,13 @@ private:
                                  AVPixelFormat& outTargetPixelFormat) const;
 
     void updateBitrateToleranceRange();
-    bool isRec709Format(const int height) const;
+    static bool isRec709Format(AVCodecID codecId, int height);
+    static bool isInterlaced(const AVCodecContext* avCodecContext)
+    {
+        return (avCodecContext->field_order == AV_FIELD_TB) || (avCodecContext->field_order == AV_FIELD_BT);
+    }
     bool isPalFormat(const AVRational& displayRatio) const;
     void setColorTags(AVCodecContext* avCodecContext, AVStream* avStream, AVPixelFormat pixelFormat) const;
-    static bool IsYUVFromShortName(const char* shortName, int codecProfile);
     static AVPixelFormat GetRGBPixelFormatFromBitDepth(const int bitDepth, const bool hasAlpha);
     static CodecParams GetCodecSupportedParams(const AVCodec* codec);
     struct ActiveRateControl {
@@ -2136,6 +2144,7 @@ private:
     int _frameStep;
     ChoiceParam* _format;
     DoubleParam* _fps;
+    ChoiceParam* _fieldOrder;
     ChoiceParam* _prefPixelCoding;
     ChoiceParam* _prefBitDepth;
     BooleanParam* _prefAlpha;
@@ -2161,6 +2170,27 @@ private:
     // the warnings about the file being written (see encodeWarnings()), shown again at the end of the render, since
     // GenericWriterPlugin::render() clears the persistent message after each frame
     string _encodeWarnings;
+    // #149: the persistent message that updatePersistentMessage() last set (an error, or a warning, or cleared if the
+    // text is empty), if known, so that it is not set again when it did not change. It is only known while nothing else
+    // sets or clears the message: forgetShownSettingsMessage() makes it unknown, before the other code of the main
+    // thread actions that may change it (checkCodec(), GenericWriterPlugin::changedParam(), changedClip(), which a host
+    // may call after it cleared the message itself, e.g. Natron when a deleted node is restored), and it is never known
+    // during a sequence render (_renderDepth, the number of sequence renders from beginSequenceRender to
+    // endSequenceRender, whatever their result: a host that does not call endSequenceRender after a failed
+    // beginSequenceRender leaves it above 0, and the message is then always set, as before #149) or after encode() (a
+    // render that a host does not bracket with beginSequenceRender and endSequenceRender; GenericWriterPlugin::render()
+    // clears the message after encode(), so a message set by the main thread meanwhile is lost: accepted).
+    struct ShownSettingsMessage {
+        bool known = false;
+        bool isError = false;
+        string text;
+    };
+    ShownSettingsMessage _shownSettingsMessage;
+    unsigned long _shownSettingsMessageGeneration = 0; // incremented each time it is made unknown
+    int _renderDepth = 0;
+    // guards _shownSettingsMessage, _shownSettingsMessageGeneration and _renderDepth only: a leaf lock (the host is
+    // not called while it is held), since the render threads make the message unknown while the main thread sets it
+    mutable std::mutex _shownSettingsMessageMutex;
     ChoiceParam* _crf;
     ChoiceParam* _x26xSpeed;
     DoubleParam* _qscale;
@@ -2303,23 +2333,16 @@ FFmpegSingleton::FFmpegSingleton()
     while ((c = av_codec_iterate(&opaqueCodecIter))) {
         if ((c->type == AVMEDIA_TYPE_VIDEO) && av_codec_is_encoder(c)) {
             if (FFmpegFile::isCodecAllowedForWriting(c->name) && (c->long_name)) {
-                const char* knobLabel = getCodecKnobLabel(c->name);
-                if (knobLabel == nullptr) {
 #if OFX_FFMPEG_PRINT_CODECS
-                    std::cout << "Codec allowlisted but unknown: " << c->name << " = " << c->long_name << std::endl;
+                std::cout << "Codec[" << _codecsLongNames.size() << "]: " << c->name << " = " << c->long_name << std::endl;
 #endif //  FFMPEG_PRINT_CODECS
-                } else {
-#if OFX_FFMPEG_PRINT_CODECS
-                    std::cout << "Codec[" << _codecsLongNames.size() << "]: " << c->name << " = " << c->long_name << std::endl;
-#endif //  FFMPEG_PRINT_CODECS
-                    _codecsLongNames.push_back(c->long_name);
-                    _codecsShortNames.push_back(c->name);
-                    _codecsKnobLabels.push_back(knobLabel);
-                    _codecsIds.push_back(c->id);
-                    assert(_codecsLongNames.size() == _codecsShortNames.size());
-                    assert(_codecsLongNames.size() == _codecsKnobLabels.size());
-                    assert(_codecsLongNames.size() == _codecsIds.size());
-                }
+                _codecsLongNames.push_back(c->long_name);
+                _codecsShortNames.push_back(c->name);
+                _codecsKnobLabels.push_back(codecMenuLabel(c));
+                _codecsIds.push_back(c->id);
+                assert(_codecsLongNames.size() == _codecsShortNames.size());
+                assert(_codecsLongNames.size() == _codecsKnobLabels.size());
+                assert(_codecsLongNames.size() == _codecsIds.size());
             }
 #if OFX_FFMPEG_PRINT_CODECS
             else {
@@ -2399,6 +2422,45 @@ FFmpegSingleton::~FFmpegSingleton()
 {
 }
 
+// The error when the container does not support the codec (!codecCompatible(ofmt, codec->id)), uncapitalized, with
+// the reason (#209) and the containers of the Container menu that support it.
+static string
+codecNotInContainerError(const AVCodec* codec,
+                         const AVOutputFormat* ofmt)
+{
+    string msg = string("codec ") + codec->name + " is not supported in container " + ofmt->name;
+    if ((codec->id == AV_CODEC_ID_RAWVIDEO) && !rawvideoPixelFormats(ofmt)) {
+        msg += ": a rawvideo stream needs a container that can store its pixel format";
+    } else {
+        // avformat_query_codec() (libavformat/mux_utils.c:32-68 in FFmpeg n9.0.2) is 0 if the muxer can not store the
+        // codec, and negative if the muxer can not tell (it has no query_codec and no codec_tag table): codecCompatible()
+        // then only accepts the codecs that are known to work in it
+        const int query = avformat_query_codec(ofmt, codec->id, FF_COMPLIANCE_NORMAL);
+        if (query == 0) {
+            msg += string(": the ") + ofmt->name + " muxer can not store it";
+        } else if (query < 0) {
+            msg += string(": the ") + ofmt->name + " muxer does not tell which codecs it can store, and " + codec->name
+                + " is not one of those known to work in it";
+        }
+    }
+    // the containers that support the codec (by its ID, as codecCompatible())
+    const FFmpegSingleton& ffmpeg = FFmpegSingleton::Instance();
+    const vector<AVCodecID>& ids = ffmpeg.getCodecsIds();
+    const vector<AVCodecID>::const_iterator it = std::find(ids.begin(), ids.end(), codec->id);
+    if (it != ids.end()) {
+        const vector<size_t>& formats = ffmpeg.getCodecsFormats()[it - ids.begin()];
+        string list;
+        for (size_t f : formats) {
+            list += (list.empty() ? "" : ", ") + ffmpeg.getFormatsShortNames()[f];
+        }
+        if (!list.empty()) {
+            msg += ". It is supported in: " + list;
+        }
+    }
+
+    return msg;
+}
+
 WriteFFmpegPlugin::WriteFFmpegPlugin(OfxImageEffectHandle handle,
                                      const vector<string>& extensions)
     : GenericWriterPlugin(handle, extensions, kSupportsRGBA, kSupportsRGB, kSupportsXY, kSupportsAlpha)
@@ -2421,6 +2483,7 @@ WriteFFmpegPlugin::WriteFFmpegPlugin(OfxImageEffectHandle handle,
     , _frameStep(1)
     , _format(nullptr)
     , _fps(nullptr)
+    , _fieldOrder(nullptr)
     , _prefPixelCoding(nullptr)
     , _prefBitDepth(nullptr)
     , _prefAlpha(nullptr)
@@ -2453,6 +2516,7 @@ WriteFFmpegPlugin::WriteFFmpegPlugin(OfxImageEffectHandle handle,
     _rodPixel.x2 = _rodPixel.y2 = -1;
     _format = fetchChoiceParam(kParamFormat);
     _fps = fetchDoubleParam(kParamFPS);
+    _fieldOrder = fetchChoiceParam(kParamFieldOrder);
     _prefPixelCoding = fetchChoiceParam(kParamPrefPixelCoding);
     _prefBitDepth = fetchChoiceParam(kParamPrefBitDepth);
     _prefAlpha = fetchBooleanParam(kParamPrefAlpha);
@@ -2496,16 +2560,14 @@ WriteFFmpegPlugin::isImageFile(const string& ext) const
     return FFmpegFile::isImageFile("." + ext);
 }
 
+/*static*/
 bool
-WriteFFmpegPlugin::isRec709Format(const int height) const
+WriteFFmpegPlugin::isRec709Format(AVCodecID codecId,
+                                  int height)
 {
     // First check for codecs which require special handling:
     //  * JPEG codecs always use Rec 601.
-    assert(_codec);
-    const int codec = selectedCodecIndex();
-    assert(codec >= 0); // checked by beginEncode()
-    const bool isJpeg = IsJpeg(_codec, codec);
-    if (isJpeg) {
+    if (isJpegCodec(codecId)) {
         return false;
     }
 
@@ -2525,7 +2587,8 @@ WriteFFmpegPlugin::isPalFormat(const AVRational& displayRatio) const
 
 // Set the color tags of the video stream, once its pixel format is known. configureVideoStream() set the primaries
 // and transfer function of the OCIO output colorspace (getColorInfo()), which are kept.
-// - For the usual video codecs (IsYUVFromShortName()), if getColorInfo() does not know the OCIO colorspace (the
+// - For a Y'CbCr pixel format (#340: from its descriptor, FFmpeg::pixelFormatIsYUV(), not from a list of encoders, which
+//   missed e.g. libx264 and libx265), if getColorInfo() does not know the OCIO colorspace (the
 //   transfer function is unspecified), the primaries and transfer function are those of the usual video formats:
 //   BT.709 primaries for HD, EBU 3213 (BT.470BG) for PAL and SMPTE C (SMPTE 170M) for other SD formats, and the BT.709
 //   transfer function. If it knows the colorspace but not its primaries (e.g. ACES or ACEScg), they stay
@@ -2540,21 +2603,17 @@ WriteFFmpegPlugin::isPalFormat(const AVRational& displayRatio) const
 //   one that colourSpaceConvert() converts with: for a Y'CbCr pixel format, BT.2020 non-constant luminance with the
 //   BT.2020 primaries (except for JPEG, which is always BT.601, and DNxHD/DNxHR, which is always BT.709, see
 //   below), else BT.709 for HD and BT.601 (SMPTE 170M) for SD, and for an RGB pixel format, AVCOL_SPC_RGB
-//   (libavutil/pixfmt.h: "order of coefficients is actually GBR"). It is set for every codec, not only those of
-//   IsYUVFromShortName(), so that every Y'CbCr stream (e.g. H.264) and every RGB stream is tagged.
+//   (libavutil/pixfmt.h: "order of coefficients is actually GBR"), so that every Y'CbCr stream and every RGB stream
+//   is tagged.
 void
 WriteFFmpegPlugin::setColorTags(AVCodecContext* avCodecContext,
                                 AVStream* avStream,
                                 AVPixelFormat pixelFormat) const
 {
-    const int codec = selectedCodecIndex();
-    assert(codec >= 0); // checked by beginEncode()
-    int dnxhdCodecProfile_i = 0;
-    _dnxhdCodecProfile->getValue(dnxhdCodecProfile_i);
-    const bool isYUVCodec = IsYUVFromShortName(FFmpegSingleton::Instance().getCodecsShortNames()[codec].c_str(), dnxhdCodecProfile_i);
-    const bool isHD = isRec709Format(avCodecContext->height); // false for JPEG
+    const bool isYUV = FFmpeg::pixelFormatIsYUV(pixelFormat);
+    const bool isHD = isRec709Format(avCodecContext->codec_id, avCodecContext->height); // false for JPEG
 
-    if (isYUVCodec && (avCodecContext->color_trc == AVCOL_TRC_UNSPECIFIED)) {
+    if (isYUV && (avCodecContext->color_trc == AVCOL_TRC_UNSPECIFIED)) {
         // getColorInfo() sets the transfer function of every colorspace it knows
         if (avCodecContext->color_primaries == AVCOL_PRI_UNSPECIFIED) {
             const AVRational displayRatio = { avCodecContext->width, avCodecContext->height };
@@ -2587,8 +2646,8 @@ WriteFFmpegPlugin::setColorTags(AVCodecContext* avCodecContext,
     }
 
     const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(pixelFormat);
-    if (FFmpeg::pixelFormatIsYUV(pixelFormat)) {
-        const bool isJpeg = IsJpeg(_codec, codec);
+    if (isYUV) {
+        const bool isJpeg = isJpegCodec(avCodecContext->codec_id);
         if (avCodecContext->codec_id == AV_CODEC_ID_DNXHD) {
             // DNxHD/DNxHR: the matrix is in the frame header, which FFmpeg's encoder always writes as BT.709 (bits 1-2
             // of byte 0x2c are 0, FFmpeg n8.0 libavcodec/dnxhdenc.c:545, n9.0.2 :544), and FFmpeg's decoder sets
@@ -2606,31 +2665,13 @@ WriteFFmpegPlugin::setColorTags(AVCodecContext* avCodecContext,
         avCodecContext->colorspace = AVCOL_SPC_RGB;
     }
 
-    if (isYUVCodec && _writeNCLC->getValue()) {
+    if (isYUV && _writeNCLC->getValue()) {
         // the codes as decimal numbers (they may have two digits, e.g. 13 for the sRGB transfer function)
         av_dict_set_int(&avStream->metadata, kNCLCPrimariesKey, (int64_t)avCodecContext->color_primaries, 0);
         av_dict_set_int(&avStream->metadata, kNCLCTransferKey, (int64_t)avCodecContext->color_trc, 0);
         av_dict_set_int(&avStream->metadata, kNCLCMatrixKey, (int64_t)avCodecContext->colorspace, 0);
     }
 } // WriteFFmpegPlugin::setColorTags
-
-// Figure out if a codec is definitely YUV based from its shortname.
-// This decides whether the primaries and transfer function of the stream, if getColorInfo() does not give them,
-// are those of the usual video formats (BT.709 for HD, BT.601 for SD, see setColorTags()), which also gives the
-// QuickTime 'colr' (nclc) atom.
-// All the ProRes profiles are Y'CbCr: 4:2:2, or 4:4:4 for ProRes 4444 and 4444 XQ (SMPTE RDD 36), and
-// FFmpeg's prores_ks encoder only accepts yuv422p10, yuv444p10 and yuva444p10.
-/*static*/
-bool
-WriteFFmpegPlugin::IsYUVFromShortName(const char* shortName,
-                                      int codecProfile)
-{
-    return (!strcmp(shortName, kProresCodec kProresProfile4444XQFourCC) || !strcmp(shortName, kProresCodec kProresProfile4444FourCC)
-            || !strcmp(shortName, kProresCodec kProresProfileHQFourCC) || !strcmp(shortName, kProresCodec kProresProfileSQFourCC)
-            || !strcmp(shortName, kProresCodec kProresProfileLTFourCC) || !strcmp(shortName, kProresCodec kProresProfileProxyFourCC)
-            || ((codecProfile != (int)eDNxHDCodecProfileHR444) && !strcmp(shortName, "dnxhd")) // DNxHR 444 is RGB
-            || !strcmp(shortName, "mjpeg") || !strcmp(shortName, "mpeg1video") || !strcmp(shortName, "mpeg4") || !strcmp(shortName, "v210"));
-}
 
 // The primaries and transfer function of the OCIO output colorspace, or AVCOL_PRI_UNSPECIFIED and
 // AVCOL_TRC_UNSPECIFIED if it is unknown. Every colorspace it knows gets a transfer function, even when its
@@ -2741,15 +2782,18 @@ WriteFFmpegPlugin::getColorInfo(AVColorPrimaries* color_primaries,
 } // WriteFFmpegPlugin::getColorInfo
 
 // Does the output format write the start timecode as a timecode (tmcd) track?
-// In libavformat/movenc.c (mov_init(), n8.0 movenc.c:7999-8000, n9.0.2 movenc.c:8341-8342), the write_tmcd muxer
+// The muxers that can are those with a write_tmcd option (#344: the muxers of libavformat/movenc.c, whose AVClass
+// has it, FFmpeg n9.0.2 movenc.c:129, rather than a list of their names).
+// In mov_init() (n8.0 movenc.c:7999-8000, n9.0.2 movenc.c:8341-8342), the write_tmcd muxer
 // option is -1 (auto) by default, which writes a tmcd track only in the mov and mp4 formats ("mov->write_tmcd == -1
 // && (mov->mode == MODE_MOV || mov->mode == MODE_MP4) || mov->write_tmcd == 1"), and the user may set
 // it in the Format Options: write_tmcd=0 writes no tmcd track, and write_tmcd=1 writes one in every
-// format of the mov family (e.g. 3gp).
+// format of the mov family (e.g. 3gp). That default is resolved by the muxer's init, which needs an output file, so the
+// names of the two formats are tested here, as movenc does.
 bool
 WriteFFmpegPlugin::writesTimecodeTrack(const AVOutputFormat* fmt) const
 {
-    if (!isMovMuxer(fmt)) {
+    if (!muxerHasOption(fmt, "write_tmcd")) {
         return false;
     }
     int64_t writeTmcd = -1; // auto
@@ -2873,6 +2917,41 @@ const EncoderRateControl kEncoderRateControl[] = {
 };
 } // namespace
 
+// The error of a Field Order that the input or the DNxHD Codec Profile can not have (whatever the image size), or an
+// empty string (#332): an interlaced input written as progressive, an interlaced DNxHR (FFmpeg's encoder: "Interlaced
+// encoding is not supported for DNxHR profiles.", libavcodec/dnxhdenc.c:454-458 in n9.0.2), and DNxHD 440x and 36,
+// which have no interlaced CID (kDNxHDCids).
+string
+WriteFFmpegPlugin::fieldOrderError() const
+{
+    const bool interlaced = ((FieldOrderEnum)_fieldOrder->getValue() != eFieldOrderProgressive);
+    if (!interlaced) {
+        if (_inputClip && (_inputClip->getFieldOrder() != eFieldNone)) {
+            return string("The input is interlaced, and the ") + kParamFieldOrderLabel
+                + " is Progressive: set it to the field order of the input (Top Field First or Bottom Field First).";
+        }
+
+        return string();
+    }
+    const int codec = selectedCodecIndex();
+    if ((codec < 0) || (FFmpegSingleton::Instance().getCodecsIds()[codec] != AV_CODEC_ID_DNXHD)) {
+        return string();
+    }
+    const DNxHDCodecProfileEnum profile = (DNxHDCodecProfileEnum)_dnxhdCodecProfile->getValue();
+    if (isDNxHR(profile)) {
+        return string("DNxHR has no interlaced profile: choose a DNxHD profile (") + AVID_DNXHD_422_220X_NAME + ", "
+            + AVID_DNXHD_422_220_NAME + " or " + AVID_DNXHD_422_145_NAME + " write 1080i), or set the " + kParamFieldOrderLabel
+            + " to Progressive.";
+    }
+    if (!dnxhdHasInterlacing(profile, true)) {
+        return string(dnxhdProfileName(profile)) + " has no interlaced variant: use "
+            + (profile == eDNxHDCodecProfile36 ? AVID_DNXHD_422_145_NAME : AVID_DNXHD_422_220X_NAME) + " in 1920x1080i, or set the "
+            + kParamFieldOrderLabel + " to Progressive.";
+    }
+
+    return string();
+}
+
 // The errors in the current settings that make beginEncode() fail, one per line, or an empty string.
 string
 WriteFFmpegPlugin::getSettingsErrors() const
@@ -2909,6 +2988,10 @@ WriteFFmpegPlugin::getSettingsErrors() const
     if (!getStartTimecode(fmt, &canonical, &error)) {
         addError(error);
     }
+    const string fieldError = fieldOrderError();
+    if (!fieldError.empty()) {
+        addError(fieldError);
+    }
 
     return errors;
 }
@@ -2919,20 +3002,57 @@ WriteFFmpegPlugin::getSettingsErrors() const
 // param changed. The persistent message must also be cleared when there is no error, "or render() is
 // not called by Nuke after an error" (GenericWriterPlugin::changedParam()). beginEncode() checks the
 // same settings again.
+// The message is not set again if it is the one that this function last set, and nothing else may have changed it
+// since (#149: e.g. the warning that the encoder can not write alpha was set again on each param change, and Natron
+// updates the node at each call): see _shownSettingsMessage.
 void
 WriteFFmpegPlugin::updatePersistentMessage()
 {
-    const string errors = getSettingsErrors();
-    if (errors.empty()) {
-        const string warnings = getSettingsWarnings();
-        if (warnings.empty()) {
-            clearPersistentMessage();
-        } else {
-            setPersistentMessage(Message::eMessageWarning, "", warnings);
-        }
-    } else {
-        setPersistentMessage(Message::eMessageError, "", errors);
+    ShownSettingsMessage message;
+    message.known = true;
+    message.text = getSettingsErrors();
+    message.isError = !message.text.empty();
+    if (!message.isError) {
+        message.text = getSettingsWarnings(); // (empty: the message is cleared)
     }
+    unsigned long generation = 0;
+    {
+        std::lock_guard<std::mutex> guard(_shownSettingsMessageMutex);
+        if ((_renderDepth == 0) && _shownSettingsMessage.known && (_shownSettingsMessage.isError == message.isError)
+            && (_shownSettingsMessage.text == message.text)) {
+            return;
+        }
+        generation = _shownSettingsMessageGeneration;
+    }
+    if (message.text.empty()) {
+        clearPersistentMessage();
+    } else {
+        setPersistentMessage(message.isError ? Message::eMessageError : Message::eMessageWarning, "", message.text);
+    }
+    std::lock_guard<std::mutex> guard(_shownSettingsMessageMutex);
+    if ((_renderDepth == 0) && (generation == _shownSettingsMessageGeneration)) {
+        _shownSettingsMessage = message;
+    }
+}
+
+// Something else than updatePersistentMessage() may set or clear the persistent message (see _shownSettingsMessage).
+void
+WriteFFmpegPlugin::forgetShownSettingsMessage()
+{
+    std::lock_guard<std::mutex> guard(_shownSettingsMessageMutex);
+    _shownSettingsMessage = ShownSettingsMessage();
+    ++_shownSettingsMessageGeneration;
+}
+
+// A sequence render sets and clears the persistent message from beginSequenceRender to endSequenceRender: see
+// _shownSettingsMessage. Sequence renders may overlap (the second one fails), so this counts them.
+void
+WriteFFmpegPlugin::setRenderActive(bool active)
+{
+    std::lock_guard<std::mutex> guard(_shownSettingsMessageMutex);
+    _renderDepth = active ? (_renderDepth + 1) : (std::max)(0, _renderDepth - 1);
+    _shownSettingsMessage = ShownSettingsMessage();
+    ++_shownSettingsMessageGeneration;
 }
 
 // The message shown when the encoder can not write alpha (see getPixelFormats()).
@@ -2952,7 +3072,8 @@ alphaDroppedMessage(const AVCodec* videoCodec,
 // The warnings about the file that is written with the pixel format target (one per line, or an empty string): the
 // codec of the project was replaced (codecReplacedMessage()), rawvideo has no pixel format with the Pref. params in
 // this container (rawvideoFallbackMessage()), or the encoder can not write alpha (alphaDroppedMessage(), if
-// alphaFormat, the format with alpha that it lists, is not AV_PIX_FMT_NONE).
+// alphaFormat, the format with alpha that it lists, is not AV_PIX_FMT_NONE), or alpha is wanted (prefAlpha) and target
+// has none.
 string
 WriteFFmpegPlugin::encodeWarnings(const AVOutputFormat* fmt,
                                   const AVCodec* videoCodec,
@@ -2977,6 +3098,14 @@ WriteFFmpegPlugin::encodeWarnings(const AVOutputFormat* fmt,
     }
     if (videoCodec && (alphaFormat != AV_PIX_FMT_NONE)) {
         warnings += alphaDroppedMessage(videoCodec, alphaFormat, target);
+    } else if (videoCodec && prefAlpha && (target != AV_PIX_FMT_NONE) && !FFmpeg::pixelFormatAlpha(target)
+               && (videoCodec->id != AV_CODEC_ID_RAWVIDEO)) {
+        // #149: alpha is wanted, but the pixel format has none (the encoder, or the profile, lists no pixel format with
+        // alpha, e.g. libx265 without alpha support, or ProRes 422), which was not reported (rawvideo: see
+        // rawvideoFallbackMessage())
+        const char* targetName = av_get_pix_fmt_name(target);
+        warnings += string("Alpha is checked, but the ") + videoCodec->name + " encoder writes the " + (targetName ? targetName : "?")
+            + " pixel format, which has no alpha channel: the alpha channel is dropped.";
     }
     if (!warnings.empty() && (warnings.back() == '\n')) {
         warnings.pop_back();
@@ -2996,7 +3125,8 @@ WriteFFmpegPlugin::getSettingsWarnings() const
         return encodeWarnings(nullptr, nullptr, FFmpeg::ePixelCodingNone, 0, false, AV_PIX_FMT_NONE, AV_PIX_FMT_NONE);
     }
     const bool alpha = alphaEnabled();
-    if (!alpha && codecReplaced().empty() && (videoCodec->id != AV_CODEC_ID_RAWVIDEO)) {
+    if (!alpha && codecReplaced().empty() && (videoCodec->id != AV_CODEC_ID_RAWVIDEO)
+        && ((FieldOrderEnum)_fieldOrder->getValue() == eFieldOrderProgressive)) {
         // (no warning)
         return string();
     }
@@ -3007,8 +3137,13 @@ WriteFFmpegPlugin::getSettingsWarnings() const
     AVPixelFormat targetPixelFormat = AV_PIX_FMT_NONE;
     AVPixelFormat rgbBufferPixelFormat = AV_PIX_FMT_NONE;
     getPixelFormats(fmt, videoCodec, pixelCoding, bitdepth, alpha, rgbBufferPixelFormat, targetPixelFormat, &alphaFormat);
+    string warnings = encodeWarnings(fmt, videoCodec, pixelCoding, bitdepth, alpha, targetPixelFormat, alphaFormat);
+    const string fieldWarnings = fieldOrderWarnings(videoCodec, targetPixelFormat);
+    if (!fieldWarnings.empty()) {
+        warnings += (warnings.empty() ? "" : "\n") + fieldWarnings;
+    }
 
-    return encodeWarnings(fmt, videoCodec, pixelCoding, bitdepth, alpha, targetPixelFormat, alphaFormat);
+    return warnings;
 }
 
 // The output format. If the Format is "Default", it is guessed from filename, which is the file being
@@ -3115,21 +3250,43 @@ WriteFFmpegPlugin::getPixelPreferences(FFmpeg::PixelCodingEnum* pixelCoding,
     }
 }
 
-// Whether the encoder can be opened with this pixel format (on a small image, with the default options).
-// Encoders may list pixel formats that they can not encode, e.g. libx265 lists yuva420p if FFmpeg was built
+// Whether the encoder can be opened with this pixel format and these AVCodecContext flags (on a small image, with the
+// user's Codec Options, #149). Encoders may list pixel formats that they can not encode, e.g. libx265 lists yuva420p if FFmpeg was built
 // with a libx265 that has alpha support, but fails in avcodec_open2() with "Loaded libx265 does not support
-// alpha layer encoding" if the libx265 loaded at run time does not have it. The result is cached.
+// alpha layer encoding" if the libx265 loaded at run time does not have it. The result is cached for the process, by
+// encoder, pixel format, flags and Codec Options (codecOptions, the param's string: an option string with a syntax error
+// is probed without options, and fails at render), so it grows with each Codec Options string that is probed.
+// The encoder is opened outside of a render, on the main thread, with the user's Codec Options: an option that makes
+// the encoder create a file when it opens (e.g. x265-params=csv=... or pass=1:stats=...) creates it then too.
+// The probe is silent (#149): its av_log() messages get a log level offset that hides them (log_level_offset, which
+// av_vlog() adds, FFmpeg n9.0.2 libavutil/log.c:465-467), and an encoder with an "x265-params" option (libx265, which
+// logs through x265's own logger, at the level that get_x265_log_level() derives from the same offset, in the other
+// direction: libavcodec/libx265.c:254-268 and 307) gets log-level=none, which x265-params applies after it (:520-536).
 static bool
-encoderOpensPixelFormat(const AVCodec* codec,
-                        AVPixelFormat pixelFormat)
+encoderOpens(const AVCodec* codec,
+             AVPixelFormat pixelFormat,
+             const string& codecOptions,
+             int flags = 0)
 {
     static IOMutex mutex;
-    static std::map<std::pair<const AVCodec*, int>, bool> cache;
+    static std::map<std::tuple<const AVCodec*, int, string, int>, bool> cache;
     IOAutoMutex lock(mutex);
-    const std::pair<const AVCodec*, int> key(codec, (int)pixelFormat);
-    std::map<std::pair<const AVCodec*, int>, bool>::const_iterator it = cache.find(key);
+    const std::tuple<const AVCodec*, int, string, int> key(codec, (int)pixelFormat, codecOptions, flags);
+    const auto it = cache.find(key);
     if (it != cache.end()) {
         return it->second;
+    }
+    AVDictionaryHolder options;
+    {
+        string error;
+        if (!parseOptionString(codecOptions, options.ptr(), &error)) {
+            av_dict_free(options.ptr());
+        }
+    }
+    if (encoderOption(codec, "x265-params")) {
+        const AVDictionaryEntry* e = av_dict_get(options.get(), "x265-params", nullptr, 0);
+        const string params = (e ? string(e->value) + ":" : string()) + "log-level=none";
+        av_dict_set(options.ptr(), "x265-params", params.c_str(), 0);
     }
     bool opens = false;
     AVCodecContext* ctx = avcodec_alloc_context3(codec);
@@ -3140,12 +3297,82 @@ encoderOpensPixelFormat(const AVCodec* codec,
         ctx->time_base = av_make_q(1, 25);
         ctx->framerate = av_make_q(25, 1);
         ctx->bits_per_raw_sample = FFmpeg::pixelFormatBitDepth(pixelFormat);
-        opens = avcodec_open2(ctx, codec, nullptr) >= 0;
+        ctx->flags |= flags;
+        ctx->log_level_offset = 1000; // (above AV_LOG_TRACE: nothing is printed)
+        opens = avcodec_open2(ctx, codec, options.ptr()) >= 0;
         avcodec_free_context(&ctx);
     }
     cache[key] = opens;
 
     return opens;
+}
+
+// The flags of field coding (#332), which "ffmpeg -flags +ildct+ilme" sets: FFmpeg has no capability flag that says
+// which encoders take them. Those that code interlaced pictures read them (e.g. mpeg2video and mpeg4,
+// libavcodec/mpegvideo_enc.c:766-770 in n9.0.2, dnxhd, prores_ks, libx264), the other mpegvideo encoders (mjpeg,
+// mpeg1video, h263p, flv, msmpeg4, msmpeg4v2) fail to open with them ("interlacing not supported by codec"), and the
+// others ignore them, except png, which then writes Adam7-interlaced images (pngenc.c:1200). An encoder that takes them
+// and ignores them (e.g. libx265, libvpx-vp9, libaom-av1) codes progressive pictures, tagged interlaced, and no warning
+// says it: an open test can not tell it from an encoder that codes fields.
+constexpr int kFieldCodingFlags = AV_CODEC_FLAG_INTERLACED_DCT | AV_CODEC_FLAG_INTERLACED_ME;
+
+// Whether the encoder takes the flags of field coding with this pixel format: it opens with them, or it does not open
+// without them either on the small image of encoderOpens() (e.g. dnxhd, whose sizes are fixed), which says nothing.
+static bool
+encoderCodesFields(const AVCodec* codec,
+                   AVPixelFormat pixelFormat,
+                   const string& codecOptions)
+{
+    return encoderOpens(codec, pixelFormat, codecOptions, kFieldCodingFlags) || !encoderOpens(codec, pixelFormat, codecOptions);
+}
+
+// For an interlaced Field Order, sets the flags of field coding on the codec context of the encoder, if it takes them
+// (encoderCodesFields()); returns false if it does not (the stream and the frames are then only marked interlaced, as
+// "ffmpeg -vf setfield=tff" does for an encoder without -flags +ildct).
+bool
+WriteFFmpegPlugin::setFieldCoding(AVCodecContext* avCodecContext,
+                                  const AVCodec* videoCodec) const
+{
+    if ((avCodecContext->field_order != AV_FIELD_TB) && (avCodecContext->field_order != AV_FIELD_BT)) {
+        return true;
+    }
+    string codecOptions;
+    _codecOptions->getValue(codecOptions);
+    if (!encoderCodesFields(videoCodec, avCodecContext->pix_fmt, codecOptions)) {
+        return false;
+    }
+    avCodecContext->flags |= kFieldCodingFlags;
+
+    return true;
+}
+
+// The warnings about the Field Order (#332), one per line, or an empty string: the encoder can not code fields (see
+// setFieldCoding()), or the input has the other field order. An OFX image counts its rows from the bottom
+// (kOfxImageFieldLower: "rows 0,2,4.... occuring first", ofxImageEffect.h:1715-1716), and an interlaced image has an
+// even number of lines: Lower is the bottom field first, Upper the top field first.
+string
+WriteFFmpegPlugin::fieldOrderWarnings(const AVCodec* videoCodec,
+                                      AVPixelFormat target) const
+{
+    const FieldOrderEnum fieldOrder = (FieldOrderEnum)_fieldOrder->getValue();
+    if (fieldOrder == eFieldOrderProgressive) {
+        return string();
+    }
+    string warnings;
+    string codecOptions;
+    _codecOptions->getValue(codecOptions);
+    if (videoCodec && (target != AV_PIX_FMT_NONE) && !encoderCodesFields(videoCodec, target, codecOptions)) {
+        warnings = string("The ") + videoCodec->name + " encoder can not code interlaced pictures: each image is coded as one "
+            "progressive picture, and the stream is only marked interlaced.";
+    }
+    const FieldEnum inputFieldOrder = _inputClip ? _inputClip->getFieldOrder() : eFieldNone;
+    if (((inputFieldOrder == eFieldLower) && (fieldOrder == eFieldOrderTFF)) || ((inputFieldOrder == eFieldUpper) && (fieldOrder == eFieldOrderBFF))) {
+        warnings += string(warnings.empty() ? "" : "\n") + "The input is " + (inputFieldOrder == eFieldLower ? "bottom" : "top")
+            + " field first, and the " + kParamFieldOrderLabel + " is " + (fieldOrder == eFieldOrderTFF ? "Top" : "Bottom")
+            + " Field First: the fields are written in the order of the " + kParamFieldOrderLabel + ".";
+    }
+
+    return warnings;
 }
 
 // The pixel format to encode with, and the RGB pixel format to convert from.
@@ -3172,8 +3399,10 @@ WriteFFmpegPlugin::getPixelFormats(const AVOutputFormat* fmt,
     AVPixelFormat rgbBufferPixelFormat = AV_PIX_FMT_NONE;
     AVPixelFormat targetPixelFormat = AV_PIX_FMT_NONE;
     getPixelFormatsFromList(fmt, videoCodec, prefPixelCoding, prefBitDepth, false, rgbBufferPixelFormat, targetPixelFormat);
-    if (FFmpeg::pixelFormatAlpha(targetPixelFormat) || encoderOpensPixelFormat(videoCodec, outTargetPixelFormat)
-        || !encoderOpensPixelFormat(videoCodec, targetPixelFormat)) {
+    string codecOptions;
+    _codecOptions->getValue(codecOptions);
+    if (FFmpeg::pixelFormatAlpha(targetPixelFormat) || encoderOpens(videoCodec, outTargetPixelFormat, codecOptions)
+        || !encoderOpens(videoCodec, targetPixelFormat, codecOptions)) {
         // keep the format with alpha if it opens, or if the one without alpha does not open either (the
         // error is then reported when rendering)
         return;
@@ -3222,8 +3451,11 @@ WriteFFmpegPlugin::getPixelFormatsFromList(const AVOutputFormat* fmt,
         // dnxhd_encode_init() checks the pixel format of each DNxHR profile (libavcodec/dnxhdenc.c:358-390 and :1355
         // in n9.1, the same one line further in n8.0)
         if (dnxhdCodecProfile == eDNxHDCodecProfileHR444) {
-            // yuv444p10 or gbrp10 (dnxhdenc.c:369-376)
+            // yuv444p10 or gbrp10 (dnxhdenc.c:369-376): RGB, as decided in #135
             outTargetPixelFormat = AV_PIX_FMT_GBRP10;
+        } else if (dnxhdCodecProfile == eDNxHDCodecProfileHR444YUV) {
+            // #315: Y'CbCr 4:4:4, which the frame header says (bit 0 of byte 0x2c, dnxhdenc.c:544 in n9.0.2)
+            outTargetPixelFormat = AV_PIX_FMT_YUV444P10;
         } else if (dnxhdCodecProfile == eDNxHDCodecProfileHRHQX) {
             // yuv422p10 only (dnxhdenc.c:378-382)
             outTargetPixelFormat = AV_PIX_FMT_YUV422P10;
@@ -3910,29 +4142,27 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
         }
     }
 
-    FieldEnum fieldOrder = _inputClip->getFieldOrder();
-    bool progressive = (fieldOrder == eFieldNone);
-    // for the time being, we only support progressive encoding
-    if (!progressive) {
-        persistentErrorAndThrow(*this, "only progressive video is supported");
+    // The Field Order (#332). The 'fiel' atom of QuickTime and the field order of the other containers are written from
+    // field_order: AV_FIELD_TB or AV_FIELD_BT, the interleaved fields of one picture. fftools gives MJPEG AV_FIELD_TT or
+    // AV_FIELD_BB instead (FFmpeg n9.0.2 fftools/ffmpeg_enc.c:285-294), which movenc writes as QuickTime's separated
+    // fields (the fiel_data array, libavformat/movenc.c:2229-2231), but FFmpeg's mjpeg encoder can not code fields
+    // (setFieldCoding()): it codes the interleaved image as one picture. beginEncode() then sets the flags of field
+    // coding, if the encoder takes them (setFieldCoding()), and writeVideo() marks the frames interlaced.
+    const string fieldError = fieldOrderError();
+    if (!fieldError.empty()) {
+        persistentErrorAndThrow(*this, fieldError);
     }
-    // Set this field so that an 'fiel' atom is inserted
-    // into the QuickTime 'moov' atom.
-    // Interlaced frames would get AV_FIELD_TT/BB (MJPEG) or AV_FIELD_TB/BT, as in the ffmpeg CLI (n8.0
-    // fftools/ffmpeg_enc.c:274-293), but only progressive video is written.
-    avCodecContext->field_order = AV_FIELD_PROGRESSIVE;
+    const FieldOrderEnum fieldOrder = (FieldOrderEnum)_fieldOrder->getValue();
+    const bool interlaced = (fieldOrder != eFieldOrderProgressive);
+    avCodecContext->field_order = !interlaced ? AV_FIELD_PROGRESSIVE : (fieldOrder == eFieldOrderTFF) ? AV_FIELD_TB : AV_FIELD_BT;
 
     // the following was moved here from openCodec()
     if (AV_CODEC_ID_DNXHD == avCodecContext->codec_id) {
-        DNxHDCodecProfileEnum dnxhdCodecProfile = (DNxHDCodecProfileEnum)dnxhdCodecProfile_i;
-        int srcWidth = avCodecContext->width;
-        int srcHeight = avCodecContext->height;
-        switch (dnxhdCodecProfile) {
-        case eDNxHDCodecProfileHR444:
-        case eDNxHDCodecProfileHRHQX:
-        case eDNxHDCodecProfileHRHQ:
-        case eDNxHDCodecProfileHRSQ:
-        case eDNxHDCodecProfileHRLB: {
+        const DNxHDCodecProfileEnum dnxhdCodecProfile = (DNxHDCodecProfileEnum)dnxhdCodecProfile_i;
+        const int srcWidth = avCodecContext->width;
+        const int srcHeight = avCodecContext->height;
+        const DNxHDCidEntry* cid = nullptr;
+        if (isDNxHR(dnxhdCodecProfile)) {
             // DNxHR is resolution-independent: no conversion necessary. FFmpeg's encoder needs at least
             // kDNxHRMinWidth x kDNxHRMinHeight, and only reports it through av_log(), like v210's even width (see
             // beginEncode()): the user would just see "Could not open video codec: Invalid argument" (#248).
@@ -3941,29 +4171,28 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
                                         + " pixels (the limit of FFmpeg's encoder), and the image is " + std::to_string(srcWidth) + "x"
                                         + std::to_string(srcHeight) + ": pad or reformat the image, or choose another codec.");
             }
-            break;
-        }
-        case eDNxHDCodecProfile440x:
-        case eDNxHDCodecProfile220x:
-        case eDNxHDCodecProfile220:
-        case eDNxHDCodecProfile145:
-        case eDNxHDCodecProfile36:
-            // This writer will rescale for any source format
-            // that is not natively supported by DNxHD. Check
-            // that the source format matches a native DNxHD
-            // format. If it's not supported, then force to
-            // 1920x1080 (the most flexible format for DNxHD).
-            // This will also mean that avcodec_open2 will not
-            // fail as the format matches a native DNxHD format.
-            // Any other frame dimensions result in error.
-            if ((((1920 == srcWidth) /*|| (1440 == srcWidth)*/) && (1080 == srcHeight)) || (((1280 == srcWidth) /*|| (960 == srcWidth)*/) && (720 == srcHeight))) {
-                // No conversion necessary.
-            } else {
+            // (interlacing: see fieldOrderError())
+        } else {
+            // A size that has a CID of the profile (see kDNxHDCids) is written as is. Any other one is resized to
+            // 1920x1080 (the most flexible format for DNxHD), so that avcodec_open2() does not fail, except 1280x720,
+            // which has CIDs: DNxHD 440x and 36 are only available in 1920x1080 (#305), and 720p is progressive. An
+            // interlaced image is resized field by field (initConvertCtx()).
+            cid = dnxhdCid(dnxhdCodecProfile, srcWidth, srcHeight, interlaced);
+            if (!cid && !((srcWidth == 1280) && (srcHeight == 720))) {
                 avCodecContext->width = 1920;
                 avCodecContext->height = 1080;
+                cid = dnxhdCid(dnxhdCodecProfile, avCodecContext->width, avCodecContext->height, interlaced);
             }
-            break;
-        } // switch
+            if (!cid && interlaced) {
+                persistentErrorAndThrow(*this, string("DNxHD has no interlaced 1280x720 variant (720p is progressive): set the ")
+                                        + kParamFieldOrderLabel + " to Progressive, or reformat the image to 1920x1080.");
+            }
+            if (!cid) {
+                const bool is36 = (dnxhdCodecProfile == eDNxHDCodecProfile36);
+                persistentErrorAndThrow(*this, string(is36 ? AVID_DNXHD_422_36_NAME : AVID_DNXHD_422_440X_NAME) + " is only available in 1920x1080: use "
+                                        + (is36 ? AVID_DNXHD_422_145_NAME : AVID_DNXHD_422_220X_NAME) + " in 1280x720");
+            }
+        }
 
         // If alpha is to be encoded, then the following must
         // be set to 32. This will ensure the correct bit depth
@@ -3974,37 +4203,28 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
         int mbs = 0;
         switch (dnxhdCodecProfile) {
         case eDNxHDCodecProfileHR444:
+        case eDNxHDCodecProfileHR444YUV: // (yuv444p10, see getPixelFormatsFromList())
             av_opt_set(avCodecContext->priv_data, "profile", "dnxhr_444", 0);
-            mbs = -1;
             break;
         case eDNxHDCodecProfileHRHQX:
             av_opt_set(avCodecContext->priv_data, "profile", "dnxhr_hqx", 0);
-            mbs = -1;
             break;
         case eDNxHDCodecProfileHRHQ:
             av_opt_set(avCodecContext->priv_data, "profile", "dnxhr_hq", 0);
-            mbs = -1;
             break;
         case eDNxHDCodecProfileHRSQ:
             av_opt_set(avCodecContext->priv_data, "profile", "dnxhr_sq", 0);
-            mbs = -1;
             break;
         case eDNxHDCodecProfileHRLB:
             av_opt_set(avCodecContext->priv_data, "profile", "dnxhr_lb", 0);
-            mbs = -1;
             break;
         case eDNxHDCodecProfile440x:
         case eDNxHDCodecProfile220x:
         case eDNxHDCodecProfile220:
         case eDNxHDCodecProfile145:
         case eDNxHDCodecProfile36:
-            // the size is 1920x1080 or 1280x720 (see above), and the video is progressive
-            mbs = dnxhdBitrateMbps(dnxhdCodecProfile, avCodecContext->height == 720, frameRate);
-            if (mbs == 0) {
-                const bool is36 = (dnxhdCodecProfile == eDNxHDCodecProfile36);
-                persistentErrorAndThrow(*this, string(is36 ? AVID_DNXHD_422_36_NAME : AVID_DNXHD_422_440X_NAME) + " is only available in 1920x1080: use "
-                                        + (is36 ? AVID_DNXHD_422_145_NAME : AVID_DNXHD_422_220X_NAME) + " in 1280x720");
-            }
+            assert(cid); // (checked above)
+            mbs = cid ? dnxhdBitrateMbps(*cid, frameRate) : 0;
             break;
         } // switch
         if (mbs > 0) {
@@ -4044,7 +4264,7 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     // TODO: investigate using the writer key in mov32 to ignore this value when set to mov64.
     // av_dict_set(&_formatContext->metadata, kMetaKeyPixelFormat, "YCbCr  8-bit 422 (2vuy)", 0);
 
-    const char* ycbcrmetavalue = isRec709Format(avCodecContext->height) ? "Rec 709" : "Rec 601";
+    const char* ycbcrmetavalue = isRec709Format(avCodecContext->codec_id, avCodecContext->height) ? "Rec 709" : "Rec 601";
     av_dict_set(&_formatContext->metadata, kMetaKeyYCbCrMatrix, ycbcrmetavalue, 0);
 
 #if OFX_FFMPEG_MBDECISION
@@ -4440,8 +4660,10 @@ WriteFFmpegPlugin::initConvertCtx(AVPixelFormat srcPixelFormat,
     const int width = (_rodPixel.x2 - _rodPixel.x1);
     const int height = (_rodPixel.y2 - _rodPixel.y1);
     const int swsFlags = (width == avCodecContext->width && height == avCodecContext->height) ? kWriterSwsFlagsSameSize : SWS_BICUBIC;
-    _convertCtx = sws_getContext(width, height, srcPixelFormat, // from
-                                 avCodecContext->width, avCodecContext->height, dstPixelFormat, // to
+    // an interlaced image is converted field by field (see colourSpaceConvert()): each field has half of the lines
+    const int fields = isInterlaced(avCodecContext) ? 2 : 1;
+    _convertCtx = sws_getContext(width, height / fields, srcPixelFormat, // from
+                                 avCodecContext->width, avCodecContext->height / fields, dstPixelFormat, // to
                                  swsFlags, nullptr, nullptr, nullptr);
     if (!_convertCtx) {
         return -1;
@@ -4453,7 +4675,7 @@ WriteFFmpegPlugin::initConvertCtx(AVPixelFormat srcPixelFormat,
         // The Y'CbCr matrix the stream is tagged with (setColorTags())
         int colorspace = FFmpeg::swsColorspaceFromAVColorSpace(avCodecContext->colorspace);
         if (colorspace < 0) {
-            colorspace = isRec709Format(height) ? SWS_CS_ITU709 : SWS_CS_ITU601;
+            colorspace = isRec709Format(avCodecContext->codec_id, height) ? SWS_CS_ITU709 : SWS_CS_ITU601;
         }
         // The range of the stream (e.g. the DNxHD Output Range, or full range for the encoders that only write it, such
         // as mjpeg: see beginEncode())
@@ -4495,21 +4717,49 @@ WriteFFmpegPlugin::colourSpaceConvert(AVFrame* avFrameIn,
     if (!avFrameIn || !avFrameOut || !avCodecContext) {
         return -1;
     }
-    (void)srcPixelFormat;
-    (void)dstPixelFormat;
     assert(_convertCtx); // (writeVideo(): initConvertCtx())
     if (!_convertCtx) {
         return -1;
     }
 
     const int height = (_rodPixel.y2 - _rodPixel.y1);
-    sws_scale(_convertCtx,
-              avFrameIn->data, // src
-              avFrameIn->linesize, // src rowbytes
-              0,
-              height,
-              avFrameOut->data, // dst
-              avFrameOut->linesize); // dst rowbytes
+    if (!isInterlaced(avCodecContext)) {
+        sws_scale(_convertCtx,
+                  avFrameIn->data, // src
+                  avFrameIn->linesize, // src rowbytes
+                  0,
+                  height,
+                  avFrameOut->data, // dst
+                  avFrameOut->linesize); // dst rowbytes
+
+        return 0;
+    }
+    // #332: an interlaced image is converted (and resized, e.g. to 1920x1080 for DNxHD) field by field, so that a line
+    // of one field is never mixed with a line of the other, also in vertically subsampled chroma (4:2:0): each field is
+    // an image of every other line (the plane pointers start at its first line, and the line sizes are doubled), as the
+    // interl option of FFmpeg's scale filter did. sws_scale_frame() converts the fields of AV_FRAME_FLAG_INTERLACED
+    // frames separately, but not with a context made by sws_getContext() (is_legacy_init, FFmpeg n9.0.2
+    // libswscale/swscale.c:1387-1401), and its other contexts take the colour conversion from the frames' properties,
+    // not from the coefficients of initConvertCtx(), which would change the conversion of every stream. The heights are
+    // even, and multiples of 4 for 4:2:0 (checked by beginEncode()), so both fields have the same size. Each field is
+    // resized as an image of its own: the half-line offset between the two fields is not compensated (as with interl).
+    const int srcPlanes = av_pix_fmt_count_planes(srcPixelFormat);
+    const int dstPlanes = av_pix_fmt_count_planes(dstPixelFormat);
+    for (int field = 0; field < 2; ++field) {
+        const uint8_t* src[4] = {};
+        int srcStride[4] = {};
+        uint8_t* dst[4] = {};
+        int dstStride[4] = {};
+        for (int p = 0; p < srcPlanes && p < 4; ++p) {
+            src[p] = avFrameIn->data[p] + (ptrdiff_t)field * avFrameIn->linesize[p];
+            srcStride[p] = 2 * avFrameIn->linesize[p];
+        }
+        for (int p = 0; p < dstPlanes && p < 4; ++p) {
+            dst[p] = avFrameOut->data[p] + (ptrdiff_t)field * avFrameOut->linesize[p];
+            dstStride[p] = 2 * avFrameOut->linesize[p];
+        }
+        sws_scale(_convertCtx, src, srcStride, 0, height / 2, dst, dstStride);
+    }
 
     return 0;
 }
@@ -4729,6 +4979,12 @@ WriteFFmpegPlugin::writeVideo(AVFormatContext* avFormatContext,
                     outputFrame_->quality = avCodecContext->global_quality;
                     outputFrame_->pict_type = AV_PICTURE_TYPE_NONE;
                     outputFrame_->pts = _pts_counter;
+                    // the Field Order (see configureVideoStream())
+                    const AVFieldOrder fieldOrder = avCodecContext->field_order;
+                    const bool interlaced = (fieldOrder != AV_FIELD_PROGRESSIVE) && (fieldOrder != AV_FIELD_UNKNOWN);
+                    const bool topFieldFirst = (fieldOrder == AV_FIELD_TT) || (fieldOrder == AV_FIELD_TB);
+                    outputFrame_->flags &= ~(AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
+                    outputFrame_->flags |= (interlaced ? AV_FRAME_FLAG_INTERLACED : 0) | (topFieldFirst ? AV_FRAME_FLAG_TOP_FIELD_FIRST : 0);
                 } else {
                     // av_image_alloc failed.
                     ret = -1;
@@ -5238,6 +5494,18 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
 
     AVCodecContext* avCodecContext = _streamVideo.codecContext;
     avCodecContext->pix_fmt = targetPixelFormat;
+    // #332: an interlaced image is converted field by field (colourSpaceConvert()), so both fields must have the same
+    // number of lines, and of chroma lines with a vertical chroma subsampling (4:2:0)
+    if (isInterlaced(avCodecContext)) {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(targetPixelFormat);
+        const int multiple = 2 << (desc ? desc->log2_chroma_h : 0);
+        const int srcHeight = rodPixel.y2 - rodPixel.y1;
+        if ((srcHeight % 2 != 0) || (avCodecContext->height % multiple != 0)) {
+            persistentErrorAndThrow(*this, "An interlaced image must have an even number of lines" + string(multiple > 2 ? ", a multiple of " + std::to_string(multiple) + " with the " + string(desc->name) + " pixel format," : string())
+                                    + " and it has " + std::to_string((srcHeight % 2 != 0) ? srcHeight : avCodecContext->height)
+                                    + ": crop or pad the image, or set the " + kParamFieldOrderLabel + " to Progressive.");
+        }
+    }
     setColorTags(avCodecContext, _streamVideo.stream, targetPixelFormat);
 
     avCodecContext->bits_per_raw_sample = FFmpeg::pixelFormatBitDepth(targetPixelFormat);
@@ -5265,24 +5533,19 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
             avCodecContext->color_range = encodeVideoRange ? AVColorRange::AVCOL_RANGE_MPEG : AVColorRange::AVCOL_RANGE_JPEG;
         }
     }
-    // Uncompressed Y'CbCr (v210, and rawvideo in a Y'CbCr pixel format, e.g. v308, v408 and v410 in QuickTime):
-    // colourSpaceConvert() converts to video range (the range is not full): tag the stream with it, so that
-    // Matroska and NUT readers get it. The matrix is the one setColorTags() set above, as for every Y'CbCr
-    // stream (colourSpaceConvert() converts with it), which the mov muxer writes in the 'colr' atom (FFmpeg
-    // n9.0 libavformat/movenc.c:2648-2650).
-    if (((AV_CODEC_ID_V210 == avCodecContext->codec_id) || (AV_CODEC_ID_RAWVIDEO == avCodecContext->codec_id))
-        && FFmpeg::pixelFormatIsYUV(targetPixelFormat)) {
-        avCodecContext->color_range = AVColorRange::AVCOL_RANGE_MPEG;
-    }
-    // An encoder that only writes full range Y'CbCr, e.g. mjpeg at the default strictness (FFmpeg n9.1
-    // libavcodec/mjpegenc.c:666-680): colourSpaceConvert() converts to full range.
+    // The range of every other Y'CbCr stream is the one that colourSpaceConvert() converts to (#344), so that every
+    // Y'CbCr stream is tagged (e.g. v210 and rawvideo for the Matroska and NUT readers, and H.264 in its VUI):
+    // - full range for a deprecated YUVJ pixel format, which avcodec_open2() tags full range (FFmpeg n9.0.2
+    //   libavcodec/encode.c:633-638), and for an encoder that only writes full range Y'CbCr, e.g. mjpeg at the default
+    //   strictness (libavcodec/mjpegenc.c:666-680);
+    // - else video range, which swscale writes when the range is not full (initConvertCtx()).
     if ((avCodecContext->color_range == AVCOL_RANGE_UNSPECIFIED) && FFmpeg::pixelFormatIsYUV(targetPixelFormat)) {
         const void* ranges = nullptr;
         int nRanges = 0;
-        if ((avcodec_get_supported_config(avCodecContext, nullptr, AV_CODEC_CONFIG_COLOR_RANGE, 0, &ranges, &nRanges) >= 0)
-            && (nRanges == 1) && (static_cast<const AVColorRange*>(ranges)[0] == AVCOL_RANGE_JPEG)) {
-            avCodecContext->color_range = AVCOL_RANGE_JPEG;
-        }
+        const bool fullRangeOnly = (avcodec_get_supported_config(avCodecContext, nullptr, AV_CODEC_CONFIG_COLOR_RANGE, 0, &ranges, &nRanges) >= 0)
+            && (nRanges == 1) && (static_cast<const AVColorRange*>(ranges)[0] == AVCOL_RANGE_JPEG);
+        const bool yuvj = (FFmpeg::nonJpegPixelFormat(targetPixelFormat) != targetPixelFormat);
+        avCodecContext->color_range = (fullRangeOnly || yuvj) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
     }
 
     // Bug 45010 The following flags must be set BEFORE calling
@@ -5315,6 +5578,8 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
 #if OFX_FFMPEG_PRINT_CODECS
     std::cout << "Format: " << _formatContext->oformat->name << " Codec: " << videoCodec->name << " rgbBufferPixelFormat: " << av_get_pix_fmt_name(rgbBufferPixelFormat) << " targetPixelFormat: " << av_get_pix_fmt_name(targetPixelFormat) << " infoBitDepth: " << _infoBitDepth->getValue() << " Profile: " << _streamVideo->codec->profile << std::endl;
 #endif //  FFMPEG_PRINT_CODECS
+    // the flags of field coding, if the encoder takes them (#332)
+    setFieldCoding(avCodecContext, videoCodec);
     // avcodec_open2() removes the options that it recognizes from the dictionary.
     AVDictionaryHolder codecOptionsLeft;
     av_dict_copy(codecOptionsLeft.ptr(), codecOptions.get(), 0);
@@ -5328,6 +5593,12 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     }
     // shown again by endEncode(), since GenericWriterPlugin::render() clears the persistent message
     _encodeWarnings = encodeWarnings(avOutputFormat, videoCodec, pixelCoding, bitdepth, alpha, targetPixelFormat, droppedAlphaFormat);
+    {
+        const string fieldWarnings = fieldOrderWarnings(videoCodec, targetPixelFormat);
+        if (!fieldWarnings.empty()) {
+            _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + fieldWarnings;
+        }
+    }
     if (!_encodeWarnings.empty()) {
         setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
     }
@@ -5430,6 +5701,7 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
         DNxHDCodecProfileEnum dnxhdCodecProfile = (DNxHDCodecProfileEnum)_dnxhdCodecProfile->getValue();
         switch (dnxhdCodecProfile) {
         case eDNxHDCodecProfileHR444:
+        case eDNxHDCodecProfileHR444YUV:
             // http://users.mur.at/ms/attachments/dnxhr-444.mov
             encoder = "DNxHR 444";
             break;
@@ -5547,6 +5819,7 @@ WriteFFmpegPlugin::encode(const string& filename,
                           const int rowBytes)
 {
     assert(dstNCompsStartIndex == 0);
+    forgetShownSettingsMessage(); // (GenericWriterPlugin::render() clears the persistent message)
     // the frame number, which _nextFrameToEncode is compared with: a render out of the frame range of
     // beginSequenceRender, which a host doesn't do, fails if its frame is not an int (#184)
     if (!isEncodableFrame(frameAtTime(time))) {
@@ -5971,6 +6244,7 @@ WriteFFmpegPlugin::checkCodec()
     const CodecSelection selection = selectedCodec();
     if (selection.index < 0) {
         _codecShortName->setIsSecret(false);
+        forgetShownSettingsMessage();
         persistentErrorAndThrow(*this, unavailableCodecError());
     }
     if (selection.replacement) {
@@ -6326,6 +6600,7 @@ WriteFFmpegPlugin::changedParam(const InstanceChangedArgs& args,
     } else if (paramName == kParamPrefShow) {
         availPixelFormats();
     } else {
+        forgetShownSettingsMessage(); // (it clears the persistent message, and may set it)
         GenericWriterPlugin::changedParam(args, paramName);
     }
 
@@ -6349,6 +6624,7 @@ WriteFFmpegPlugin::changedClip(const InstanceChangedArgs& /*args*/,
                                const string& clipName)
 {
     if (clipName == kOfxImageEffectSimpleSourceClipName) {
+        forgetShownSettingsMessage(); // (a reconnection shows the message again, see _shownSettingsMessage)
         updatePixelFormat(); // alphaEnabled() checks the source clip
     }
 }
@@ -6836,6 +7112,22 @@ WriteFFmpegPluginFactory::describeInContext(ImageEffectDescriptor& desc,
             page->addChild(*param);
         }
     }
+    {
+        ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamFieldOrder);
+        param->setLabel(kParamFieldOrderLabel);
+        param->setHint(kParamFieldOrderHint);
+        assert(param->getNOptions() == (int)eFieldOrderProgressive);
+        param->appendOption(kParamFieldOrderOptionProgressive);
+        assert(param->getNOptions() == (int)eFieldOrderTFF);
+        param->appendOption(kParamFieldOrderOptionTFF);
+        assert(param->getNOptions() == (int)eFieldOrderBFF);
+        param->appendOption(kParamFieldOrderOptionBFF);
+        param->setDefault((int)eFieldOrderProgressive); // what WriteFFmpeg 1.3 wrote
+        param->setAnimates(false);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
 
     {
         ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamPrefPixelCoding);
@@ -6922,6 +7214,8 @@ WriteFFmpegPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         param->appendOption(kParamDNxHDCodecProfileOption145);
         assert(param->getNOptions() == (int)eDNxHDCodecProfile36);
         param->appendOption(kParamDNxHDCodecProfileOption36);
+        assert(param->getNOptions() == (int)eDNxHDCodecProfileHR444YUV);
+        param->appendOption(kParamDNxHDCodecProfileOptionHR444YUV);
 
         param->setAnimates(false);
         param->setDefault(0);

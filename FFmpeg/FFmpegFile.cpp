@@ -218,7 +218,7 @@ const FilterEntry kCodecAllowlist[] = {
     { "tiff", true, true }, // TIFF Image
     // v210: Uncompressed 4:2:2 10-bit. It was disabled because of QuickTime "colourshifts", which came from the missing
     // colour tags: WriteFFmpeg tags v210 with the Y'CbCr matrix, primaries and transfer function of the usual video
-    // formats (IsYUVFromShortName()) and with video range, and always sets the write_colr movflag, so that the mov muxer
+    // formats (setColorTags()) and with video range, and always sets the write_colr movflag, so that the mov muxer
     // writes the 'colr' atom (FFmpeg n9.0 libavformat/movenc.c:2948-2953, n8.0 movenc.c:2847-2852). The muxer also
     // writes the version 2 sample description, lossless spatial quality and 'clap' atom that Apple's TN2162 asks for
     // uncompressed Y'CbCr (n9.0 movenc.c:2804-2831, 3040-3041), and the encoder pads each row to 48 pixels (128 bytes),
@@ -2190,7 +2190,13 @@ FFmpegFile::FFmpegFile(const string& filename)
 #endif
 
     // fill the array with all available video streams
-    bool unsupported_codec = false;
+    // #209: why the first refused video stream was refused, shown in the error if no stream is left (empty: none was)
+    string unsupportedReason;
+    auto refuse = [&unsupportedReason](const string& reason) {
+        if (unsupportedReason.empty()) {
+            unsupportedReason = reason;
+        }
+    };
 
     // find all streams that the library is able to decode
     for (unsigned i = 0; i < _context->nb_streams; ++i) {
@@ -2232,21 +2238,23 @@ FFmpegFile::FFmpegFile(const string& filename)
             avcodec_free_context(&codecCtx);
             continue;
         }
-        if (codecCtx->pix_fmt == AV_PIX_FMT_NONE) {
-#if TRACE_FILE_OPEN
-            std::cout << "Unknown pixel format, skipping..." << std::endl;
-#endif
-            avcodec_free_context(&codecCtx);
-            continue;
-        }
-
-        // find the codec
+        // find the codec, before the pixel format: without a decoder, avformat_find_stream_info() can not tell the
+        // pixel format of most streams (e.g. ProRes in QuickTime), which would hide the reason (#209)
         const AVCodec* videoCodec = avcodec_find_decoder(codecCtx->codec_id);
         if (videoCodec == nullptr) {
 #if TRACE_FILE_OPEN
             std::cout << "Decoder not found, skipping..." << std::endl;
 #endif
-            unsupported_codec = true;
+            // (a codec that FFmpeg does not know, e.g. AV_CODEC_ID_NONE for an unknown tag, has no descriptor)
+            refuse(avcodec_descriptor_get(codecCtx->codec_id) ? string("this FFmpeg build has no ") + avcodec_get_name(codecCtx->codec_id) + " decoder"
+                                                              : string("the codec of this stream is unknown to FFmpeg"));
+            avcodec_free_context(&codecCtx);
+            continue;
+        }
+        if (codecCtx->pix_fmt == AV_PIX_FMT_NONE) {
+#if TRACE_FILE_OPEN
+            std::cout << "Unknown pixel format, skipping..." << std::endl;
+#endif
             avcodec_free_context(&codecCtx);
             continue;
         }
@@ -2267,11 +2275,12 @@ FFmpegFile::FFmpegFile(const string& filename)
         }
 
         // skip if the codec can't be open
-        if (avcodec_open2(codecCtx, videoCodec, nullptr) < 0) {
+        if ((ret = avcodec_open2(codecCtx, videoCodec, nullptr)) < 0) {
 #if TRACE_FILE_OPEN
             std::cout << "Decoder \"" << videoCodec->name << "\" failed to open, skipping..." << std::endl;
 #endif
-            unsupported_codec = true;
+            char err[AV_ERROR_MAX_STRING_SIZE] = { 0 };
+            refuse(string("the ") + videoCodec->name + " decoder can not decode this stream (" + av_make_error_string(err, sizeof(err), ret) + ")");
             avcodec_free_context(&codecCtx);
             continue;
         }
@@ -2312,7 +2321,9 @@ FFmpegFile::FFmpegFile(const string& filename)
         {
             const int bitDepth = FFmpeg::pixelFormatMaxComponentDepth(stream->_codecContext->pix_fmt);
             if (bitDepth == 0) {
-                unsupported_codec = true; // no descriptor, or no component (an opened decoder has a known pixel format)
+                // no descriptor, or no component (an opened decoder has a known pixel format)
+                const char* pixFmtName = av_get_pix_fmt_name(stream->_codecContext->pix_fmt);
+                refuse(string("the ") + (pixFmtName ? pixFmtName : "unknown") + " pixel format of the " + videoCodec->name + " decoder has no components");
                 continue;
             }
             stream->_bitDepth = bitDepth;
@@ -2383,7 +2394,10 @@ FFmpegFile::FFmpegFile(const string& filename)
 #if TRACE_FILE_OPEN
             std::cout << "Decoder \"" << videoCodec->name << "\" in format \"" << _context->iformat->name << "\" disallowed because only the first packet has a PTS, skipping..." << std::endl;
 #endif
-            unsupported_codec = true;
+            // the frames of this stream can not be placed in time (see probeStreamStart())
+            refuse(string("only the first packet of the ") + avcodec_get_name(codecCtx->codec_id) + " stream has a timestamp in the "
+                   + _context->iformat->name + " container, so its frames can not be located; remuxing it into a container that stores "
+                   "timestamps may help (e.g. ffmpeg -fflags +genpts -i input -c copy output.mkv)");
             continue;
         }
         stream->_frames = getStreamFrames(*stream);
@@ -2416,7 +2430,9 @@ FFmpegFile::FFmpegFile(const string& filename)
     }
     _bytesReadAtOpen = (_context && _context->pb) ? _context->pb->bytes_read : 0;
     if (_streams.empty()) {
-        setError(unsupported_codec ? "unsupported codec or format/codec combination" : "unable to find video stream");
+        const string error = unsupportedReason.empty() ? string("unable to find video stream")
+                                                       : "unsupported codec or format/codec combination: " + unsupportedReason;
+        setError(error.c_str());
     }
 }
 

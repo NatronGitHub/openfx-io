@@ -2744,6 +2744,11 @@ GenericWriterDescribeInContextBegin(ImageEffectDescriptor& desc,
     }
 #endif
     srcClip->setSupportsTiles(kSupportsTiles);
+    // A writer writes whole images: with interlaced material, both fields of each frame ("kOfxImageFieldBoth - fetch a
+    // full frame interlaced image", kOfxImageClipPropFieldExtraction in ofxImageEffect.h), not the default
+    // kOfxImageFieldDoubled ("fetch a single field, but doubling each line"). WriteFFmpeg writes interlaced movies
+    // (openfx-io#332). Natron does not read this property: it always gives whole frames.
+    srcClip->setFieldExtraction(eFieldExtractBoth);
 
     // create the mandated output clip
     ClipDescriptor* dstClip = desc.defineClip(kOfxImageEffectOutputClipName);

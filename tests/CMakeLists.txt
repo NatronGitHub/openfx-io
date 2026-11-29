@@ -287,8 +287,21 @@ if(TARGET io_tests_ofx)
                    PROGRAM ofx_render_test_tsan ENV "${_io_tsan_env}")
   endif()
   # test-writeffmpeg-dnxhd-profiles (#305): each DNxHD/DNxHR Codec Profile in 1080p and 720p at 23.976 to 60 fps: the
-  # expected compression ID, or a clear error where the profile does not exist; DNxHR below 256x120 (#248): a clear error
+  # expected compression ID, or a clear error where the profile does not exist; DNxHR below 256x120 (#248): a clear error;
+  # 1080i with the Field Order (#332), the thin-raster sizes 1440x1080 and 960x720 (#314), DNxHR 444 Y'CbCr (#315)
   io_render_test(test-writeffmpeg-dnxhd-profiles --dnxhd-profiles TIMEOUT 600)
+  # test-writeffmpeg-field-order (#332): the movies have the field order of the Field Order param, also with an
+  # interlaced input; the encoders that can not code interlaced pictures tag them only; each field is converted alone
+  io_render_test(test-writeffmpeg-field-order --field-order)
+  # test-writeffmpeg-generic-tags (#344, #340): the FourCCs of the Codec menu, the range of every Y'CbCr stream and the
+  # NCLC metadata of every Y'CbCr encoder come from FFmpeg's generic API, not from lists of names
+  io_render_test(test-writeffmpeg-generic-tags --generic-tags)
+  # test-ffmpeg-refusal-messages (#209): WriteFFmpeg says why a codec is refused in a container, and where it is
+  # supported; ReadFFmpeg says which decoder is missing (hidden with OFX_IO_TEST_HIDE_DECODERS; needs a shared libavcodec)
+  io_render_test(test-ffmpeg-refusal-messages --refusal-messages)
+  # test-writeffmpeg-alpha-follow-ups (#149): a warning when Alpha is checked and the pixel format has none; the
+  # persistent message is not set again when it did not change; the open test of libx265 prints nothing
+  io_render_test(test-writeffmpeg-alpha-follow-ups --alpha-follow-ups)
   # test-writeffmpeg-encode-failure (#288): frame 1 is aborted or fails a check of encode() while other threads wait
   # for their turn: they fail instead of waiting forever (the test exits after 60 s; the ctest time limit is a backstop)
   io_render_test(test-writeffmpeg-encode-failure --encode-failure OUT "${B}/.render_out.mov.i288.mov" TIMEOUT 300)
