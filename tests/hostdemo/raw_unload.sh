@@ -60,6 +60,7 @@ if ! "$PROG" --write-dng "$(native "$WORK/bayer.dng")" 640 480 > "$WORK/write-dn
 fi
 
 failed=0
+skip_shown=""
 for i in $(seq 1 "$RUNS"); do
     log="$WORK/run$i.log"
     rm -f "$WORK/run$i.stacks"
@@ -97,6 +98,11 @@ for i in $(seq 1 "$RUNS"); do
     else
         echo "ok   run $i: $(grep '^ok   demosaiced' "$log" | sed 's/^ok   //'); $(grep '^threads:' "$log"); $(grep '^plug-in binary' "$log")"
         grep -q "^note:" "$log" && echo "     $(grep '^note:' "$log")"
+        # a skip (e.g. the mapped modules can't be listed), once for all runs, for tests/ctest_skips.sh
+        if [ -z "$skip_shown" ] && grep -q "^SKIP:" "$log"; then
+            grep -m 1 "^SKIP:" "$log"
+            skip_shown=1
+        fi
         continue
     fi
     failed=$((failed + 1))

@@ -560,9 +560,9 @@ jobs:
           port installed
       - name: Target the runner's macOS
         # CI bundles aren't shipped: target the runner's macOS (e.g. 15.0 on macos-15), for the later steps (SeExpr,
-        # CMake, the load check). Release bundles target macOS 14.0 (the default of CMakeLists.txt)
-        # and are built on macOS 14. Trade-off: CI no longer catches uses of APIs newer than macOS 14;
-        # only the release builds on macOS 14 do.
+        # CMake, the load check). Release bundles target macOS 14.0 (the default of CMakeLists.txt) and are built on
+        # macOS 14. Trade-off: CI no longer catches uses of APIs newer than macOS 14; only the release builds on macOS
+        # 14 do.
         run: echo "MACOSX_DEPLOYMENT_TARGET=$(sw_vers -productVersion | cut -d. -f1).0" >> "$GITHUB_ENV"
       - name: Prepare the SeExpr prefix
         # In MacPorts' prefix, so that osxDeploy.sh (which bundles /opt/local libraries) bundles libSeExpr

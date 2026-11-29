@@ -1650,6 +1650,23 @@ int truncateMovie(const std::string& inFile, const std::string& outFile)
     return 0;
 }
 
+// The pixels of the image file, all its channels, as T (e.g. float or unsigned char); empty, after a FAIL line, if it
+// can not be read. spec: the spec of the file, if it can be opened.
+template <class T>
+std::vector<T> readPixelsOIIO(const std::string& file, OIIO::ImageSpec* spec = nullptr)
+{
+    auto in = OIIO::ImageInput::open(file);
+    if (!in) { std::printf("  FAIL: cannot read back %s: %s\n", file.c_str(), OIIO::geterror().c_str()); return {}; }
+    const OIIO::ImageSpec& s = in->spec();
+    if (spec) *spec = s;
+    std::vector<T> pix((size_t)s.width * s.height * s.nchannels);
+    if (!in->read_image(0, 0, 0, s.nchannels, OIIO::TypeDescFromC<T>::value(), pix.data())) {
+        std::printf("  FAIL: cannot read back %s: %s\n", file.c_str(), in->geterror().c_str());
+        return {};
+    }
+    return pix;
+}
+
 // Regression test for https://github.com/NatronGitHub/openfx-io/issues/79:
 // WriteOIIO segfaulted in OIIO's contiguize() when writing a JPEG whose render window
 // (the output format) does not intersect the input RoD (e.g. Crop outside of the format).
@@ -1737,16 +1754,13 @@ int testWriteOIIONoInputImage(const std::string& outFile, int W, int H, bool cha
         if (outMax != 0.f) { std::printf("  FAIL (expected a black output image)\n"); return 1; }
     }
 
-    auto in = OIIO::ImageInput::open(outFile);
-    if (!in) { std::printf("  FAIL: cannot read back %s: %s\n", outFile.c_str(), OIIO::geterror().c_str()); return 1; }
-    const OIIO::ImageSpec& spec = in->spec();
-    std::vector<unsigned char> pix((size_t)spec.width * spec.height * spec.nchannels);
-    bool rd = in->read_image(0, 0, 0, spec.nchannels, OIIO::TypeDesc::UINT8, pix.data());
-    in->close();
+    OIIO::ImageSpec spec;
+    const std::vector<unsigned char> pix = readPixelsOIIO<unsigned char>(outFile, &spec);
+    if (pix.empty()) return 1;
     int maxv = 0;
     for (unsigned char v : pix) maxv = std::max(maxv, (int)v);
     std::printf("  wrote %s: %dx%d, %d channels, max value %d\n", outFile.c_str(), spec.width, spec.height, spec.nchannels, maxv);
-    if (!rd || spec.width != W || spec.height != H || maxv > 2) { std::printf("  FAIL (expected a black %dx%d image)\n", W, H); return 1; }
+    if (spec.width != W || spec.height != H || maxv > 2) { std::printf("  FAIL (expected a black %dx%d image)\n", W, H); return 1; }
     std::printf("  PASS\n");
     return 0;
 }
@@ -1834,13 +1848,10 @@ int testWriteOIIOChannelSelection(const std::string& outFile, int W, int H, cons
 
     if (!ok(st)) { std::printf("  FAIL: render = %d\n", st); return 1; }
 
-    auto in = OIIO::ImageInput::open(outFile);
-    if (!in) { std::printf("  FAIL: cannot read back %s: %s\n", outFile.c_str(), OIIO::geterror().c_str()); return 1; }
-    const OIIO::ImageSpec& spec = in->spec();
-    std::vector<unsigned char> pix((size_t)spec.width * spec.height * spec.nchannels);
-    bool rd = in->read_image(0, 0, 0, spec.nchannels, OIIO::TypeDesc::UINT8, pix.data());
-    in->close();
-    int fail = (!rd || spec.width != W || spec.height != H || spec.nchannels != expectedNChannels) ? 1 : 0;
+    OIIO::ImageSpec spec;
+    const std::vector<unsigned char> pix = readPixelsOIIO<unsigned char>(outFile, &spec);
+    if (pix.empty()) return 1;
+    int fail = (spec.width != W || spec.height != H || spec.nchannels != expectedNChannels) ? 1 : 0;
     int maxErr = 0;
     for (size_t i = 0; !fail && i < pix.size(); ++i) {
         maxErr = std::max(maxErr, std::abs((int)pix[i] - expected[i % spec.nchannels]));
@@ -1939,16 +1950,13 @@ int testWriteOIIODisjointInputImage(const std::string& outFile, int W, int H, bo
     std::printf("  output image max value %g\n", outMax);
     if (outMax != 0.f) { std::printf("  FAIL (expected a black output image)\n"); ++fail; }
 
-    auto in = OIIO::ImageInput::open(outFile);
-    if (!in) { std::printf("  FAIL: cannot read back %s: %s\n", outFile.c_str(), OIIO::geterror().c_str()); return 1; }
-    const OIIO::ImageSpec& spec = in->spec();
-    std::vector<unsigned char> pix((size_t)spec.width * spec.height * spec.nchannels);
-    bool rd = in->read_image(0, 0, 0, spec.nchannels, OIIO::TypeDesc::UINT8, pix.data());
-    in->close();
+    OIIO::ImageSpec spec;
+    const std::vector<unsigned char> pix = readPixelsOIIO<unsigned char>(outFile, &spec);
+    if (pix.empty()) return 1;
     int maxv = 0;
     for (size_t i = 0; i < pix.size(); ++i) if ((int)(i % spec.nchannels) < 3) maxv = std::max(maxv, (int)pix[i]);
     std::printf("  wrote %s: %dx%d, %d channels, max RGB value %d\n", outFile.c_str(), spec.width, spec.height, spec.nchannels, maxv);
-    if (!rd || spec.width != W || spec.height != H || spec.nchannels != 4 || maxv > 2) { std::printf("  FAIL (expected a black %dx%d RGBA image)\n", W, H); ++fail; }
+    if (spec.width != W || spec.height != H || spec.nchannels != 4 || maxv > 2) { std::printf("  FAIL (expected a black %dx%d RGBA image)\n", W, H); ++fail; }
     if (fail) return 1;
     std::printf("  PASS\n");
     return 0;
@@ -3416,8 +3424,8 @@ void fillNoise(WriterSession& s, int W, int H, unsigned seed)
 // both and removes the file, on every path (C++ Core Guidelines R.1, C.21).
 class FileSizeLimit {
 public:
-    explicit FileSizeLimit(std::string file)
-        : _file(std::move(file))
+    explicit FileSizeLimit(const std::string& file)
+        : _remove { file }
         , _oldHandler(std::signal(SIGXFSZ, SIG_IGN))
     {
         _ok = (::getrlimit(RLIMIT_FSIZE, &_old) == 0);
@@ -3429,7 +3437,7 @@ public:
     {
         (void)restore();
         if (_oldHandler != SIG_ERR) std::signal(SIGXFSZ, _oldHandler);
-        std::remove(_file.c_str());
+        // (then _remove removes the file)
     }
 
     // true if the files can not grow beyond maxSize bytes
@@ -3461,7 +3469,7 @@ private:
         return true;
     }
 
-    std::string _file;
+    ScopedRemove _remove;
     void (*_oldHandler)(int);
     struct rlimit _old = {};
     bool _ok = false;
@@ -3722,20 +3730,6 @@ int testWriteOIIOEXRZstd(const std::string& outFile)
     return 0;
 }
 
-// The RGBA float pixels of the image file (empty if it can not be read)
-std::vector<float> readPixelsOIIO(const std::string& file)
-{
-    auto in = OIIO::ImageInput::open(file);
-    if (!in) { std::printf("  FAIL: cannot read back %s: %s\n", file.c_str(), OIIO::geterror().c_str()); return {}; }
-    const OIIO::ImageSpec& spec = in->spec();
-    std::vector<float> pix((size_t)spec.width * spec.height * spec.nchannels);
-    if (!in->read_image(0, 0, 0, spec.nchannels, OIIO::TypeDesc::FLOAT, pix.data())) {
-        std::printf("  FAIL: cannot read back %s: %s\n", file.c_str(), in->geterror().c_str());
-        return {};
-    }
-    return pix;
-}
-
 // WriteOIIO, JPEG XL (Natron#980): the Quality param is visible for a .jxl file, the default (100) writes a lossless
 // file (the same pixels as a TIFF file, also 16 bits), and quality 50 a smaller lossy file. OpenImageIO 3.0.12 and
 // 3.1.7 compute the JPEG XL distance from the quality as libjxl does (OpenImageIO #4933): before, the distance was
@@ -3751,16 +3745,7 @@ int testWriteOIIOJpegXL(const std::string& outFile)
     }
     const std::string file = outFile + ".jxl";
     const std::string tif = outFile + ".jxl.tif";
-    // the files are removed on every return
-    struct RemoveFiles {
-        const std::string& a;
-        const std::string& b;
-        ~RemoveFiles()
-        {
-            std::remove(a.c_str());
-            std::remove(b.c_str());
-        }
-    } removeFiles { file, tif };
+    const ScopedRemove removeFiles { file, tif };
     std::remove(file.c_str());
     std::remove(tif.c_str());
     std::vector<float> ref;
@@ -3769,7 +3754,7 @@ int testWriteOIIOJpegXL(const std::string& outFile)
         if (s.create(tif, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) return 1;
         fillNoise(s, W, H, 980);
         if (s.renderAll(1)) return 1;
-        ref = readPixelsOIIO(tif);
+        ref = readPixelsOIIO<float>(tif);
         if (ref.empty()) return 1;
     }
     WriterSession s;
@@ -3786,12 +3771,12 @@ int testWriteOIIOJpegXL(const std::string& outFile)
     }
     if (s.renderAll(1)) return 1;
     const long losslessSize = fileSize(file);
-    const std::vector<float> lossless = readPixelsOIIO(file);
+    const std::vector<float> lossless = readPixelsOIIO<float>(file);
     std::remove(file.c_str());
     s.setInt("quality", 50);
     if (s.renderAll(1)) return 1;
     const long lossySize = fileSize(file);
-    const std::vector<float> lossy = readPixelsOIIO(file);
+    const std::vector<float> lossy = readPixelsOIIO<float>(file);
     std::printf("  quality 100: %ld bytes, %s the TIFF file; quality 50: %ld bytes, %s\n", losslessSize,
                 (lossless == ref) ? "the same pixels as" : "not the same pixels as", lossySize, (lossy == ref) ? "lossless" : "lossy");
     int failures = 0;
@@ -3816,11 +3801,7 @@ int testWriteOIIOPFMRows(const std::string& outFile)
     const std::string file = outFile + ".i476.pfm";
     std::printf("==== WriteOIIO PFM, 4096x1500 RGB float (more than 64 MiB): the rows are in order (issue #476) ====\n");
     std::remove(file.c_str());
-    // the file (73.7 MB) is removed on every return
-    struct RemoveFile {
-        const std::string& file;
-        ~RemoveFile() { std::remove(file.c_str()); }
-    } removeFile { file };
+    const ScopedRemove removeFile { file }; // (73.7 MB)
     WriterSession s;
     if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO") || !s.setChoice("outputComponents", "RGB")) return 1;
     s.setInt(kNatronOfxParamProcessA, 0); // RGB (the checkboxes of a Natron-like host)

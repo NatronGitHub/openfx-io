@@ -25,7 +25,7 @@ runs are `test-ocio-anim`; `test-ofx14`, `test-ofx14-11`, `test-ofx14-gl`, `test
 `test-runscript-win32` (MS Windows only), `test-runscript-output` and `test-runscript-render` (POSIX only) are
 `test-runscript`). A test is only added if the bundle has the plug-ins
 it links (e.g. `test-seexpr`, with the SeExpr of the build). The programs run in `build/tests`, where they write their
-files. CMake options (see [`CMakeLists.txt`](CMakeLists.txt)):
+files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
 
 * `IO_TESTS_WITH_LIBRAW` (ON): the tests that link ReadOIIO also build its RAW support, when the bundle has it;
 * `IO_TESTS_TIMEOUT` (1800): the time limit of each test, in seconds (`test-ffmpeg`: twice as much);
@@ -33,7 +33,9 @@ files. CMake options (see [`CMakeLists.txt`](CMakeLists.txt)):
 * `IO_TESTS_SANITIZERS` (OFF): also `test-ofx14-scan-asan` (and `-full`), `test-exr-tsan`, `test-exr-ubsan`,
   `test-exr-multiplanar-tsan`, `test-exr-multiplanar-ubsan`, `test-oiio-layer-menu-tsan`, `test-oiio-threads-tsan`,
   `test-ocio-processor-cache-tsan` (and `-renders-tsan`), `test-exr-tsan-debug`, `test-reader-hooks-tsan-debug`,
-  `test-readffmpeg-views-concurrent-tsan` and `test-writeffmpeg-codec-edit-during-begin-tsan`: `ctest --test-dir build -R '[-](a|t|ub)san([-]|$)'` (`[-]`: a value of `-R` can't start with `-`).
+  `test-readffmpeg-views-concurrent-tsan` and `test-writeffmpeg-codec-edit-during-begin-tsan` (it needs a compiler with
+  `-fsanitize=address,thread,undefined`, and does nothing on MS Windows, where MinGW has no sanitizer runtime):
+  `ctest --test-dir build -R '[-](a|t|ub)san([-]|$)'` (`[-]`: a value of `-R` can't start with `-`).
   CI's `linux-sanitizers` job (Ubuntu 26.04, #399) builds with it and runs those that are reliable against Ubuntu's
   libraries, which are not built with TSan: the ASan and UBSan tests, and `test-readffmpeg-views-concurrent-tsan`,
   `test-writeffmpeg-codec-edit-during-begin-tsan`, `test-oiio-threads-tsan`, `test-oiio-layer-menu-tsan`,
@@ -973,16 +975,19 @@ param must keep its display range there, i.e. the plug-in sets the range before 
   which rejects `kOfxParamPropDefaultCoordinateSystem`, as Resolve does: the OCIO plug-ins must disable their
   `enableGPU` param there, and SeNoise's default transform center must still be the project centre;
 * the full host (`--full`), where an OverlayInteractV2 also requires an OverlayInteractV1;
-* render scales 0.75 (not a power of two) and 0.5 (`OFX14_SCALE`), with the writers at scale 1
-  (`OFX14_SCALE_WRITERS1`), which render at scale 1 only (`test-writer-render-scale`): the readers read the writers'
-  files at that scale, and every plug-in that supports multiple resolutions writes its whole render window (#194).
+* render scales 0.75 (not a power of two) and 0.5 (`OFX14_SCALE`: the render scale of the plug-ins that support
+  multiple resolutions, except the writers, which render at scale 1 only, `test-writer-render-scale`): the readers
+  read the writers' files at that scale, and every plug-in that supports multiple resolutions writes its whole render
+  window (#194).
 
-Other variants, from environment variables (see `ofx_test_host.h` and `ofx14_host_test.cpp`): `OFX14_NOSUITE` (suites
-to drop), `OFX14_COMPS` and `OFX14_DEPTHS` (the host's components and depths), `OFX14_NOTILES`, `OFX14_NOMULTIRES`,
-`OFX14_NOOVERLAYS`, `OFX14_SCALE` (the render scale, if the plug-in supports multiple resolutions, or always with
-`OFX14_FORCESCALE`; `OFX14_SCALE_WRITERS1`: the writers at scale 1), `OFX14_SETINT` (`param=value,...`),
-`OFX14_SKIPPARAMS`, `OFX14_NOCTX` (no instance in every context), `OFX14_KEEPMSG2` (the Message suite V2 even with
-`OFX14_LEVEL` below 12), and `--only <plug-in identifier>`. It sets `OCIO=test.ocio`; a build configured with `-DSEEXPR_HOME=/opt/local` (the
+Local debugging knobs, which no ctest test or CI job sets (see `ofx_test_host.h` and `ofx14_host_test.cpp`):
+`OFX14_NOSUITE` (suites to drop), `OFX14_COMPS` and `OFX14_DEPTHS` (the host's components and depths), `OFX14_NOTILES`,
+`OFX14_NOMULTIRES`, `OFX14_NOOVERLAYS`, `OFX14_FORCESCALE` (`OFX14_SCALE` for every plug-in, including the writers and
+the plug-ins without multiple resolutions), `OFX14_SETINT` (`param=value,...`), `OFX14_SKIPPARAMS`, `OFX14_NOCTX` (no
+instance in every context), `OFX14_KEEPMSG2` (the Message suite V2 even with `OFX14_LEVEL` below 12), and
+`--only <plug-in identifier>`. With `OFX14_FORCESCALE` and an `OFX14_SCALE` other than 1, the writers fail by design,
+as they do at any render scale other than 1 (`test-writer-render-scale`). It sets `OCIO=test.ocio`; a build configured
+with `-DSEEXPR_HOME=/opt/local` (the
 [`seexpr211`](https://github.com/NatronGitHub/Natron/tree/RB-2.6/tools/MacPorts/graphics/seexpr211) port of Natron's
 MacPorts tree) includes the SeExpr plug-ins.
 
@@ -1060,10 +1065,9 @@ the in-process host of `ofx_test_host.h`, in the Reader context:
   instance created and destroyed while a ReadEXR instance exists (as Natron's Read node does with a temporary ReadOIIO)
   leaves it running (it is linked with `OIIOGlobal.cpp` for this).
 * **a multi-view file in a host without planes**: the color plane of view 0 is the default view's R, G, B, A (#386).
-* **layers and views** (#386), in a second run (`exr_read_test --multiplanar`, also run by `test-exr`,
-  `test-exr-tsan` and `test-exr-ubsan`; ctest: `test-exr-multiplanar`, and `test-exr-multiplanar-tsan` and
-  `test-exr-multiplanar-ubsan` with `IO_TESTS_SANITIZERS`), in a Natron-like host (multiple planes, dynamic choices,
-  the host's views by name):
+* **layers and views** (#386), in a second run (`exr_read_test --multiplanar`: `test-exr-multiplanar`, and
+  `test-exr-multiplanar-tsan` and `test-exr-multiplanar-ubsan` with `IO_TESTS_SANITIZERS`), in a Natron-like host
+  (multiple planes, dynamic choices, the host's views by name):
   * ReadEXR is multi-planar, and the planes of its getClipComponents, for the views 0 and 1, are those of ReadOIIO
     (linked in) for the same files: `diffuse.RGBA`, `specular.RGB` and `depth.Z`; plain R, G, B, A with `specular.RGB`
     and `Z`; Y, RY, BY; `P.X`, `P.Xa.R`, `P.Y`, `P.Z` (layer P's channels are not contiguous in the file); multi-view
@@ -1164,7 +1168,7 @@ narrow windows of ReadFFmpeg, at scale 1 and 1/2. It sets `OCIO=test.ocio`.
 `####`, `%0Nd`, `%d`, `%v` and `%V` patterns, file name generation, sequence detection (`FileNameContent`,
 `SequenceFromFiles`), UTF-8 file names, negative frames, int limits and overflow, paddings, and numbers in extensions;
 its directory listing and size estimation of real files (in a `mkdtemp()` directory in `/tmp`) are not run on MS Windows.
-`sequence_parsing_utf8_test.cpp` (ctest: `test-sequence-parsing-utf8`) adds the UTF-8 cases it doesn't cover: 3-byte
+`sequence_parsing_utf8_test.cpp` (`test-sequence-parsing-utf8`) adds the UTF-8 cases it doesn't cover: 3-byte
 characters ("日本") in `####` and `%04d` patterns, a frame number right after a non-ASCII byte, `%v` of "日本" (the whole
 first character) and of an empty view name (nothing, not a NUL byte), and `%V`. Both link only `SequenceParsing.cpp`,
 and are built with UBSan (`-fsanitize=undefined -fno-sanitize-recover=all`), except on MS Windows (MinGW has no UBSan
@@ -1747,12 +1751,13 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ocio_cdl_test.cpp`         | OCIOCDLTransform's Export param: the .cc file it writes is read back by OCIO. |
 | `ocio_processor_cache_test.cpp` | The OCIO plug-ins' processor caches: concurrent renders with an animated param, a changed config or context, Reload and purge caches (`test-ocio-processor-cache`, `test-ocio-processor-cache-tsan`). |
 | `ocio_filetransform_test.cpp` | OCIOFileTransform's CCC Id param, shown only for .cdl/.cc/.ccc files, with AddressSanitizer (`test-ocio-filetransform`). |
-| `exr_read_test.cpp`         | ReadEXR (`test-exr`, `test-exr-tsan`, `test-exr-ubsan`, `test-exr-tsan-debug`, `bench-exr`; ctest also `test-exr-multiplanar`, `-tsan`, `-ubsan`): pixels, windows, UINT, luminance/chroma, a truncated file, concurrent renders, layers and views (the same planes as ReadOIIO, `--multiplanar`), and timings. |
+| `exr_read_test.cpp`         | ReadEXR (`test-exr`, `test-exr-tsan`, `test-exr-ubsan`, `test-exr-tsan-debug`, `test-exr-multiplanar`, `-tsan`, `-ubsan`, `bench-exr`): pixels, windows, UINT, luminance/chroma, a truncated file, concurrent renders, layers and views (the same planes as ReadOIIO, `--multiplanar`), and timings. |
 | `reader_window_test.cpp`    | ReadOIIO, ReadPFM and ReadPNG (`test-reader-window`): narrow render windows, windows out of the RoD, render scale 1/2, scales that are not a power of two (#194), PNG offsets near the int limits at scales 1/2 and 1/4, rewritten files, with ASan, UBSan (signed-integer-overflow) and guard pages. |
 | `oiio_layer_menu_test.cpp`  | ReadOIIO's output-layer menu, rebuilt by file changes on the main thread while 4 threads render one instance and call isIdentity, in a Natron-like host (`test-oiio-layer-menu`, `test-oiio-layer-menu-tsan`, #298). |
 | `png_corrupt_test.cpp`      | ReadPNG and WritePNG on libpng errors (`test-png-corrupt`): corrupt and truncated PNG files, an image too wide for libpng, an oFFs offset out of range, text chunk labels, an 8 TB image, with ASan, UBSan (signed overflow) and a leak check. |
 | `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (`test-reader-window-host`, ctest `io-reader-window`). |
 | `oiio_edge_test.cpp`        | OIIOResize and OIIOText with degenerate inputs (`test-oiio-edge`). |
+| `oiio_threadpool_test.cpp`  | OpenImageIO's thread pool, started and stopped by the OIIO plug-ins' instances, loads and unloads, also from several threads (`test-oiio-threads`, `test-oiio-threads-tsan`, #118, #250, #256). |
 | `ocio_colorspace_anim_test.cpp` | GenericOCIO's animated colorspaces (OCIOColorSpace, WriteOIIO, ReadOIIO) and Swap Colorspaces, with a Natron-like animated param suite. |
 | `ocio_anim_fuzz.cpp`        | Random user actions on the same host, checking invariants (`test-ocio-anim`). |
 | `ofx14_host_test.cpp`       | Every plug-in in an OFX 1.4-only host, and in the full host (`test-ofx14`, `test-ofx14-rowbytes`). |
@@ -1778,6 +1783,8 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `check_icons.cmake`         | Every plug-in of the CMake build tree's bundle has its icon, `Contents/Resources/<identifier>.png` (ctest `io-icons`). |
 | `check_no_tlv.cmake`        | macOS: the CMake build tree's `IO.ofx` has no thread-local variables (no `MH_HAS_TLV_DESCRIPTORS` in `otool -hv`), which dyld never unloads (ctest `io-no-tlv`, #264). |
 | `hostdemo/compare.py`       | Compares a reader's images with its writer's, from hostDemo's `--report` files (for `run.sh`). |
+| `hostdemo/check_report.py`  | Checks the param values and keys, and the mean of each render, in a hostDemo `--report` file (for `run.sh`). |
+| `hostdemo/hang.sh`          | Writes the native stacks of a hung test program with gdb or lldb, then kills it (sourced by `run.sh`, `reader_window.sh` and `raw_unload.sh`, #244). |
 | `CMakeLists.txt`            | The test programs and their runs, as ctest tests of the CMake build (`test-*`), and the `bench-exr` target. |
 | `run_test.cmake`            | ctest helper: empties a work directory, then runs a test program (`test-exr`, `test-ofx14`, ...). |
 | `ctest_skips.sh`            | Lists the `SKIP: `/`SKIPPED: ` lines (and, apart, the `NOTE: ` lines) of all tests of the last ctest run (`ctest_skips.sh build`), which `ctest --output-on-failure` hides, e.g. the sections of `test-ffmpeg` without their encoder; CI runs it after ctest (#309). |

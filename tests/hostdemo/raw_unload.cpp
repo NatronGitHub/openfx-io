@@ -559,11 +559,16 @@ main(int argc, char** argv)
     // the OpenMP runtime stays loaded whatever the pin does. GNU unique symbols made dlclose() a no-op on Linux: the
     // bundle exports only the OFX entry points, as the real ones do.
     const std::string binaryAfterUnload = mappedPluginBinary();
-    std::printf("plug-in binary after the unload: %s\n",
-                binaryAfterUnload.empty() ? "unmapped" : (binaryAfterUnload == "?") ? "unknown" : ("still mapped: " + binaryAfterUnload).c_str());
-    if (!binaryAfterUnload.empty() && (binaryAfterUnload != "?")) {
-        std::printf("FAIL: the plug-in binary is still mapped after the unload (#264)\n");
-        ++failures;
+    if (binaryAfterUnload == "?") {
+        // (a counted skip, tests/ctest_skips.sh)
+        std::printf("SKIP: the mapped modules can't be listed (#264 not checked)\n");
+    } else {
+        std::printf("plug-in binary after the unload: %s\n",
+                    binaryAfterUnload.empty() ? "unmapped" : ("still mapped: " + binaryAfterUnload).c_str());
+        if (!binaryAfterUnload.empty()) {
+            std::printf("FAIL: the plug-in binary is still mapped after the unload (#264)\n");
+            ++failures;
+        }
     }
     std::printf("threads: %d at start, %d after the render, %d after the unload (-1: not counted); OpenMP runtime: "
                 "%s after the render, %s after the unload\n",
