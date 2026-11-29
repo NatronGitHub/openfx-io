@@ -296,6 +296,9 @@ if(TARGET io_tests_ofx)
   # test-writeffmpeg-generic-tags (#344, #340): the FourCCs of the Codec menu, the range of every Y'CbCr stream and the
   # NCLC metadata of every Y'CbCr encoder come from FFmpeg's generic API, not from lists of names
   io_render_test(test-writeffmpeg-generic-tags --generic-tags)
+  # test-writeffmpeg-rawvideo-riff (#344): the rawvideo pixel formats of AVI and Matroska (the RIFF table) round-trip
+  # through FFmpeg exactly, and the formats that WriteFFmpeg selects (unchanged for 8-bit 4:2:0 and 4:2:2) through ReadFFmpeg
+  io_render_test(test-writeffmpeg-rawvideo-riff --rawvideo-riff)
   # test-ffmpeg-refusal-messages (#209): WriteFFmpeg says why a codec is refused in a container, and where it is
   # supported; ReadFFmpeg says which decoder is missing (hidden with OFX_IO_TEST_HIDE_DECODERS; needs a shared libavcodec)
   io_render_test(test-ffmpeg-refusal-messages --refusal-messages)

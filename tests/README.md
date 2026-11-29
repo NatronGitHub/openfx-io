@@ -76,6 +76,7 @@ test-writeffmpeg-begin-failure # WriteFFmpeg: a failed beginSequenceRender after
 test-writeffmpeg-dnxhd-profiles # WriteFFmpeg: each DNxHD/DNxHR profile in 1080p and 720p uses the expected CID (#305); DNxHR below 256x120 fails clearly (#248); 1080i (#332), thin raster (#314), DNxHR 444 Y'CbCr (#315)
 test-writeffmpeg-field-order # WriteFFmpeg: ProRes and v210 movies have the field order of the Field Order param (#332)
 test-writeffmpeg-generic-tags # WriteFFmpeg: Codec menu FourCCs, Y'CbCr range and NCLC tags from FFmpeg's generic API (#344, #340)
+test-writeffmpeg-rawvideo-riff # WriteFFmpeg rawvideo in AVI and Matroska: the RIFF pixel formats round-trip, and the selected formats (#344)
 test-ffmpeg-refusal-messages # WriteFFmpeg and ReadFFmpeg: a refused codec or container says why (#209)
 test-writeffmpeg-alpha-follow-ups # WriteFFmpeg: alpha-dropped warning, persistent message not set again, silent open test (#149)
 test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while other threads wait (#288)
@@ -330,8 +331,8 @@ the real render pipeline, linked directly (no host binary):
   v210 encoder may need a width that is a multiple of 2 with the yuv422p10le
   pixel format" (#208). A project saved with the v308 or v410 encoder must
   write rawvideo with the same tag when FFmpeg (9) does not have them, with a
-  warning that is still shown after the render (and UYVY with a warning in
-  Matroska). When a frame fails after a good one (another file in encode(),
+  warning that is still shown after the render (and v308 in Matroska, whose
+  RIFF set has it since #344). When a frame fails after a good one (another file in encode(),
   or an Output image that can not be fetched in render()) while a warning is
   set, the error must stay the persistent message after endSequenceRender.
   Every frame of the NUT files is checked, including the last one (#215).
@@ -420,6 +421,23 @@ the Codec menu start with the FourCC of the codec in QuickTime or AVI (e.g. `avc
 "Photo JPEG"); libx264 and mpeg4 in Matroska are tagged video range (they were not tagged), mjpeg full range; the
 Y'CbCr streams have the Rec. 601 matrix at SD (and mjpeg at 1280x720), and libx264 gets the NCLC metadata when Write
 NCLC is checked (it was only written for a list of encoders that did not include libx264).
+
+`test-writeffmpeg-rawvideo-riff` (issue [#344](https://github.com/NatronGitHub/openfx-io/issues/344), row 18 of
+[#335](https://github.com/NatronGitHub/openfx-io/issues/335)) runs `ofx_render_test OUT --rawvideo-riff`. WriteFFmpeg
+writes rawvideo in AVI and Matroska with the pixel formats that `FFmpeg::rawvideoPixelFormatsOfMuxer()` computes from
+each muxer's own `codec_tag` tables (the rawvideo FourCCs of the RIFF table, which the muxers keep, `libavformat/mux.c`),
+only those that swscale can write, without the YUVJ formats and the formats that the selection can not tell from an
+earlier one (e.g. YUY2 after UYVY), plus BI_RGB in AVI. The test uses the same function:
+- each format of the lists (13 in AVI, 12 in Matroska with FFmpeg 9.0.2, printed by the test) is written with
+  libavformat's rawvideo encoder and muxer (64x48, 2 frames, each component a different ramp over its whole depth),
+  demuxed and decoded by FFmpeg: the pixel format and every sample must come back exactly, and ReadFFmpeg must render
+  the file; `uyyvyy411` (Y411), which swscale can not write, must be left out;
+- the whole grid of WriteFFmpeg's Pref. params (5 Pixel Codings, 4 Bit Depths, Alpha) in both containers (80 rows):
+  the selected pixel format must be the one of the test's table (which also says what WriteFFmpeg 1.4 selected), the
+  movie must be read back by ReadFFmpeg within the tolerances of the other uncompressed tests, and the fallback warning
+  must be shown exactly when the format does not fit the Pref. params.
+
+Only FFmpeg's demuxers and decoder are tested: VLC, QuickTime with Perian, Resolve and the other readers are not.
 
 `test-ffmpeg-refusal-messages` (issue [#209](https://github.com/NatronGitHub/openfx-io/issues/209)) runs
 `ofx_render_test OUT --refusal-messages`: rawvideo in MP4, ffv1 in QuickTime and mjpeg in MPEG-TS are refused with

@@ -7405,6 +7405,219 @@ int testWriteFFmpegAlphaFollowUps(const std::string& outFile)
     return failures;
 }
 
+
+// #344 row 18: the rawvideo pixel formats of AVI and Matroska come from the muxers' own codec_tag tables (the RIFF
+// table): FFmpeg::rawvideoPixelFormatsOfMuxer() (PixelFormat.cpp), which WriteFFmpeg's rawvideoPixelFormats() uses, and
+// so does this test: the list is computed once, in one place.
+// - Part A, the round-trip matrix: each format of the lists is written with libavformat's rawvideo encoder and muxer
+//   (2 frames, 64x48, every component a different ramp over its whole depth), then demuxed and decoded by FFmpeg: the
+//   decoded frames must have the same pixel format and exactly the same samples (av_read_image_line2(), whose
+//   descriptors describe every format of the lists; not uyyvyy411, which swscale can not write and the lists leave
+//   out), and ReadFFmpeg must render the file.
+// - Part B, the selection grid: WriteFFmpeg with rawvideo in AVI and Matroska, for every Pref. Pixel Coding (YUV420,
+//   YUV422, YUV444, RGB, XYZ), Bit Depth (8, 10, 12, 16) and Alpha: the pixel format it selects (kRawvideoGrid, which
+//   also gives what WriteFFmpeg 1.4 selected, for the description), read back by ReadFFmpeg within the tolerance of its
+//   coding (testUncompressed()), and the fallback warning exactly when the format does not fit the Pref. params.
+// FFmpeg's readers are the only ones tested: VLC, QuickTime with Perian, Resolve and the others are not.
+
+// the sample of component c at (x, y) of frame t: a different ramp per component and frame, over the whole depth
+uint32_t rawvideoSample(const AVPixFmtDescriptor* d, int c, int x, int y, int t)
+{
+    const uint32_t max = (d->comp[c].depth >= 32) ? 0xffffffffu : ((1u << d->comp[c].depth) - 1);
+    return (uint32_t)(((uint64_t)(x * 37 + y * 11 + c * 101 + t * 7) * 2654435761u) % ((uint64_t)max + 1));
+}
+
+// the rawvideo pixel formats of the muxer (without the AV_PIX_FMT_NONE terminator)
+std::vector<AVPixelFormat> rawvideoFormatsOf(const char* muxer)
+{
+    std::vector<AVPixelFormat> formats = OFX::FFmpeg::rawvideoPixelFormatsOfMuxer(av_guess_format(muxer, nullptr, nullptr));
+    if (!formats.empty()) formats.pop_back();
+    return formats;
+}
+
+int testRawvideoRiffFormats(const std::string& outFile)
+{
+    int failures = 0;
+    Expect expect { failures };
+    const int W = 64, H = 48, N = 2;
+    for (const char* ext : { "avi", "mkv" }) {
+        const std::vector<AVPixelFormat> formats = rawvideoFormatsOf(std::string(ext) == "avi" ? "avi" : "matroska");
+        std::string names;
+        for (const AVPixelFormat pf : formats) names += std::string(names.empty() ? "" : " ") + av_get_pix_fmt_name(pf);
+        std::printf("  -- %s: %d pixel formats: %s\n", ext, (int)formats.size(), names.c_str());
+        expect(formats.size() > 2, "the list has more than I420 and UYVY");
+        for (const AVPixelFormat pf : formats) {
+            const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(pf);
+            const unsigned int rawTag = avcodec_pix_fmt_to_codec_tag(pf);
+            const AVCodecTag* const riffTags[] = { avformat_get_riff_video_tags(), nullptr };
+            // (BI_RGB: the muxer replaces a tag that is not a rawvideo FourCC of its tables by 0)
+            const unsigned int tag = (rawTag && (av_codec_get_id(riffTags, rawTag) == AV_CODEC_ID_RAWVIDEO)) ? rawTag : 0;
+            char tagName[AV_FOURCC_MAX_STRING_SIZE] = { 0 };
+            av_fourcc_make_string(tagName, tag);
+            const std::string file = outFile + ".i344-riff." + d->name + "." + ext;
+            std::remove(file.c_str());
+            auto sample = [d](int c, int x, int y, int t) { return rawvideoSample(d, c, x, y, t); };
+            std::string why;
+            if (writeLosslessVideo(file, AV_CODEC_ID_RAWVIDEO, pf, W, H, N, false, sample)) {
+                why = "not written";
+            } else {
+                int frames = 0;
+                const int decoded = decodeFrames(file, [&](const AVFrame* f, int index) {
+                    ++frames;
+                    if (!why.empty()) return;
+                    if (f->format != pf) {
+                        const char* name = av_get_pix_fmt_name((AVPixelFormat)f->format);
+                        why = std::string("decoded as ") + (name ? name : "?");
+                        return;
+                    }
+                    std::vector<uint32_t> line((size_t)W);
+                    for (int c = 0; c < d->nb_components && why.empty(); ++c) {
+                        const bool chroma = (c == 1 || c == 2) && (d->nb_components >= 3);
+                        const int cw = chroma ? AV_CEIL_RSHIFT(W, d->log2_chroma_w) : W, ch = chroma ? AV_CEIL_RSHIFT(H, d->log2_chroma_h) : H;
+                        for (int y = 0; y < ch && why.empty(); ++y) {
+                            av_read_image_line2(line.data(), const_cast<const uint8_t**>(f->data), f->linesize, d, 0, y, c, cw, 0, 4);
+                            for (int x = 0; x < cw; ++x) {
+                                if (line[(size_t)x] != rawvideoSample(d, c, x, y, index + 1)) {
+                                    why = "component " + std::to_string(c) + " differs at (" + std::to_string(x) + ", " + std::to_string(y) + ") of frame "
+                                        + std::to_string(index + 1) + ": " + std::to_string(line[(size_t)x]) + " instead of "
+                                        + std::to_string(rawvideoSample(d, c, x, y, index + 1));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                if (why.empty() && (decoded || (frames != N))) why = "decoded " + std::to_string(frames) + " frames of " + std::to_string(N);
+                if (why.empty()) {
+                    const std::string readError = readFFmpegOpenError(file);
+                    if (!readError.empty()) why = "ReadFFmpeg: " + readError;
+                }
+            }
+            expect(why.empty(), std::string(d->name) + " (" + tagName + ") in " + ext + " round-trips exactly" + (why.empty() ? "" : ": " + why));
+            std::remove(file.c_str());
+        }
+        expect(std::find(formats.begin(), formats.end(), AV_PIX_FMT_UYYVYY411) == formats.end(), "uyyvyy411, which swscale can not write, is left out");
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// The pixel format that WriteFFmpeg selects for rawvideo in AVI and Matroska, for each Pref. Pixel Coding (0 YUV420,
+// 1 YUV422, 2 YUV444, 3 RGB, 4 XYZ), Bit Depth (0 8, 1 10, 2 12, 3 16) and Alpha, and what WriteFFmpeg 1.4 (before
+// #344 row 18) selected.
+struct RawvideoGridRow {
+    int coding, depth;
+    bool alpha;
+    const char* avi;
+    const char* avi14;
+    const char* mkv;
+    const char* mkv14;
+};
+const RawvideoGridRow kRawvideoGrid[] = {
+    { 0, 0, false, "yuv420p", "yuv420p", "yuv420p", "yuv420p" },
+    { 0, 0, true, "bgra", "bgra", "vuya", "uyvy422" },
+    { 0, 1, false, "y210le", "yuv420p", "y210le", "yuv420p" },
+    { 0, 1, true, "bgra", "bgra", "vuya", "uyvy422" },
+    { 0, 2, false, "y216le", "yuv420p", "y216le", "yuv420p" },
+    { 0, 2, true, "bgra", "bgra", "vuya", "uyvy422" },
+    { 0, 3, false, "y216le", "yuv420p", "y216le", "yuv420p" },
+    { 0, 3, true, "bgra", "bgra", "vuya", "uyvy422" },
+    { 1, 0, false, "uyvy422", "uyvy422", "uyvy422", "uyvy422" },
+    { 1, 0, true, "bgra", "bgra", "vuya", "uyvy422" },
+    { 1, 1, false, "y210le", "uyvy422", "y210le", "uyvy422" },
+    { 1, 1, true, "bgra", "bgra", "vuya", "uyvy422" },
+    { 1, 2, false, "y216le", "uyvy422", "y216le", "uyvy422" },
+    { 1, 2, true, "bgra", "bgra", "vuya", "uyvy422" },
+    { 1, 3, false, "y216le", "uyvy422", "y216le", "uyvy422" },
+    { 1, 3, true, "bgra", "bgra", "vuya", "uyvy422" },
+    { 2, 0, false, "bgr24", "bgr24", "vyu444", "uyvy422" },
+    { 2, 0, true, "bgra", "bgra", "vuya", "uyvy422" },
+    { 2, 1, false, "v30xle", "bgr24", "v30xle", "uyvy422" },
+    { 2, 1, true, "bgra", "bgra", "vuya", "uyvy422" },
+    { 2, 2, false, "xv48le", "bgr24", "xv48le", "uyvy422" },
+    { 2, 2, true, "bgra", "bgra", "vuya", "uyvy422" },
+    { 2, 3, false, "xv48le", "bgr24", "xv48le", "uyvy422" },
+    { 2, 3, true, "bgra", "bgra", "vuya", "uyvy422" },
+    { 3, 0, false, "bgr24", "bgr24", "vyu444", "uyvy422" },
+    { 3, 0, true, "bgra", "bgra", "rgba", "uyvy422" },
+    { 3, 1, false, "bgr24", "bgr24", "v30xle", "uyvy422" },
+    { 3, 1, true, "bgra", "bgra", "rgba", "uyvy422" },
+    { 3, 2, false, "bgr24", "bgr24", "xv48le", "uyvy422" },
+    { 3, 2, true, "bgra", "bgra", "rgba", "uyvy422" },
+    { 3, 3, false, "bgr24", "bgr24", "xv48le", "uyvy422" },
+    { 3, 3, true, "bgra", "bgra", "rgba", "uyvy422" },
+    { 4, 0, false, "bgr24", "bgr24", "vyu444", "uyvy422" },
+    { 4, 0, true, "bgra", "bgra", "rgba", "uyvy422" },
+    { 4, 1, false, "v30xle", "bgr24", "v30xle", "uyvy422" },
+    { 4, 1, true, "bgra", "bgra", "rgba", "uyvy422" },
+    { 4, 2, false, "xv48le", "bgr24", "xv48le", "uyvy422" },
+    { 4, 2, true, "bgra", "bgra", "rgba", "uyvy422" },
+    { 4, 3, false, "xv48le", "bgr24", "xv48le", "uyvy422" },
+    { 4, 3, true, "bgra", "bgra", "rgba", "uyvy422" },
+};
+
+int testRawvideoRiffSelection(const std::string& outFile)
+{
+    const int depths[] = { 8, 10, 12, 16 };
+    const char* const codings[] = { "YUV420", "YUV422", "YUV444", "RGB", "XYZ" };
+    const OFX::FFmpeg::PixelCodingEnum prefCodings[] = { OFX::FFmpeg::ePixelCodingYUV420, OFX::FFmpeg::ePixelCodingYUV422, OFX::FFmpeg::ePixelCodingYUV444,
+                                                         OFX::FFmpeg::ePixelCodingRGB, OFX::FFmpeg::ePixelCodingXYZ };
+    int failures = 0;
+    int changed = 0;
+    for (const RawvideoGridRow& row : kRawvideoGrid) {
+        for (const bool avi : { true, false }) {
+            const char* expected = avi ? row.avi : row.mkv;
+            const char* before = avi ? row.avi14 : row.mkv14;
+            const AVPixelFormat pf = av_get_pix_fmt(expected);
+            const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(pf);
+            if (!d) {
+                std::printf("  FAIL: unknown pixel format %s in the grid\n", expected);
+                ++failures;
+                continue;
+            }
+            // the tag that the muxer writes: the rawvideo FourCC, or BI_RGB (0) in AVI
+            const AVCodecTag* const riffTags[] = { avformat_get_riff_video_tags(), nullptr };
+            const unsigned int rawTag = avcodec_pix_fmt_to_codec_tag(pf);
+            const unsigned int tag = (rawTag && (av_codec_get_id(riffTags, rawTag) == AV_CODEC_ID_RAWVIDEO)) ? rawTag : 0;
+            static char tagNames[2][AV_FOURCC_MAX_STRING_SIZE];
+            char* tagName = tagNames[avi ? 0 : 1];
+            av_fourcc_make_string(tagName, tag);
+            // the tolerance of its coding and depth (see the uncompressed cases of testUncompressed())
+            const OFX::FFmpeg::PixelCodingEnum coding = OFX::FFmpeg::pixelFormatCoding(pf);
+            const int depth = OFX::FFmpeg::pixelFormatBitDepth(pf);
+            const double tol = (coding == OFX::FFmpeg::ePixelCodingRGB) ? 1e-4
+                : (coding == OFX::FFmpeg::ePixelCodingYUV444) ? ((depth > 8) ? 1. / 255. : 2.5 / 255.)
+                : (coding == OFX::FFmpeg::ePixelCodingYUV422) ? ((depth > 8) ? 2. / 255. : 3. / 255.)
+                                                              : 5. / 255.;
+            const std::string label = std::string("rawvideo ") + codings[row.coding] + " " + std::to_string(depths[row.depth]) + "-bit"
+                + (row.alpha ? " + Alpha" : "") + " in " + (avi ? "AVI" : "Matroska") + ": " + expected
+                + (std::strcmp(expected, before) ? std::string(" (1.4: ") + before + ")" : std::string(" (as in 1.4)"));
+            if (std::strcmp(expected, before) != 0) ++changed;
+            std::printf("==== %s ====\n", label.c_str());
+            const UncompressedCase c { label.c_str(), avi ? "avi" : "mkv", "rawvideo", row.coding, row.depth, row.alpha, "rawvideo", tagName, expected, tol };
+            const int f = testUncompressed(outFile + ".i344-grid." + (avi ? "avi" : "mkv"), c);
+            failures += f;
+            // the fallback warning (rawvideoFallbackMessage()) says when the format does not fit the Pref. params
+            const bool fits = ((int)coding >= (int)prefCodings[row.coding]) && (depth >= depths[row.depth]) && (OFX::FFmpeg::pixelFormatAlpha(pf) || !row.alpha);
+            const bool warned = gWarningAfterRender.find("rawvideo has no pixel format with") != std::string::npos;
+            // the depth is reduced (e.g. Matroska with Alpha above 8 bits, 8-bit AYUV): the warning says it
+            if (!f && (depth < depths[row.depth]) && (gWarningAfterRender.find("The bit depth is reduced from " + std::to_string(depths[row.depth]) + " to "
+                                                                              + std::to_string(depth) + " bits") == std::string::npos)) {
+                std::printf("  FAIL: the depth is reduced, and the warning does not say it (\"%s\")\n", gWarningAfterRender.c_str());
+                ++failures;
+            }
+            if (!f && (fits == warned)) {
+                std::printf("  FAIL: the format %s the Pref. params, and the warning is %s (\"%s\")\n", fits ? "fits" : "does not fit", warned ? "shown" : "not shown",
+                            gWarningAfterRender.c_str());
+                ++failures;
+            }
+        }
+    }
+    std::printf("  %d rows, %d of them differ from WriteFFmpeg 1.4\n", (int)(2 * (sizeof(kRawvideoGrid) / sizeof(kRawvideoGrid[0]))), changed);
+    return failures;
+}
+
+
 } // namespace
 
 int
@@ -7428,6 +7641,11 @@ main(int argc, char** argv)
             failures += testDNxHRMinSize(outFile);
             std::printf("==== WriteFFmpeg DNxHD: 1080i with the Field Order (issue #332), thin raster 1440x1080 and 960x720 (issue #314), DNxHR 444 Y'CbCr (issue #315) ====\n");
             failures += testDNxHDFieldsAndRasters(outFile);
+        } else if (mode == "--rawvideo-riff") {
+            std::printf("==== WriteFFmpeg rawvideo in AVI and Matroska: the pixel formats of the RIFF table round-trip (issue #344) ====\n");
+            failures = testRawvideoRiffFormats(outFile);
+            std::printf("==== WriteFFmpeg rawvideo in AVI and Matroska: the pixel format of each Pref. Pixel Coding, Bit Depth and Alpha (issue #344) ====\n");
+            failures += testRawvideoRiffSelection(outFile);
         } else if (mode == "--field-order") {
             std::printf("==== WriteFFmpeg Field Order: the field order of the movies, field coding or tags only, interlaced input (issue #332) ====\n");
             failures = testWriteFFmpegFieldOrder(outFile);
@@ -7970,10 +8188,10 @@ main(int argc, char** argv)
             cases.push_back({ "saved v410 project, rawvideo in QuickTime", "mov", "v410", 1, 0, false, "rawvideo", "v410", "v30xle", yuv10Tol,
                               "the codec was replaced by rawvideo",
                               "In the mov container, rawvideo writes the v30xle pixel format with the v410 tag, as the v410 encoder did" });
-            // Matroska has no 4:4:4: UYVY, and the warning says so
-            cases.push_back({ "saved v308 project, rawvideo in Matroska", "mkv", "v308", 1, 0, false, "rawvideo", "UYVY", "uyvy422", yuv422Tol,
-                              "In the matroska container, rawvideo writes the uyvy422 pixel format.",
-                              "rawvideo has no pixel format with Y'CbCr 4:4:4, 8 bits in the matroska container" });
+            // Matroska has the 4:4:4 of the RIFF table (#344): v308, as the v308 encoder wrote (before, UYVY with a warning)
+            cases.push_back({ "saved v308 project, rawvideo in Matroska", "mkv", "v308", 1, 0, false, "rawvideo", "v308", "vyu444", yuv8Tol,
+                              "In the matroska container, rawvideo writes the vyu444 pixel format.",
+                              "the codec was replaced by rawvideo" });
         }
 
         // Values on no grid (as in float, 10-bit and 16-bit images), which show a lower depth than expected (e.g.
