@@ -139,6 +139,12 @@
  *       clear message where the profile does not exist (DNxHD 440x and 36 in 720p)
  *     - each DNxHR profile below 256x120 (FFmpeg's encoder limit, issue #248): beginSequenceRender fails with a message
  *       that gives the limit and the image size; at 256x120 and 257x121, the movie is encoded with the CID of the profile
+ *     - 1080i with the Field Order (issue #332), the thin-raster sizes 1440x1080 and 960x720 (issue #314) and DNxHR 444
+ *       Y'CbCr (issue #315): the CID, interlacing, size, sample aspect ratio and pixel format, or a clear error
+ *
+ *   WriteFFmpeg Field Order (issue #332), with --field-order; Codec menu FourCCs and Y'CbCr tags (issues #344, #340),
+ *   with --generic-tags; refusal reasons of WriteFFmpeg and ReadFFmpeg (issue #209), with --refusal-messages; the alpha
+ *   follow-ups (issue #149), with --alpha-follow-ups: see tests/README.md
  *
  *   WriteFFmpeg, a frame is not encoded while other threads wait (issue #288), with the option --encode-failure (only
  *   this test):
@@ -292,6 +298,7 @@ extern "C" {
 #include <limits>
 #include <mutex>
 #include <random>
+#include <fstream>
 #include <set>
 #include <string>
 #include <thread>
@@ -335,6 +342,29 @@ avcodec_find_encoder_by_name(const char* name)
         if (av_codec_is_encoder(c) && !std::strcmp(name, c->name)) return c;
     }
     return nullptr;
+}
+
+// #209: the decoders named in $OFX_IO_TEST_HIDE_DECODERS (comma-separated) are missing from this FFmpeg build for
+// avcodec_find_decoder(), which FFmpegFile uses to find the decoder of a stream (see avcodec_find_encoder_by_name()
+// above). It is process-wide: on ELF systems it also replaces the calls of libavformat (e.g. in
+// avformat_find_stream_info()), in every mode of this program. Without the variable, it is FFmpeg's: the first decoder
+// of the codec ID that is not experimental, or else the first experimental one (find_codec(), FFmpeg n9.0.2
+// libavcodec/allcodecs.c:962-981, which returns a later experimental decoder if the first one is experimental too:
+// no decoder of FFmpeg 9 makes that differ).
+extern "C" const AVCodec*
+avcodec_find_decoder(enum AVCodecID id)
+{
+    const char* hidden = std::getenv("OFX_IO_TEST_HIDE_DECODERS");
+    const std::string list = std::string(",") + (hidden ? hidden : "") + ",";
+    void* it = nullptr;
+    const AVCodec* c = nullptr;
+    const AVCodec* experimental = nullptr;
+    while ((c = av_codec_iterate(&it))) {
+        if ((c->id != id) || !av_codec_is_decoder(c) || (list.find(std::string(",") + c->name + ",") != std::string::npos)) continue;
+        if (!(c->capabilities & AV_CODEC_CAP_EXPERIMENTAL)) return c;
+        if (!experimental) experimental = c;
+    }
+    return experimental;
 }
 
 namespace {
@@ -1980,9 +2010,15 @@ struct StreamInfo {
     int bitsPerRawSample = 0;
     int width = 0, height = 0; // of the stream (codecpar)
     AVColorSpace space = AVCOL_SPC_UNSPECIFIED;
-    AVColorRange range = AVCOL_RANGE_UNSPECIFIED;
+    AVColorRange range = AVCOL_RANGE_UNSPECIFIED; // after avformat_find_stream_info(), which may get it from the decoder
+    AVColorRange containerRange = AVCOL_RANGE_UNSPECIFIED; // the one that the container stores
     AVColorPrimaries primaries = AVCOL_PRI_UNSPECIFIED;
     AVColorTransferCharacteristic trc = AVCOL_TRC_UNSPECIFIED;
+    AVFieldOrder fieldOrder = AV_FIELD_UNKNOWN; // (#332)
+    AVRational sar = { 0, 1 }; // of the stream, or else of the codec
+    std::map<std::string, std::string> metadata; // of the stream
+    std::vector<uint8_t> firstPacket; // the bytes of the first video packet (e.g. the DNxHD frame header)
+    bool decodedInterlaced = false; // a decoded frame has AV_FRAME_FLAG_INTERLACED (the decoder read coded fields)
     std::vector<int> center; // per decoded frame
 };
 
@@ -2069,6 +2105,12 @@ int probeStream(const std::string& file, StreamInfo* info)
     AVFrame* frame = av_frame_alloc();
     const AVCodec* codec = nullptr;
     int si = -1;
+    for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+        if (fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            info->containerRange = fmt->streams[i]->codecpar->color_range;
+            break;
+        }
+    }
     if (avformat_find_stream_info(fmt, nullptr) >= 0) {
         si = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
     }
@@ -2086,6 +2128,12 @@ int probeStream(const std::string& file, StreamInfo* info)
         info->range = par->color_range;
         info->primaries = par->color_primaries;
         info->trc = par->color_trc;
+        info->fieldOrder = par->field_order;
+        const AVStream* st = fmt->streams[si];
+        info->sar = (st->sample_aspect_ratio.num > 0) ? st->sample_aspect_ratio : par->sample_aspect_ratio;
+        for (const AVDictionaryEntry* e = av_dict_iterate(st->metadata, nullptr); e; e = av_dict_iterate(st->metadata, e)) {
+            info->metadata[e->key] = e->value;
+        }
     }
     if (si >= 0 && codec && (dec = avcodec_alloc_context3(codec)) &&
         avcodec_parameters_to_context(dec, fmt->streams[si]->codecpar) >= 0 &&
@@ -2096,10 +2144,12 @@ int probeStream(const std::string& file, StreamInfo* info)
                 const int x = frame->width / 2, y = frame->height / 2;
                 const uint8_t* row = frame->data[0] + (ptrdiff_t)y * frame->linesize[0];
                 info->center.push_back(d && d->comp[0].depth > 8 ? (int)reinterpret_cast<const uint16_t*>(row)[x] : (int)row[x]);
+                info->decodedInterlaced = info->decodedInterlaced || (frame->flags & AV_FRAME_FLAG_INTERLACED);
                 av_frame_unref(frame);
             }
         };
         while (av_read_frame(fmt, pkt) >= 0) {
+            if ((pkt->stream_index == si) && info->firstPacket.empty()) info->firstPacket.assign(pkt->data, pkt->data + pkt->size);
             if (pkt->stream_index == si && avcodec_send_packet(dec, pkt) >= 0) drain();
             av_packet_unref(pkt);
         }
@@ -2956,6 +3006,13 @@ public:
     // the field order of the source clip, e.g. kOfxImageFieldLower for an interlaced input
     void setSourceFieldOrder(const char* fieldOrder) { pSetString(PH(&_src->props), kOfxImageClipPropFieldOrder, 0, fieldOrder); }
 
+    // the pixel aspect ratio of the source clip and of its image
+    void setSourcePar(double par)
+    {
+        pSetDouble(PH(&_src->props), kOfxImagePropPixelAspectRatio, 0, par);
+        pSetDouble(PH(&_src->image), kOfxImagePropPixelAspectRatio, 0, par);
+    }
+
     // the source clip, e.g. to change its premultiplication or frame rate before instanceChanged(kOfxTypeClip, ...)
     Clip& source() { return *_src; }
 
@@ -3109,7 +3166,7 @@ int testWriteFFmpegBeginFailures(const std::string& outFile)
     std::printf("==== WriteFFmpeg, render, then interlaced input: beginSequenceRender fails, endSequenceRender does not crash (issue #289) ====\n");
     failures += testWriteFFmpegBeginFailure(outFile + ".i289-interlaced.mov", 128, 128, WriterParams(),
                                             [](WriterSession& s, bool fail) { s.setSourceFieldOrder(fail ? kOfxImageFieldLower : kOfxImageFieldNone); },
-                                            "only progressive video is supported");
+                                            "The input is interlaced, and the Field Order is Progressive");
     std::printf("==== WriteFFmpeg DNxHD 720p, render in 220x at 60 fps, then 36 (1080p only) at 25 fps: beginSequenceRender fails, endSequenceRender does not crash (issue #289) ====\n");
     WriterParams dnxhd;
     dnxhd.strings = { { "codecShortName", "dnxhd" } };
@@ -3178,6 +3235,7 @@ const DNxHDProfileCase kDNxHDProfileCases[] = {
     { "DNxHD 220", 7, 1238, 1251 },
     { "DNxHD 145", 8, 1237, 1252 },
     { "DNxHD 36", 9, 1253, 0 },
+    { "DNxHR 444 Y'CbCr", 10, 1270, 1270 }, // #315
 };
 
 // DNxHR (CIDs 1270 to 1274) is resolution-independent and does not depend on the frame rate
@@ -6701,6 +6759,652 @@ int testHostInstanceChangedBracketing()
     return pass ? 0 : 1;
 }
 
+
+// The current persistent warning of the plug-in (gPersistentWarning), read under gMessagesMutex
+std::string persistentWarning()
+{
+    std::lock_guard<std::mutex> lock(gMessagesMutex);
+    return gPersistentWarning;
+}
+
+const char* fieldOrderName(AVFieldOrder f)
+{
+    switch (f) {
+    case AV_FIELD_PROGRESSIVE: return "progressive";
+    case AV_FIELD_TT: return "tt";
+    case AV_FIELD_BB: return "bb";
+    case AV_FIELD_TB: return "tb";
+    case AV_FIELD_BT: return "bt";
+    default: return "unknown";
+    }
+}
+
+// #332, #314, #315: the DNxHD Codec Profiles with the Field Order (1080i), the thin-raster HDV sizes, and DNxHR 444
+// Y'CbCr. Each movie must have the expected compression ID (CID, at offset 0x28 of the frame header, SMPTE ST
+// 2019-1:2016 Table 8), interlacing (bit 7 of byte 0x2c is 0 for an interlaced frame, dnxhdenc.c:544 in FFmpeg n9.0.2),
+// field order, size, pixel aspect ratio and pixel format; or beginSequenceRender must fail with a message that says
+// why (DNxHR and the DNxHD 440x and 36 profiles have no interlaced CID, 720p is progressive).
+struct DNxHDFieldsCase {
+    const char* name;
+    int profile;          // the index of the option of DNxHDCodecProfile
+    int W, H;             // the input size
+    int fieldOrder;       // the Field Order: 0 Progressive, 1 Top Field First, 2 Bottom Field First
+    double fps;
+    double par;           // the pixel aspect ratio of the input
+    int cid;              // the expected CID, 0 if beginSequenceRender must fail
+    const char* error;    // with cid 0: a text of the error
+    int outW, outH;       // the expected size of the stream
+    AVFieldOrder outField;
+    const char* pixFmt;   // the expected pixel format, or nullptr
+};
+const DNxHDFieldsCase kDNxHDFieldsCases[] = {
+    // #332: the 1080i CIDs (Avid's 1080i/59.94 at 29.97 fps, 1080i/50 at 25 fps)
+    { "DNxHD 220x 1080i/59.94, Top Field First", 6, 1920, 1080, 1, 29.97, 1., 1241, nullptr, 1920, 1080, AV_FIELD_TB, "yuv422p10le" },
+    { "DNxHD 220 1080i/50, Bottom Field First", 7, 1920, 1080, 2, 25., 1., 1243, nullptr, 1920, 1080, AV_FIELD_BT, "yuv422p" },
+    { "DNxHD 145 1080i/50, Top Field First", 8, 1920, 1080, 1, 25., 1., 1242, nullptr, 1920, 1080, AV_FIELD_TB, "yuv422p" },
+    { "DNxHD 440x 1080i: no interlaced CID", 5, 1920, 1080, 1, 29.97, 1., 0, "has no interlaced variant", 0, 0, AV_FIELD_UNKNOWN, nullptr },
+    { "DNxHD 36 1080i: no interlaced CID", 9, 1920, 1080, 1, 25., 1., 0, "has no interlaced variant", 0, 0, AV_FIELD_UNKNOWN, nullptr },
+    { "DNxHD 145 720 interlaced: 720p is progressive", 8, 1280, 720, 1, 29.97, 1., 0, "no interlaced 1280x720", 0, 0, AV_FIELD_UNKNOWN, nullptr },
+    { "DNxHR HQ interlaced: no interlaced DNxHR", 2, 1920, 1080, 1, 25., 1., 0, "DNxHR has no interlaced profile", 0, 0, AV_FIELD_UNKNOWN, nullptr },
+    { "DNxHD 145 1080p: progressive by default", 8, 1920, 1080, 0, 25., 1., 1237, nullptr, 1920, 1080, AV_FIELD_PROGRESSIVE, "yuv422p" },
+    // #314: thin raster, written as is (not resized to 1920x1080), with the PAR of the input
+    { "DNxHD 145 1440x1080p, PAR 4/3", 8, 1440, 1080, 0, 25., 4. / 3., 1259, nullptr, 1440, 1080, AV_FIELD_PROGRESSIVE, "yuv422p" },
+    { "DNxHD 145 1440x1080i/59.94, PAR 4/3", 8, 1440, 1080, 1, 29.97, 4. / 3., 1244, nullptr, 1440, 1080, AV_FIELD_TB, "yuv422p" },
+    { "DNxHD 145 960x720p, PAR 4/3", 8, 960, 720, 0, 23.976, 4. / 3., 1258, nullptr, 960, 720, AV_FIELD_PROGRESSIVE, "yuv422p" },
+    // the other DNxHD profiles have no thin-raster CID: resized to 1920x1080, as before
+    { "DNxHD 220 1440x1080p: resized to 1920x1080", 7, 1440, 1080, 0, 25., 1., 1238, nullptr, 1920, 1080, AV_FIELD_PROGRESSIVE, "yuv422p" },
+    // #315: DNxHR 444 as Y'CbCr 4:4:4 (new option), and DNxHR 444 still RGB
+    { "DNxHR 444 Y'CbCr", 10, 1920, 1080, 0, 25., 1., 1270, nullptr, 1920, 1080, AV_FIELD_PROGRESSIVE, "yuv444p10le" },
+    { "DNxHR 444 (RGB)", 0, 1920, 1080, 0, 25., 1., 1270, nullptr, 1920, 1080, AV_FIELD_PROGRESSIVE, "gbrp10le" },
+};
+
+int testDNxHDFieldsAndRasters(const std::string& outFile)
+{
+    const std::string file = outFile + ".i332.mov";
+    const int N = 2;
+    int failures = 0;
+    for (const DNxHDFieldsCase& c : kDNxHDFieldsCases) {
+        std::printf("  -- %s (%dx%d, Field Order %d, %g fps, PAR %g)\n", c.name, c.W, c.H, c.fieldOrder, c.fps, c.par);
+        std::remove(file.c_str());
+        WriterParams wp;
+        wp.strings = { { "codecShortName", "dnxhd" } };
+        wp.ints = { { "DNxHDCodecProfile", c.profile }, { "fieldOrder", c.fieldOrder } };
+        wp.doubles = { { "fps", c.fps } };
+        WriterSession s;
+        if (s.create(file, c.W, c.H, N, wp)) { ++failures; continue; }
+        if (c.par != 1.) {
+            // the output format (Format Type Project, the default) is the project's: its size is in canonical
+            // coordinates, W * PAR wide
+            s.setProject(OfxPointD { c.W * c.par, (double)c.H }, OfxPointD { 0., 0. }, c.par);
+            s.setSourcePar(c.par);
+        }
+        Expect expect { failures };
+        if (c.cid == 0) {
+            const OfxStatus st = s.begin(N);
+            const std::string error = persistentError();
+            s.end(N);
+            expect(!ok(st) && (error.find(c.error) != std::string::npos),
+                   std::string("beginSequenceRender fails with \"") + c.error + "\" (status " + std::to_string(st) + ", error \"" + error + "\")");
+            continue;
+        }
+        if (s.renderAll(N)) { ++failures; continue; }
+        StreamInfo v;
+        if (probeStream(file, &v)) { ++failures; continue; }
+        const std::vector<uint8_t>& h = v.firstPacket;
+        const int cid = (h.size() >= 0x2d) ? (int)(((uint32_t)h[0x28] << 24) | ((uint32_t)h[0x29] << 16) | ((uint32_t)h[0x2a] << 8) | (uint32_t)h[0x2b]) : -1;
+        const bool headerInterlaced = (h.size() >= 0x2d) && !(h[0x2c] & 0x80);
+        expect(cid == c.cid, "CID " + std::to_string(cid) + ", expected " + std::to_string(c.cid));
+        expect(headerInterlaced == (c.fieldOrder != 0), std::string("the frame header is ") + (headerInterlaced ? "interlaced" : "progressive"));
+        // the field of the first coding unit (byte 5 of the frame header, dnxhdenc.c:534 in FFmpeg n9.0.2): 1 for a
+        // progressive frame, 2 for the top field, 3 for the bottom field (the mov muxer writes no 'fiel' atom for
+        // DNxHD, whose frame header has it, libavformat/movenc.c:2929-2936)
+        const int field = (h.size() > 5) ? h[5] : -1;
+        const int expectedField = (c.outField == AV_FIELD_TB) ? 2 : (c.outField == AV_FIELD_BT) ? 3 : 1;
+        expect(field == expectedField, "the frame header starts with field " + std::to_string(field) + ", expected " + std::to_string(expectedField)
+                   + " (" + fieldOrderName(c.outField) + ")");
+        expect((v.width == c.outW) && (v.height == c.outH), "size " + std::to_string(v.width) + "x" + std::to_string(v.height) + ", expected "
+                   + std::to_string(c.outW) + "x" + std::to_string(c.outH));
+        const AVRational expectedSar = av_d2q(c.par, 255);
+        const bool squarePixels = (v.sar.num == 0) || (v.sar.num == v.sar.den); // (0:1: unknown, i.e. square)
+        expect((c.par == 1.) ? squarePixels : (av_cmp_q(v.sar, expectedSar) == 0), "sample aspect ratio " + std::to_string(v.sar.num) + ":" + std::to_string(v.sar.den) + ", expected "
+                   + std::to_string(expectedSar.num) + ":" + std::to_string(expectedSar.den));
+        if (c.pixFmt) expect(v.pixFmt == c.pixFmt, "pixel format " + v.pixFmt + ", expected " + c.pixFmt);
+        if (c.profile == 10) {
+            // Y'CbCr: the BT.709 matrix (setColorTags()), and the DNxHD Output Range (video by default)
+            expect(v.space == AVCOL_SPC_BT709, std::string("color_space ") + av_color_space_name(v.space) + ", expected bt709");
+            expect(v.range == AVCOL_RANGE_MPEG, std::string("color_range ") + av_color_range_name(v.range) + ", expected tv");
+        }
+    }
+    std::remove(file.c_str());
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #332: the Field Order of the other encoders.
+// - Encoders that code fields: ProRes 422 (prores_ks writes the interlace mode in its frame header, bits 2-3 of
+//   frame_flags, at offset 12 after 'icpf' (SMPTE RDD 36), proresenc_kostya.c:781-782 in FFmpeg n9.0.2), libx264 (the
+//   decoder reads interlaced pictures: AV_FRAME_FLAG_INTERLACED on the decoded frames).
+// - Encoders that only store it in the container: v210, the field_order of the stream, which the mov muxer writes in
+//   the 'fiel' atom.
+// - Encoders that refuse the flags of field coding (mjpeg, h263p: "interlacing not supported by codec",
+//   mpegvideo_enc.c:766-770): the movie is written, the stream is tagged (tb/bt, not the separated fields tt/bb), and a
+//   warning says that the encoder can not code interlaced pictures.
+// An interlaced input with a Field Order other than Progressive is written; an input whose field order differs from
+// the Field Order gives a warning.
+int testWriteFFmpegFieldOrder(const std::string& outFile)
+{
+    struct Case {
+        const char* codec;
+        int fieldOrder;
+        AVFieldOrder expected;
+        int proResInterlaceMode; // -1: not ProRes
+        const char* sourceFieldOrder;
+        bool decodedInterlaced; // the decoder reads interlaced pictures
+        const char* warning;    // a text of the persistent warning after the render, or nullptr: no warning
+        const char* ext = "mov"; // the container (AVI stores no field order: AV_FIELD_UNKNOWN is not checked)
+    };
+    const char* const tagOnly = "can not code interlaced pictures";
+    const Case cases[] = {
+        { "prores_ksapcn", 0, AV_FIELD_PROGRESSIVE, 0, kOfxImageFieldNone, false, nullptr },
+        { "prores_ksapcn", 1, AV_FIELD_TB, 1, kOfxImageFieldNone, true, nullptr },
+        { "prores_ksapcn", 2, AV_FIELD_BT, 2, kOfxImageFieldLower, true, nullptr },
+        { "prores_ksapcn", 1, AV_FIELD_TB, 1, kOfxImageFieldLower, true, "The input is bottom field first" },
+        { "v210", 1, AV_FIELD_TB, -1, kOfxImageFieldUpper, true, nullptr }, // (decoded frames marked from the fiel atom)
+        { "libx264", 1, AV_FIELD_TB, -1, kOfxImageFieldNone, true, nullptr },
+        { "libx264", 2, AV_FIELD_BT, -1, kOfxImageFieldNone, true, nullptr },
+        { "mjpeg", 1, AV_FIELD_TB, -1, kOfxImageFieldNone, false, tagOnly },
+        // (mpeg1video, which also refuses the flags, is not in the Codec menu: FFmpegFile.cpp's allowlist)
+        { "h263p", 2, AV_FIELD_UNKNOWN, -1, kOfxImageFieldNone, false, tagOnly, "avi" },
+    };
+    const int N = 2;
+    int failures = 0;
+    Expect expect { failures };
+    for (const Case& c : cases) {
+        const std::string file = outFile + ".i332-fields." + c.ext;
+        if (!avcodec_find_encoder_by_name(std::string(c.codec).compare(0, 9, "prores_ks") ? c.codec : "prores_ks")) {
+            std::printf("SKIP: no %s encoder: its Field Order is not checked\n", c.codec);
+            continue;
+        }
+        std::printf("  -- %s, Field Order %d, source field order %s\n", c.codec, c.fieldOrder, c.sourceFieldOrder);
+        std::remove(file.c_str());
+        WriterParams wp;
+        wp.strings = { { "codecShortName", c.codec } };
+        wp.ints = { { "fieldOrder", c.fieldOrder } };
+        WriterSession s;
+        if (s.create(file, 128, 96, N, wp)) { ++failures; continue; }
+        s.setSourceFieldOrder(c.sourceFieldOrder);
+        if (s.renderAll(N)) { ++failures; continue; }
+        const std::string warning = persistentWarning();
+        if (c.warning) {
+            expect(warning.find(c.warning) != std::string::npos, std::string("the warning says \"") + c.warning + "\": \"" + warning + "\"");
+        } else {
+            expect(warning.empty(), "no warning (\"" + warning + "\")");
+        }
+        StreamInfo v;
+        if (probeStream(file, &v)) { ++failures; continue; }
+        // (the mov muxer writes no 'fiel' atom for H.264, whose bitstream has it, libavformat/movenc.c:2929-2936)
+        if ((std::strcmp(c.codec, "libx264") != 0) && (c.expected != AV_FIELD_UNKNOWN)) {
+            expect(v.fieldOrder == c.expected, std::string("field_order ") + fieldOrderName(v.fieldOrder) + ", expected " + fieldOrderName(c.expected));
+        }
+        expect(v.decodedInterlaced == c.decodedInterlaced, std::string("the decoded frames are ") + (v.decodedInterlaced ? "" : "not ") + "interlaced");
+        if (c.proResInterlaceMode >= 0) {
+            const char id[4] = { 'i', 'c', 'p', 'f' };
+            const auto it = std::search(v.firstPacket.begin(), v.firstPacket.end(), id, id + 4);
+            const int mode = (v.firstPacket.end() - it >= 4 + 13) ? ((*(it + 4 + 12) >> 2) & 3) : -1;
+            expect(mode == c.proResInterlaceMode, "ProRes interlace mode " + std::to_string(mode) + ", expected " + std::to_string(c.proResInterlaceMode));
+        }
+    }
+    {
+        // the fields are converted apart (testWriteFFmpegFieldConversion()), so they must have the same number of lines,
+        // and of chroma lines with 4:2:0: an odd height, or one that is not a multiple of 4 in 4:2:0, is refused
+        struct LinesCase {
+            int H;
+            const char* error;
+        };
+        const LinesCase linesCases[] = { { 49, "must have an even number of lines" }, { 50, "a multiple of 4 with the yuv420p pixel format" } };
+        for (const LinesCase& lc : linesCases) {
+            std::printf("  -- rawvideo I420 in AVI, 64x%d, Top Field First: refused\n", lc.H);
+            WriterParams wp;
+            wp.strings = { { "codecShortName", "rawvideo" } };
+            wp.ints = { { "fieldOrder", 1 }, { "prefPixelCoding", 0 } };
+            const std::string file = outFile + ".i332-lines.avi";
+            WriterSession s;
+            if (s.create(file, 64, lc.H, 1, wp)) { ++failures; continue; }
+            const OfxStatus st = s.begin(1);
+            const std::string error = persistentError();
+            s.end(1);
+            expect(!ok(st) && (error.find(lc.error) != std::string::npos),
+                   std::string("beginSequenceRender fails with \"") + lc.error + "\" (status " + std::to_string(st) + ", error \"" + error + "\")");
+            std::remove(file.c_str());
+        }
+    }
+    {
+        // the errors that do not depend on the image size are shown when the Field Order changes, not only at render
+        std::printf("  -- DNxHR HQ, then Field Order Top Field First: the error is shown at once\n");
+        WriterParams wp;
+        wp.strings = { { "codecShortName", "dnxhd" } };
+        wp.ints = { { "DNxHDCodecProfile", 2 } };
+        WriterSession s;
+        if (!s.create(outFile + ".i332-fields.mov", 1920, 1080, 1, wp)) {
+            s.setInt("fieldOrder", 1);
+            s.instanceChanged(kOfxTypeParameter, "fieldOrder");
+            expect(persistentError().find("DNxHR has no interlaced profile") != std::string::npos, "the error: \"" + persistentError() + "\"");
+            s.setInt("fieldOrder", 0);
+            s.instanceChanged(kOfxTypeParameter, "fieldOrder");
+            expect(persistentError().empty(), "Progressive: no error (\"" + persistentError() + "\")");
+        } else {
+            ++failures;
+        }
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #332: an interlaced image is converted (and resized) field by field: the fields of an image whose even lines are red
+// and odd lines blue (redBlue()) stay apart. With 4:2:0 chroma (rawvideo I420 in AVI, which is lossless), each chroma
+// line has the colour of its field, not their mean (which a conversion of the whole frame gives, as the Progressive
+// control shows). DNxHD 220 Bottom Field First resizes 720x576 to 1920x1080i (CID 1243), each field from 288 to 540
+// lines: the lines still alternate between red and blue.
+int testWriteFFmpegFieldConversion(const std::string& outFile)
+{
+    struct Case {
+        const char* label;
+        const char* ext;
+        const char* codec;
+        int W, H;
+        int fieldOrder;
+        int prefCoding; // Pref. Pixel Coding: 0 YUV420
+        int profile;    // DNxHDCodecProfile, -1: none
+        bool separate;  // the lines of the two fields keep their colours
+    };
+    const Case cases[] = {
+        { "rawvideo I420 in AVI, Top Field First", "avi", "rawvideo", 64, 48, 1, 0, -1, true },
+        { "rawvideo I420 in AVI, Progressive (control: the chroma of the fields is mixed)", "avi", "rawvideo", 64, 48, 0, 0, -1, false },
+        { "DNxHD 220 720x576 Bottom Field First, resized to 1920x1080i", "mov", "dnxhd", 720, 576, 2, 1, 7, true },
+    };
+    int failures = 0;
+    Expect expect { failures };
+    for (const Case& c : cases) {
+        std::printf("  -- %s\n", c.label);
+        const std::string file = outFile + ".i332-convert." + c.ext;
+        std::remove(file.c_str());
+        WriterParams wp;
+        wp.strings = { { "codecShortName", c.codec } };
+        wp.ints = { { "fieldOrder", c.fieldOrder }, { "prefPixelCoding", c.prefCoding } };
+        if (c.profile >= 0) wp.ints.push_back({ "DNxHDCodecProfile", c.profile });
+        WriterSession s;
+        if (s.create(file, c.W, c.H, 1, wp)) { ++failures; continue; }
+        float* pix = s.sourcePixels();
+        for (int r = 0; r < c.H; ++r) {
+            for (int x = 0; x < c.W; ++x) redBlue(x, r, false, pix + ((size_t)r * c.W + x) * 4);
+        }
+        if (s.renderAll(1)) { ++failures; continue; }
+        // the largest difference of Cr between two neighbouring chroma lines, in the middle of the image
+        int maxDiff = -1;
+        int cid = -1;
+        decodeFrames(file, [&](const AVFrame* f, int) {
+            const AVPixFmtDescriptor* d = av_pix_fmt_desc_get((AVPixelFormat)f->format);
+            if (!d || (d->nb_components < 3) || (d->flags & AV_PIX_FMT_FLAG_RGB)) return;
+            const int chromaH = AV_CEIL_RSHIFT(f->height, d->log2_chroma_h);
+            const int x = AV_CEIL_RSHIFT(f->width, d->log2_chroma_w) / 2;
+            auto cr = [&](int row) {
+                const uint8_t* line = f->data[2] + (ptrdiff_t)row * f->linesize[2];
+                return (d->comp[2].depth > 8) ? (int)reinterpret_cast<const uint16_t*>(line)[x] >> (d->comp[2].depth - 8) : (int)line[x];
+            };
+            for (int row = chromaH / 4; row < chromaH * 3 / 4; ++row) maxDiff = (std::max)(maxDiff, std::abs(cr(row + 1) - cr(row)));
+        });
+        if (c.profile >= 0) {
+            StreamInfo v;
+            if (!probeStream(file, &v) && (v.firstPacket.size() >= 0x2c)) {
+                const std::vector<uint8_t>& h = v.firstPacket;
+                cid = (int)(((uint32_t)h[0x28] << 24) | ((uint32_t)h[0x29] << 16) | ((uint32_t)h[0x2a] << 8) | (uint32_t)h[0x2b]);
+            }
+            expect(cid == 1243, "CID " + std::to_string(cid) + ", expected 1243");
+        }
+        // red and blue have Cr 240 and 110 in video range (8 bits): a field-separate conversion keeps a large
+        // difference, a conversion of the whole frame gives their mean on every chroma line
+        expect(c.separate ? (maxDiff > 80) : (maxDiff < 20), "the largest Cr difference between neighbouring chroma lines is " + std::to_string(maxDiff)
+                   + (c.separate ? ", expected more than 80 (the fields are converted apart)" : ", expected less than 20 (the fields are mixed)"));
+        std::remove(file.c_str());
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #344, #340: the tags that WriteFFmpeg writes from FFmpeg's generic API, not from lists of encoder or muxer names:
+// - the Codec menu labels start with the FourCC of the codec in QuickTime, or else in AVI (avformat_get_mov_video_tags(),
+//   avformat_get_riff_video_tags());
+// - every Y'CbCr stream is tagged with the range that swscale writes: video range for libx264 (it was unspecified),
+//   and mpeg4 (both were unspecified), full range for mjpeg (the only range it declares, as before);
+// - the Y'CbCr streams of every encoder get the NCLC metadata (Write NCLC), e.g. libx264 (only a list of encoders did:
+//   ProRes, DNxHD, mjpeg, mpeg1video, mpeg4, v210), and JPEG gets the Rec. 601 matrix by its codec ID, at any size.
+int testWriteFFmpegGenericTags(const std::string& outFile)
+{
+    int failures = 0;
+    Expect expect { failures };
+    {
+        WriterSession s;
+        if (s.create(outFile + ".i344.mov", 64, 48, 1, WriterParams())) return 1;
+        const Effect& ctx = s.context();
+        std::map<std::string, std::string> labels; // by encoder name
+        const auto codec = ctx.params.find("codec");
+        if (codec != ctx.params.end()) {
+            const auto opt = codec->second.props->props.find(kOfxParamPropChoiceOption);
+            for (size_t i = 0; (opt != codec->second.props->props.end()) && (i < opt->second.s.size()); ++i) {
+                const std::string& label = opt->second.s[i];
+                const size_t b = label.rfind(" [");
+                if ((b != std::string::npos) && (label.back() == ']')) labels[label.substr(b + 2, label.size() - b - 3)] = label;
+            }
+        }
+        // (the labels of the encoders of this FFmpeg build)
+        const struct {
+            const char* encoder;
+            const char* prefix;
+        } expected[] = {
+            { "libx264", "avc1\t" }, { "mjpeg", "jpeg\tPhoto JPEG [mjpeg]" }, { "dnxhd", "AVdn\t" }, { "ffv1", "FFV1\t" },
+            { "rawvideo", "raw \t" }, { "v210", "v210\t" }, { "mpeg4", "mp4v\t" }, { "png", "png \t" },
+        };
+        for (const auto& e : expected) {
+            const auto it = labels.find(e.encoder);
+            if (it == labels.end()) {
+                std::printf("SKIP: no %s encoder in the Codec menu: its label is not checked\n", e.encoder);
+                continue;
+            }
+            expect(it->second.compare(0, std::strlen(e.prefix), e.prefix) == 0, std::string("the label of ") + e.encoder + " starts with \"" + e.prefix + "\": \"" + it->second + "\"");
+        }
+        expect(labels.size() > 10, "the Codec menu has " + std::to_string(labels.size()) + " encoders with a label");
+    }
+    struct Case {
+        const char* label;
+        const char* ext;
+        const char* codec;
+        int W, H;
+        AVColorRange range; // stored by the container (Matroska's Colour Range)
+        bool nclc; // the stream has the NCLC metadata (Write NCLC checked; only Matroska stores them)
+    };
+    const Case cases[] = {
+        { "libx264 in Matroska", "mkv", "libx264", 128, 96, AVCOL_RANGE_MPEG, true },
+        { "mjpeg in Matroska, 1280x720", "mkv", "mjpeg", 1280, 720, AVCOL_RANGE_JPEG, true },
+        { "mpeg4 in Matroska", "mkv", "mpeg4", 128, 96, AVCOL_RANGE_MPEG, false },
+    };
+    for (const Case& c : cases) {
+        if (!avcodec_find_encoder_by_name(c.codec)) {
+            std::printf("SKIP: no %s encoder: %s\n", c.codec, c.label);
+            continue;
+        }
+        std::printf("  -- %s\n", c.label);
+        const std::string file = outFile + ".i344." + c.ext;
+        std::remove(file.c_str());
+        WriterParams wp;
+        wp.strings = { { "codecShortName", c.codec } };
+        wp.ints = { { "writeNCLC", c.nclc ? 1 : 0 } };
+        WriterSession s;
+        if (s.create(file, c.W, c.H, 1, wp) || s.renderAll(1)) { ++failures; continue; }
+        StreamInfo v;
+        if (probeStream(file, &v)) { ++failures; continue; }
+        expect(v.containerRange == c.range, std::string("the color_range of the container is ") + av_color_range_name(v.containerRange) + ", expected "
+                   + av_color_range_name(c.range));
+        // the SD matrix, and Rec. 601 for JPEG at any size (by its codec ID)
+        expect((v.space == AVCOL_SPC_SMPTE170M) || (v.space == AVCOL_SPC_BT470BG), std::string("color_space ") + av_color_space_name(v.space) + ", expected Rec. 601");
+        if (c.nclc) {
+            const bool hasNclc = v.metadata.count("fn_matrix") || v.metadata.count("FN_MATRIX");
+            expect(hasNclc, "the stream has the NCLC metadata (fn_matrix)");
+        }
+        std::remove(file.c_str());
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// Sets (value not null) or removes the environment variable name of this process
+void setTestEnv(const char* name, const char* value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// The persistent error of a ReadFFmpeg instance that renders the first frame of file (empty if it renders)
+std::string readFFmpegOpenError(const std::string& file)
+{
+    OfxPlugin* p = findPlugin("fr.inria.openfx.ReadFFmpeg");
+    if (!p) return "ReadFFmpeg not found";
+    Effect ctx;
+    if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextReader) != 0) return "load/describe failed";
+    setOverrideString(&ctx, kOfxImageEffectFileParamName, file);
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, 64, 48, 1, kOfxImageEffectContextReader);
+    {
+        std::lock_guard<std::mutex> lock(gMessagesMutex);
+        gPersistentError.clear();
+    }
+    std::string error;
+    if (ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+        // ReadFFmpeg reports a file that does not open when it renders it
+        instanceChanged(p, inst, kOfxImageEffectFileParamName);
+        Clip* out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
+        if (out) {
+            out->connected = true;
+            PropSet outArgs;
+            p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs));
+            // the components that the reader asks for (RGBA if it could not open the file)
+            const auto comps = outArgs.props.find(std::string("OfxImageClipPropComponents_") + kOfxImageEffectOutputClipName);
+            const bool rgb = (comps != outArgs.props.end()) && !comps->second.s.empty() && (comps->second.s[0] == kOfxImageComponentRGB);
+            setupClipImage(out, 64, 48, rgb ? kOfxImageComponentRGB : kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+            PropSet a = makeRenderInArgs(1., 64, 48);
+            if (ok(p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr))) error.clear();
+            else error = persistentError();
+        }
+        p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    } else {
+        error = persistentError();
+    }
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    return error;
+}
+
+// #209: a refused codec/container combination says why, and where the codec can be written; a movie whose decoder is
+// missing says it. The decoders named in $OFX_IO_TEST_HIDE_DECODERS are missing (see avcodec_find_decoder() above).
+int testRefusalMessages(const std::string& outFile)
+{
+    int failures = 0;
+    Expect expect { failures };
+    struct Case {
+        const char* label;
+        const char* codec;
+        const char* format; // the label text of the Container option
+        const char* reason;
+    };
+    const Case cases[] = {
+        { "rawvideo in MP4", "rawvideo", "[mp4]", "a rawvideo stream needs a container that can store its pixel format" },
+        { "ffv1 in QuickTime", "ffv1", "[mov]", "the mov muxer can not store it" },
+        { "mjpeg in MPEG-TS", "mjpeg", "[mpegts]", "the mpegts muxer does not tell which codecs it can store" },
+    };
+    for (const Case& c : cases) {
+        if (!avcodec_find_encoder_by_name(c.codec)) {
+            std::printf("SKIP: no %s encoder: %s\n", c.codec, c.label);
+            continue;
+        }
+        std::printf("  -- %s\n", c.label);
+        const std::string file = outFile + ".i209.mov";
+        WriterParams wp;
+        wp.strings = { { "codecShortName", c.codec } };
+        wp.choicesAfterCreate = { { "format", c.format } };
+        WriterSession s;
+        if (s.create(file, 64, 48, 1, wp)) { ++failures; continue; }
+        if (!s.setChoice("format", c.format)) { ++failures; continue; }
+        s.instanceChanged(kOfxTypeParameter, "format");
+        const std::string error = persistentError();
+        expect(error.find(c.reason) != std::string::npos, std::string("the error says \"") + c.reason + "\": \"" + error + "\"");
+        expect(error.find("It is supported in: ") != std::string::npos, "the error lists the containers that support the codec");
+        const OfxStatus st = s.begin(1);
+        s.end(1);
+        expect(!ok(st) && (persistentError().find(c.reason) != std::string::npos), "beginSequenceRender fails with the same reason");
+        std::remove(file.c_str());
+    }
+    {
+        // the reader: a ProRes movie, whose decoder is hidden. On ELF systems the hiding also applies to libavformat
+        // (see avcodec_find_decoder() above), whose avformat_find_stream_info() then can not tell the pixel format, as
+        // with an FFmpeg build that has no prores decoder.
+        std::printf("  -- ReadFFmpeg, a movie whose decoder is missing\n");
+        const std::string file = outFile + ".i209-read.mov";
+        if (!avcodec_find_encoder_by_name("prores_ks") || !avcodec_find_decoder(AV_CODEC_ID_PRORES)) {
+            std::printf("SKIP: no prores_ks encoder or prores decoder: the missing-decoder message is not checked\n");
+            if (!failures) std::printf("  PASS\n");
+            return failures;
+        }
+        WriterSession s;
+        if (s.create(file, 64, 48, 1, WriterParams()) || s.renderAll(1)) {
+            std::printf("  FAIL: could not write the ProRes movie %s\n", file.c_str());
+            return failures + 1;
+        }
+        setTestEnv("OFX_IO_TEST_HIDE_DECODERS", "prores");
+        const std::string error = readFFmpegOpenError(file);
+        setTestEnv("OFX_IO_TEST_HIDE_DECODERS", nullptr);
+        expect(error.find("unsupported codec or format/codec combination: this FFmpeg build has no prores decoder") != std::string::npos,
+               "ReadFFmpeg fails to open it, with the error \"... this FFmpeg build has no prores decoder\": \"" + error + "\"");
+        std::remove(file.c_str());
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// The av_log() messages that FFmpeg's default callback would print (at AV_LOG_WARNING or below, the level that
+// WriteFFmpeg sets), collected by a test (#149)
+std::mutex gAvLogMutex;
+std::string gAvLogPrinted;
+
+void collectPrintedAvLog(void* avcl, int level, const char* fmt, va_list vl)
+{
+    if (level > AV_LOG_WARNING) return;
+    char line[1024];
+    int printPrefix = 1;
+    av_log_format_line(avcl, level, fmt, vl, line, sizeof(line), &printPrefix);
+    std::lock_guard<std::mutex> lock(gAvLogMutex);
+    gAvLogPrinted += line;
+}
+
+// #149, the WriteFFmpeg alpha open-test follow-ups:
+// - a warning when Alpha is checked but the pixel format has no alpha (ProRes 422, which has no alpha), none when it has
+//   (ProRes 4444);
+// - the persistent message is not set again when it did not change (it was, at each param change), but it is set again
+//   after something else changed it (GenericWriterPlugin::changedParam(), which clears it, or a sequence render that
+//   failed before beginEncode());
+// - the open test of the encoder (libx265 with Alpha) prints nothing: neither FFmpeg's "Loaded libx265 does not support
+//   alpha layer encoding" nor x265's own warnings ("x265 [warning]: Too few rows/columns, --wpp disabled").
+int testWriteFFmpegAlphaFollowUps(const std::string& outFile)
+{
+    int failures = 0;
+    Expect expect { failures };
+    const char* const noAlpha = "which has no alpha channel: the alpha channel is dropped";
+    {
+        std::printf("  -- ProRes 422 HQ with Alpha: a warning; ProRes 4444: none\n");
+        WriterParams wp;
+        wp.strings = { { "codecShortName", "prores_ksapch" } };
+        wp.ints = { { "enableAlpha", 1 } };
+        WriterSession s;
+        if (s.create(outFile + ".i149.mov", 64, 48, 1, wp)) return 1;
+        s.instanceChanged(kOfxTypeParameter, "enableAlpha");
+        expect(persistentWarning().find(noAlpha) != std::string::npos, "ProRes 422 HQ: \"" + persistentWarning() + "\"");
+
+        // the same warning is not set again by params that do not change it (Bitrate, Pref. Bit Depth), on master it was
+        // set at each change
+        int sets = 0;
+        static int* gSets = nullptr;
+        gSets = &sets;
+        gPersistentMessageHook = [](const char*) { ++*gSets; };
+        for (const char* param : { "bitrateMbps", "bitrateMbps", "prefBitDepth", "fps" }) {
+            s.instanceChanged(kOfxTypeParameter, param);
+        }
+        gPersistentMessageHook = nullptr;
+        expect(sets == 0, "4 param changes that keep the warning set the persistent message " + std::to_string(sets) + " times, expected 0");
+        expect(persistentWarning().find(noAlpha) != std::string::npos, "the warning is still shown");
+
+        // a param of GenericWriterPlugin, which clears the message: the warning is set again
+        s.instanceChanged(kOfxTypeParameter, "frameRange");
+        expect(persistentWarning().find(noAlpha) != std::string::npos, "after a param that clears the message, the warning is shown again: \"" + persistentWarning() + "\"");
+
+        // a sequence render that fails before beginEncode(): the file exists and Overwrite is unchecked
+        {
+            std::FILE* f = std::fopen((outFile + ".i149.mov").c_str(), "wb");
+            if (f) std::fclose(f);
+        }
+        s.setInt("overwrite", 0);
+        const OfxStatus st = s.begin(1);
+        const std::string error = persistentError();
+        s.end(1);
+        expect(!ok(st) && (error.find("Overwrite") != std::string::npos), "a sequence render fails, Overwrite unchecked: \"" + error + "\"");
+        s.setInt("overwrite", 1);
+        s.instanceChanged(kOfxTypeParameter, "bitrateMbps");
+        expect(persistentError().empty() && (persistentWarning().find(noAlpha) != std::string::npos),
+               "then a param change shows the warning again, not the error of the render: error \"" + persistentError() + "\", warning \"" + persistentWarning() + "\"");
+        std::remove((outFile + ".i149.mov").c_str());
+
+        if (!s.setChoice("codec", "ap4h\t")) ++failures;
+        s.instanceChanged(kOfxTypeParameter, "codec");
+        expect(persistentWarning().find(noAlpha) == std::string::npos, "ProRes 4444: no warning (\"" + persistentWarning() + "\")");
+    }
+    if (avcodec_find_encoder_by_name("libx265")) {
+        std::printf("  -- libx265 with Alpha: the open test prints nothing\n");
+        WriterParams wp;
+        wp.strings = { { "codecShortName", "libx265" } };
+        WriterSession s;
+        if (s.create(outFile + ".i149.mp4", 64, 48, 1, wp)) return failures + 1;
+        {
+            std::lock_guard<std::mutex> lock(gAvLogMutex);
+            gAvLogPrinted.clear();
+        }
+        av_log_set_callback(collectPrintedAvLog);
+        std::string x265Printed;
+#ifndef _WIN32
+        // x265 prints on stderr (its own logger): capture the file descriptor
+        std::fflush(stderr);
+        char path[] = "/tmp/ofx_render_test_stderr.XXXXXX";
+        const int fd = mkstemp(path);
+        const int saved = (fd >= 0) ? dup(2) : -1;
+        if (saved >= 0) dup2(fd, 2);
+#endif
+        s.setInt("enableAlpha", 1);
+        s.instanceChanged(kOfxTypeParameter, "enableAlpha");
+#ifndef _WIN32
+        std::fflush(stderr);
+        if (saved >= 0) {
+            dup2(saved, 2);
+            close(saved);
+        }
+        if (fd >= 0) {
+            std::ifstream in(path);
+            std::string line;
+            while (std::getline(in, line)) {
+                if (line.compare(0, 5, "[ofx ") != 0) x265Printed += line + "\n"; // (not the messages of the test host)
+            }
+            close(fd);
+            std::remove(path);
+        }
+#endif
+        av_log_set_callback(av_log_default_callback);
+        std::string avLog;
+        {
+            std::lock_guard<std::mutex> lock(gAvLogMutex);
+            avLog = gAvLogPrinted;
+        }
+        expect(avLog.empty(), "no FFmpeg message printed by the open test: \"" + avLog + "\"");
+        expect(x265Printed.empty(), "nothing printed on stderr by x265: \"" + x265Printed + "\"");
+        std::printf("  warning: \"%s\"\n", persistentWarning().c_str());
+    } else {
+        std::printf("SKIP: no libx265 encoder: its open test is not checked\n");
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
 } // namespace
 
 int
@@ -6722,6 +7426,22 @@ main(int argc, char** argv)
             failures = testDNxHDProfiles(outFile);
             std::printf("==== WriteFFmpeg DNxHR below 256x120 (FFmpeg's limit): a clear error; 256x120 encodes (issue #248) ====\n");
             failures += testDNxHRMinSize(outFile);
+            std::printf("==== WriteFFmpeg DNxHD: 1080i with the Field Order (issue #332), thin raster 1440x1080 and 960x720 (issue #314), DNxHR 444 Y'CbCr (issue #315) ====\n");
+            failures += testDNxHDFieldsAndRasters(outFile);
+        } else if (mode == "--field-order") {
+            std::printf("==== WriteFFmpeg Field Order: the field order of the movies, field coding or tags only, interlaced input (issue #332) ====\n");
+            failures = testWriteFFmpegFieldOrder(outFile);
+            std::printf("==== WriteFFmpeg: an interlaced image is converted and resized field by field (issue #332) ====\n");
+            failures += testWriteFFmpegFieldConversion(outFile);
+        } else if (mode == "--generic-tags") {
+            std::printf("==== WriteFFmpeg: Codec menu FourCCs, Y'CbCr range and NCLC tags from FFmpeg's generic API (issues #344, #340) ====\n");
+            failures = testWriteFFmpegGenericTags(outFile);
+        } else if (mode == "--refusal-messages") {
+            std::printf("==== WriteFFmpeg and ReadFFmpeg: a refused codec says why (issue #209) ====\n");
+            failures = testRefusalMessages(outFile);
+        } else if (mode == "--alpha-follow-ups") {
+            std::printf("==== WriteFFmpeg alpha: warning without alpha, message not set again, silent open test (issue #149) ====\n");
+            failures = testWriteFFmpegAlphaFollowUps(outFile);
         } else if (mode == "--encode-failure") {
             failures = testWriteFFmpegEncodeFailures(outFile);
         } else if (mode == "--encode-failure-disk-full") {

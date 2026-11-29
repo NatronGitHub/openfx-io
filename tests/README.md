@@ -73,7 +73,11 @@ test-ofx      # OFX entry-point + action tests (plugin code linked directly)
 test-render   # full WriteFFmpeg encode -> ReadFFmpeg decode round-trip
 test-dnxhr444-noise # WriteFFmpeg DNxHR 444 on binary RGB noise: FFmpeg's encoder must not abort (#267)
 test-writeffmpeg-begin-failure # WriteFFmpeg: a failed beginSequenceRender after a render, then endSequenceRender (#289)
-test-writeffmpeg-dnxhd-profiles # WriteFFmpeg: each DNxHD/DNxHR profile in 1080p and 720p uses the expected CID (#305); DNxHR below 256x120 fails clearly (#248)
+test-writeffmpeg-dnxhd-profiles # WriteFFmpeg: each DNxHD/DNxHR profile in 1080p and 720p uses the expected CID (#305); DNxHR below 256x120 fails clearly (#248); 1080i (#332), thin raster (#314), DNxHR 444 Y'CbCr (#315)
+test-writeffmpeg-field-order # WriteFFmpeg: ProRes and v210 movies have the field order of the Field Order param (#332)
+test-writeffmpeg-generic-tags # WriteFFmpeg: Codec menu FourCCs, Y'CbCr range and NCLC tags from FFmpeg's generic API (#344, #340)
+test-ffmpeg-refusal-messages # WriteFFmpeg and ReadFFmpeg: a refused codec or container says why (#209)
+test-writeffmpeg-alpha-follow-ups # WriteFFmpeg: alpha-dropped warning, persistent message not set again, silent open test (#149)
 test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while other threads wait (#288)
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
@@ -382,6 +386,58 @@ The same test then checks each DNxHR profile at 128x96, 255x120 and 256x119 (iss
 images smaller than 256x120 ([`libavcodec/dnxhdenc.c:406-410`](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/dnxhdenc.c#L406-L410)),
 so beginSequenceRender must fail with a message that gives this limit and the image size, and 256x120 and 257x121
 (there is no alignment constraint) must encode with the CID of the profile.
+The same test then checks a table of cases with the Field Order param (issue
+[#332](https://github.com/NatronGitHub/openfx-io/issues/332)), the thin-raster HDV sizes (issue
+[#314](https://github.com/NatronGitHub/openfx-io/issues/314)) and the DNxHR 444 Y'CbCr profile (issue
+[#315](https://github.com/NatronGitHub/openfx-io/issues/315)). Each movie must have the expected CID, the interlacing
+bit of the frame header (bit 7 of byte 0x2c is 0 when interlaced) and the field of its first coding unit (byte 5: 1
+progressive, 2 top field, 3 bottom field; the mov muxer writes no `fiel` atom for DNxHD), the expected size, sample
+aspect ratio and pixel format:
+- 1080i: DNxHD 220x, 220 and 145 give CIDs 1241, 1243 and 1242, top or bottom field first; DNxHD 440x and 36,
+  DNxHR, and 1280x720 interlaced must fail with a message that says why;
+- thin raster: DNxHD 145 writes 1440x1080p (CID 1259), 1440x1080i (1244) and 960x720p (1258) as they are, with the
+  4/3 pixel aspect ratio of the input (the project's); DNxHD 220 still resizes 1440x1080 to 1920x1080 (CID 1238);
+- DNxHR 444 Y'CbCr is CID 1270 in `yuv444p10le`, with the BT.709 matrix and video range; DNxHR 444 stays `gbrp10le`.
+
+`test-writeffmpeg-field-order` (issue [#332](https://github.com/NatronGitHub/openfx-io/issues/332)) runs
+`ofx_render_test OUT --field-order`:
+- ProRes 422 with each Field Order, v210, libx264, mjpeg and h263p (in AVI) with an interlaced Field Order, some with an
+  interlaced input. The stream's `field_order` (the `fiel` atom; none for H.264) must be `progressive`, `tb` or `bt`;
+  the ProRes frame header must have the interlace mode of the field order (bits 2-3 of `frame_flags`, SMPTE RDD 36);
+  the decoded ProRes and H.264 frames must be interlaced (the encoder coded fields). mjpeg and h263p refuse the
+  flags of field coding (`mpegvideo_enc.c:766-770`): the movie must be written, tagged only, with a warning. An input
+  whose field order differs from the Field Order must give a warning.
+- DNxHR HQ: setting the Field Order to Top Field First must show the error at once (not only at render).
+- rawvideo I420 at 64x49 and 64x50 with Top Field First must be refused: the two fields would not have the same
+  number of lines, or of chroma lines.
+- An image whose even lines are red and odd lines blue, written interlaced: rawvideo I420 in AVI (lossless) must keep
+  the colour of each field in its chroma lines (Progressive, the control, mixes them), and DNxHD 220 at 720x576,
+  Bottom Field First, resized field by field to 1920x1080i (CID 1243), must keep alternating lines.
+
+`test-writeffmpeg-generic-tags` (issues [#344](https://github.com/NatronGitHub/openfx-io/issues/344) and
+[#340](https://github.com/NatronGitHub/openfx-io/issues/340)) runs `ofx_render_test OUT --generic-tags`: the labels of
+the Codec menu start with the FourCC of the codec in QuickTime or AVI (e.g. `avc1` for libx264, `jpeg` for mjpeg,
+"Photo JPEG"); libx264 and mpeg4 in Matroska are tagged video range (they were not tagged), mjpeg full range; the
+Y'CbCr streams have the Rec. 601 matrix at SD (and mjpeg at 1280x720), and libx264 gets the NCLC metadata when Write
+NCLC is checked (it was only written for a list of encoders that did not include libx264).
+
+`test-ffmpeg-refusal-messages` (issue [#209](https://github.com/NatronGitHub/openfx-io/issues/209)) runs
+`ofx_render_test OUT --refusal-messages`: rawvideo in MP4, ffv1 in QuickTime and mjpeg in MPEG-TS are refused with
+an error that says why (the container can not store the pixel format of rawvideo, the muxer can not store the codec,
+or the muxer does not say which codecs it can store) and lists the containers that support the codec, both in the
+persistent message and in beginSequenceRender. Then ReadFFmpeg renders a ProRes movie with
+`OFX_IO_TEST_HIDE_DECODERS=prores`: `ofx_render_test` defines its own `avcodec_find_decoder()`, which FFmpegFile calls
+(as for `avcodec_find_encoder_by_name()` in `test-writeffmpeg-missing-encoder`, it needs a shared libavcodec), and the
+error must say that this FFmpeg build has no prores decoder.
+
+`test-writeffmpeg-alpha-follow-ups` (issue [#149](https://github.com/NatronGitHub/openfx-io/issues/149)) runs
+`ofx_render_test OUT --alpha-follow-ups`: with Alpha checked, ProRes 422 HQ, which has no alpha, gets a warning that
+alpha is dropped, ProRes 4444 none. The warning must not be set again by param changes that keep it (Bitrate, Bit
+Depth, FPS), and must be shown again after a param of GenericWriter, which clears the message, and after a sequence
+render that fails before it reaches WriteFFmpeg (Overwrite unchecked, the file exists). With libx265 (skipped if the
+FFmpeg build has none), checking Alpha makes WriteFFmpeg test whether the encoder opens with `yuva420p`: neither FFmpeg
+("Loaded libx265 does not support alpha layer encoding", at the level that FFmpeg's default callback prints) nor x265
+(its own warnings on stderr, not checked on MS Windows) may print anything.
 
 `test-writeffmpeg-encode-failure` (issue #288) runs `ofx_render_test OUT --encode-failure`: frames 2 to 4 are
 rendered on other threads, which wait in `encode()` for frame 1, then frame 1 is aborted (the host's abort stays
