@@ -14,6 +14,9 @@
  *  - OIIOText with a font that doesn't exist: ImageBufAlgo::render_text() fails, and so must the render
  *    (kOfxStatFailed, with an error message about the font); it succeeded, passing the source through without the
  *    text (#295).
+ *  - OIIOResize and OIIOText with images they can't render (depths that differ or are not supported, a render window
+ *    out of the output image): the render fails with kOfxStatFailed, the only failure code the OFX spec lists for it,
+ *    and an error message (#494: kOfxStatErrImageFormat, ErrUnsupported, ErrFormat or ErrValue, and no message).
  *
  * OIIOText needs one of OpenImageIO's default fonts (DroidSans, cour, Courier New or FreeMono), or a directory with
  * one of them in $OPENIMAGEIO_FONTS.
@@ -182,6 +185,48 @@ testEmptyOutput(OfxPlugin* p)
     }
 }
 
+// Images that OIIOResize can't render (#494): source and output of different depths, and an output in half float
+// (not a supported depth), with and without a source. The render must fail with kOfxStatFailed, the code the OFX spec
+// lists for "something wrong, but no error code appropriate, plugin to post message" (ofxImageEffect.h,
+// kOfxImageEffectActionRender), and an error message: it failed with kOfxStatErrImageFormat or kOfxStatErrUnsupported,
+// which the spec doesn't list for render, and no message.
+void
+testResizeBadImages(OfxPlugin* p)
+{
+    std::printf("==== OIIOResize, images it can't render: kOfxStatFailed and a message (#494) ====\n");
+    const struct {
+        const char* srcDepth; // nullptr: no source
+        const char* dstDepth;
+        const char* label;
+    } cases[] = {
+        { kOfxBitDepthFloat, kOfxBitDepthByte, "float source, 8-bit output" },
+        { kOfxBitDepthHalf, kOfxBitDepthHalf, "half float source and output" },
+        { nullptr, kOfxBitDepthHalf, "no source, half float output" },
+    };
+    for (const auto& c : cases) {
+        Resize r(p);
+        if (!r.created) {
+            check(false, "CreateInstance");
+
+            return;
+        }
+        const int w = 8, h = 8;
+        r.src()->connected = (c.srcDepth != nullptr);
+        r.dst()->connected = true;
+        if (c.srcDepth) {
+            setupClipImage(r.src(), w, h, kOfxImageComponentRGBA, c.srcDepth, false);
+        } else {
+            r.src()->noImage = true;
+        }
+        setupClipImage(r.dst(), w, h, kOfxImageComponentRGBA, c.dstDepth, false);
+        gPersistentError.clear();
+        PropSet a = makeRenderInArgs(1., w, h);
+        const OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(r.inst), PH(&a), nullptr);
+        check(st == kOfxStatFailed && !gPersistentError.empty(), "%s: render = %d (expected %d, kOfxStatFailed), error: \"%s\"",
+              c.label, st, kOfxStatFailed, gPersistentError.c_str());
+    }
+}
+
 void
 testPreserveParHugeRoD(OfxPlugin* p)
 {
@@ -255,12 +300,15 @@ struct TextRender {
 
 // Render "Hello" with OIIOText at (x, y) with the font fontName ("": the default font), in a 16x16 RGBA float black
 // source, into an output filled with 0.5.
+// depth: the depth of the source and output images; window: the render window (nullptr: the whole image)
 TextRender
 renderText(OfxPlugin* p,
            Effect& ctx,
            double x,
            double y,
-           const char* fontName)
+           const char* fontName,
+           const char* depth = kOfxBitDepthFloat,
+           const int* window = nullptr)
 {
     const int w = 16, h = 16;
     Effect inst;
@@ -274,21 +322,26 @@ renderText(OfxPlugin* p,
     Clip* dst = ctx.clips[kOfxImageEffectOutputClipName];
     src->connected = true;
     dst->connected = true;
-    setupClipImage(src, w, h, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
-    setupClipImage(dst, w, h, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+    setupClipImage(src, w, h, kOfxImageComponentRGBA, depth, false);
+    setupClipImage(dst, w, h, kOfxImageComponentRGBA, depth, false);
     ctx.params["position"].hasOv = true;
     ctx.params["position"].ov.d = { x, y };
     setOverrideString(&ctx, "text", "Hello");
     setOverrideString(&ctx, "fontName", fontName);
     gPersistentError.clear();
     PropSet a = makeRenderInArgs(1., w, h);
+    if (window) {
+        pSetIntN(PH(&a), kOfxImageEffectPropRenderWindow, 4, window);
+    }
+    // (the values are only checked in float images)
+    const bool isFloat = !std::strcmp(depth, kOfxBitDepthFloat);
     float* d = reinterpret_cast<float*>(dst->buffer.data());
-    for (int i = 0; i < w * h * 4; ++i) {
+    for (int i = 0; isFloat && i < w * h * 4; ++i) {
         d[i] = 0.5f; // not the source
     }
     st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
-    int notSource = 0;
-    for (int i = 0; i < w * h * 4; ++i) {
+    int notSource = isFloat ? 0 : -1;
+    for (int i = 0; isFloat && i < w * h * 4; ++i) {
         notSource += (d[i] != 0.f) ? 1 : 0;
     }
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
@@ -329,6 +382,22 @@ testText()
               "render = %d (expected %d, kOfxStatFailed), error about the font: \"%s\"", r.st, kOfxStatFailed,
               gPersistentError.c_str());
     }
+
+    // images that OIIOText can't render (#494): kOfxStatFailed and an error message, as for testResizeBadImages(); it
+    // failed with kOfxStatErrFormat or kOfxStatErrValue, and no message
+    std::printf("==== OIIOText, images it can't render: kOfxStatFailed and a message (#494) ====\n");
+    {
+        const TextRender r = renderText(p, ctx, 4., 4., "", kOfxBitDepthByte);
+        check(r.st == kOfxStatFailed && !gPersistentError.empty(), "8-bit images: render = %d (expected %d, kOfxStatFailed), error: \"%s\"",
+              r.st, kOfxStatFailed, gPersistentError.c_str());
+    }
+    {
+        const int window[4] = { 8, 8, 32, 32 }; // past the 16x16 output image
+        const TextRender r = renderText(p, ctx, 4., 4., "", kOfxBitDepthFloat, window);
+        check(r.st == kOfxStatFailed && !gPersistentError.empty(),
+              "render window out of the output image: render = %d (expected %d, kOfxStatFailed), error: \"%s\"", r.st, kOfxStatFailed,
+              gPersistentError.c_str());
+    }
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 }
 
@@ -355,6 +424,7 @@ main()
     testEmptyOutput(p);
     testPreserveParHugeRoD(p);
     testChangedClipInfiniteRoD(p);
+    testResizeBadImages(p);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     testText();
 

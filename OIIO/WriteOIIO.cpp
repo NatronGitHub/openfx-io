@@ -64,28 +64,12 @@ using std::vector;
 
 OFXS_NAMESPACE_ANONYMOUS_ENTER
 
-// The ImageOutput that OpenImageIO would use to write filename, to query what its format supports, or null if it
-// cannot write it. A failed ImageOutput::create() leaves an error, which OpenImageIO prints at exit if it is never
-// retrieved (#228): it is retrieved here. An empty name (no file yet) is not passed to create(), which would fail.
-std::unique_ptr<ImageOutput>
-createFormatOutput(const string& filename)
-{
-    if (filename.empty()) {
-        return nullptr;
-    }
-    std::unique_ptr<ImageOutput> output(ImageOutput::create(filename));
-    if (!output) {
-        (void)OIIO::geterror();
-    }
-    return output;
-}
-
 #define kPluginName "WriteOIIO"
 #define kPluginGrouping "Image/Writers"
 #define kPluginDescription "Write images using OpenImageIO."
 #define kPluginIdentifier "fr.inria.openfx.WriteOIIO"
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 2 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 3 // Increment this when you have fixed a bug or made it faster.
 #define kPluginEvaluation 91 // plugin quality from 0 (bad) to 100 (perfect) or -1 if not evaluated
 
 #define kSupportsRGBA true
@@ -279,10 +263,11 @@ enum EParamTileSize {
 
 #define kParamOutputTextureformat "textureFormat"
 #define kParamOutputTextureformatLabel "Texture Format"
-#define kParamOutputTextureformatHint                                                                      \
-    "Write the image as a tiled, MIP-mapped texture, as made by OpenImageIO's maketx. "                     \
-    "Only available for EXR, with a single layer and view. Uses the Tile Size param (64x64 if scan-line based)." \
-    " [EXR]"
+#define kParamOutputTextureformatHint                                                                                      \
+    "Write the image as a tiled, MIP-mapped texture, as made by OpenImageIO's maketx. "                                    \
+    "Only available for the formats that OpenImageIO writes with tiles and MIP-map levels, with a single layer and view. " \
+    "Uses the Tile Size param (64x64 if scan-line based)."                                                                 \
+    " [EXR, TIFF]"
 #define kParamOutputTextureformatOptionNone "None", "Write a regular image.", "none"
 #define kParamOutputTextureformatOptionPlain "Plain Texture", "Ordinary MIP-mapped 2D texture (maketx default).", "texture"
 #define kParamOutputTextureformatOptionLatLong "LatLong Environment", "MIP-mapped latitude-longitude environment map (maketx --envlatl).", "envlatl"
@@ -295,6 +280,31 @@ enum EParamTextureformat {
     eParamTextureformatShadow
 };
 
+// #81: the "wrapmodes" attribute of a texture, which tells a renderer how to look it up outside of its image
+// (OpenImageIO's TextureSystem and maketx --wrap)
+#define kParamOutputWrapMode "wrapMode"
+#define kParamOutputWrapModeLabel "Wrap Mode"
+#define kParamOutputWrapModeHint                                                                                     \
+    "How a renderer that reads the texture looks it up outside of the image, in both directions (the \"wrapmodes\" " \
+    "attribute of the file, as maketx --wrap writes it). OpenImageIO's maketx writes LatLong environment maps with " \
+    "periodic,clamp whatever this param is, and textures whose data window is not the display window with black, "   \
+    "unless the mode is clamp. [EXR, TIFF textures]"
+// (the option IDs are the wrap mode names of the "wrapmodes" attribute)
+#define kWrapModeBlack "black"
+#define kWrapModeClamp "clamp"
+#define kWrapModePeriodic "periodic"
+#define kWrapModeMirror "mirror"
+#define kParamOutputWrapModeOptionBlack "Black", "Black outside of the image (the default).", kWrapModeBlack
+#define kParamOutputWrapModeOptionClamp "Clamp", "The edge pixels are repeated.", kWrapModeClamp
+#define kParamOutputWrapModeOptionPeriodic "Periodic", "The image is tiled.", kWrapModePeriodic
+#define kParamOutputWrapModeOptionMirror "Mirror", "The image is tiled, every other copy mirrored.", kWrapModeMirror
+
+enum EParamWrapMode {
+    eParamWrapModeBlack = 0,
+    eParamWrapModeClamp,
+    eParamWrapModePeriodic,
+    eParamWrapModeMirror
+};
 
 #define kParamOutputChannels kNatronOfxParamOutputChannels
 #define kParamOutputChannelsChoice kParamOutputChannels "Choice"
@@ -453,6 +463,7 @@ private:
     ChoiceParam* _orientation;
     ChoiceParam* _compression;
     ChoiceParam* _textureformat;
+    ChoiceParam* _wrapMode;
     ChoiceParam* _tileSize;
     ChoiceParam* _outputLayers;
     ChoiceParam* _parts;
@@ -477,6 +488,7 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     , _orientation(NULL)
     , _compression(NULL)
     , _textureformat(NULL)
+    , _wrapMode(NULL)
     , _tileSize(NULL)
     , _outputLayers(NULL)
     , _parts(NULL)
@@ -494,6 +506,7 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     _compression = fetchChoiceParam(kParamOutputCompression);
     _lineOrder = fetchChoiceParam(kParamOutputLineOrder);
     _textureformat = fetchChoiceParam(kParamOutputTextureformat);
+    _wrapMode = fetchChoiceParam(kParamOutputWrapMode);
     _tileSize = fetchChoiceParam(kParamTileSize);
     if (gIsMultiplanarV2) {
         _outputLayers = fetchChoiceParam(kParamOutputChannels);
@@ -579,13 +592,42 @@ oiioWritesEXRZstd()
     return writesZstd;
 }
 
+#ifdef OFX_IO_USING_OCIO
+// The Color Interop ID of the color space colorspace in config (ColorSpace::getInteropID(), OpenColorIO 2.5 and
+// later), or an empty string (no such color space, no ID, or an older OpenColorIO)
+static string
+ocioInteropID(const OCIO::ConstConfigRcPtr& config,
+              const string& colorspace)
+{
+#if OCIO_VERSION_HEX >= 0x02050000
+    if (config) {
+        try {
+            const OCIO::ConstColorSpaceRcPtr cs = config->getColorSpace(colorspace.c_str());
+            const char* interopID = cs ? cs->getInteropID() : nullptr;
+            if (interopID) {
+                return interopID;
+            }
+        } catch (const OCIO::Exception&) {
+        }
+    }
+#else
+    (void)config;
+    (void)colorspace;
+#endif
+
+    return string();
+}
+#endif // OFX_IO_USING_OCIO
+
 void
 WriteOIIOPlugin::changedParam(const InstanceChangedArgs& args,
                               const string& paramName)
 {
     if (paramName == kParamLibraryInfo) {
         sendMessage(Message::eMessageMessage, "", oiioLibraryInfo());
-    } else if ((paramName == kParamOutputCompression) && (args.reason == eChangeUserEdit)) {
+    } else if (((paramName == kParamOutputCompression) && (args.reason == eChangeUserEdit)) || (paramName == kParamOutputTextureformat)) {
+        // (the Wrap Mode is shown with a Texture Format, whoever sets it; the constructor sets it for a new or loaded
+        // instance)
         string filename;
         _fileParam->getValue(filename);
         refreshParamsVisibility(filename);
@@ -647,7 +689,8 @@ WriteOIIOPlugin::getClipComponents(const ClipComponentsArguments& /*args*/,
     int channelIndex = -1;
     MultiPlane::MultiPlaneEffect::GetPlaneNeededRetCodeEnum stat = getPlaneNeeded(_outputLayers->getName(), &clip, &dstPlane, &channelIndex);
     if (stat == MultiPlane::MultiPlaneEffect::eGetPlaneNeededRetCodeFailed) {
-        return kOfxStatFailed;
+        // only OK or ReplyDefault: no host handles a failure of this action, and the render reports it (#494)
+        return kOfxStatReplyDefault;
     }
 
     if (stat == MultiPlane::MultiPlaneEffect::eGetPlaneNeededRetCodeReturnedAllPlanes) {
@@ -714,6 +757,7 @@ WriteOIIOPlugin::getPartsSplittingPreference() const
 
 /**
  * Deduce the best bitdepth when it hasn't been set by the user
+ * (by extension: OpenImageIO has no query for the usual bit depth of a format, #335)
  */
 static ETuttlePluginBitDepth
 getDefaultBitDepth(const string& filepath,
@@ -791,6 +835,7 @@ WriteOIIOPlugin::onOutputFileChanged(const string& filename,
         case eTuttlePluginBitDepth10:
         case eTuttlePluginBitDepth12:
         case eTuttlePluginBitDepth16: {
+            // (by extension: OpenImageIO has no query for the usual transfer function of a format, #335)
             if (has_suffix(filename, ".cin") || has_suffix(filename, ".dpx") || has_suffix(filename, ".CIN") || has_suffix(filename, ".DPX")) {
                 // Cineon or DPX file
                 if (_ocio->hasColorspace("Cineon")) {
@@ -885,6 +930,25 @@ isQualityFormat(const char* formatName)
     return false;
 }
 
+// Whether ImageBufAlgo::make_texture() can write a texture in the format of output (#81): a tiled file, with its MIP
+// levels as MIP levels or as subimages (as TIFF does), which make_texture() checks with the same queries (OpenImageIO
+// 3.1.17 maketexture.cpp:716 and :1212)
+static bool
+supportsTextureOutput(const ImageOutput& output)
+{
+    return output.supports("tiles") && (output.supports("mipmap") || output.supports("multiimage"));
+}
+
+// Whether OpenImageIO's writer of output is its OpenEXR writer. OpenImageIO has no supports() query for what this is
+// used for (#335): the "openexr:lineOrder" attribute, which only the OpenEXR writer reads, several views in one file
+// (only the OpenEXR writer writes the "multiView" attribute), the compression names of the OpenEXR writer, and its
+// version check for zstd (oiioWritesEXRZstd()).
+static bool
+isOpenEXROutput(const ImageOutput& output)
+{
+    return strcmp(output.format_name(), "openexr") == 0;
+}
+
 void
 WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
 {
@@ -898,7 +962,8 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         bool hasDWA = false;
         bool hasZIP = false;
         bool hasZSTD = false;
-        bool isEXR = strcmp(output->format_name(), "openexr") == 0;
+        bool isEXR = isOpenEXROutput(*output);
+        // (the compression names of the TIFF writer: OpenImageIO has no query for them either)
         bool isTIFF = strcmp(output->format_name(), "tiff") == 0;
         if (isEXR || isTIFF) {
             int compression_i;
@@ -922,8 +987,12 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         if (_lineOrder) {
             _lineOrder->setIsSecretAndDisabled(!isEXR);
         }
+        const bool hasTexture = supportsTextureOutput(*output);
         if (_textureformat) {
-            _textureformat->setIsSecretAndDisabled(!isEXR);
+            _textureformat->setIsSecretAndDisabled(!hasTexture);
+        }
+        if (_wrapMode && _textureformat) {
+            _wrapMode->setIsSecretAndDisabled(!hasTexture || (_textureformat->getValue() == eParamTextureformatNone));
         }
         if (_parts) {
             _parts->setIsSecretAndDisabled(!output->supports("multiimage"));
@@ -943,6 +1012,9 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         }
         if (_textureformat) {
             _textureformat->setIsSecretAndDisabled(true);
+        }
+        if (_wrapMode) {
+            _wrapMode->setIsSecretAndDisabled(true);
         }
         if (_parts) {
             _parts->setIsSecretAndDisabled(true);
@@ -1058,6 +1130,7 @@ struct WriteOIIOEncodePlanesData {
     bool zstdWrittenAsZip = false; // an EXR file with the zstd compression, which OpenImageIO writes as zip (#171)
     bool makeTexture = false;
     ImageBufAlgo::MakeTextureMode textureMode = ImageBufAlgo::MakeTxTexture;
+    string textureWrapModes = kWrapModeBlack "," kWrapModeBlack; // the "wrapmodes" attribute of a texture (make_texture()'s default)
 };
 
 void*
@@ -1107,7 +1180,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         persistentErrorAndThrow(*this, ss.str());
     }
 
-    bool isEXR = strcmp(data->output->format_name(), "openexr") == 0;
+    bool isEXR = isOpenEXROutput(*data->output);
     if (!isEXR && (viewsToRender.size() > 1)) {
         stringstream ss;
         ss << data->output->format_name() << " format cannot render multiple views in a single file, use %v or %V in filename to render separate files per view";
@@ -1326,7 +1399,12 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         // ncf in spi-anim and spi-vfx
         // leave empty
     } else {
-        // unknown color-space, don't do anything
+        // Another color-space (#82): its Color Interop ID in the OCIO config, if it has one (OpenColorIO 2.5 and
+        // later), e.g. "srgb_p3d65_display" for Display P3. OpenImageIO 3.1 and later recognize these IDs and
+        // write the color space metadata that the format can hold from them (e.g. a cICP chunk in a PNG file),
+        // instead of the sRGB metadata that some writers default to (PNG, OpenImageIO 3.1.17 png_pvt.h:638-639).
+        // Otherwise, don't do anything.
+        colorSpaceStr = ocioInteropID(_ocio->getConfig(), ocioColorspace);
     }
     if (!colorSpaceStr.empty()) {
         spec.attribute("oiio:ColorSpace", colorSpaceStr);
@@ -1634,7 +1712,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         }
     }
     int textureformat_i = eParamTextureformatNone;
-    if (strcmp(data->output->format_name(), "openexr") == 0) { // texture output is EXR-only
+    if (supportsTextureOutput(*data->output)) {
         _textureformat->getValue(textureformat_i);
     }
     if (textureformat_i != eParamTextureformatNone) {
@@ -1644,6 +1722,13 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             persistentErrorAndThrow(*this, "Texture output only supports writing a single layer and view.");
         }
         data->makeTexture = true;
+        {
+            // (the same mode in s and t, as maketx --wrap)
+            static const char* const kWrapModes[] = { kWrapModeBlack, kWrapModeClamp, kWrapModePeriodic, kWrapModeMirror }; // EParamWrapMode
+            const int wrapMode_i = _wrapMode->getValue();
+            const char* const wrapMode = ((wrapMode_i >= 0) && (wrapMode_i <= eParamWrapModeMirror)) ? kWrapModes[wrapMode_i] : kWrapModes[eParamWrapModeBlack];
+            data->textureWrapModes = string(wrapMode) + ',' + wrapMode;
+        }
         switch ((EParamTextureformat)textureformat_i) {
         case eParamTextureformatLatLong:
             data->textureMode = ImageBufAlgo::MakeTxEnvLatl;
@@ -1731,6 +1816,8 @@ WriteOIIOPlugin::encodePart(void* user_data,
             config.tile_height = 64;
             config.tile_depth = 1;
         }
+        // (make_texture() writes the "wrapmodes" of config, OpenImageIO 3.1.17 maketexture.cpp:1604-1605)
+        config.attribute("wrapmodes", data->textureWrapModes);
         std::stringstream err;
         (void)OIIO::geterror(); // clear any stale error message, which would be reported if make_texture fails
         if (!ImageBufAlgo::make_texture(data->textureMode, src, filename, config, &err)) {
@@ -2132,6 +2219,23 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         assert(param->getNOptions() == eParamTextureformatShadow);
         param->appendOption(kParamOutputTextureformatOptionShadow);
         param->setDefault(eParamTextureformatNone);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamOutputWrapMode);
+        param->setLabel(kParamOutputWrapModeLabel);
+        param->setHint(kParamOutputWrapModeHint);
+        assert(param->getNOptions() == eParamWrapModeBlack);
+        param->appendOption(kParamOutputWrapModeOptionBlack);
+        assert(param->getNOptions() == eParamWrapModeClamp);
+        param->appendOption(kParamOutputWrapModeOptionClamp);
+        assert(param->getNOptions() == eParamWrapModePeriodic);
+        param->appendOption(kParamOutputWrapModeOptionPeriodic);
+        assert(param->getNOptions() == eParamWrapModeMirror);
+        param->appendOption(kParamOutputWrapModeOptionMirror);
+        param->setDefault(eParamWrapModeBlack);
         if (page) {
             page->addChild(*param);
         }

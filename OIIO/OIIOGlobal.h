@@ -20,7 +20,15 @@
 #ifndef IO_GLOBAL_OIIO_H
 #define IO_GLOBAL_OIIO_H
 
+#include <memory>
 #include <string>
+
+#include "ofxsMacros.h"
+// clang-format off
+GCC_DIAG_OFF(unused-parameter)
+#include <OpenImageIO/imageio.h>
+GCC_DIAG_ON(unused-parameter)
+// clang-format on
 
 #include "ExrThreads.h"
 
@@ -74,5 +82,10 @@ std::string oiioVersionString(int ver);
 // The message of the Library Info button of ReadOIIO and WriteOIIO: the OpenImageIO version (compiled with and
 // running with), its dependent libraries, and all the supported formats and extensions
 std::string oiioLibraryInfo();
+
+// The ImageOutput that OpenImageIO would use to write filename, to query what its format supports, or null if it
+// cannot write it. A failed ImageOutput::create() leaves an error, which OpenImageIO prints at exit if it is never
+// retrieved (#228): it is retrieved here. An empty name (no file yet) is not passed to create(), which would fail.
+std::unique_ptr<OIIO::ImageOutput> createFormatOutput(const std::string& filename);
 
 #endif /* IO_GLOBAL_OIIO_H*/

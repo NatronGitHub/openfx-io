@@ -299,9 +299,10 @@ if(TARGET io_tests_ofx)
     # disk): the render fails, and the process survives (not on MS Windows)
     io_render_test(test-writeoiio-disk-full --writeoiio-disk-full OUT "${B}/.render_out.i292")
   endif()
-  # test-writeoiio-files (#362, #171, #476): WriteOIIO, a 2-view multi-part EXR and an htj2k JPEG 2000 (OpenJPH), which
-  # OpenImageIO writes by name, are written and read back; a zstd EXR must warn if the file is not zstd; a PFM file of
-  # more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is lossless
+  # test-writeoiio-files (#362, #171, #476, #81, #82): WriteOIIO, a 2-view multi-part EXR and an htj2k JPEG 2000
+  # (OpenJPH), which OpenImageIO writes by name, are written and read back; a zstd EXR must warn if the file is not
+  # zstd; a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
+  # lossless; EXR and TIFF textures with their Wrap Mode (#81); a Display P3 PNG has its cICP chunk (#82)
   io_render_test(test-writeoiio-files --writeoiio-files OUT "${B}/.render_out.i362")
   # test-writer-remove-partial-file (#251): a failed or aborted render of an image file leaves no partial file (a test
   # writer; WritePNG and RLIMIT_FSIZE, except on MS Windows and without libpng), and a render that fails before the
@@ -463,7 +464,8 @@ if(TARGET io_tests_ofx)
             COMMAND oiio_threadpool_test_tsan)
   endif()
 
-  # test-oiio-edge: OIIOResize and OIIOText with degenerate inputs, with OpenGL (OIIOText's interact)
+  # test-oiio-edge: OIIOResize and OIIOText with degenerate inputs, and images they can't render (kOfxStatFailed and a
+  # message, #494), with OpenGL (OIIOText's interact)
   io_test_program(oiio_edge_test OFX SOURCES ${T}/oiio_edge_test.cpp ${_io_plugin_srcs} ${S}/OIIO/OIIOResize.cpp
                   ${S}/OIIO/OIIOText.cpp ${S}/SupportExt/ofxsOGLTextRenderer.cpp ${S}/SupportExt/ofxsOGLFontData.cpp
                   INCLUDES ${S}/openfx/Support/Plugins/include LIBS ${_io_gl_libs})
@@ -480,7 +482,8 @@ if(TARGET io_tests_ofx)
     set(_io_rw_libs io_png)
   endif()
   # also UBSan's signed-integer-overflow check, stopping at the first error (PNG offsets near the limits of an int at
-  # scales 1/2 and 1/4, #371; tiled data windows that end near INT_MAX, #466), not on MS Windows
+  # scales 1/2 and 1/4, #371; tiled data windows that end near INT_MAX, #466; windows at the limits of int, #485), not
+  # on MS Windows
   set(_io_rw_sanitize ${_io_asan} -fsanitize=signed-integer-overflow -fno-sanitize-recover=signed-integer-overflow)
   io_test_program(reader_window_test OFX THREADS SOURCES ${T}/reader_window_test.cpp ${_io_rw_srcs} ${_io_reader_srcs}
                   DEFINITIONS ${_io_rw_defs} INCLUDES ${S}/PFM ${S}/PNG SANITIZE ${_io_rw_sanitize} LIBS ${_io_rw_libs})
