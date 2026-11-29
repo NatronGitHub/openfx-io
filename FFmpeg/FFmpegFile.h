@@ -116,6 +116,16 @@ requireSupportedFFmpegRuntime(const char* pluginName)
     }
 }
 
+// The image file extensions that ReadFFmpeg and WriteFFmpeg do not list: the OIIO and PFM plug-ins handle them
+inline constexpr const char* kOIIOAndPFMExtensions[] = {
+    "bmp", "cin", "dds", "dpx", "f3d", "fits", "hdr", "ico",
+    "iff", "jpg", "jpe", "jpeg", "jif", "jfif", "jfi", "jp2", "j2k", "jxl", "exr", "png",
+    "pbm", "pgm", "ppm",
+    "pfm",
+    "psd", "pdd", "psb", "ptex", "rla", "sgi", "rgb", "rgba", "bw", "int", "inta", "pic", "tga", "tpic", "tif", "tiff",
+    "tx", "env", "sm", "vsm", "zfile",
+};
+
 // Used in ffmpeg metadata dicts to stash values written to and from nclc atom.
 #define kNCLCPrimariesKey "fn_primaries"
 #define kNCLCTransferKey "fn_transfer_function"
@@ -266,8 +276,9 @@ private:
         std::vector<uint8_t> _palette;
         bool _paletteNeeded; // the decoder was opened or flushed since it last got _palette
         bool _heldFrameIsLast; // the decoder was drained after _avHeldFrame: it is the last frame of the stream
-        bool _decodingFromStart; // the decoder has decoded every frame since the start of the stream (no seek since
-        // decode() retried from the start): a corrupt held frame cannot be better, and may be used in a gap
+        bool _decodingFromStart; // the decoder has decoded every frame from the start of the stream: the last seek was
+        // to the start of the file (decode()'s retry from the start, or a seek that fell back to it, see seek()); a
+        // corrupt held frame cannot be better, and may be used in a gap
         int _invalidDataSkipped; // the error of the last damaged packet dropped during the current decode() (0 if none)
         BoundedPtsSet _damagedPts; // the PTS of the damaged packets dropped so far
         int _truncatedFrame; // the frame of the partial last packet of a truncated file, from which frames fail (-1 if none)
@@ -301,7 +312,8 @@ private:
         bool _stoppedOnDamagedPacket; // intra-only: the last demuxAndDecode() found only damaged packets from its start to the requested frame (and stopped)
         bool _tooManyDroppedPackets; // decoding stopped after too many consecutive damaged packets in the current decode()
         int64_t _nextDecodedPts; // the timestamp of the frame after the last decoded frame (AV_NOPTS_VALUE if none since the
-        // last seek), for a decoded frame without a timestamp (e.g. the last frame of an AVI with B-frames)
+        // last seek), for a decoded frame without a timestamp (e.g. the last frame of an AVI with B-frames); and, in a
+        // stream whose timestamps may shift, for a frame whose timestamp is too low (see placeShiftedFrame())
         bool _timestampsMayShift; // set at open, see FFmpegFile::timestampsMayShift() and placeShiftedFrame()
         // A packet of a stream without timestamps: its byte position, and the rank of its frame (0-based, in decoding
         // order, from the first keyframe; the two fields of a frame have the same rank)
@@ -801,20 +813,16 @@ private:
             _rewriteStartPts = AV_NOPTS_VALUE;
         }
 
-        // In a stream whose timestamps may shift (_timestampsMayShift, see FFmpegFile::timestampsMayShift()), after a
-        // seek: the first packet read is often the end of a frame that started before the seek point. libavformat gives
-        // it the timestamps of the demuxer packet in which it ends, which are those of the next frame, and the frames
-        // after it get timestamps counted from them (compute_pkt_fields(), libavformat/demux.c:1101-1145 in FFmpeg
-        // 9.0.2, 1085-1129 in 8.0.1), one frame (or a part of a frame) off, up to the next demuxer packet with a PTS
-        // (e.g. a seek in an MPEG-PS gave the next or the previous frame, issue #436; the ffmpeg CLI with -ss lands on
-        // the same wrong frames). The frames within kResyncSeconds of that first packet are not used: that is more than
-        // the 0.7 s between two PTS of MPEG systems streams (H.222.0 section 2.7.4), plus the reordering delay of the
-        // decoder, so that their timestamps come from a PTS read after the seek. decode() seeks kSeekBackSeconds before
-        // the requested frame (seekTs()), which leaves a margin for a binary search on the timestamps that lands a
-        // little after its target (ff_seek_frame_binary(), libavformat/seek.c:290-358 in 9.0.2 and 8.0.1); if the requested
-        // frame is still in the window, it retries from earlier (earlierRestartTs()) or from the start.
-        // Not armed after a seek to the start of the file (decodingFromStart), nor when the first packet read is the
-        // first packet of the stream (at or before its start time): no frame is cut there.
+        // In a stream whose timestamps may shift (_timestampsMayShift), the frames read after a seek are one frame off
+        // up to the next PTS (see FFmpegFile::timestampsMayShift()). The frames within kResyncSeconds of the first
+        // packet read after the seek are not used: that is more than the 0.7 s between two PTS, plus the reordering
+        // delay of the decoder, so that their timestamps come from a PTS read after the seek. decode() seeks
+        // kSeekBackSeconds before the requested frame (seekTs()), which leaves a margin for a binary search on the
+        // timestamps that lands a little after its target (ff_seek_frame_binary(), libavformat/seek.c:290-358 in FFmpeg
+        // n9.0.2 and n8.0.1); if the requested frame is still in the window, it retries from earlier
+        // (earlierRestartTs()) or from the start. Not armed after a seek to the start of the file (decodingFromStart),
+        // nor when the first packet read is the first packet of the stream (at or before its start time): no frame is
+        // cut there.
         static constexpr int kResyncSeconds = 1;
         static constexpr int kSeekBackSeconds = 2;
         int64_t secondsToTicks(int seconds) const
@@ -844,8 +852,8 @@ private:
         // A decoded frame of a stream whose timestamps may shift, with its timestamp pts: returns its timestamp, or nothing
         // if it is not used (in the window after a seek, see armResync()).
         // In presentation order, a frame whose end the parser found in the next demuxer packet gets the PTS of the first
-        // frame that starts in that packet (ff_fetch_timestamp(), libavcodec/parser.c:89-118 in FFmpeg 9.0.2, 84-113 in
-        // 8.0.1; H.222.0 section 2.4.3.7), and the frames after it get timestamps counted from it, up to the next PTS:
+        // frame that starts in that packet, and the frames after it get timestamps counted from it, up to the next PTS
+        // (see FFmpegFile::timestampsMayShift()):
         // - If that frame is displayed before it (a B-frame, e.g. in a VOB with B-frames), the timestamps are too low:
         //   a frame whose timestamp is before the frame after the previous one (_nextDecodedPts) is that frame, as a
         //   frame without a timestamp is (and as the ffmpeg CLI fills in a missing timestamp, fftools/ffmpeg_dec.c:
@@ -855,8 +863,8 @@ private:
         //   output: within kResyncSeconds after a skipped frame time (_lastGapPts), a timestamp before _nextDecodedPts is
         //   kept, so that the frames after it are not all shifted by one frame.
         // A run of rewritten frames is bounded by kResyncSeconds too (_rewriteStartPts), since a PTS comes every 0.7 s at
-        // most (H.222.0 section 2.7.4): e.g. a variable frame rate, whose frames come closer than the frame rate, is
-        // shifted for at most that long.
+        // most: e.g. a variable frame rate, whose frames come closer than the frame rate, is shifted for at most that
+        // long.
         // The first frame used after the window keeps its timestamp: the timestamps are counted from a PTS read after
         // the seek by then.
         std::optional<int64_t> placeShiftedFrame(int64_t pts)
@@ -867,8 +875,8 @@ private:
                     return std::nullopt;
                 }
                 _seekFirstTs = AV_NOPTS_VALUE;
-                _lastGapPts = AV_NOPTS_VALUE;
-                _rewriteStartPts = AV_NOPTS_VALUE;
+                // (still unset: the window is only armed after resetSeekState(), see packetSent())
+                assert((_lastGapPts == int64_t(AV_NOPTS_VALUE)) && (_rewriteStartPts == int64_t(AV_NOPTS_VALUE)));
                 return pts;
             }
             if (_nextDecodedPts == int64_t(AV_NOPTS_VALUE)) {
@@ -1117,7 +1125,7 @@ private:
     unsigned long _seekCount; // number of seeks by decode(), for tests
     unsigned long _startSeekCount; // number of those seeks to the start of the file, for tests
     int64_t _bytesReadAtOpen; // bytes read from the file by the constructor, for tests
-    bool _readAtOpen; // the constructor read or sought in the file, after avformat_find_stream_info()
+    bool _readAtOpen; // the file was read or sought since avformat_find_stream_info() (see probeStreamStart())
     bool _damagedPacketWarned; // a warning was logged for a damaged packet
     int64_t _packetsEnd; // in AV_TIME_BASE units (AV_NOPTS_VALUE if none), guarded by _lock: see notePacketEnd()
 
@@ -1169,8 +1177,9 @@ private:
         bool ptsOnFirstPacketOnly = false; // the first packet has PTS == DTS, and a next one a DTS but no PTS
     };
     StreamStartProbe probeStreamStart(Stream& stream);
-    bool nextPacketsLackPts(const Stream& stream, int maxPackets);
-    bool timestampsMayShift(Stream& stream);
+    template <class Pred>
+    bool anyOfNextStreamPackets(const Stream& stream, int maxStreamPackets, Pred pred);
+    bool timestampsMayShift(const Stream& stream);
     int seekToStreamStart(const Stream& stream);
     void indexUntimedPackets(Stream& stream);
     // av_read_frame(), which gives a packet of stream without timestamps the DTS of its rank, and skips the packets of
