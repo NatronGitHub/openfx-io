@@ -1357,60 +1357,65 @@ a longer audio track:
 - a single GOP larger than the probe (about 10 MB of lossless H.264), with and without an index (only
   the frame count is checked: every seek in a single GOP decodes from its start).
 
-An MPEG-TS with 1 s of video and 8 s of SMPTE 302M audio, whose end probe fails, must count 192
-frames. An MPEG-2 elementary stream with B-frames has no timestamps, and its last frame has no PTS;
-MPEG-1 video at 24 fps (r_frame_rate 48 fps) with B-frames must count 40 frames in MPEG-TS, MPEG-PS
-and an elementary stream ([#353](https://github.com/NatronGitHub/openfx-io/issues/353)), and so must a 1920x1080
-MPEG-1 elementary stream (only the count and rate), whose duration estimated from the bit rate is wrong;
-in MPEG-PS and VOB clips whose demuxer packets hold several small pictures and lack a PTS (MPEG-1 and
-MPEG-2 with B-frames in `-f mpeg`, MPEG-2 with B-frames and 128x96 MPEG-2 without B-frames in `-f vob`),
-every frame must be right sequentially and after seeks: the parser gave a picture that ends in the next
-demuxer packet the PTS of that packet, and after a seek the first packet read is the end of a picture,
-so that the frames after it were one frame late or early, also with `ffmpeg -ss`
-([#436](https://github.com/NatronGitHub/openfx-io/issues/436),
-[#336](https://github.com/NatronGitHub/openfx-io/issues/336),
-[#189](https://github.com/NatronGitHub/openfx-io/issues/189)); 240-frame clips (an MPEG-1 PS with B-frames,
-and MPEG-2 and MPEG-4 Part 2 VOBs without B-frames, whose PTS libavformat interpolates for MPEG-4), long enough for
-seeks that do not decode from the start of the file, must give the frames that the ffmpeg CLI decodes in order, in
-every order, with 1 and 8 decoder threads, and seek at most once per request, also for the first request in a newly
-opened file and for one in the first second. The VOBs are 128x96 without B-frames because the frame count of a
-128x128 VOB without B-frames (41 for 40) and of a 240-frame VOB with B-frames (238) is still wrong: its end is read
-from the last packets, whose timestamps are shifted too ([#336](https://github.com/NatronGitHub/openfx-io/issues/336)).
-Not tested yet: MPEG-1 PS and low-delay MPEG-2 PS without B-frames, where the parser gives a picture the PTS of the
-next one, so that runs of frames are one frame late, also in order
-([#481](https://github.com/NatronGitHub/openfx-io/issues/481)).
-An MPEG-TS whose PES packets each hold one frame, with one PES header without a PTS (as after damage), must give
-the frames of the clean file in every order, with at most 2 seeks per request, as the clean file: one such packet
-does not make the reader treat the stream's timestamps as shifting; B-frames with a negative first DTS (MPEG-4 in an elementary stream and Matroska,
-MPEG-2 in MXF) must decode their first frames;
-H.264 (with and without B-frames) and HEVC elementary streams, whose packets libavformat gives no timestamps at all,
-and PNG image pipes, in which libavformat cannot seek, were counted as 1 frame
-([#336](https://github.com/NatronGitHub/openfx-io/issues/336), [#162](https://github.com/NatronGitHub/openfx-io/issues/162),
-[#450](https://github.com/NatronGitHub/openfx-io/issues/450)): every frame must be counted and right, sequentially and
-after seeks, and in 240-frame clips (H.264 with a GOP of 24, HEVC with open GOPs, PNG with small frames and with 30 KB
-frames, which have byte positions but still decode from the start for each seek,
-[#491](https://github.com/NatronGitHub/openfx-io/issues/491)) every frame must be the one that the ffmpeg CLI decodes in order, in every order,
-with 1 and 8 decoder threads, with at most 2 seeks per request for H.264 and HEVC (a request just before a keyframe
-seeks twice, [#490](https://github.com/NatronGitHub/openfx-io/issues/490)) and 1 for PNG; an H.264
-stream cut at its 6th packet must count and give the 216 frames from its first keyframe, as the ffmpeg CLI; opening a
-15 MB 1920x1080 H.264 elementary stream must read it once, plus what `avformat_find_stream_info()` reads (at most 7/4
-of its size; the file was read twice). Field-coded H.264 (two packets per frame, and unpaired fields) is not tested:
-no encoder of the ffmpeg CLI writes it;
-MP4 edit lists that do not display the first 1 or 3 frames, and a MOV edit list that does not
-display the first 2 (negative timestamps), must not count these frames; in the one that does not display the first 3,
-and in a MOV stream-copied from 0.6 s (`ramp_ss_copy.mov`), the frames of the first GOP, decoded after far frames
-(`--order`), must not decode from the start of the file (`--order-no-start-seek`): the first packet of the edit list
-has AV_PKT_FLAG_DISCARD, libavcodec drops its frame, and the reader must not take that for a seek that did not land on a
-restart point (issue [#442](https://github.com/NatronGitHub/openfx-io/issues/442)); a 150-frame MPEG-TS and
-M2TS (H.264 with B-frames, AC3 audio) stream-copied with `-output_ts_offset 95440` and `95441`, so
-that their 33-bit timestamps wrap during the clip (libavformat then gives the frames before the wrap
-negative timestamps), must count all 150 frames and give exactly the images of the clean clip in
-every order, with 1 and 8 threads (issue #189: only the MOV/MP4 demuxer has edit-list pre-rolls); AVI (MPEG-4 with B-frames) has no PTS, and every frame must
-still decode at its own frame.
+Frame counts and timestamps of the other clips:
+- an MPEG-TS with 1 s of video and 8 s of SMPTE 302M audio, whose end probe fails, must count 192 frames;
+- an MPEG-2 elementary stream with B-frames has no timestamps, and its last frame has no PTS;
+- MPEG-1 video at 24 fps (r_frame_rate 48 fps) with B-frames must count 40 frames in MPEG-TS, MPEG-PS and an elementary
+  stream ([#353](https://github.com/NatronGitHub/openfx-io/issues/353)), and so must a 1920x1080 MPEG-1 elementary
+  stream (only the count and rate), whose duration estimated from the bit rate is wrong;
+- in MPEG-PS and VOB clips whose demuxer packets hold several small pictures and lack a PTS (MPEG-1 and MPEG-2 with
+  B-frames in `-f mpeg`, MPEG-2 with B-frames and 128x96 MPEG-2 without B-frames in `-f vob`), every frame must be right
+  sequentially and after seeks: the parser gave a picture that ends in the next demuxer packet the PTS of that packet,
+  and after a seek the first packet read is the end of a picture, so that the frames after it were one frame late or
+  early, also with `ffmpeg -ss` ([#436](https://github.com/NatronGitHub/openfx-io/issues/436),
+  [#336](https://github.com/NatronGitHub/openfx-io/issues/336),
+  [#189](https://github.com/NatronGitHub/openfx-io/issues/189));
+- 240-frame clips (an MPEG-1 PS with B-frames, and MPEG-2 and MPEG-4 Part 2 VOBs without B-frames, whose PTS libavformat
+  interpolates for MPEG-4), long enough for seeks that do not decode from the start of the file, must give the frames
+  that the ffmpeg CLI decodes in order, in every order, with 1 and 8 decoder threads, and seek at most once per request,
+  also for the first request in a newly opened file and for one in the first second. The VOBs are 128x96 without
+  B-frames because the frame count of a 128x128 VOB without B-frames (41 for 40) and of a 240-frame VOB with B-frames
+  (238) is still wrong: its end is read from the last packets, whose timestamps are shifted too
+  ([#336](https://github.com/NatronGitHub/openfx-io/issues/336)). Not tested yet: MPEG-1 PS and low-delay MPEG-2 PS
+  without B-frames, where the parser gives a picture the PTS of the next one, so that runs of frames are one frame late,
+  also in order ([#481](https://github.com/NatronGitHub/openfx-io/issues/481));
+- an MPEG-TS whose PES packets each hold one frame, with one PES header without a PTS (as after damage), must give the
+  frames of the clean file in every order, with at most 2 seeks per request, as the clean file: one such packet does not
+  make the reader treat the stream's timestamps as shifting;
+- B-frames with a negative first DTS (MPEG-4 in an elementary stream and Matroska, MPEG-2 in MXF) must decode their
+  first frames;
+- H.264 (with and without B-frames) and HEVC elementary streams, whose packets libavformat gives no timestamps at all,
+  and PNG image pipes, in which libavformat cannot seek, were counted as 1 frame
+  ([#336](https://github.com/NatronGitHub/openfx-io/issues/336),
+  [#162](https://github.com/NatronGitHub/openfx-io/issues/162),
+  [#450](https://github.com/NatronGitHub/openfx-io/issues/450)): every frame must be counted and right, sequentially and
+  after seeks, and in 240-frame clips (H.264 with a GOP of 24, HEVC with open GOPs, PNG with small frames and with 30 KB
+  frames, which have byte positions but still decode from the start for each seek,
+  [#491](https://github.com/NatronGitHub/openfx-io/issues/491)) every frame must be the one that the ffmpeg CLI decodes
+  in order, in every order, with 1 and 8 decoder threads, with at most 2 seeks per request for H.264 and HEVC (a request
+  just before a keyframe seeks twice, [#490](https://github.com/NatronGitHub/openfx-io/issues/490)) and 1 for PNG; an
+  H.264 stream cut at its 6th packet must count and give the 216 frames from its first keyframe, as the ffmpeg CLI;
+  opening a 15 MB 1920x1080 H.264 elementary stream must read it once, plus what `avformat_find_stream_info()` reads (at
+  most 7/4 of its size; the file was read twice). Field-coded H.264 (two packets per frame, and unpaired fields) is not
+  tested: no encoder of the ffmpeg CLI writes it;
+- MP4 edit lists that do not display the first 1 or 3 frames, and a MOV edit list that does not display the first 2
+  (negative timestamps), must not count these frames; in the one that does not display the first 3, and in a MOV
+  stream-copied from 0.6 s (`ramp_ss_copy.mov`), the frames of the first GOP, decoded after far frames (`--order`), must
+  not decode from the start of the file (`--order-no-start-seek`): the first packet of the edit list has
+  AV_PKT_FLAG_DISCARD, libavcodec drops its frame, and the reader must not take that for a seek that did not land on a
+  restart point (issue [#442](https://github.com/NatronGitHub/openfx-io/issues/442));
+- a 150-frame MPEG-TS and M2TS (H.264 with B-frames, AC3 audio) stream-copied with `-output_ts_offset 95440` and
+  `95441`, so that their 33-bit timestamps wrap during the clip (libavformat then gives the frames before the wrap
+  negative timestamps), must count all 150 frames and give exactly the images of the clean clip in every order, with 1
+  and 8 threads (issue #189: only the MOV/MP4 demuxer has edit-list pre-rolls);
+- AVI (MPEG-4 with B-frames) has no PTS, and every frame must still decode at its own frame.
+
 Any FFmpeg decoder is used ([#339](https://github.com/NatronGitHub/openfx-io/issues/339)): DV, UtVideo in AVI,
 and H.264 (with and without B-frames), MPEG-2 with B-frames and MPEG-1 in AVI must be read frame-accurately (with
 H.264 B-pyramids the decoded frames are 2 frames behind the DTS, and the frame count must not lose the last 2; with
-MPEG-1, only the first packet buffered at open has a PTS, and the reader probes again after a seek).
+MPEG-1, only the first packet buffered at open has a PTS, and the reader probes again after a seek); an AVI with one
+MPEG-1 picture and 120 s of PCM audio must read at most 4 MB at open (the probe of the packets after the first one
+read the whole file, [#510](https://github.com/NatronGitHub/openfx-io/pull/510)).
 An APNG of `testsrc2` in RGBA (opaque, [#162](https://github.com/NatronGitHub/openfx-io/issues/162)) has partial
 frames blended over the previous ones (blend op OVER, dispose op PREVIOUS). After seeks, in reverse and in a random
 order, with 1 and 8 decoder threads, every frame must be the sequential one.

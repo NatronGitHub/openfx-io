@@ -972,18 +972,12 @@ ReadFFmpegPluginFactory::load()
         "sunrast_pipe", // sunrast_pipe (piped sunrast sequence)
         "tiff_pipe", // tiff_pipe (piped tiff sequence)
         "webp_pipe", // webp_pipe (piped webp sequence)
-
-        // OIIO and PFM extensions:
-        "bmp", "cin", "dds", "dpx", "f3d", "fits", "hdr", "ico",
-        "iff", "jpg", "jpe", "jpeg", "jif", "jfif", "jfi", "jp2", "j2k", "jxl", "exr", "png",
-        "pbm", "pgm", "ppm",
-        "pfm",
-        "psd", "pdd", "psb", "ptex", "rla", "sgi", "rgb", "rgba", "bw", "int", "inta", "pic", "tga", "tpic", "tif", "tiff", "tx", "env", "sm", "vsm", "zfile",
-
-        NULL
     };
-    for (const char* const* e = extensions_denylist; *e != NULL; ++e) {
-        extensionsl.remove(*e);
+    for (const char* e : extensions_denylist) {
+        extensionsl.remove(e);
+    }
+    for (const char* e : kOIIOAndPFMExtensions) {
+        extensionsl.remove(e);
     }
 
     _extensions.assign(extensionsl.begin(), extensionsl.end());

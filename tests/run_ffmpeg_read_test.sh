@@ -1543,13 +1543,13 @@ check ramp_mpeg4_bf.mkv "Matroska (MPEG-4, B-frames)" mpeg4 24 -c:v mpeg4 -bf 2
 check ramp_mpeg2_bf.mxf "MXF (MPEG-2, B-frames)" mpeg2video 24 -c:v mpeg2video -bf 2 -g 8 -q:v 2
 # Elementary streams and image pipes without timestamps (#336, #162, #450): raw H.264 and HEVC, whose packets
 # libavformat gives no timestamps at all, and PNG image pipes, in which libavformat cannot seek: small frames (several
-# per 4096-byte read) have no byte position, and larger frames get the position of a read before them, but the seek fails
-# all the same (also with ffmpeg -ss). Each was counted as 1 frame. Every frame must be counted and decoded, in every order, also in 240-frame clips, compared with
-# the frames that the ffmpeg CLI decodes in order. The packets of raw H.264 and HEVC are numbered in decoding order, and
-# the frames are placed as in AVI (DTS without PTS): with B-frames, a request for one of the frames just before a
-# keyframe seeks twice (issue #490). A PNG pipe decodes from the start of the file for each request that seeks
-# (issue #491). (Field-coded H.264, whose two fields are two packets of one frame, is not tested: no encoder of
-# the ffmpeg CLI writes it.)
+# per 4096-byte read) have no byte position, and larger frames get the position of a read before them, but the seek
+# fails all the same (also with ffmpeg -ss). Each was counted as 1 frame. Every frame must be counted and decoded, in
+# every order, also in 240-frame clips, compared with the frames that the ffmpeg CLI decodes in order. The packets of
+# raw H.264 and HEVC are numbered in decoding order, and the frames are placed as in AVI (DTS without PTS): with
+# B-frames, a request for one of the frames just before a keyframe seeks twice (issue #490). A PNG pipe decodes from the
+# start of the file for each request that seeks (issue #491). (Field-coded H.264, whose two fields are two packets of
+# one frame, is not tested: no encoder of the ffmpeg CLI writes it.)
 check ramp_bframes.h264 "H.264 elementary stream (B-frames)" libx264 24 $X264 -f h264
 check ramp_nob.h264 "H.264 elementary stream (no B-frames)" libx264 24 -c:v libx264 -g 8 -bf 0 -pix_fmt yuv420p -f h264
 check ramp_bframes.hevc "HEVC elementary stream (B-frames, open GOPs)" libx265 24 \
@@ -1610,6 +1610,22 @@ check ramp_dv.dv "DV (PAL)" dvvideo 25 -vf scale=720:576 -c:v dvvideo -pix_fmt y
 # probes again after a seek (see FFmpegFile::getStreamStartTime()). With and without B-frames.
 check ramp_mpeg1_bframes.avi "AVI (MPEG-1 with B-frames, no PTS)" mpeg1video 24 -c:v mpeg1video -g 8 -bf 2 -q:v 2
 check ramp_mpeg1.avi "AVI (MPEG-1 without B-frames, no PTS)" mpeg1video 24 -c:v mpeg1video -g 8 -bf 0 -q:v 2
+# That probe of the next packets reads at most 1024 packets of the file: one MPEG-1 picture in AVI with 120 s of PCM
+# audio (11.5 MB) was read to its end at open (openfx-io#510). The 4 MB limit: 1024 packets of about 2 KB of PCM, plus
+# what avformat_find_stream_info() reads.
+desc="AVI (one MPEG-1 picture, 120 s of PCM audio): bytes read at open"
+if ! have_encoder mpeg1video; then
+    echo "== $desc =="
+    skip "no mpeg1video encoder in the ffmpeg CLI"
+elif ! ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=160x120:r=24 -frames:v 1 -c:v mpeg1video "$tmp/still.m1v" ||
+    ! ffmpeg -y -loglevel error -i "$tmp/still.m1v" -f lavfi -t 120 -i sine=sample_rate=48000 -map 0:v -map 1:a \
+        -c:v copy -c:a pcm_s16le "$tmp/still_audio.avi"; then
+    echo "== $desc =="
+    echo "FAIL: could not generate still_audio.avi"
+    rc=1
+else
+    check_open still_audio.avi "$desc" 1 4000000
+fi
 # APNG (#162): in RGBA (opaque testsrc2), the encoder writes partial frames, blended over the previous one (blend op OVER) or over
 # the one before it (dispose op PREVIOUS), so that a frame depends on the earlier ones: after seeks, in reverse
 # and in a random order, every frame must be the sequential one, with 1 and 8 decoder threads.

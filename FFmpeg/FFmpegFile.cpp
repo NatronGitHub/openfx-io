@@ -682,6 +682,15 @@ HasTsDiscontinuities(const AVFormatContext* context)
     return (context->iformat->flags & AVFMT_TS_DISCONT) != 0;
 }
 
+// Whether the input is seekable. In one that is not, a byte seek "succeeds" without moving (seek_frame_byte() ignores
+// the result of avio_seek(), libavformat/seek.c:505-524 in FFmpeg n9.0.2 and n8.0.1): nothing that needs a seek back
+// may read from it.
+static bool
+IsSeekableInput(const AVFormatContext* context)
+{
+    return context->pb && (context->pb->seekable & AVIO_SEEKABLE_NORMAL);
+}
+
 // Raises the timestamp v to e (v may be AV_NOPTS_VALUE: none yet)
 static void
 raiseTs(int64_t& v,
@@ -889,49 +898,66 @@ FFmpegFile::getStreamStartTime(Stream& stream)
     return startPTS;
 } // FFmpegFile::getStreamStartTime
 
-// Whether the packets after the first one, up to maxPackets of the stream, include one with a DTS and no PTS.
+// Whether pred holds for a packet of the stream among its next maxStreamPackets packets, read with readPacket(). At
+// most kMaxOpenScanPackets packets of the file are read (e.g. for a still picture next to a long audio track).
+template <class Pred>
 bool
-FFmpegFile::nextPacketsLackPts(const Stream& stream, int maxPackets)
+FFmpegFile::anyOfNextStreamPackets(const Stream& stream,
+                                   int maxStreamPackets,
+                                   Pred pred)
 {
     MyAVPacket avPacket;
-    while ((maxPackets > 0) && (readPacket(stream, avPacket.pkt()) >= 0)) {
+    for (int packets = 0; (maxStreamPackets > 0) && (packets < kMaxOpenScanPackets); ++packets) {
+        if (readPacket(stream, avPacket.pkt()) < 0) {
+            break;
+        }
         const bool inStream = (avPacket->stream_index == stream._idx);
-        const bool lacksPts = inStream && (avPacket->pts == int64_t(AV_NOPTS_VALUE)) && (avPacket->dts != int64_t(AV_NOPTS_VALUE));
+        const bool found = inStream && pred(*avPacket.pkt());
         av_packet_unref(avPacket.pkt());
-        if (lacksPts) {
+        if (found) {
             return true;
         }
         if (inStream) {
-            --maxPackets;
+            --maxStreamPackets;
         }
     }
 
     return false;
 }
 
-// Whether the timestamps of the frames of the stream may be those of other frames (Stream::_timestampsMayShift, see
-// Stream::armResync() and Stream::placeShiftedFrame()): in a format whose demuxer resumes reading anywhere after a seek
-// (AVFMT_TS_DISCONT, e.g. MPEG-PS, MPEG-TS), if a demuxer packet holds several frames. The parser then splits it into
-// frames, and only the frame in which it finds the start of the demuxer packet gets the timestamps of that packet
-// (ff_fetch_timestamp(), libavcodec/parser.c:89-118 in FFmpeg 9.0.2, 84-113 in 8.0.1), which H.222.0 gives to the first
-// frame that starts in it (section 2.4.3.7; a PTS is only needed every 0.7 s, section 2.7.4). Decided at open, from
-// the first kShiftScanPackets packets of the stream, read with AVFMT_FLAG_NOFILLIN, so that libavformat leaves out the
-// timestamps that it would compute for the other frames (compute_pkt_fields(), libavformat/demux.c:997-998 in 9.0.2,
-// 981-982 in 8.0.1; those of frames that are not reordered are interpolated, e.g. MPEG-4 Part 2 without B-frames): a
-// frame without one is such a frame. A damaged packet later in the file, e.g. a PES header without a PTS in an MPEG-TS
-// whose PES packets each hold one frame, does not make the stream shift.
-// Only the first kShiftScanPackets packets of the stream decide (and at most kMaxOpenScanPackets packets of the file are
-// read, e.g. for a still picture next to a long audio track): a file whose first pictures each fill a demuxer packet,
-// but whose later pictures share them, is not taken as shifting (issue #481).
+// Whether the timestamps of the frames of the stream may be those of other frames (Stream::_timestampsMayShift): in a
+// format whose demuxer resumes reading anywhere after a seek (AVFMT_TS_DISCONT, e.g. MPEG-PS, MPEG-TS), if a demuxer
+// packet holds several frames. The parser then splits it into frames, and only the frame in which it finds the start of
+// the demuxer packet gets the timestamps of that packet (ff_fetch_timestamp(), libavcodec/parser.c:89-118 in FFmpeg
+// n9.0.2, 84-113 in n8.0.1), which H.222.0 gives to the first frame that starts in it (section 2.4.3.7; a PTS is only
+// needed every 0.7 s, section 2.7.4). libavformat counts the timestamps of the next frames from it, up to the next
+// demuxer packet with a PTS (compute_pkt_fields(), libavformat/demux.c:1101-1145 in n9.0.2, 1085-1129 in n8.0.1). After
+// a seek, the first packet read is often the end of a frame that started before the seek point: it gets the timestamps
+// of the next frame, and the frames after it are one frame (or a part of a frame) off (e.g. a seek in an MPEG-PS gave
+// the next or the previous frame, issue #436; the ffmpeg CLI with -ss lands on the same wrong frames). See
+// Stream::armResync() and Stream::placeShiftedFrame().
+// Decided at open, from the first kShiftScanPackets packets of the stream (see anyOfNextStreamPackets()), read with
+// AVFMT_FLAG_NOFILLIN, so that libavformat leaves out the timestamps that it would compute for the other frames
+// (compute_pkt_fields(), demux.c:997-998 in n9.0.2, 981-982 in n8.0.1; those of frames that are not reordered are
+// interpolated, e.g. MPEG-4 Part 2 without B-frames): a frame without one is such a frame. Only the first packets
+// decide: a damaged packet later in the file (e.g. a PES header without a PTS in an MPEG-TS whose PES packets each hold
+// one frame) does not make the stream shift, and a file whose first pictures each fill a demuxer packet, but whose
+// later pictures share them, is not taken as shifting (issue #481).
+// (readPacket() reads as av_read_frame() here: Stream::_untimedPackets is empty, since libavformat computes the
+// timestamps of the streams of these formats, e.g. the raw MPEG-4 Part 2 demuxer, which is AVFMT_TS_DISCONT and
+// AVFMT_NOTIMESTAMPS (libavformat/m4vdec.c:77 and rawdec.h:58 in FFmpeg n9.0.2): their first packet has a timestamp,
+// and indexUntimedPackets() does not index them)
 static constexpr int kShiftScanPackets = 8;
 bool
-FFmpegFile::timestampsMayShift(Stream& stream)
+FFmpegFile::timestampsMayShift(const Stream& stream)
 {
     if (!HasTsDiscontinuities(_context)) {
         return false;
     }
+    if (!stream._untimedPackets.empty()) {
+        return false; // (an input whose first packets have no timestamp: readPacket() would give them a DTS)
+    }
     // A seek drops the packets that avformat_find_stream_info() kept, whose timestamps were filled in.
-    _readAtOpen = true;
     if (seekToStreamStart(stream) < 0) {
         return false;
     }
@@ -942,32 +968,21 @@ FFmpegFile::timestampsMayShift(Stream& stream)
         ~FlagsRestore() { context->flags = flags; }
     } restore { _context, _context->flags };
     _context->flags |= AVFMT_FLAG_NOFILLIN;
-    MyAVPacket avPacket;
-    int packetsLeft = kShiftScanPackets;
-    for (int packets = 0; (packetsLeft > 0) && (packets < kMaxOpenScanPackets) && (av_read_frame(_context, avPacket.pkt()) >= 0); ++packets) {
-        const bool inStream = (avPacket->stream_index == stream._idx);
-        const bool noTimestamp = (avPacket->pts == int64_t(AV_NOPTS_VALUE)) && (avPacket->dts == int64_t(AV_NOPTS_VALUE));
-        av_packet_unref(avPacket.pkt());
-        if (inStream) {
-            if (noTimestamp) {
-                return true;
-            }
-            --packetsLeft;
-        }
-    }
 
-    return false;
+    return anyOfNextStreamPackets(stream, kShiftScanPackets, [](const AVPacket& pkt) {
+        return (pkt.pts == int64_t(AV_NOPTS_VALUE)) && (pkt.dts == int64_t(AV_NOPTS_VALUE));
+    });
 }
 
-// Seeks to read the first packets of the stream again (see probeStreamStart() and timestampsMayShift()), never with
-// AVSEEK_FLAG_FRAME, which makes some demuxers (FLV) read the file from its start. In a format whose demuxer resumes
-// reading anywhere (AVFMT_TS_DISCONT, e.g. MPEG-TS, MPEG-PS) and that allows byte seeks (not AVFMT_NO_BYTE_SEEK), to byte
-// 0, which needs no binary search on the timestamps (ff_seek_frame_binary(), libavformat/seek.c:290-358 in FFmpeg 9.0.2
-// and 8.0.1); otherwise to the start time, or to byte 0 if it is unknown (e.g. in elementary streams). Returns
-// av_seek_frame()'s result.
+// Seeks to read the first packets of the stream again, never with AVSEEK_FLAG_FRAME, which makes some demuxers (FLV)
+// read the file from its start. In a format whose demuxer resumes reading anywhere (AVFMT_TS_DISCONT, e.g. MPEG-TS,
+// MPEG-PS) and that allows byte seeks (not AVFMT_NO_BYTE_SEEK), to byte 0, which needs no binary search on the
+// timestamps (ff_seek_frame_binary(), libavformat/seek.c:290-358 in FFmpeg n9.0.2 and n8.0.1); otherwise to the start
+// time, or to byte 0 if it is unknown (e.g. in elementary streams). Sets _readAtOpen. Returns av_seek_frame()'s result.
 int
 FFmpegFile::seekToStreamStart(const Stream& stream)
 {
+    _readAtOpen = true;
     const bool byBytes = (stream._avstream->start_time == int64_t(AV_NOPTS_VALUE)) ||
                          (HasTsDiscontinuities(_context) && !(_context->iformat->flags & AVFMT_NO_BYTE_SEEK));
     return byBytes ? av_seek_frame(_context, -1, 0, AVSEEK_FLAG_BYTE) : av_seek_frame(_context, stream._idx, stream._avstream->start_time, AVSEEK_FLAG_BACKWARD);
@@ -990,11 +1005,11 @@ FFmpegFile::seekToStreamStart(const Stream& stream)
 // of the start of its frame (demux.c:1290-1294 in n9.0.2, 1264-1268 in n8.0.1), which is the same after a seek.
 // A packet is a frame, or a field of a codec that codes the two fields of a frame separately (AV_CODEC_PROP_FIELDS, e.g.
 // H.264 PAFF), whose decoder outputs a pair as one frame: the two fields of a frame have the same rank (see the pairing
-// below). The field
-// packets are told by a parser of the codec (AVCodecParserContext::picture_structure), run on each packet (a complete
-// frame or field): the parser of the demuxer (av_stream_get_parser()) may already have parsed the next packets, which
-// it keeps in a queue (parse_packet(), demux.c:1173-1332 in n9.0.2). A codec without that property (e.g. HEVC, whose
-// parser gives the picture structure of the SEI, hevc/parser.c:72 in n9.0.2) decodes each field as a frame.
+// below). The field packets are told by a parser of the codec (AVCodecParserContext::picture_structure), run on each
+// packet (a complete frame or field): the parser of the demuxer (av_stream_get_parser()) may already have parsed the
+// next packets, which it keeps in a queue (parse_packet(), demux.c:1173-1332 in n9.0.2). A codec without that property
+// (e.g. HEVC, whose parser gives the picture structure of the SEI, hevc/parser.c:72 in n9.0.2) decodes each field as a
+// frame.
 // Not applied if the stream has a start time, a packet has no position, or the first packet has a timestamp (e.g.
 // MPEG-1/2, MPEG-4 Part 2 or MJPEG elementary streams, whose timestamps libavformat computes).
 void
@@ -1002,12 +1017,11 @@ FFmpegFile::indexUntimedPackets(Stream& stream)
 {
     // (a stream with timestamps has a start time: nothing is read for it, so that probeStreamStart() still reads the
     // packets that avformat_find_stream_info() kept)
-    // (a byte seek "succeeds" without moving in an input that is not seekable, see seek(): nothing is read from one)
-    if (!(_context->iformat->flags & AVFMT_NOTIMESTAMPS) || (stream._avstream->start_time != int64_t(AV_NOPTS_VALUE)) || !_context->pb ||
-        !(_context->pb->seekable & AVIO_SEEKABLE_NORMAL)) {
+    // (nothing is read from an input that is not seekable, see IsSeekableInput())
+    if (!(_context->iformat->flags & AVFMT_NOTIMESTAMPS) || (stream._avstream->start_time != int64_t(AV_NOPTS_VALUE)) ||
+        !IsSeekableInput(_context)) {
         return;
     }
-    _readAtOpen = true;
     if (seekToStreamStart(stream) < 0) {
         return;
     }
@@ -1025,7 +1039,7 @@ FFmpegFile::indexUntimedPackets(Stream& stream)
             parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
         }
     }
-    std::vector<Stream::UntimedPacket> packets;
+    std::vector<Stream::UntimedPacket> packets; // (strictly increasing positions: readPacket() searches them)
     std::vector<size_t> keyframes; // the packets (indexes in packets) that start the frame of a keyframe
     int64_t frames = 0; // the frames complete so far: the rank of the next one
     // The parity of the first field of the current frame (AV_PICTURE_STRUCTURE_TOP_FIELD or _BOTTOM_FIELD), or
@@ -1055,10 +1069,12 @@ FFmpegFile::indexUntimedPackets(Stream& stream)
                         structure = parser->picture_structure;
                     }
                 }
+                const int fieldOrder = parser ? parser->field_order : AV_FIELD_UNKNOWN;
+                const bool pairedOrder = (fieldOrder == AV_FIELD_TT) || (fieldOrder == AV_FIELD_BB);
                 const bool secondField = (pendingField != AV_PICTURE_STRUCTURE_UNKNOWN) && (structure != AV_PICTURE_STRUCTURE_FRAME) &&
-                                         (structure != pendingField) &&
-                                         ((parser->field_order == AV_FIELD_TT) || (parser->field_order == AV_FIELD_BB));
+                                         (structure != pendingField) && pairedOrder;
                 const bool startsFrame = !secondField; // (the pending field, if any, is unmatched)
+                // (one index entry per rank: an unmatched field has the rank of the next picture)
                 if (startsFrame && (avPacket->flags & AV_PKT_FLAG_KEY) && (keyframes.empty() || (packets[keyframes.back()].rank < frames))) {
                     keyframes.push_back(packets.size());
                 }
@@ -1159,7 +1175,11 @@ FFmpegFile::probeStreamStart(Stream& stream)
                 // a PTS (see above)
                 const bool ptsIsDts = (avPacket->pts != int64_t(AV_NOPTS_VALUE)) && (avPacket->pts == avPacket->dts);
                 av_packet_unref(avPacket.pkt());
-                probe.ptsOnFirstPacketOnly = ptsIsDts && nextPacketsLackPts(stream, packetsLeft);
+                // (a next packet with a DTS and no PTS)
+                const auto lacksPts = [](const AVPacket& pkt) {
+                    return (pkt.pts == int64_t(AV_NOPTS_VALUE)) && (pkt.dts != int64_t(AV_NOPTS_VALUE));
+                };
+                probe.ptsOnFirstPacketOnly = ptsIsDts && anyOfNextStreamPackets(stream, packetsLeft, lacksPts);
                 break;
             }
         }
@@ -1360,7 +1380,7 @@ FFmpegFile::probeEnd(Stream& stream,
     movieEnd = AV_NOPTS_VALUE;
     lastVideoPts = AV_NOPTS_VALUE;
     AVIOContext* pb = _context->pb;
-    if (!pb || !(pb->seekable & AVIO_SEEKABLE_NORMAL)) {
+    if (!IsSeekableInput(_context)) {
         return false;
     }
     const int64_t size = avio_size(pb);
@@ -3130,22 +3150,22 @@ FFmpegFile::seekToStart(Stream* stream)
         ts = firstTimestamp;
         seekFlags = AVSEEK_FLAG_BACKWARD;
     }
-    if (!seek(stream, ts, seekFlags)) {
-        ++_startSeekCount;
-        return false;
-    }
+    const bool ok = seek(stream, ts, seekFlags);
     if (!stream->_decodingFromStart) { // (otherwise seek() fell back to the start, and counted it)
         ++_startSeekCount;
+    }
+    if (ok) {
         stream->_decodingFromStart = true;
     }
-    return true;
+    return ok;
 }
 
 bool
 FFmpegFile::seek(Stream* stream, int64_t ts, int seekFlags)
 {
     stream->resetSeekState(); // also resets _decodingFromStart
-    stream->_seekTargetTs = ts; // (seekToStart() then sets _decodingFromStart: see Stream::armResync())
+    // (seekToStart(), or the fallback to the start below, then sets _decodingFromStart: see Stream::armResync())
+    stream->_seekTargetTs = ts;
     flushDecoder(stream);
     stream->clearTaint();
     ++_seekCount;
@@ -3180,10 +3200,9 @@ FFmpegFile::seek(Stream* stream, int64_t ts, int seekFlags)
     }
     if ((res = av_seek_frame(_context, stream->_idx, ts, seekFlags)) < 0) {
         // A stream whose index cannot be used (Stream::_seekFallsBackToStart, e.g. an image pipe, in which libavformat
-        // cannot seek, see getStreamFrames()) decodes from the start of the file. Only in a seekable input: a
-        // byte seek "succeeds" without moving in one that is not (seek_frame_byte() ignores the result of avio_seek(),
-        // libavformat/seek.c:505-524 in FFmpeg n9.0.2 and n8.0.1).
-        if (!stream->_seekFallsBackToStart || !_context->pb || !(_context->pb->seekable & AVIO_SEEKABLE_NORMAL) || (seekToStreamStart(*stream) < 0)) {
+        // cannot seek, see getStreamFrames()) decodes from the start of the file. Only in a seekable input (see
+        // IsSeekableInput()).
+        if (!stream->_seekFallsBackToStart || !IsSeekableInput(_context) || (seekToStreamStart(*stream) < 0)) {
             setDecodeError(res, "FFmpeg Reader Failed to seek frame: ");
             return false;
         }
@@ -3458,9 +3477,9 @@ FFmpegFile::demuxAndDecode(Stream* stream, AVFrame* avFrameOut, int64_t frame, b
             decodedFrame->pts = stream->_nextDecodedPts;
         }
         if (decodedFrame->pts == AV_NOPTS_VALUE) {
-            // A given framme cannot be read from a video with no timestamps.
-            // H.264 elementary packets have no timestamp.
-            // See https://libav-user.ffmpeg.narkive.com/HhouRdWQ/pts-from-best-effort-timestamp
+            // A frame without a timestamp, e.g. from a packet that readPacket() did not find in
+            // Stream::_untimedPackets, or of a stream that libavformat gives no timestamps and that
+            // indexUntimedPackets() could not index (the input is not seekable, or a packet has no position).
             // Only an error if decode() gets no picture (Stream::_sawFrameWithoutTimestamp, see the end of
             // decode()): the retry from the start may still give the frame, and the file is never made invalid.
             stream->_sawFrameWithoutTimestamp = true;
