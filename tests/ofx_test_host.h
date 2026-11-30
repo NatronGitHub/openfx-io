@@ -86,6 +86,8 @@ struct PropSet {
     Kind kind;
 };
 
+struct Effect;
+
 struct ParamRec {
     std::string type;
     std::string name;
@@ -95,6 +97,7 @@ struct ParamRec {
     std::function<std::string(double)> stringAtTime; // string param: the value returned by getValueAtTime() (optional)
     std::function<double(double)> numberAtTime; // 1-D double, integer, boolean or choice param: likewise (optional)
     int nSet = 0;             // number of paramSetValue/paramSetValueAtTime calls by the plug-in
+    Effect* set = nullptr;    // the param set that defined it (a context descriptor; gInstanceChangedOnSetValue)
 };
 
 struct Clip {
@@ -117,7 +120,16 @@ struct Effect {
     std::map<std::string, Clip*> clips;     // by name
     std::vector<PropSet*> owned;
     Effect* delegate = nullptr;             // instance -> context descriptor for params/clips
-    ~Effect() { for (PropSet* ps : owned) delete ps; for (auto& kv : clips) delete kv.second; }
+    // gInstanceChangedOnSetValue (sendInstanceChangedOnSetValue()): an instance's plug-in, and a context
+    // descriptor's instance
+    OfxPlugin* plugin = nullptr;
+    Effect* instance = nullptr;
+    ~Effect()
+    {
+        if (plugin && delegate && (delegate->instance == this)) delegate->instance = nullptr;
+        for (PropSet* ps : owned) delete ps;
+        for (auto& kv : clips) delete kv.second;
+    }
     PropSet* newChild() { PropSet* ps = new PropSet(PropSet::eParam); owned.push_back(ps); return ps; } // (params)
     Effect* src() { return delegate ? delegate : this; }
 };
@@ -140,6 +152,17 @@ bool gHonourNormalisedDefaults = false;
 // DisplayMax): setting the range of a param sets its display range to the new range, index by index, as in HostSupport
 // (openfx#384). Off by default: OFX 1.4 has no such rule.
 bool gResetDisplayRangeOnSetRange = false;
+// OFX14_SETVALUE_CHANGED (#459): a paramSetValue or paramSetValueAtTime of the plug-in sends kOfxActionInstanceChanged
+// (kOfxChangePluginEdited: "the plugin itself has changed the value of the instance in some action", ofxCore.h)
+// synchronously, from inside the call and on the calling thread, for the instances given to
+// sendInstanceChangedOnSetValue(). 1: once the instance is created, as Natron does on its main thread
+// (OfxEffectInstance::knobChanged() returns early before that; Natron delivers a change made on another thread later,
+// on its main thread, and sends none while it loads a project). 2: also during kOfxActionCreateInstance, beyond the
+// spec (kOfxActionInstanceChanged requires that "kOfxActionCreateInstance has been called on the instance handle",
+// ofxCore.h), as a robustness stress: SeNoise's constructor handles it; the readers and writers don't (the GenericOCIO
+// constructor sets params while GenericReader's or GenericWriter's members are initialized, and their changedParam()
+// uses that GenericOCIO before it is assigned). 0 (the default): never, as the other tests expect.
+int gInstanceChangedOnSetValue = 0;
 double gProjectSize[2] = { 0., 0. };   // of the last setInstanceProps()
 double gProjectOffset[2] = { 0., 0. };
 double gRS = 1.;                     // OFX14_SCALE
@@ -411,7 +434,7 @@ OfxImageEffectSuiteV1 gEffectSuite = {
 
 // ------------------------------------------------------------------ parameter suite
 OfxStatus prmDefine(OfxParamSetHandle set, const char* type, const char* name, OfxPropertySetHandle* out)
-{ Effect* e = reinterpret_cast<Effect*>(set); PropSet* ps = e->newChild(); ParamRec& r = e->params[name]; r.type = type; r.name = name; r.props = ps; pSetString(PH(ps), kOfxParamPropType, 0, type); if (out) *out = PH(ps); return kOfxStatOK; }
+{ Effect* e = reinterpret_cast<Effect*>(set); PropSet* ps = e->newChild(); ParamRec& r = e->params[name]; r.type = type; r.name = name; r.props = ps; r.set = e; pSetString(PH(ps), kOfxParamPropType, 0, type); if (out) *out = PH(ps); return kOfxStatOK; }
 OfxStatus prmGetHandle(OfxParamSetHandle set, const char* name, OfxParamHandle* h, OfxPropertySetHandle* ps)
 { Effect* e = reinterpret_cast<Effect*>(set); auto it = e->params.find(name); if (it == e->params.end()) return kOfxStatErrUnknown; if (h) *h = reinterpret_cast<OfxParamHandle>(&it->second); if (ps) *ps = PH(it->second.props); return kOfxStatOK; }
 OfxStatus prmSetGetPropertySet(OfxParamSetHandle set, OfxPropertySetHandle* ps) { *ps = PH(&reinterpret_cast<Effect*>(set)->props); return kOfxStatOK; }
@@ -499,8 +522,17 @@ OfxStatus prmSetV(OfxParamHandle ph, va_list ap)
     else { r->ov.i = { va_arg(ap, int) }; } // integer, boolean, choice
     return kOfxStatOK;
 }
-OfxStatus prmSetValue(OfxParamHandle ph, ...) { va_list ap; va_start(ap, ph); OfxStatus s = prmSetV(ph, ap); va_end(ap); return s; }
-OfxStatus prmSetValueAtTime(OfxParamHandle ph, OfxTime time, ...) { va_list ap; va_start(ap, time); OfxStatus s = prmSetV(ph, ap); va_end(ap); return s; }
+void pluginEditedParam(ParamRec* r, double t); // gInstanceChangedOnSetValue (defined below)
+OfxStatus prmSetValue(OfxParamHandle ph, ...)
+{ va_list ap; va_start(ap, ph); OfxStatus s = prmSetV(ph, ap); va_end(ap);
+  // (paramSetValue has no time: 1, the time of the tests' actions; the plug-ins' changedParam() for a plug-in edit
+  // doesn't depend on it)
+  if (gInstanceChangedOnSetValue && (s == kOfxStatOK)) pluginEditedParam(reinterpret_cast<ParamRec*>(ph), 1.);
+  return s; }
+OfxStatus prmSetValueAtTime(OfxParamHandle ph, OfxTime time, ...)
+{ va_list ap; va_start(ap, time); OfxStatus s = prmSetV(ph, ap); va_end(ap);
+  if (gInstanceChangedOnSetValue && (s == kOfxStatOK)) pluginEditedParam(reinterpret_cast<ParamRec*>(ph), time);
+  return s; }
 OfxStatus prmGetNumKeys(OfxParamHandle, unsigned int* n) { if (n) *n = 0; return kOfxStatOK; }
 OfxStatus prmGetKeyTime(OfxParamHandle, unsigned int, OfxTime*) { return kOfxStatErrBadIndex; }
 OfxStatus prmGetKeyIndex(OfxParamHandle, OfxTime, int, int*) { return kOfxStatFailed; }
@@ -641,6 +673,7 @@ void initHost()
     if (const char* e = std::getenv("OFX14_SCALE")) gRS = std::atof(e);
     gOpenGLRender = std::getenv("OFX14_GL") != nullptr;
     gKeepMessageSuiteV2 = std::getenv("OFX14_KEEPMSG2") != nullptr;
+    if (const char* e = std::getenv("OFX14_SETVALUE_CHANGED")) gInstanceChangedOnSetValue = std::atoi(e);
     {
         // from the headers of the upstream release tags (names-OFX_Release_*.txt diffs)
         const char* a11[] = { "OfxParamPropInteractSize" };
@@ -987,6 +1020,36 @@ IO_TEST_PRINTF_FORMAT(2, 3) inline void check(bool cond, const char* fmt, ...)
     std::printf("  %s: %s\n", cond ? "PASS" : "FAIL", buf.data());
 }
 inline void check(bool cond, const std::string& what) { check(cond, "%s", what.c_str()); }
+
+// gInstanceChangedOnSetValue: the plug-in's setValue of the params of inst (whose delegate is its context descriptor)
+// sends instanceChanged to plugin p. Call it before kOfxActionCreateInstance if gInstanceChangedOnSetValue is 2, and
+// after it if it is 1.
+inline void sendInstanceChangedOnSetValue(Effect& inst, OfxPlugin* p)
+{
+    inst.plugin = p;
+    if (inst.delegate) inst.delegate->instance = &inst;
+}
+
+// gInstanceChangedOnSetValue: the plug-in set the param r (at time t): kOfxActionInstanceChanged on it, with
+// kOfxChangePluginEdited, if its instance is known. Called after the value is stored, without the host data lock
+// (the plug-in reads params in the action). A setValue in that action sends a nested one, as in a host that sends
+// them synchronously; a chain deeper than kMaxDepth fails (a plug-in whose changes never stop).
+void pluginEditedParam(ParamRec* r, double t)
+{
+    Effect* inst = r->set ? r->set->instance : nullptr;
+    if (!inst || !inst->plugin) return;
+    constexpr int kMaxDepth = 16;
+    thread_local int depth = 0;
+    if (depth >= kMaxDepth) {
+        check(false, "instanceChanged from setValue: more than %d nested changes (%s)", kMaxDepth, r->name.c_str());
+        return;
+    }
+    ++depth;
+    const OfxStatus st = instanceChanged(inst->plugin, *inst, r->name.c_str(), OfxPointD { gRS, gRS }, kOfxChangePluginEdited,
+                                         kOfxTypeParameter, t);
+    --depth;
+    if (!ok(st)) check(false, "instanceChanged(%s, kOfxChangePluginEdited) from setValue = %d", r->name.c_str(), st);
+}
 
 // The mean of value(i, j), for the pixels (i, j) at scale 1 in bounds that pixel (x, y) at the render scale covers
 // ([x / scale.x, (x + 1) / scale.x) x [y / scale.y, (y + 1) / scale.y), "Mapping Between The Spatial Coordinate

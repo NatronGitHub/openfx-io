@@ -29,7 +29,8 @@
  *     descriptor), and in a host named DaVinciResolve* with the OpenGL render suite (which Resolve never uses), the
  *     enableGPU param is disabled. The host honours normalised defaults (gHonourNormalisedDefaults), except at
  *     OFX 1.1 and in the Resolve host, which reject kOfxParamPropDefaultCoordinateSystem: there, the default transform
- *     center must still be the project centre, and not count as a user edit.
+ *     center must still be the project centre, and not count as a user edit. In every host, a new source (twice as
+ *     large) re-centres the center on it, and the flag stays clear.
  *   - in every context, each param keeps its display range in a host that resets it when the range is set (OFX 1.5.1
  *     ofxParam.h, kOfxParamPropMin: "Setting this will also reset ::kOfxParamPropDisplayMin"): the plug-in must set
  *     the range first.
@@ -40,7 +41,8 @@
  * Every plug-in of the binary must have a test below: a new plug-in without one fails.
  * Environment variables select other hosts (see tests/README.md): OFX14_LEVEL=11 (OFX 1.1: no property of OFX 1.2 to
  * 1.4, no Message suite V2, no RGB), OFX14_GL=1 (the optional OpenGL render suite), OFX14_SEQSTATUS=0 (the sequential
- * render status), OFX14_NOSUITE, OFX14_COMPS, OFX14_DEPTHS, OFX14_SCALE...
+ * render status), OFX14_SETVALUE_CHANGED=1 or 2 (instanceChanged from inside the plug-ins' setValue, 2: also during
+ * CreateInstance, beyond the spec, #459), OFX14_NOSUITE, OFX14_COMPS, OFX14_DEPTHS, OFX14_SCALE...
  * OFX14_ROWBYTES=1 (#456): the source is a pattern instead of a constant colour (so the colour checks are skipped), and
  * each plug-in renders four times, with the images of every RowLayout of ofx_test_host.h: packed bottom-up rows, padded
  * rows, top-down rows (a negative kOfxImagePropRowBytes) and padded top-down rows. Each render must give the same
@@ -497,9 +499,12 @@ exerciseContext(OfxPlugin* p, const std::string& c, const std::string& file)
     }
     Effect inst;
     inst.delegate = &ce;
+    // (OFX14_SETVALUE_CHANGED=2: also during CreateInstance, beyond the spec: see ofx_test_host.h)
+    if (gInstanceChangedOnSetValue == 2) sendInstanceChangedOnSetValue(inst, p);
     setInstanceProps(inst, kW, kH, 1, c.c_str());
     st = p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr);
     if (!ok(st)) { fail("[%s] CreateInstance = %d", c.c_str(), st); return; }
+    if (gInstanceChangedOnSetValue == 1) sendInstanceChangedOnSetValue(inst, p);
     int nchanged = 0;
     for (auto& kv : ce.params) {
         if (kv.second.type == kOfxParamTypePage || kv.second.type == kOfxParamTypeGroup) continue;
@@ -679,6 +684,8 @@ testPlugin(OfxPlugin* p,
 
     Effect inst;
     inst.delegate = &ctx;
+    // (OFX14_SETVALUE_CHANGED=2: also during CreateInstance, beyond the spec: see ofx_test_host.h)
+    if (gInstanceChangedOnSetValue == 2) sendInstanceChangedOnSetValue(inst, p);
     setInstanceProps(inst, kW, kH, 1, context.c_str());
     st = p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr);
     if (!ok(st)) {
@@ -686,6 +693,7 @@ testPlugin(OfxPlugin* p,
         p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
         return;
     }
+    if (gInstanceChangedOnSetValue == 1) sendInstanceChangedOnSetValue(inst, p);
     {
         // kOfxImageEffectInstancePropSequentialRender: "plugin descriptor (read/write) or plugin instance (read/write)"
         auto sequential = [](const PropSet& ps) {
@@ -707,6 +715,36 @@ testPlugin(OfxPlugin* p,
         }
         if (paramInt(&ctx.params["transformCenterChanged"], 0)) {
             fail("transformCenterChanged is set after CreateInstance");
+        }
+        if (src && src->connected) {
+            // A new source, twice as large: the plug-in re-centres the center on it, since the user never moved it,
+            // and its flag stays clear, also with OFX14_SETVALUE_CHANGED (#459: the instanceChanged of the plug-in's
+            // own setValue of the center is not a user edit). The params and the source's RoD are restored after.
+            const std::vector<std::string> names = { "transformCenter", "transformTranslate", "transformCenterChanged" };
+            std::map<std::string, ParamRec> saved;
+            for (const std::string& n : names) {
+                if (ctx.params.count(n)) saved[n] = ctx.params[n];
+            }
+            double rod[4] = { 0., 0., 0., 0. };
+            pGetDoubleN(PH(&src->props), kOfxImageEffectPropRegionOfDefinition, 4, rod);
+            const double larger[4] = { 0., 0., 2. * kW, 2. * kH };
+            pSetDoubleN(PH(&src->props), kOfxImageEffectPropRegionOfDefinition, 4, larger);
+            const OfxStatus cst = instanceChanged(p, inst, kOfxImageEffectSimpleSourceClipName, OfxPointD { gRS, gRS },
+                                                  kOfxChangeUserEdited, kOfxTypeClip, 1.);
+            const double nx = paramDouble(c, 0), ny = paramDouble(c, 1);
+            std::printf("  new source of %dx%d: transformCenter (%g, %g)\n", 2 * kW, 2 * kH, nx, ny);
+            if (!ok(cst)) {
+                fail("InstanceChanged(%s) = %d", kOfxImageEffectSimpleSourceClipName, cst);
+            } else if ((nx != kW) || (ny != kH)) {
+                fail("a new source of %dx%d: transformCenter is (%g, %g), not its centre (%d, %d)", 2 * kW, 2 * kH, nx, ny, kW, kH);
+            }
+            if (paramInt(&ctx.params["transformCenterChanged"], 0)) {
+                fail("transformCenterChanged is set after a new source re-centred the center");
+            }
+            pSetDoubleN(PH(&src->props), kOfxImageEffectPropRegionOfDefinition, 4, rod);
+            for (auto& kv : saved) {
+                ctx.params[kv.first] = kv.second;
+            }
         }
     }
     if (overlay) {

@@ -37,7 +37,8 @@
 #   IO_HOSTDEMO_TESTS       build openfx's Python host (the ofxh module, OFX_PYTHON_BINDINGS: needs nanobind and
 #                           NumPy); ctest renders every plug-in of the installed bundle with its hostDemo command line,
 #                           ofxhost.hostdemo (io-hostdemo, tests/hostdemo/run.sh), and again with --ofx14
-#                           (io-hostdemo-ofx14); and renders its readers with narrow render windows, and windows out
+#                           (io-hostdemo-ofx14), and with openfx's C++ hostDemo (BUILD_EXAMPLE_HOSTS) and --ofx11
+#                           (io-hostdemo-ofx11); and renders its readers with narrow render windows, and windows out
 #                           of their RoD, in a host built on HostSupport (io-reader-window, tests/hostdemo/reader_window.sh)
 # The C++ standard is OFX_CXX_STANDARD (default: CMAKE_CXX_STANDARD, or 17).
 
@@ -94,6 +95,9 @@ endif()
 option(IO_HOSTDEMO_TESTS "Build openfx's Python host (ofxh) and test rendering every plug-in of the installed bundle with it" OFF)
 if(IO_HOSTDEMO_TESTS)
   set(OFX_PYTHON_BINDINGS ON CACHE BOOL "HostSupport Python bindings (nanobind)" FORCE)
+  # and openfx's C++ hostDemo, for io-hostdemo-ofx11: the Python host has no OFX 1.1 profile (--ofx11). (Both stay ON
+  # in the cache if IO_HOSTDEMO_TESTS is turned off again; openfx is EXCLUDE_FROM_ALL, so they are then not built.)
+  set(BUILD_EXAMPLE_HOSTS ON CACHE BOOL "Build the example hosts" FORCE)
 endif()
 
 set(OPENFX_PATH "${PROJECT_SOURCE_DIR}/openfx")
@@ -617,6 +621,8 @@ ofx_deploy_bundle(IO)
 #   RTLD_NOW; CI's load checks of the bundles use it too) and checks the number of plug-ins against the groups built;
 # - io-icons: each plug-in of the build tree's bundle has its icon, Contents/Resources/<identifier>.png
 #   (tests/check_icons.cmake);
+# - io-plugin-unload (not Windows): IO.ofx is really unloaded by dlclose(), and has no thread-local variables (openfx's
+#   plugin-unload-test, below);
 # - io-load-installed (macOS, OFX_DEPLOY_BUNDLES): the same on the installed, deployed bundle, without DYLD_*
 #   variables: run it after cmake --install;
 # - io-cmake-unknown-arch: configuring for a system without an OFX bundle folder (CMAKE_SYSTEM_NAME Generic) fails
@@ -646,10 +652,10 @@ if(BUILD_TESTING)
   string(REPLACE "RTLD_LAZY" "RTLD_NOW" _io_src "${_io_src}")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ofxhBinaryStrict.cpp.new" "${_io_src}")
   configure_file("${CMAKE_CURRENT_BINARY_DIR}/ofxhBinaryStrict.cpp.new" "${CMAKE_CURRENT_BINARY_DIR}/ofxhBinaryStrict.cpp" COPYONLY)
-  add_executable(io_verify_plugin_loads tests/verify_plugin_loads.cpp "${CMAKE_CURRENT_BINARY_DIR}/ofxhBinaryStrict.cpp")
-  if(WIN32)
-    target_sources(io_verify_plugin_loads PRIVATE "${OPENFX_PATH}/HostSupport/src/ofxhUtilities.cpp")
-  endif()
+  # (ofxhUtilities.cpp: OFX::Host::logMessage(), which ofxhBinary.cpp reports a failed load with, and on Windows the
+  # UTF-8 to UTF-16 conversion of the path)
+  add_executable(io_verify_plugin_loads tests/verify_plugin_loads.cpp "${CMAKE_CURRENT_BINARY_DIR}/ofxhBinaryStrict.cpp"
+                                        "${OPENFX_PATH}/HostSupport/src/ofxhUtilities.cpp")
   target_include_directories(io_verify_plugin_loads PRIVATE "${OPENFX_PATH}/HostSupport/include" "${OPENFX_PATH}/include")
   target_link_libraries(io_verify_plugin_loads PRIVATE ${CMAKE_DL_LIBS})
   set_target_properties(io_verify_plugin_loads PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -682,9 +688,20 @@ if(BUILD_TESTING)
                    "-DBUNDLE=${_io_bundle}" -P "${PROJECT_SOURCE_DIR}/tests/check_icons.cmake")
   if(APPLE)
     set_tests_properties(io-icons PROPERTIES ENVIRONMENT "DYLD_FALLBACK_LIBRARY_PATH=${_io_dirs}")
-    # io-no-tlv: IO.ofx has no thread-local variables, which macOS's dyld never unloads (#264)
-    add_test(NAME io-no-tlv COMMAND "${CMAKE_COMMAND}" "-DBINARY=$<TARGET_FILE:IO>"
-                                    -P "${PROJECT_SOURCE_DIR}/tests/check_no_tlv.cmake")
+  endif()
+  # io-plugin-unload (not on Windows): openfx's plugin-unload-test (openfx/Support/tests/regression/PluginUnloadTest.cpp,
+  # the recipe of openfx/Support/CMakeLists.txt) loads the build tree's IO.ofx, calls OfxGetNumberOfPlugins() and
+  # OfxGetPlugin(), and unloads it, twice: it must be gone after each dlclose(), so that a host that unloads and loads
+  # it again gets new static state (#264, #524). It also fails if IO.ofx has thread-local variables, which macOS's
+  # dyld never unloads: MH_HAS_TLV_DESCRIPTORS on macOS, a PT_TLS program header on Linux and the BSDs. "unload not
+  # checked:" (an image that dyld never unloads for another reason, Objective-C metadata) fails too.
+  # (ENVIRONMENT: after add_subdirectory(tests), below)
+  if(TARGET plugin-unload-test)
+    # (openfx is EXCLUDE_FROM_ALL and a test doesn't build its command: IO's dependency builds plugin-unload-test, as
+    # openfx's recipe says)
+    add_dependencies(IO plugin-unload-test)
+    add_test(NAME io-plugin-unload COMMAND plugin-unload-test "$<TARGET_FILE:IO>" "$<TARGET_FILE:IO>")
+    set_tests_properties(io-plugin-unload PROPERTIES FAIL_REGULAR_EXPRESSION "unload not checked:")
   endif()
   # the installed bundle (io-load-installed, io-hostdemo...)
   if(IS_ABSOLUTE "${PLUGIN_INSTALLDIR}")
@@ -727,10 +744,6 @@ if(BUILD_TESTING)
       endif()
       set(_io_hd_host "${OPENFX_PATH}/HostSupport/examples/python/hostdemo-inprocess")
       set(_io_hd_env "OFXHOST_PYTHON=${_io_python}" "PYTHONPATH=$<TARGET_FILE_DIR:ofxh>")
-      add_test(NAME io-hostdemo
-               COMMAND "${IO_BASH}" "${PROJECT_SOURCE_DIR}/tests/hostdemo/run.sh" "${_io_hd_host}"
-                       "${_io_installed_bundle}" "$<TARGET_FILE:io_verify_plugin_loads>"
-                       "${CMAKE_CURRENT_BINARY_DIR}/hostdemo")
       set(_io_env "OCIO=${PROJECT_SOURCE_DIR}/tests/test.ocio")
       if(APPLE AND NOT OFX_DEPLOY_BUNDLES)
         list(APPEND _io_env "DYLD_FALLBACK_LIBRARY_PATH=${_io_dirs}")
@@ -738,19 +751,32 @@ if(BUILD_TESTING)
         # the installed bundle (deployed on macOS) loads by itself
         list(APPEND _io_env "DYLD_LIBRARY_PATH=" "DYLD_FALLBACK_LIBRARY_PATH=" "DYLD_FRAMEWORK_PATH=" "LD_LIBRARY_PATH=")
       endif()
-      # TIMEOUT: more than run.sh's HOSTDEMO_TOTAL_TIMEOUT (600 s), so that it reports what hung
-      # RESOURCE_LOCK: io-hostdemo and io-hostdemo-ofx14 render every plug-in of the same bundle, each of them
-      # loads the machine: not at the same time under ctest -j
-      set_tests_properties(io-hostdemo PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900 ENVIRONMENT "${_io_env};${_io_hd_env}"
-                           RESOURCE_LOCK openfx-io-hostdemo)
+      # _io_hostdemo_test(NAME HOST WORKDIR ENV...): run.sh with the host HOST on the installed bundle, in
+      # build/WORKDIR, with the environment _io_env and ENV.
+      # TIMEOUT: more than run.sh's HOSTDEMO_TOTAL_TIMEOUT (600 s), so that it reports what hung.
+      # RESOURCE_LOCK: the io-hostdemo* tests render every plug-in of the same bundle, and each of them loads the
+      # machine: not at the same time under ctest -j.
+      function(_io_hostdemo_test name host workdir)
+        add_test(NAME ${name}
+                 COMMAND "${IO_BASH}" "${PROJECT_SOURCE_DIR}/tests/hostdemo/run.sh" "${host}"
+                         "${_io_installed_bundle}" "$<TARGET_FILE:io_verify_plugin_loads>"
+                         "${CMAKE_CURRENT_BINARY_DIR}/${workdir}")
+        set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900 ENVIRONMENT "${_io_env};${ARGN}"
+                             RESOURCE_LOCK openfx-io-hostdemo)
+      endfunction()
+      _io_hostdemo_test(io-hostdemo "${_io_hd_host}" hostdemo ${_io_hd_env})
       # io-hostdemo-ofx14: the same tests with --ofx14, a host that implements only OFX 1.4 (its host properties and
       # suites, no OfxSetHost, no StrChoice or Bytes params, one view)
-      add_test(NAME io-hostdemo-ofx14
-               COMMAND "${IO_BASH}" "${PROJECT_SOURCE_DIR}/tests/hostdemo/run.sh" "${_io_hd_host}"
-                       "${_io_installed_bundle}" "$<TARGET_FILE:io_verify_plugin_loads>"
-                       "${CMAKE_CURRENT_BINARY_DIR}/hostdemo-ofx14")
-      set_tests_properties(io-hostdemo-ofx14 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
-                           ENVIRONMENT "${_io_env};${_io_hd_env};HOSTDEMO_ARGS=--ofx14" RESOURCE_LOCK openfx-io-hostdemo)
+      _io_hostdemo_test(io-hostdemo-ofx14 "${_io_hd_host}" hostdemo-ofx14 ${_io_hd_env} HOSTDEMO_ARGS=--ofx14)
+      # io-hostdemo-ofx11 (#478): the same tests with --ofx11, a host that imitates an OFX 1.1 host such as VEGAS Pro
+      # (only the OFX 1.1 host properties and suites, no interact suite, no tiles, no multiple resolutions, no
+      # overlays, byte and float depths, no kOfxImageEffectInstancePropSequentialRender, no normalised defaults, one
+      # view), which only openfx's C++ hostDemo has (not the Python host's variables)
+      if(NOT TARGET hostDemo)
+        message(FATAL_ERROR "IO_HOSTDEMO_TESTS: openfx's hostDemo is not built (BUILD_EXAMPLE_HOSTS)")
+      endif()
+      add_dependencies(io_hostdemo hostDemo)
+      _io_hostdemo_test(io-hostdemo-ofx11 "$<TARGET_FILE:hostDemo>" hostdemo-ofx11 HOSTDEMO_ARGS=--ofx11)
       # io-reader-window: the readers of the installed bundle, with render windows in the image and partly or
       # entirely out of the RoD, in reader_window (tests/hostdemo/reader_window.cpp), a host built on HostSupport
       # and hostDemo's host classes (hostDemo renders the whole RoD of a plug-in without tiles, whatever --window)
@@ -788,7 +814,7 @@ if(BUILD_TESTING)
   endif()
 
   # (a few seconds each: a hung load fails)
-  foreach(_t io-load io-icons io-load-installed io-cmake-unknown-arch)
+  foreach(_t io-load io-icons io-plugin-unload io-load-installed io-cmake-unknown-arch)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES TIMEOUT 300)
     endif()
@@ -796,4 +822,18 @@ if(BUILD_TESTING)
 
   # the tests of tests/, built and run by CMake and ctest (tests/CMakeLists.txt)
   add_subdirectory(tests)
+
+  # io-plugin-unload's environment (after tests/, which finds IO_TESTS_TBBMALLOC_LIBRARY): io-load's, and on macOS,
+  # libtbbmalloc inserted when it is installed next to libtbb, for oneTBB 2023.2's exit crash (#504,
+  # https://github.com/uxlfoundation/oneTBB/pull/1849; tests/CMakeLists.txt links it into the test hosts for the same
+  # reason): plugin-unload-test is openfx's program, which doesn't link it, and IO.ofx (with the libtbbmalloc that
+  # OpenImageIO loads) is unloaded before exit, while libtbb stays loaded and frees memory through libtbbmalloc from
+  # a static destructor. Not needed with Natron's port tree, which patches oneTBB.
+  if(APPLE AND TEST io-plugin-unload)
+    set(_io_unload_env "DYLD_FALLBACK_LIBRARY_PATH=${_io_dirs}")
+    if(IO_TESTS_TBBMALLOC_LIBRARY)
+      list(APPEND _io_unload_env "DYLD_INSERT_LIBRARIES=${IO_TESTS_TBBMALLOC_LIBRARY}")
+    endif()
+    set_tests_properties(io-plugin-unload PROPERTIES ENVIRONMENT "${_io_unload_env}")
+  endif()
 endif()

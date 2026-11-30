@@ -32,7 +32,9 @@
 #                           after that fail without running
 #   IO_HOSTDEMO_STRICT      1 (as in CI): a bundle that is not installed, or a plug-in that is not in it, fails
 #   HOSTDEMO_ARGS           more hostDemo arguments for every run, split on spaces, e.g. --ofx14 (io-hostdemo-ofx14:
-#                           an OFX 1.4 host, which renders one view, into <prefix>.<t>.ppm)
+#                           an OFX 1.4 host, which renders one view, into <prefix>.<t>.ppm), or --ofx11
+#                           (io-hostdemo-ofx11, with the C++ hostDemo: an OFX 1.1 host, one view, no multiple
+#                           resolutions: every RoD is the project's)
 #   PYTHON                  Python 3 (default: python3, or python), for compare.py
 #   OIIOTOOL                OpenImageIO's oiiotool (default: oiiotool, on PATH), which writes the EXR window files:
 #                           without it, those tests are skipped (they fail with IO_HOSTDEMO_STRICT=1)
@@ -303,6 +305,16 @@ offsetcrop:100x60:--origin +5+7 --fullsize 100x60+5+7 --crop 40x30+20+17:14,19,5
 GRADIENT="fill:topleft=1,0,0,1:topright=0,1,0,1:bottomleft=0,0,1,0.5:bottomright=1,1,1,0.25"
 OIIOTOOL=${OIIOTOOL:-$(command -v oiiotool)}
 WINDOW="--window -1000,-1000,1000,1000"
+# A host without multiple resolutions (--ofx11: kOfxImageEffectPropSupportsMultiResolution is 0) has RoDs, images and
+# project sizes that "are exactly the same, always" (ofxProcessingArch.rst): HostSupport replaces the plug-in's RoD with
+# the project extent at the origin (Instance::getSingleResolutionFrame(), ofxhImageEffect.cpp), hostDemo's PAL frame,
+# 720x576 pixels, whatever the file's windows. There, that is the RoD checked. Not covered there: where the readers
+# put an offset or cropped data window inside that frame is only compared between ReadEXR and ReadOIIO, which both go
+# through GenericReader (the default and --ofx14 runs check it against the expected RoD).
+case " $HOSTDEMO_ARGS " in
+    *" --ofx11 "*) single_resolution_bounds=0,0,720,576 ;;
+    *) single_resolution_bounds= ;;
+esac
 while IFS=: read -r w size windows rod; do
     if [ -z "$OIIOTOOL" ]; then
         if [ "$STRICT" = 1 ]; then
@@ -321,8 +333,9 @@ while IFS=: read -r w size windows rod; do
         sed 's/^/     | /' "$OUT/oiiotool-$w.log"
     fi
     # ReadOIIO: the reference, compared with itself for its NaN pixels and its RoD
-    read_ ReadOIIO-$w $P.ReadOIIO "$f" ReadOIIO-$w "$LOSSLESS --bounds=$rod" $WINDOW
-    read_ ReadEXR-$w  $P.ReadEXR  "$f" ReadOIIO-$w "$LOSSLESS --bounds=$rod" $WINDOW
+    bounds=${single_resolution_bounds:-$rod}
+    read_ ReadOIIO-$w $P.ReadOIIO "$f" ReadOIIO-$w "$LOSSLESS --bounds=$bounds" $WINDOW
+    read_ ReadEXR-$w  $P.ReadEXR  "$f" ReadOIIO-$w "$LOSSLESS --bounds=$bounds" $WINDOW
 done <<< "$EXRWIN"
 # the movie's frames 1 and 2 (its time domain) are the writer's renders at t=0 and 1, left view (compare.py --movie)
 FRAMES="1 2" read_ ReadFFmpeg $P.ReadFFmpeg movie.mov WriteFFmpeg "$LOSSY --movie" --frames 1,2

@@ -1795,14 +1795,19 @@ testRefreshFrameBoundsPar(OfxPlugin* pTiles, const std::string& prefix)
         pGetDoubleN(PH(&o), kOfxImageEffectPropRegionOfDefinition, 4, rd);
         check(ok(st) && rd[2] == 1920. * (40. / 33.), "getRegionOfDefinition = %d, x2 = %.17g", st, rd[2]);
         const OfxRectD rod = { rd[0], rd[1], rd[2], rd[3] };
-        // the host converts it to pixels (x2 = ceil(2327.2727272727275 / (40 / 33)) = 1921) for the output image
-        // and the render window (a reader that supports tiles: the image may be larger than the frame bounds)
-        const OfxRectI bounds = { (int)std::floor(rd[0] / (40. / 33.)), (int)std::floor(rd[1]), (int)std::ceil(rd[2] / (40. / 33.)), (int)std::ceil(rd[3]) };
-        check(bounds.x2 == 1921, "the host's RoD in pixels: x2 = %d (1921)", bounds.x2);
+        // The host converts it to pixels for the output image and the render window (a reader that supports tiles:
+        // the image may be larger than the frame bounds). x2 = ceil(2327.2727272727275 / (40 / 33)) is 1921 with
+        // IEEE division (1920.0000000000002), and 1920 for a host that computes it otherwise (e.g. built with
+        // fast-math, which may multiply by 33 / 40 instead): both are pixel RoDs of an up-to-date RoD. They are
+        // given here, not computed, so that the test doesn't depend on how it is compiled (#465: at -Ofast, the
+        // computed x2 was 1920, and the 1921 case was not tested).
         r.plugin->refreshCalls = 0;
-        for (const OfxRectI& w : { bounds, OfxRectI{ 1900, 0, bounds.x2, 1080 }, OfxRectI{ 0, 1070, bounds.x2, 1080 } }) {
-            st = r.renderWithRoD(rod, 40. / 33., bounds, w);
-            check(ok(st), "render window %d,%d,%d,%d = %d", w.x1, w.y1, w.x2, w.y2, st);
+        for (const int x2 : { 1921, 1920 }) {
+            const OfxRectI bounds = { 0, 0, x2, 1080 };
+            for (const OfxRectI& w : { bounds, OfxRectI{ 1900, 0, x2, 1080 }, OfxRectI{ 0, 1070, x2, 1080 } }) {
+                st = r.renderWithRoD(rod, 40. / 33., bounds, w);
+                check(ok(st), "host RoD x2 = %d, render window %d,%d,%d,%d = %d", x2, w.x1, w.y1, w.x2, w.y2, st);
+            }
         }
         check(r.plugin->refreshCalls == 0, "up-to-date RoD at a PAR of 40/33: refreshFrameBounds() not called (%d calls)", r.plugin->refreshCalls);
     }
