@@ -33,6 +33,7 @@
 #include "GenericOCIO.h"
 
 #include "GenericWriter.h"
+#include "ICCProfile.h"
 #include "IOMutex.h"
 #include "ofxsFileOpen.h"
 #include "ofxsLut.h"
@@ -273,6 +274,7 @@ writePNGHeader(png_structp sp,
                int height,
                double par,
                PNGGammaEnum gamma,
+               const ICCProfileBytes* icc,
                PNGBitDepthEnum bitdepth)
 {
     if (setjmp(png_jmpbuf(sp))) {
@@ -289,6 +291,13 @@ writePNGHeader(png_structp sp,
         png_set_oFFs(sp, ip, x1, y1, PNG_OFFSET_PIXEL);
     }
 
+    if (icc) {
+        // #82: the profile describes the colours, without the gamma chunks: a PNG file should have at most one of
+        // iCCP and sRGB (PNG Third Edition, 11.3.2.5), and iCCP overrides gAMA and cHRM. (libpng checks the profile:
+        // isRGBICCProfile() checked what makes it fail, the size and the colour space of an RGB image.)
+        png_set_iCCP(sp, ip, "ICC Profile", PNG_COMPRESSION_TYPE_BASE, icc->data(), static_cast<png_uint_32>(icc->size()));
+        gamma = ePNGGammaNone;
+    }
 #if defined(PNG_GAMMA_SUPPORTED)
     switch (gamma) {
     case ePNGGammasRGB:
@@ -492,6 +501,9 @@ private:
 
     virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
 
+    virtual void beginEncode(const string& filename, const OfxRectI& rodPixel, float pixelAspectRatio, const BeginSequenceRenderArguments& args) OVERRIDE FINAL;
+    virtual void endEncode(const EndSequenceRenderArguments& args) OVERRIDE FINAL;
+
     /**
      * @brief Does the given filename support alpha channel.
      **/
@@ -523,6 +535,7 @@ private:
     ChoiceParam* _bitdepth;
     BooleanParam* _ditherEnabled;
     const Color::Lut* _ditherLut;
+    ICCProfileParams _icc; // Embed ICC Profile (#82)
 };
 
 WritePNGPlugin::WritePNGPlugin(OfxImageEffectHandle handle,
@@ -533,12 +546,18 @@ WritePNGPlugin::WritePNGPlugin(OfxImageEffectHandle handle,
     , _bitdepth(NULL)
     , _ditherEnabled(NULL)
     , _ditherLut(gLutManager->linearLut())
+#ifdef OFX_IO_USING_OCIO
+    , _icc(*this, _ocio.get())
+#else
+    , _icc(*this, nullptr)
+#endif
 {
     _compression = fetchChoiceParam(kWritePNGParamCompression);
     _compressionLevel = fetchIntParam(kWritePNGParamCompressionLevel);
     _bitdepth = fetchChoiceParam(kWritePNGParamBitDepth);
     _ditherEnabled = fetchBooleanParam(kWritePNGParamDither);
     assert(_compression && _compressionLevel && _bitdepth && _ditherEnabled);
+    _icc.refresh(true);
 }
 
 WritePNGPlugin::~WritePNGPlugin()
@@ -553,7 +572,32 @@ WritePNGPlugin::changedParam(const InstanceChangedArgs& args,
         string msg = (string() + "libpng version (compiled with / running with): " + PNG_LIBPNG_VER_STRING + '/' + png_libpng_ver + '\n' + "zlib version (compiled with / running with): " + ZLIB_VERSION + '/' + zlib_version + '\n' + png_get_copyright(NULL));
         sendMessage(Message::eMessageMessage, "", msg);
     } else {
+        _icc.changedParam(args, paramName, true); // (#82)
         GenericWriterPlugin::changedParam(args, paramName);
+    }
+}
+
+void
+WritePNGPlugin::beginEncode(const string& /*filename*/,
+                            const OfxRectI& /*rodPixel*/,
+                            float /*pixelAspectRatio*/,
+                            const BeginSequenceRenderArguments& args)
+{
+    // #82: the ICC profile of From OCIO Colour Space, generated here (an RGB or RGBA output: the images that get one)
+    const int comps = _outputComponents->getValueAtTime(args.frameRange.min);
+    const bool rgb = (comps >= 0) && (comps < static_cast<int>(_outputComponentsTable.size()))
+        && ((_outputComponentsTable[comps] == ePixelComponentRGB) || (_outputComponentsTable[comps] == ePixelComponentRGBA));
+    _icc.beginSequence(args.frameRange.min, true, rgb);
+}
+
+void
+WritePNGPlugin::endEncode(const EndSequenceRenderArguments& /*args*/)
+{
+    // #82: the warning of the ICC profile (a config without interchange roles), after the frames (GenericWriterPlugin
+    // clears the persistent message after each frame)
+    const string warning = _icc.warning();
+    if (!warning.empty()) {
+        setPersistentMessage(Message::eMessageWarning, "", warning);
     }
 }
 
@@ -704,7 +748,9 @@ WritePNGPlugin::encode(const string& filename,
 #ifdef OFX_IO_USING_OCIO
     _ocio->getOutputColorspace(ocioColorspace);
 #endif
-    if (!writePNGHeader(f.png, f.info, f.file, compressionLevel, compressionStrategy, color_type, bounds.x1, bounds.y1, bounds.x2 - bounds.x1, bounds.y2 - bounds.y1, pixelAspectRatio, pngGammaFromColorspace(ocioColorspace), pngDepth)) {
+    // #82: the ICC profile of an RGB or RGBA image (an RGB profile: libpng refuses it in a grey image)
+    const ICCProfilePtr icc = (dstNComps >= 3) ? _icc.getProfile(time) : ICCProfilePtr();
+    if (!writePNGHeader(f.png, f.info, f.file, compressionLevel, compressionStrategy, color_type, bounds.x1, bounds.y1, bounds.x2 - bounds.x1, bounds.y2 - bounds.y1, pixelAspectRatio, pngGammaFromColorspace(ocioColorspace), icc.get(), pngDepth)) {
         persistentErrorAndThrow(*this, "WritePNG: cannot write " + filename + ": " + f.error.text());
     }
 
@@ -944,6 +990,8 @@ WritePNGPluginFactory::describeInContext(ImageEffectDescriptor& desc,
             page->addChild(*param);
         }
     }
+
+    describeICCProfileParams(desc, page);
 
     {
         PushButtonParamDescriptor* param = desc.definePushButtonParam(kParamLibraryInfo);

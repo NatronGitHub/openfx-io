@@ -88,6 +88,11 @@ if(_io_t_ocio AND _io_t_oiio AND _io_t_ffmpeg)
     target_compile_definitions(io_tests_ofx INTERFACE OFX_IO_USING_LIBRAW)
     target_link_libraries(io_tests_ofx INTERFACE PkgConfig::LIBRAW)
   endif()
+  # the ICC profile generator of WriteOIIO and WritePNG (IOSupport/ICCProfile.cpp), as in the bundle
+  if(OFX_IO_WITH_LCMS2 AND TARGET PkgConfig::LCMS2)
+    target_compile_definitions(io_tests_ofx INTERFACE OFX_IO_USING_LCMS2)
+    target_link_libraries(io_tests_ofx INTERFACE PkgConfig::LCMS2)
+  endif()
   # Work around a oneTBB 2023.2 exit crash on macOS (https://github.com/uxlfoundation/oneTBB/pull/1849; patched in
   # Natron's port tree by https://github.com/NatronGitHub/Natron/pull/1253: patch-onetbb-tbbmalloc-pin-macos.diff and
   # patch-onetbb-release-before-unlink.diff; remove this once oneTBB ships the fix): libtbbmalloc's dlopen() of itself,
@@ -217,7 +222,7 @@ if(TARGET io_tests_ofx)
     ${S}/FFmpeg/ReadFFmpeg.cpp ${S}/FFmpeg/WriteFFmpeg.cpp ${S}/FFmpeg/FFmpegFile.cpp ${S}/FFmpeg/PixelFormat.cpp
     ${S}/OIIO/ReadOIIO.cpp ${S}/OIIO/WriteOIIO.cpp ${S}/OIIO/OIIOGlobal.cpp
     ${S}/IOSupport/GenericReader.cpp ${S}/IOSupport/ExrThreads.cpp ${S}/IOSupport/GenericWriter.cpp ${S}/IOSupport/GenericOCIO.cpp
-    ${S}/IOSupport/SequenceParsing/SequenceParsing.cpp
+    ${S}/IOSupport/ICCProfile.cpp ${S}/IOSupport/SequenceParsing/SequenceParsing.cpp
     ${S}/SupportExt/ofxsMultiPlane.cpp ${S}/SupportExt/ofxsThreadSuite.cpp
     ${S}/SupportExt/ofxsFileOpen.cpp ${S}/SupportExt/ofxsLut.cpp
     ${S}/RunScript/RunScript.cpp ${S}/RunScript/RunScriptWin32.cpp)
@@ -322,6 +327,10 @@ if(TARGET io_tests_ofx)
   # zstd; a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
   # lossless; EXR and TIFF textures with their Wrap Mode (#81); a Display P3 PNG has its cICP chunk (#82)
   io_render_test(test-writeoiio-files --writeoiio-files OUT "${B}/.render_out.i362")
+  # test-icc-profile (#82): the ICC profiles generated from OCIO colour spaces (tests/icc.ocio: sRGB, Rec.709, Display
+  # P3, ACEScg, a look; an OCIO 1 config, written by the test, through the fallback) match OCIO through lcms2; WritePNG
+  # and WriteOIIO embed them (and From File profiles), generated once per sequence; None embeds nothing
+  io_render_test(test-icc-profile --icc-profile OUT "${B}/.render_out.i82" ENV "ICC_TEST_OCIO=${T}/icc.ocio")
   # test-writer-remove-partial-file (#251): a failed or aborted render of an image file leaves no partial file (a test
   # writer; WritePNG and RLIMIT_FSIZE, except on MS Windows and without libpng), and a render that fails before the
   # file is written keeps the previous one
@@ -531,7 +540,8 @@ if(TARGET io_tests_ofx)
   if(_io_t_png)
     set(_io_png_san ${_io_asan} -fsanitize=signed-integer-overflow -fno-sanitize-recover=signed-integer-overflow)
     io_test_program(png_corrupt_test OFX THREADS SOURCES ${T}/png_corrupt_test.cpp ${S}/PNG/ReadPNG.cpp ${S}/PNG/WritePNG.cpp
-                    ${S}/IOSupport/GenericWriter.cpp ${_io_reader_srcs} INCLUDES ${S}/PNG SANITIZE ${_io_png_san} LIBS io_png)
+                    ${S}/IOSupport/GenericWriter.cpp ${S}/IOSupport/ICCProfile.cpp ${_io_reader_srcs} INCLUDES ${S}/PNG
+                    SANITIZE ${_io_png_san} LIBS io_png)
     io_test(test-png-corrupt DIR "${B}/.png_corrupt" ENV "${_io_ocio_env}" "${_io_asan_env}"
             COMMAND $<TARGET_FILE:png_corrupt_test> "${B}/.png_corrupt")
   endif()
@@ -652,7 +662,7 @@ if(TARGET io_tests_ofx)
       ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp ${S}/OCIO/OCIOCDLTransform.cpp ${S}/OCIO/OCIOFileTransform.cpp
       ${S}/OCIO/OCIOLogConvert.cpp ${S}/OCIO/OCIOLookTransform.cpp ${S}/OCIO/OCIOPluginBase.cpp
       ${S}/IOSupport/GenericReader.cpp ${S}/IOSupport/ExrThreads.cpp ${S}/IOSupport/GenericWriter.cpp ${S}/IOSupport/GenericOCIO.cpp
-      ${S}/IOSupport/GenericOCIOOpenGL.cpp ${S}/IOSupport/glsl.cpp ${S}/IOSupport/SequenceParsing/SequenceParsing.cpp
+      ${S}/IOSupport/ICCProfile.cpp ${S}/IOSupport/GenericOCIOOpenGL.cpp ${S}/IOSupport/glsl.cpp ${S}/IOSupport/SequenceParsing/SequenceParsing.cpp
       ${S}/RunScript/RunScript.cpp ${S}/RunScript/RunScriptWin32.cpp
       ${S}/SupportExt/ofxsMultiPlane.cpp ${S}/SupportExt/ofxsThreadSuite.cpp
       ${S}/SupportExt/ofxsFileOpen.cpp ${S}/SupportExt/ofxsLut.cpp ${S}/SupportExt/ofxsOGLTextRenderer.cpp

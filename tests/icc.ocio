@@ -1,0 +1,75 @@
+# The OpenColorIO config of test-icc-profile (#82): the colour spaces whose ICC profiles WriteOIIO and WritePNG
+# generate, defined with plain transforms (matrices, curves, a CDL), so that the test doesn't depend on the colour
+# spaces or built-in transforms of an OpenColorIO version. Scene reference: ACES2065-1; display reference: CIE XYZ
+# with the D65 white (the interchange roles). Matrices: Rec.709 and P3-D65 to CIE XYZ (D65), ACES AP1 to AP0
+# (ACES TB-2014-004).
+ocio_profile_version: 2.1
+roles:
+  aces_interchange: ACES2065-1
+  cie_xyz_d65_interchange: CIE-XYZ-D65
+  default: ACES2065-1
+  scene_linear: ACEScg
+  data: Raw
+  color_picking: sRGB - Display
+  color_timing: ACEScg
+  compositing_log: ACEScg
+  matte_paint: sRGB - Display
+  texture_paint: sRGB - Display
+file_rules:
+  - !<Rule> {name: Default, colorspace: default}
+displays:
+  sRGB:
+    - !<View> {name: Raw, colorspace: Raw}
+active_displays: [sRGB]
+active_views: [Raw]
+looks:
+  - !<Look>
+    name: Desaturate
+    process_space: sRGB - Display
+    transform: !<CDLTransform> {sat: 0.5}
+colorspaces:
+  - !<ColorSpace>
+    name: ACES2065-1
+    isdata: false
+  - !<ColorSpace>
+    name: ACEScg
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.6954522414, 0.1406786965, 0.1638690622, 0, 0.0447945634, 0.8596711185, 0.0955343182, 0, -0.0055258826, 0.0040252103, 1.0015006723, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Raw
+    isdata: true
+display_colorspaces:
+  - !<ColorSpace>
+    name: CIE-XYZ-D65
+    isdata: false
+  - !<ColorSpace>
+    name: Linear Rec.709 - Display
+    isdata: false
+    to_display_reference: !<MatrixTransform> {matrix: [0.4123908, 0.3575843, 0.1804808, 0, 0.2126390, 0.7151687, 0.0721923, 0, 0.0193308, 0.1191948, 0.9505322, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: sRGB - Display
+    isdata: false
+    to_display_reference: !<GroupTransform>
+      children:
+        - !<ExponentWithLinearTransform> {gamma: 2.4, offset: 0.055}
+        - !<MatrixTransform> {matrix: [0.4123908, 0.3575843, 0.1804808, 0, 0.2126390, 0.7151687, 0.0721923, 0, 0.0193308, 0.1191948, 0.9505322, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Rec.1886 Rec.709 - Display
+    isdata: false
+    to_display_reference: !<GroupTransform>
+      children:
+        - !<ExponentTransform> {value: 2.4}
+        - !<MatrixTransform> {matrix: [0.4123908, 0.3575843, 0.1804808, 0, 0.2126390, 0.7151687, 0.0721923, 0, 0.0193308, 0.1191948, 0.9505322, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Display P3 - Display
+    isdata: false
+    to_display_reference: !<GroupTransform>
+      children:
+        - !<ExponentWithLinearTransform> {gamma: 2.4, offset: 0.055}
+        - !<MatrixTransform> {matrix: [0.4865709, 0.2656677, 0.1982173, 0, 0.2289746, 0.6917385, 0.0792869, 0, 0, 0.0451134, 1.0439444, 0, 0, 0, 0, 1]}
+  # sRGB with the Desaturate look, a saturation of the sRGB-encoded values: not primaries and per-channel curves (a
+  # CLUT profile)
+  - !<ColorSpace>
+    name: sRGB - Display Desaturated
+    isdata: false
+    to_display_reference: !<LookTransform> {src: sRGB - Display, dst: CIE-XYZ-D65, looks: Desaturate}

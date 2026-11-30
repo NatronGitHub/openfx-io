@@ -60,6 +60,8 @@ to checkout a given tag.
 - [OpenImageIO](https://github.com/AcademySoftwareFoundation/OpenImageIO) 2.4 or later (the build stops with an
   older one), with [LibRaw](https://www.libraw.org) for the RAW formats
 - [OpenEXR](https://openexr.com) and [Imath](https://github.com/AcademySoftwareFoundation/Imath)
+- [LittleCMS](https://www.littlecms.com) 2 (lcms2, optional): the ICC profiles that WriteOIIO and WritePNG generate
+  from the OCIO colour space (with OpenColorIO 2.2 or later)
 - [FFmpeg](https://ffmpeg.org) 8.0.1 to 9 (the [n8.0 release](https://github.com/FFmpeg/FFmpeg/blob/n8.0/doc/APIchanges)'s
   libavcodec 62.11.100, libavformat 62.3.100, libavutil 60.8.100 and libswscale 9.1.100, or later), but not 8.0 itself,
   whose libswscale truncates in its range conversions ([fixed in
@@ -176,7 +178,7 @@ libraries are not found, unless `OFX_IO_REQUIRE_ALL` is ON. Options:
 
 | Option | Default | Description |
 |---|---|---|
-| `OFX_IO_WITH_<group>` | ON | Build the group if its libraries are found. Groups: `OCIO`, `EXR`, `FFMPEG`, `OIIO`, `LIBRAW` (RAW support in ReadOIIO), `PNG`, `SEEXPR`, `RUNSCRIPT`. |
+| `OFX_IO_WITH_<group>` | ON | Build the group if its libraries are found. Groups: `OCIO`, `EXR`, `FFMPEG`, `OIIO`, `LIBRAW` (RAW support in ReadOIIO), `PNG`, `SEEXPR`, `RUNSCRIPT`, `LCMS2` (the ICC profiles that WriteOIIO and WritePNG generate). |
 | `OFX_IO_REQUIRE_ALL` | OFF | Fail if a group that is not disabled can't be built (for packagers). |
 | `SEEXPR_HOME` | empty (CMake's search paths) | SeExpr 2.11 prefix (`include/SeExpression.h`, `lib/libSeExpr`). |
 | `FFMPEG_PKG_CONFIG_PATH` | empty (pkg-config's search path) | pkg-config directory of the FFmpeg to use, e.g. `/opt/local/libexec/ffmpeg8/lib/pkgconfig` for MacPorts' [`ffmpeg8`](https://ports.macports.org/port/ffmpeg8/) port, which MacPorts' OpenImageIO links. |
@@ -196,14 +198,14 @@ See the [CI workflow](.github/workflows/ci.yml) for the complete package lists a
 
 - **Linux**: install the development packages of the libraries above from the distribution. On [Ubuntu
   26.04](https://packages.ubuntu.com/resolute/) (whose [FFmpeg](https://packages.ubuntu.com/resolute/libavcodec-dev) is 8.0.1): `cmake libgl-dev libegl-dev libopencolorio-dev libopenimageio-dev libopenexr-dev libimath-dev libraw-dev
-  libpng-dev libwebp-dev libtiff-dev libopenjp2-7-dev libavcodec-dev libavformat-dev libavutil-dev
+  liblcms2-dev libpng-dev libwebp-dev libtiff-dev libopenjp2-7-dev libavcodec-dev libavformat-dev libavutil-dev
   libswscale-dev`, plus `libfmt-dev libexpat1-dev ffmpeg openimageio-tools python3-dev python3-nanobind nanobind-dev python3-numpy` for the tests and
   openfx's Python host.
   Ubuntu doesn't package SeExpr 2.11: CI builds it from source (with [`bison`](https://www.gnu.org/software/bison/) and [`flex`](https://github.com/westes/flex)) and passes its
   prefix in `SEEXPR_HOME`.
 - **macOS**: CI uses MacPorts and Xcode's clang (`/usr/bin/clang++`), with `/opt/local/bin` first in
   `PATH` so that MacPorts' `pkg-config` and `cmake` are used:
-  `port install pkgconfig cmake openimageio opencolorio openexr libraw ffmpeg8 libpng libomp` (and `python311 py311-nanobind py311-numpy` for `IO_HOSTDEMO_TESTS`).
+  `port install pkgconfig cmake openimageio opencolorio openexr libraw ffmpeg8 libpng lcms2 libomp` (and `python311 py311-nanobind py311-numpy` for `IO_HOSTDEMO_TESTS`).
   Link the FFmpeg plug-ins with the FFmpeg that OpenImageIO links
   (`FFMPEG_PKG_CONFIG_PATH=/opt/local/libexec/ffmpeg8/lib/pkgconfig`). If they would link two different
   FFmpeg builds with the same library names, the build stops, because the bundle could only contain one of
