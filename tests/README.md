@@ -33,7 +33,8 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
 * `IO_TESTS_SANITIZERS` (OFF): also `test-ofx14-scan-asan` (and `-full`), `test-exr-tsan`, `test-exr-ubsan`,
   `test-exr-multiplanar-tsan`, `test-exr-multiplanar-ubsan`, `test-oiio-layer-menu-tsan`, `test-oiio-threads-tsan`,
   `test-ocio-processor-cache-tsan` (and `-renders-tsan`), `test-exr-tsan-debug`, `test-reader-hooks-tsan-debug`,
-  `test-readffmpeg-views-concurrent-tsan` and `test-writeffmpeg-codec-edit-during-begin-tsan` (it needs a compiler with
+  `test-readffmpeg-views-concurrent-tsan`, `test-writeffmpeg-codec-edit-during-begin-tsan`, and on Linux
+  `test-ffmpeg-leaks-asan` (it needs a compiler with
   `-fsanitize=address,thread,undefined`, and does nothing on MS Windows, where MinGW has no sanitizer runtime):
   `ctest --test-dir build -R '[-](a|t|ub)san([-]|$)'` (`[-]`: a value of `-R` can't start with `-`).
   CI's `linux-sanitizers` job (Ubuntu 26.04, #399) builds with it and runs those that are reliable against Ubuntu's
@@ -68,6 +69,7 @@ the groups above):
 
 ```sh
 test-ffmpeg   # FFmpeg reader-core: frame-accuracy + seek validation
+test-ffmpeg-leaks-asan # the reader core frees what it allocates: LeakSanitizer on one clip (#519; Linux, IO_TESTS_SANITIZERS)
 test-oiio     # OpenImageIO format roundtrip sanity check
 test-ofx      # OFX entry-point + action tests (plugin code linked directly)
 test-render   # full WriteFFmpeg encode -> ReadFFmpeg decode round-trip
@@ -95,6 +97,7 @@ test-writeffmpeg-selected-encoder # WriteFFmpeg encodes with the encoder selecte
 test-writeffmpeg-missing-encoder # WriteFFmpeg fails the render if the selected encoder is missing (#388)
 test-writeffmpeg-format-from-filename # WriteFFmpeg: the Format menu entry chosen from the output filename (#382)
 test-readffmpeg-timecode # ReadFFmpeg: the Start Timecode param shows the timecode of the file (#206)
+test-readffmpeg-info # ReadFFmpeg: the File Info and Frame Info buttons (#520)
 test-readffmpeg-destroy-closes-file # ReadFFmpeg: DestroyInstance closes the movie, before Unload (#290)
 test-pfm-write-errors # WritePFM fails the render on a full disk (#294; not on MS Windows)
 test-pfm-read-errors # ReadPFM's RoD fails on a header with an invalid size (#296)
@@ -609,6 +612,15 @@ with the timecode 01:02:03:04 (a tmcd track, which the demuxer gives to the vide
 param of a ReadFFmpeg instance must show the timecode of the file after each change of the file name (with, without,
 then with again), and be empty for the one without. The timecode found in MOV, Matroska and MXF files and in drop-frame
 MOV is checked by `test-ffmpeg` (`check_timecode`).
+
+`test-readffmpeg-info` (issue [#520](https://github.com/NatronGitHub/openfx-io/issues/520)) runs `ofx_render_test OUT
+--readffmpeg-info`: the ffmpeg CLI writes an interlaced MPEG-2 MOV at 30000/1001 fps with the drop-frame timecode
+00:00:59;28 (a tmcd track, and the GOP header, whose timecode the decoder gives to the first frame as
+`AV_FRAME_DATA_GOP_TIMECODE` side data), and one without a timecode. ReadFFmpeg's File Info button must send a message
+with the codec, pixel format, field order (as ffprobe shows it), frame count and Start Timecode; its Frame Info button,
+at times 1 and 3, a message with the frame of the file, its timecode computed in drop-frame (00:01:00;02 for frame 3:
+frames 00 and 01 of minute 1 are skipped), the GOP timecode of frame 1, the picture type, the interlaced flags and the
+decode flags; without a timecode, "none".
 
 `test-pfm-write-errors` (issue #294) runs `ofx_render_test OUT --pfm-write-errors`: WritePFM writes a 512x512 file
 that can not grow beyond 16 KB (`RLIMIT_FSIZE`, as on a full disk): the render must fail with an error that names the
@@ -1413,7 +1425,10 @@ without a start time, starting after the audio, and without the duration metadat
 written to a pipe) store a duration that is not counted from the start of the movie, while
 a Matroska duration rewritten as a length (as mkvmerge writes split parts, which needs
 `perl`; with GOP 8 and with the default GOP) must not cut the end, and AAC audio ending
-40 ms after the video in an FLV without the duration metadata must not add a frame; MP4
+40 ms after the video in an FLV without the duration metadata must not add a frame; FLVs of 3 to 10 frames
+(H.264 and FLV1, at 24, 60 and 30000/1001 fps), whose `r_frame_rate` libavformat estimated from a few millisecond
+timestamps (e.g. 143/6 fps for 3 frames at 24 fps), must report the frame rate of the clip, the average frame rate of
+its header ([#518](https://github.com/NatronGitHub/openfx-io/issues/518)); MP4
 and MOV with B-frames and no edit list (fragmented MP4 with H.264 and HEVC,
 `-use_editlist 0`) start at the B-frame delay and must keep their last frames, as must MOV/MP4
 stream copies from a non-keyframe and VFR MP4 with a one-frame gap (fewer samples than frame
@@ -1466,7 +1481,10 @@ Frame counts and timestamps of the other clips:
   without B-frames, where the parser gave a picture that ends in the next demuxer packet the timestamps of the next
   picture, so that runs of frames up to the next PTS were one frame late, also in order
   ([#481](https://github.com/NatronGitHub/openfx-io/issues/481)), also at 29.97 fps (MPEG-1, 3003 ticks of 1/90000 s per
-  frame: the reader compares the distances between timestamps in ticks, within half a frame);
+  frame: the reader compares the distances between timestamps in ticks, within half a frame), and followed by 120
+  frames with B-frames (two PS files joined, [#517](https://github.com/NatronGitHub/openfx-io/issues/517)): a decoded
+  B-frame turned the correction off for the rest of the file, so that in reverse order, or after a seek back once the
+  B-frames were read, a run of the first part (frames 174-183) was one frame late;
 - an MPEG-TS whose PES packets each hold one frame, with one PES header without a PTS (as after damage), must give the
   frames of the clean file in every order, with at most 2 seeks per request, as the clean file: one such packet does not
   make the reader treat the stream's timestamps as shifting;
@@ -1478,9 +1496,11 @@ Frame counts and timestamps of the other clips:
   [#162](https://github.com/NatronGitHub/openfx-io/issues/162),
   [#450](https://github.com/NatronGitHub/openfx-io/issues/450)): every frame must be counted and right, sequentially and
   after seeks, and in 240-frame clips (H.264 with a GOP of 24, HEVC with open GOPs, PNG with small frames and with 30 KB
-  frames, which have byte positions but still decode from the start for each seek,
-  [#491](https://github.com/NatronGitHub/openfx-io/issues/491)) every frame must be the one that the ffmpeg CLI decodes
-  in order, in every order, with 1 and 8 decoder threads, with at most 1 seek per request (a request just before a
+  frames) every frame must be the one that the ffmpeg CLI decodes
+  in order, in every order, with 1 and 8 decoder threads, with at most 1 seek per request, and in the PNG pipes without
+  decoding from the start of the file: the reader seeks to the byte position of the PNG file, which it found at open
+  ([#491](https://github.com/NatronGitHub/openfx-io/issues/491); the seeks decoded every frame from the start); also a
+  PNG pipe with two damaged frames, whose frame times show the previous frame (a request just before a
   keyframe of H.264 or HEVC sought twice: the index is on the DTS, and the frames are later by the decoder delay,
   [#490](https://github.com/NatronGitHub/openfx-io/issues/490); the same for 240 frames of H.264 with B-frames in AVI); an
   H.264 stream cut at its 6th packet must count and give the 216 frames from its first keyframe, as the ffmpeg CLI;
@@ -1715,6 +1735,12 @@ through the harness's exit status 77): the run must pass by default with at leas
 (so that a section that skips without a `SKIPPED` line is caught), fail with `FFMPEG_READ_TEST_STRICT=1` (one `FAIL`
 line per skip), pass when every reason is expected, fail the others when only the harness's is, and stop on an
 invalid expression.
+`test-ffmpeg-leaks-asan` ([`run_ffmpeg_leak_test.sh`](run_ffmpeg_leak_test.sh),
+[#519](https://github.com/NatronGitHub/openfx-io/issues/519); with `IO_TESTS_SANITIZERS`, on Linux only: Apple clang's
+AddressSanitizer has no LeakSanitizer, and MinGW has no sanitizer runtime) runs `ffmpeg_read_test_asan`, the harness
+built with AddressSanitizer, with `ASAN_OPTIONS=detect_leaks=1` (the other ASan tests turn leaks off): an MPEG-1 PS
+without B-frames (240 frames), read in order and after seeks, whose packets go through the lookahead of the #481
+correction. It fails on the packet leak that #515 fixed (every packet read by `readDecodePacket()`).
 Y'CbCr matrix and range (`check_color`): clips of a constant Y'CbCr color (Y' 120, Cb 80,
 Cr 200, written as raw yuv444p bytes with `perl`, in lossless H.264 with the tags in the
 VUI, and in 10-bit FFV1 in Matroska with the tags in the container only), tagged bt709,
@@ -1874,6 +1900,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ffmpeg_read_test.cpp`      | Standalone FFmpeg reader-core harness (links `FFmpegFile.cpp`). |
 | `ofx_stubs.cpp`             | Minimal OFX Support stub (`getNumCPUs`) for the reader-core harness. |
 | `run_ffmpeg_read_test.sh`   | Generates known clips and runs the reader harness. |
+| `run_ffmpeg_leak_test.sh`   | Runs the AddressSanitizer reader harness on one clip with LeakSanitizer on (`test-ffmpeg-leaks-asan`, Linux, #519). |
 | `tsan.supp`                 | ThreadSanitizer suppressions of the `*-tsan` tests: races ordered by uninstrumented libraries, each with its reason and what it hides. |
 | `ffmpeg_read_strict_test.sh` | The strict mode of `run_ffmpeg_read_test.sh` (`FFMPEG_READ_TEST_STRICT`), with `ffmpeg` stubs (`test-ffmpeg-strict`). |
 | `run_oiio_roundtrip_test.sh`| OpenImageIO format roundtrip sanity check. |

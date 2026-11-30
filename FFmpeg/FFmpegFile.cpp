@@ -36,14 +36,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <sstream>
 
 extern "C" {
 #include <libavutil/intreadwrite.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/timecode.h>
 }
 
 #include <ofxsImageEffect.h>
@@ -691,6 +694,51 @@ IsSeekableInput(const AVFormatContext* context)
     return context->pb && (context->pb->seekable & AVIO_SEEKABLE_NORMAL);
 }
 
+// The frame rate of a video stream: av_guess_frame_rate()'s, as in ffmpeg and ffplay (FFmpeg n9.0.2
+// fftools/ffmpeg_demux.c:1085, fftools/ffplay.c:1910), except in a movie shorter than kShortMovieSeconds, where it is the
+// average frame rate if the two are within kShortMovieRateTolerance (issue #518; a duration found from the timestamps or
+// a stream, not estimated from the bit rate). There, the reader differs from the output rate of the ffmpeg CLI, whose
+// filter graph keeps av_guess_frame_rate() (ffmpeg_demux.c:1085), but matches the rate its decoder gets, the average
+// frame rate (ffmpeg_demux.c:1003-1007), and the container header. The rule is generic: it applies to every
+// container, and was checked on short clips of FLV (where the two rates differ), and MP4, MOV, Matroska, MPEG-TS,
+// MPEG-PS, NUT, AVI and WebM (where they are equal, so nothing changes). av_guess_frame_rate() gives AVStream::r_frame_rate (or the
+// codec frame rate for a field rate, libavformat/avformat.c:807-828), which avformat_find_stream_info() estimates from
+// the durations between the timestamps it reads, as the closest multiple of 1/12 fps below 30 fps (ff_rfps_calculate() and
+// get_std_framerate(), libavformat/demux.c:2397-2443 and 2287-2303). In a short movie whose timestamps are rounded to a
+// coarse time base (e.g. FLV, in milliseconds), the few durations give a nearby rate: 143/6 or 293/12 fps for 3 frames
+// at 24 fps, 24000/1001 for 6 frames, 60000/1001 for 3 frames at 60 fps. The average frame rate comes from the
+// container header (e.g. the FLV onMetaData framerate, libavformat/flvdec.c:729-732) or from the frames read, which
+// all the timestamps give, and is the same elsewhere (MP4, MOV, Matroska, MPEG-TS, MPEG-PS, NUT, AVI). A header rate
+// stored as a decimal number (FLV: av_d2q(framerate, 1000), e.g. 989/33 for 30000/1001) is taken as the 1000/1001 rate
+// that it rounds.
+// 1 s: the measured cases are at most 10 frames at 24 fps (0.42 s); longer movies give av_guess_frame_rate() enough
+// timestamps. 5 %: the largest measured difference is 293/12 against 24 fps (1.7 %), and a field rate (twice the frame
+// rate) is far above it. 1e-4: av_d2q(framerate, 1000) is closer than that to the N * 1000/1001 rate it rounds.
+static constexpr int64_t kShortMovieSeconds = 1;
+static constexpr double kShortMovieRateTolerance = 0.05;
+static constexpr double kNtscRateTolerance = 1e-4;
+static AVRational
+GuessFrameRate(AVFormatContext* context,
+               AVStream* avstream)
+{
+    const AVRational guessed = av_guess_frame_rate(context, avstream, nullptr);
+    const AVRational avg = avstream->avg_frame_rate;
+    // (not a duration estimated from the bit rate, e.g. of an elementary stream, whose average frame rate is a default)
+    const bool shortMovie = (context->duration != int64_t(AV_NOPTS_VALUE)) && (context->duration > 0) && (context->duration < kShortMovieSeconds * AV_TIME_BASE) &&
+                            (context->duration_estimation_method != AVFMT_DURATION_FROM_BITRATE);
+    if (!shortMovie || (guessed.num <= 0) || (guessed.den <= 0) || (avg.num <= 0) || (avg.den <= 0) || (av_cmp_q(guessed, avg) == 0) ||
+        (std::abs(av_q2d(av_div_q(guessed, avg)) - 1.) > kShortMovieRateTolerance)) {
+        return guessed;
+    }
+    // (the nearest N * 1000/1001 rate, if avg is within 1/10000 of it)
+    const int64_t n = std::llround(av_q2d(avg) * 1.001);
+    if ((n > 0) && (n <= 1000) && (std::abs(av_q2d(avg) * 1.001 / double(n) - 1.) < kNtscRateTolerance)) {
+        return AVRational { int(n * 1000), 1001 };
+    }
+
+    return avg;
+}
+
 // Raises the timestamp v to e (v may be AV_NOPTS_VALUE: none yet)
 static void
 raiseTs(int64_t& v,
@@ -706,6 +754,17 @@ static int64_t
 DecodingTs(const AVPacket& pkt)
 {
     return (pkt.dts != int64_t(AV_NOPTS_VALUE)) ? pkt.dts : pkt.pts;
+}
+
+// Whether a packet with the PTS pts is displayed more than half a frame (frameTicks / 2) before an earlier packet whose
+// largest PTS is maxPts (false if either is AV_NOPTS_VALUE): a reordering (see packetsInPresentationOrder()), not a PTS
+// that a muxer rounded differently from the one libavformat computed
+static bool
+DisplayedBefore(int64_t pts,
+                int64_t maxPts,
+                int64_t frameTicks)
+{
+    return (pts != int64_t(AV_NOPTS_VALUE)) && (maxPts != int64_t(AV_NOPTS_VALUE)) && ((maxPts - pts) * 2 > frameTicks);
 }
 
 // The number of index entries of the stream marked as discarded (AVINDEX_DISCARD_FRAME)
@@ -1034,13 +1093,13 @@ FFmpegFile::packetsInPresentationOrder(const Stream& stream)
     if (seekToStreamStart(stream) < 0) {
         return false;
     }
-    const int64_t halfFrame = stream.frameTicks() / 2;
+    const int64_t ticks = stream.frameTicks();
     int64_t maxPts = AV_NOPTS_VALUE;
-    const bool reordered = anyOfNextStreamPackets(stream, kOrderScanPackets, [&maxPts, halfFrame](const AVPacket& pkt) {
+    const bool reordered = anyOfNextStreamPackets(stream, kOrderScanPackets, [&maxPts, ticks](const AVPacket& pkt) {
         if (pkt.pts == int64_t(AV_NOPTS_VALUE)) {
             return false;
         }
-        if ((maxPts != int64_t(AV_NOPTS_VALUE)) && (pkt.pts < maxPts - halfFrame)) {
+        if (DisplayedBefore(pkt.pts, maxPts, ticks)) {
             return true;
         }
         raiseTs(maxPts, pkt.pts);
@@ -1065,8 +1124,8 @@ FFmpegFile::readDecodePacket(Stream& stream,
     // initializes it over its data (ff_read_packet(), demux.c:634-639; ff_packet_list_get(), packet_list.c:95), nor
     // av_packet_move_ref() unrefs it
     av_packet_unref(pkt);
-    // (the packets read ahead are given first, also once _correctHighRuns was turned off, see demuxAndDecode())
-    if (!stream._correctHighRuns && stream._lookahead.empty()) {
+    if (!stream._correctHighRuns) {
+        assert(stream._lookahead.empty());
         const int res = readPacket(stream, pkt);
         *atEnd = DemuxerAtEnd(_context);
         return res;
@@ -1081,7 +1140,7 @@ FFmpegFile::readDecodePacket(Stream& stream,
             return 0; // out of memory: pkt is given as it is
         }
     }
-    if (stream._correctHighRuns && !stream._lookahead.front().checked) {
+    if (!stream._lookahead.front().checked) {
         correctHighRun(stream);
     }
     Stream::LookaheadPacket& front = stream._lookahead.front();
@@ -1108,6 +1167,22 @@ FFmpegFile::readDecodePacket(Stream& stream,
 // later packet, within kResyncSeconds (a PTS comes every 0.7 s at most, H.222.0 section 2.7.4) and after packets one
 // frame duration apart, repeats the timestamp of the one before it; the distances are compared in ticks, within half
 // a frame. The run then gets one frame less (DTS and PTS).
+// Not in a part of the stream that is not in presentation order (issue #517): if a packet of the run, or the packet
+// that repeats its timestamp, is displayed before an earlier packet of the run (DisplayedBefore(): a B-frame, to which
+// libavformat gives PTS = DTS, compute_pkt_fields(), libavformat/demux.c:1131-1140 in n9.0.2), the run is kept as it
+// is. (The PTS of the frames of MPEG-1 without B-frames are one frame after their DTS: the decoder delay of MPEG-1,
+// whose sequence header has no low_delay flag, so a PTS that differs from its DTS does not tell a B-frame.) The first
+// packets of the stream are in presentation order (packetsInPresentationOrder()), but B-frames may come later (e.g.
+// two parts joined). The decision only depends on the packets of the run, so that a run is corrected or not whatever
+// was read before.
+// Limit: only the packets with a PTS are compared. Inside a run, these are the first packet, whose PTS is that of the
+// next picture in decoding order (borrowed from the demuxer packet, see above), and the packet that repeats a
+// timestamp, which starts a demuxer packet; the reference frames between them get no PTS (presentation delayed,
+// demux.c:1103-1127). So in a part with B-frames, a reordering is seen only if the first packet borrowed the PTS of a
+// reference frame, and a run whose other packets carry no PTS is lowered as without B-frames. The joined clip of the
+// tests (240 frames without B-frames, then 120 with) has 3 runs lowered, all in the part without B-frames; in the part
+// with B-frames, its one candidate run was kept (DisplayedBefore()), so a run lowered in a part with B-frames is not
+// tested.
 // Limits: anything else (a real gap, another skip, the end of the file) is kept as it is. The ffmpeg CLI decodes in
 // order and numbers the frames as they come (-vf setpts=N, as the references of the tests). With B-frames,
 // Stream::placeShiftedFrame() corrects the timestamps that are too low instead.
@@ -1134,6 +1209,8 @@ FFmpegFile::correctHighRun(Stream& stream)
         (frameSteps(skipTs - stream._lastDeliveredTs) != 2)) {
         return;
     }
+    // (the largest PTS of the packets of the run so far, see DisplayedBefore())
+    int64_t maxPts = q.front().pkt->pts;
     const int64_t window = stream.secondsToTicks(Stream::kResyncSeconds);
     int64_t prevTs = skipTs;
     MyAVPacket avPacket;
@@ -1156,8 +1233,11 @@ FFmpegFile::correctHighRun(Stream& stream)
             }
         }
         const int64_t ts = DecodingTs(*q[i].pkt);
-        if (ts == int64_t(AV_NOPTS_VALUE)) {
+        if ((ts == int64_t(AV_NOPTS_VALUE)) || DisplayedBefore(q[i].pkt->pts, maxPts, ticks)) {
             return;
+        }
+        if (q[i].pkt->pts != int64_t(AV_NOPTS_VALUE)) {
+            raiseTs(maxPts, q[i].pkt->pts);
         }
         const int step = frameSteps(ts - prevTs);
         if (step == 0) {
@@ -1183,6 +1263,32 @@ FFmpegFile::correctHighRun(Stream& stream)
         }
         prevTs = ts;
     }
+}
+
+// Whether pkt, read from the start of the file, continues the packets of the stream streamIdx found so far to be the
+// bytes of the file, back to back (Stream::_bytePackets, see getStreamFrames()): it is a keyframe of that stream, it
+// starts where the previous one ends (the first one must have a position), at its own position if it has one, and its
+// DTS is larger. The packets of another stream break it.
+// This depends on the positions that the demuxer gives. The image pipe demuxer reads 4096-byte chunks (it sets the
+// position of each chunk, libavformat/img2dec.c:452-458 in FFmpeg n9.0.2) and lets the parser split them
+// (AVSTREAM_PARSE_FULL, img2dec.c:200), so a packet gets the position of the chunk that started since the previous
+// packet, or none (demux.c:1290; ff_fetch_timestamp(), libavcodec/parser.c:89-118): read without a seek, the packets
+// get the positions of chunks (0, 8192, ... for 9 KB images), which are not their starts, and this test fails; read
+// after a seek (getStreamFrames() reads after one: its seek to the last keyframe, or seekToStreamStart()), the first
+// packet gets the position of the seek, and the next ones none, and it holds. Checked with FFmpeg n9.0.2 (n8.0.1: by
+// CI). If the positions changed, the table would not be built, and the seeks would decode from the start of the file
+// again, as the PNG pipe checks of the tests would show (--order-no-start-seek). Every seek to a position of the table
+// also checks the packet it reads (seekToBytePacket()).
+bool
+FFmpegFile::ContinuesBytePackets(const std::vector<Stream::BytePacket>& packets,
+                                 const AVPacket& pkt,
+                                 int streamIdx)
+{
+    const int64_t pos = packets.empty() ? pkt.pos : (packets.back().pos + packets.back().size);
+
+    return (pkt.stream_index == streamIdx) && (pkt.flags & AV_PKT_FLAG_KEY) && (pos >= 0) &&
+           ((pkt.pos < 0) || (pkt.pos == pos)) && (pkt.dts != int64_t(AV_NOPTS_VALUE)) &&
+           (packets.empty() || (pkt.dts > packets.back().dts));
 }
 
 // Seeks to read the first packets of the stream again, never with AVSEEK_FLAG_FRAME, which makes some demuxers (FLV)
@@ -1322,6 +1428,15 @@ FFmpegFile::readPacket(const Stream& stream,
 {
     for (;;) {
         const int res = av_read_frame(_context, pkt);
+        if ((res >= 0) && (pkt->stream_index == stream._idx) && (stream._byteSeekShift != 0)) {
+            // (after a seek to a byte position of Stream::_bytePackets, see seek())
+            if (pkt->dts != int64_t(AV_NOPTS_VALUE)) {
+                pkt->dts += stream._byteSeekShift;
+            }
+            if (pkt->pts != int64_t(AV_NOPTS_VALUE)) {
+                pkt->pts += stream._byteSeekShift;
+            }
+        }
         if ((res < 0) || (pkt->stream_index != stream._idx) || stream._untimedPackets.empty() ||
             (pkt->pts != int64_t(AV_NOPTS_VALUE)) || (pkt->dts != int64_t(AV_NOPTS_VALUE))) {
             return res;
@@ -1746,12 +1861,12 @@ FFmpegFile::probeEnd(Stream& stream,
         if ((ts != int64_t(AV_NOPTS_VALUE)) && !(avPacket->flags & AV_PKT_FLAG_DISCARD)) {
             int64_t duration = avPacket->duration;
             // A video packet without a duration lasts one frame of its stream. The frame rate is
-            // av_guess_frame_rate()'s, as in FFmpegFile(), not r_frame_rate, which may be a field rate.
+            // GuessFrameRate()'s, as in FFmpegFile(), not r_frame_rate, which may be a field rate.
             if ((duration <= 0) && (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)) {
                 if (isVideoStream) {
                     duration = av_rescale_q(frameDuration, AV_TIME_BASE_Q, st->time_base);
                 } else {
-                    const AVRational rate = av_guess_frame_rate(_context, _context->streams[avPacket->stream_index], nullptr);
+                    const AVRational rate = GuessFrameRate(_context, _context->streams[avPacket->stream_index]);
                     if ((rate.num > 0) && (rate.den > 0)) {
                         duration = av_rescale_q(1, av_inv_q(rate), st->time_base);
                     }
@@ -2048,6 +2163,12 @@ FFmpegFile::getStreamFrames(Stream& stream)
             stream._seekFallsBackToStart = true;
             positioned = seekToStreamStart(stream) >= 0;
         }
+        // Read from the start of the file, in an intra-only stream in a seekable input that allows byte seeks: are the
+        // packets the bytes of the file, back to back, each a keyframe (Stream::_bytePackets, e.g. the PNG files of an
+        // image pipe, whose packets the PNG parser splits at the end of each file)? See ContinuesBytePackets().
+        bool bytePackets = positioned && stream._seekFallsBackToStart && stream._intraOnlyCodec && IsSeekableInput(_context) &&
+                           !(_context->iformat->flags & AVFMT_NO_BYTE_SEEK);
+        std::vector<Stream::BytePacket> bytePacketList;
 
         // Read up to last frame, extending max PTS for every valid PTS value found for the video stream.
         MyAVPacket avPacket;
@@ -2059,6 +2180,13 @@ FFmpegFile::getStreamFrames(Stream& stream)
         const int64_t frameTicks = stream.frameTicks();
         bool refPending = false; // a packet without a PTS was read
         while (positioned && (readPacket(stream, avPacket.pkt()) >= 0)) {
+            if (bytePackets) {
+                bytePackets = ContinuesBytePackets(bytePacketList, *avPacket.pkt(), stream._idx);
+                if (bytePackets) {
+                    const int64_t pos = bytePacketList.empty() ? avPacket->pos : (bytePacketList.back().pos + bytePacketList.back().size);
+                    bytePacketList.push_back({ pos, avPacket->size, avPacket->dts });
+                }
+            }
             if (avPacket->stream_index == stream._idx) {
                 int64_t pts = avPacket->pts;
                 if ((pts == int64_t(AV_NOPTS_VALUE)) && (avPacket->dts != int64_t(AV_NOPTS_VALUE))) {
@@ -2077,6 +2205,10 @@ FFmpegFile::getStreamFrames(Stream& stream)
 #if TRACE_FILE_OPEN
         std::cout << "          Start PTS=" << stream._startPTS << ", Max PTS found=" << maxPts << std::endl;
 #endif
+
+        if (bytePackets && !bytePacketList.empty()) {
+            stream._bytePackets = std::move(bytePacketList);
+        }
 
         // Compute frame range from min to max PTS. Need to add 1 as both min and max are at starts of frames, so stream
         // extends for 1 frame beyond this.
@@ -2359,12 +2491,12 @@ FFmpegFile::FFmpegFile(const string& filename)
         // Indexes of formats with timestamp discontinuities cannot be trusted (see Stream::decodeForwardIsCheaper()).
         stream->_indexReliable = !HasTsDiscontinuities(_context);
 
-        // The frame rate is av_guess_frame_rate()'s (1 fps, the default value, if it is unknown), as in ffmpeg
-        // and ffplay (FFmpeg n9.0.2 fftools/ffmpeg_demux.c:1085, fftools/ffplay.c:1910): AVStream::r_frame_rate
+        // The frame rate is GuessFrameRate()'s, av_guess_frame_rate()'s but in short movies (1 fps, the default
+        // value, if it is unknown), as in ffmpeg and ffplay: AVStream::r_frame_rate
         // may be the field rate of a codec that can code fields (AV_CODEC_PROP_FIELDS), e.g. twice the frame rate
         // of progressive MPEG-1 or H.264 (libavformat/demux.c:3061-3068), and av_guess_frame_rate() then gives
         // the codec frame rate (libavformat/avformat.c:807-829). ffprobe shows r_frame_rate as is.
-        const AVRational frameRate = av_guess_frame_rate(_context, avstream, nullptr);
+        const AVRational frameRate = GuessFrameRate(_context, avstream);
         if ((frameRate.num > 0) && (frameRate.den > 0)) {
             stream->_fpsNum = frameRate.num;
             stream->_fpsDen = frameRate.den;
@@ -2493,14 +2625,19 @@ FFmpegFile::getColorspaceMetadata() const
 // mov.c:10433-10446); MXF and DV give it to the format (mxfdec.c:2733 and 2750, dv.c:567), MXF also to the stream
 // (mxfdec.c:2481), and Matroska keeps it as a TIMECODE tag of the format (the keys of av_dict_get() are not case
 // sensitive without AV_DICT_MATCH_CASE). The string is given as the file has it (e.g. "01:00:00:00", or "00:59:59;28"
-// in drop-frame), as ffprobe shows it. The timecode of a frame is not given: it would need the frame rate of the tmcd
-// track, and per-frame side data (AV_FRAME_DATA_S12M_TIMECODE) is out of scope.
+// in drop-frame), as ffprobe shows it. The timecode of each frame is computed from it by getFrameInfo().
 std::string
 FFmpegFile::getTimecode() const
 {
 #ifdef OFX_IO_MT_FFMPEG
     AutoMutex guard(_lock); // (see getColorspaceMetadata())
 #endif
+    return timecodeLocked();
+}
+
+std::string
+FFmpegFile::timecodeLocked() const
+{
     const Stream* stream = getStream(0);
     const AVDictionaryEntry* t = (stream && stream->_avstream->metadata) ? av_dict_get(stream->_avstream->metadata, "timecode", nullptr, 0) : nullptr;
     if (!t && _context && _context->metadata) {
@@ -2508,6 +2645,283 @@ FFmpegFile::getTimecode() const
     }
 
     return (t && t->value) ? std::string(t->value) : std::string();
+}
+
+// File Info and Frame Info (issue #520): the properties that ffprobe shows (FFmpeg n9.0.2 fftools/ffprobe.c:
+// show_format(), 2461-2490; show_stream(), 1867-2090; show_frame(), 1509-1594, and its side data, 1453-1468), with the names
+// that libavutil and libavcodec give them, so that they read the same; no name of a format or codec is tested.
+
+// A time in AV_TIME_BASE units, as hh:mm:ss.mmm (as ffprobe's -sexagesimal), or "unknown"
+static string
+FormatTime(int64_t t)
+{
+    if (t == int64_t(AV_NOPTS_VALUE)) {
+        return "unknown";
+    }
+    const char* sign = (t < 0) ? "-" : "";
+    const int64_t ms = av_rescale(std::abs(t), 1000, AV_TIME_BASE);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%s%02lld:%02lld:%02lld.%03lld", sign, (long long)(ms / 3600000), (long long)(ms / 60000 % 60),
+                  (long long)(ms / 1000 % 60), (long long)(ms % 1000));
+
+    return buf;
+}
+
+// A rational as "num/den (x.xxx)", or "unknown" if it is not positive
+static string
+FormatRate(AVRational r)
+{
+    if ((r.num <= 0) || (r.den <= 0)) {
+        return "unknown";
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%d/%d (%.3f)", r.num, r.den, av_q2d(r));
+
+    return buf;
+}
+
+// A name from libavutil, or "unknown" (e.g. av_color_space_name() of an invalid value)
+static const char*
+NameOrUnknown(const char* name)
+{
+    return name ? name : "unknown";
+}
+
+// The field order, with ffprobe's names (fftools/ffprobe.c:1976-1987): there is no libavutil function for it
+static const char*
+FieldOrderName(AVFieldOrder order)
+{
+    switch (order) {
+    case AV_FIELD_PROGRESSIVE:
+        return "progressive";
+    case AV_FIELD_TT:
+        return "tt (top field first, top coded first)";
+    case AV_FIELD_BB:
+        return "bb (bottom field first, bottom coded first)";
+    case AV_FIELD_TB:
+        return "tb (top field first, bottom coded first)";
+    case AV_FIELD_BT:
+        return "bt (bottom field first, top coded first)";
+    case AV_FIELD_UNKNOWN:
+        break;
+    }
+
+    return "unknown";
+}
+
+// The entries of a metadata dictionary, one per line, after the indentation (nothing if none)
+static void
+AppendMetadata(std::ostringstream& os,
+               const AVDictionary* metadata,
+               const char* indent)
+{
+    const AVDictionaryEntry* t = nullptr;
+    while ((t = av_dict_iterate(metadata, t))) {
+        os << indent << t->key << ": " << (t->value ? t->value : "") << '\n';
+    }
+}
+
+std::string
+FFmpegFile::getFileInfo() const
+{
+#ifdef OFX_IO_MT_FFMPEG
+    AutoMutex guard(_lock); // (see getColorspaceMetadata())
+#endif
+    std::ostringstream os;
+    os << "File: " << _filename << '\n';
+    if (!_context) {
+        os << "Not opened: " << _errorMsg << '\n';
+        return os.str();
+    }
+    const AVInputFormat* iformat = _context->iformat;
+    os << "Container: " << NameOrUnknown(iformat->long_name) << " (" << iformat->name << ")\n";
+    // (how libavformat found the duration: AVFormatContext::duration_estimation_method, libavformat/avformat.h)
+    const char* durationFrom = "";
+    switch (_context->duration_estimation_method) {
+    case AVFMT_DURATION_FROM_PTS:
+        durationFrom = " (from the timestamps)";
+        break;
+    case AVFMT_DURATION_FROM_STREAM:
+        durationFrom = " (from a stream)";
+        break;
+    case AVFMT_DURATION_FROM_BITRATE:
+        durationFrom = " (estimated from the bit rate)";
+        break;
+    }
+    os << "Duration: " << FormatTime(_context->duration) << durationFrom << ", start: " << FormatTime(_context->start_time);
+    if (_context->bit_rate > 0) {
+        os << ", bit rate: " << (_context->bit_rate / 1000) << " kb/s";
+    }
+    os << '\n';
+    for (unsigned i = 0; i < _context->nb_streams; ++i) {
+        const AVStream* st = _context->streams[i];
+        const AVCodecParameters* par = st->codecpar;
+        const AVCodecDescriptor* desc = avcodec_descriptor_get(par->codec_id);
+        os << "Stream #" << i << ": " << NameOrUnknown(av_get_media_type_string(par->codec_type)) << ", "
+           << NameOrUnknown(desc ? desc->long_name : nullptr) << " (" << avcodec_get_name(par->codec_id) << ')';
+        const char* profile = avcodec_profile_name(par->codec_id, par->profile);
+        if (profile) {
+            os << ", profile " << profile;
+        }
+        for (size_t v = 0; v < _streams.size(); ++v) {
+            if (_streams[v]->_idx == int(i)) {
+                os << ", read as view " << (v + 1);
+            }
+        }
+        os << '\n';
+        if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
+            os << "    " << par->width << 'x' << par->height << ", pixel format "
+               << NameOrUnknown(av_get_pix_fmt_name(AVPixelFormat(par->format)));
+            if ((par->sample_aspect_ratio.num > 0) && (par->sample_aspect_ratio.den > 0)) {
+                os << ", SAR " << par->sample_aspect_ratio.num << ':' << par->sample_aspect_ratio.den;
+            }
+            os << '\n';
+            os << "    colour: range " << NameOrUnknown(av_color_range_name(par->color_range)) << ", matrix "
+               << NameOrUnknown(av_color_space_name(par->color_space)) << ", primaries "
+               << NameOrUnknown(av_color_primaries_name(par->color_primaries)) << ", transfer "
+               << NameOrUnknown(av_color_transfer_name(par->color_trc)) << ", chroma location "
+               << NameOrUnknown(av_chroma_location_name(par->chroma_location)) << '\n';
+            os << "    field order: " << FieldOrderName(par->field_order) << '\n';
+            os << "    frame rate: " << FormatRate(st->r_frame_rate) << " (r_frame_rate), average " << FormatRate(st->avg_frame_rate) << '\n';
+        }
+        os << "    time base: " << st->time_base.num << '/' << st->time_base.den << ", start: "
+           << FormatTime((st->start_time == int64_t(AV_NOPTS_VALUE)) ? st->start_time : av_rescale_q(st->start_time, st->time_base, AV_TIME_BASE_Q))
+           << ", duration: "
+           << FormatTime((st->duration == int64_t(AV_NOPTS_VALUE)) ? st->duration : av_rescale_q(st->duration, st->time_base, AV_TIME_BASE_Q))
+           << '\n';
+        if (st->metadata) {
+            os << "    metadata:\n";
+            AppendMetadata(os, st->metadata, "        ");
+        }
+    }
+    if (const Stream* stream = getStream(0)) {
+        os << "Frames: " << stream->_frames << ", at " << FormatRate(AVRational { stream->_fpsNum, stream->_fpsDen }) << " fps\n";
+    }
+    const string timecode = timecodeLocked();
+    os << "Start Timecode: " << (timecode.empty() ? string("none") : timecode) << '\n';
+    if (_context->metadata) {
+        os << "Metadata:\n";
+        AppendMetadata(os, _context->metadata, "    ");
+    }
+
+    return os.str();
+}
+
+std::string
+FFmpegFile::getFrameInfo(int streamIndex,
+                         int frame,
+                         bool loadNearest)
+{
+#ifdef OFX_IO_MT_FFMPEG
+    AutoMutex guard(_lock);
+#endif
+    std::ostringstream os;
+    const Stream* stream = getStream(streamIndex);
+    if (!stream) {
+        os << "No video stream" << (_errorMsg.empty() ? string() : ": " + _errorMsg) << '\n';
+        return os.str();
+    }
+    os << "Frame " << frame << " (stream #" << stream->_idx << ")\n";
+    // Decoded as decode() does (the frame displayed at that time is the held frame, see demuxAndDecode())
+    std::vector<unsigned char> buffer(getDecodeBufferSize(streamIndex));
+    string error;
+    bool decoded = false;
+    try {
+        decoded = !buffer.empty() && decodeLocked(streamIndex, frame, loadNearest, buffer.data(), &error);
+    } catch (const MissingFrameException& e) {
+        error = e.what();
+    }
+    if (!decoded || !Stream::hasFrame(stream->_avHeldFrame)) {
+        os << "Cannot decode it: " << (error.empty() ? string("unknown error") : error) << '\n';
+        return os.str();
+    }
+    const AVFrame* f = stream->_avHeldFrame;
+    const int fileFrame = stream->ptsToFrame(f->pts); // 0-based, from the first frame of the stream
+    os << "Displayed frame: " << (fileFrame + 1) << " of the file";
+    if (fileFrame + 1 != frame) {
+        os << " (no frame at frame " << frame << ": a timestamp gap, or the nearest frame)";
+    }
+    os << '\n';
+
+    // The timecode of the frame from the Start Timecode, at the frame rate of the stream (av_timecode_init_from_string()
+    // takes drop-frame from the ';' or '.' separator, and refuses it at a rate that is not a multiple of 30000/1001,
+    // libavutil/timecode.c:172-187 and 241-254 in FFmpeg n9.0.2; the rate of a tmcd track may differ from the video's).
+    const string start = timecodeLocked();
+    os << "Timecode: ";
+    if (start.empty()) {
+        os << "none (no Start Timecode)\n";
+    } else {
+        AVTimecode tc;
+        char buf[AV_TIMECODE_STR_SIZE];
+        if (av_timecode_init_from_string(&tc, AVRational { stream->_fpsNum, stream->_fpsDen }, start.c_str(), nullptr) < 0) {
+            os << "cannot be computed from the Start Timecode " << start << " at " << FormatRate(AVRational { stream->_fpsNum, stream->_fpsDen }) << " fps\n";
+        } else {
+            os << av_timecode_make_string(&tc, buf, fileFrame) << ((tc.flags & AV_TIMECODE_FLAG_DROPFRAME) ? " (drop-frame)" : "")
+               << ", from the Start Timecode " << start << '\n';
+        }
+    }
+    // Per-frame timecodes, as ffprobe shows them (fftools/ffprobe.c:1453-1468)
+    if (const AVFrameSideData* sd = av_frame_get_side_data(f, AV_FRAME_DATA_S12M_TIMECODE)) {
+        if (sd->size == 16) {
+            uint32_t tc[4];
+            std::memcpy(tc, sd->data, sizeof(tc));
+            const uint32_t m = (std::min)(tc[0], uint32_t(3));
+            os << "SMPTE 12M timecode (side data):";
+            for (uint32_t j = 1; j <= m; ++j) {
+                char buf[AV_TIMECODE_STR_SIZE];
+                os << ' ' << av_timecode_make_smpte_tc_string2(buf, stream->_avstream->avg_frame_rate, tc[j], 0, 0);
+            }
+            os << '\n';
+        }
+    }
+    if (const AVFrameSideData* sd = av_frame_get_side_data(f, AV_FRAME_DATA_GOP_TIMECODE)) {
+        if (sd->size >= 8) {
+            int64_t gop;
+            std::memcpy(&gop, sd->data, sizeof(gop));
+            char buf[AV_TIMECODE_STR_SIZE];
+            os << "GOP timecode (side data): " << av_timecode_make_mpeg_tc_string(buf, uint32_t(gop)) << '\n';
+        }
+    }
+    const char pictType = av_get_picture_type_char(f->pict_type);
+    os << "Picture type: " << ((pictType == '?') ? string("unknown") : string(1, pictType)) << ", keyframe: "
+       << ((f->flags & AV_FRAME_FLAG_KEY) ? "yes" : "no") << ", interlaced: " << ((f->flags & AV_FRAME_FLAG_INTERLACED) ? "yes" : "no");
+    if (f->flags & AV_FRAME_FLAG_INTERLACED) {
+        os << ", " << ((f->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) ? "top" : "bottom") << " field first";
+    }
+    if (f->repeat_pict) {
+        os << ", repeat_pict " << f->repeat_pict;
+    }
+    os << '\n';
+    auto ts = [](int64_t t) -> string { return (t == int64_t(AV_NOPTS_VALUE)) ? string("none") : std::to_string(t); };
+    os << "PTS: " << ts(f->pts) << " (as placed by the reader), DTS of its packet: " << ts(f->pkt_dts) << ", time base "
+       << stream->_avstream->time_base.num << '/' << stream->_avstream->time_base.den << '\n';
+    // FF_DECODE_ERROR_* (libavutil/frame.h:748-757) and the frame flags
+    os << "Decode flags:";
+    const int e = f->decode_error_flags;
+    if (!e && !(f->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_DISCARD))) {
+        os << " none";
+    }
+    if (e & FF_DECODE_ERROR_INVALID_BITSTREAM) {
+        os << " invalid-bitstream";
+    }
+    if (e & FF_DECODE_ERROR_MISSING_REFERENCE) {
+        os << " missing-reference";
+    }
+    if (e & FF_DECODE_ERROR_CONCEALMENT_ACTIVE) {
+        os << " concealment-active";
+    }
+    if (e & FF_DECODE_ERROR_DECODE_SLICES) {
+        os << " decode-slices";
+    }
+    if (f->flags & AV_FRAME_FLAG_CORRUPT) {
+        os << " corrupt";
+    }
+    if (f->flags & AV_FRAME_FLAG_DISCARD) {
+        os << " discard";
+    }
+    os << '\n';
+
+    return os.str();
 }
 
 const char*
@@ -2861,6 +3275,16 @@ FFmpegFile::decode(const ImageEffect* /*plugin*/,
     AutoMutex guard(_lock);
 #endif
 
+    return decodeLocked(streamIndex, frame, loadNearest, buffer, errorMsg);
+}
+
+bool
+FFmpegFile::decodeLocked(int streamIndex,
+                         int frame,
+                         bool loadNearest,
+                         unsigned char* buffer,
+                         string* errorMsg)
+{
     // chosen under _lock, and passed to the functions that decode it (#291)
     Stream* stream = getStream(streamIndex);
     if (!stream) {
@@ -3179,7 +3603,7 @@ FFmpegFile::decode(const ImageEffect* /*plugin*/,
     }
 
     return true;
-} // FFmpegFile::decode
+} // FFmpegFile::decodeLocked
 
 // A frame that the decoder says conceals damage: AV_FRAME_FLAG_CORRUPT (in H.264 and HEVC, only set with
 // AV_CODEC_FLAG_OUTPUT_CORRUPT or AV_CODEC_FLAG2_SHOW_ALL, libavcodec/h264_slice.c:1379-1384 and
@@ -3414,16 +3838,57 @@ FFmpegFile::seekToStart(Stream* stream)
     return ok;
 }
 
+// A seek to the byte position of the packet of Stream::_bytePackets at or before the timestamp ts (the first one if ts
+// is before it), as seek() needs it, instead of decoding from the start of the file (issue #491): libavformat cannot
+// seek in these streams by timestamp (see getStreamFrames()), but it can seek to a byte position
+// (AVSEEK_FLAG_BYTE, seek_frame_byte(), libavformat/seek.c:505-524 in FFmpeg n9.0.2 and n8.0.1), from which the parser
+// splits the packets as from the start of the file: e.g. the PNG parser, which starts a packet at the signature of a PNG
+// file and ends it after its IEND chunk (libavcodec/png_parser.c:55 and 85 in n9.0.2). The first packet read there must be that packet (its position and size), or
+// false is returned; libavformat counts its timestamp from the start of the stream again (ff_read_frame_flush(),
+// seek.c:716-744), which Stream::_byteSeekShift corrects (readPacket()). Then it seeks there again, for
+// demuxAndDecode().
+bool
+FFmpegFile::seekToBytePacket(Stream* stream,
+                             int64_t ts)
+{
+    const std::vector<Stream::BytePacket>& packets = stream->_bytePackets;
+    auto it = std::upper_bound(packets.begin(), packets.end(), ts, [](int64_t t, const Stream::BytePacket& p) { return t < p.dts; });
+    if (it != packets.begin()) {
+        --it;
+    }
+    if (av_seek_frame(_context, -1, it->pos, AVSEEK_FLAG_BYTE) < 0) {
+        return false;
+    }
+    MyAVPacket avPacket;
+    if ((av_read_frame(_context, avPacket.pkt()) < 0) || (avPacket->stream_index != stream->_idx) || (avPacket->pos != it->pos) ||
+        (avPacket->size != it->size) || (avPacket->dts == int64_t(AV_NOPTS_VALUE))) {
+        return false;
+    }
+    const int64_t shift = it->dts - avPacket->dts;
+    av_packet_unref(avPacket.pkt());
+    if (av_seek_frame(_context, -1, it->pos, AVSEEK_FLAG_BYTE) < 0) {
+        return false;
+    }
+    stream->_byteSeekShift = shift;
+
+    return true;
+}
+
 bool
 FFmpegFile::seek(Stream* stream, int64_t ts, int seekFlags)
 {
     stream->resetSeekState(); // also resets _decodingFromStart
     // (seekToStart(), or the fallback to the start below, then sets _decodingFromStart: see Stream::armResync())
     stream->_seekTargetTs = ts;
+    stream->_byteSeekShift = 0;
     flushDecoder(stream);
     stream->clearTaint();
     ++_seekCount;
     int res = 0;
+
+    if (!stream->_bytePackets.empty() && (seekFlags == AVSEEK_FLAG_BACKWARD) && seekToBytePacket(stream, ts)) {
+        return true;
+    }
 
     // Once damage was found in the file (long-GOP codecs), a seek may land on a spurious keyframe: the Matroska
     // demuxer adds an index entry for each block whose header has the keyframe flag (libavformat/matroskadec.c:
@@ -3707,12 +4172,6 @@ FFmpegFile::demuxAndDecode(Stream* stream, AVFrame* avFrameOut, int64_t frame, b
             return true; // stop without a picture
         }
         const bool concealsDamage = ConcealsDamage(decodedFrame);
-        if (stream->_correctHighRuns && (decodedFrame->pict_type == AV_PICTURE_TYPE_B)) {
-            // The packets are not in presentation order after all (B-frames that packetsInPresentationOrder() did not
-            // see in the first packets): the runs are not corrected from now on, and placeShiftedFrame() alone places
-            // the frames, as in the streams with B-frames (the packets already corrected keep their timestamps).
-            stream->_correctHighRuns = false;
-        }
         if (!concealsDamage) {
             // (see decode(): the frames decoded without an error, keyframes or not)
             if (IsCleanKeyframe(decodedFrame)) {
@@ -4217,6 +4676,15 @@ FFmpegFile::getFPS(double& fps,
     fps = stream->_fpsDen ? ((double)stream->_fpsNum / stream->_fpsDen) : stream->_fpsNum;
 
     return true;
+}
+
+std::size_t
+FFmpegFile::getDecodeBufferSize(int streamIndex) const
+{
+    const Stream* stream = getStream(streamIndex);
+    const int size = stream ? av_image_get_buffer_size(stream->_outputPixelFormat, stream->_width, stream->_height, 1) : 0;
+
+    return (size > 0) ? std::size_t(size) : 0;
 }
 
 // get stream information

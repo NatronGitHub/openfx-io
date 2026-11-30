@@ -316,10 +316,10 @@ private:
         // last seek), for a decoded frame without a timestamp (e.g. the last frame of an AVI with B-frames); and, in a
         // stream whose timestamps may shift, for a frame whose timestamp is too low (see placeShiftedFrame())
         bool _timestampsMayShift; // set at open, see FFmpegFile::timestampsMayShift() and placeShiftedFrame()
-        // _timestampsMayShift, and the packets are in presentation order (set at open, see
-        // FFmpegFile::packetsInPresentationOrder()): the runs of packets whose timestamps are one frame too high are
-        // corrected before they are decoded (see FFmpegFile::readDecodePacket()); turned off for the lifetime of the stream
-        // when a decoded frame is a B-frame (see demuxAndDecode())
+        // _timestampsMayShift, and the first packets are in presentation order (set at open, see
+        // FFmpegFile::packetsInPresentationOrder(), then constant): the runs of packets whose timestamps are one frame
+        // too high are corrected before they are decoded, unless they are reordered (see FFmpegFile::readDecodePacket()
+        // and correctHighRun())
         bool _correctHighRuns;
         // readDecodePacket(): the packets of the stream read ahead and not given to demuxAndDecode() yet, in decoding
         // order, each with whether the demuxer was at the end of the file when it was read (see demuxAndDecode()), and
@@ -365,6 +365,22 @@ private:
         // getStreamFrames(), or the stream has no timestamps): FFmpegFile::seek() then decodes from the start of the file
         // if a seek fails.
         bool _seekFallsBackToStart;
+        // A packet of a stream whose packets are the bytes of the file, back to back: its byte position, size and DTS
+        // (as read from the start of the file)
+        struct BytePacket
+        {
+            int64_t pos;
+            int size;
+            int64_t dts;
+        };
+        // The packets of an intra-only stream that falls back to the start of the file (_seekFallsBackToStart, e.g. a
+        // PNG image pipe), if they are the bytes of the file, back to back (set at open, see
+        // FFmpegFile::getStreamFrames(), then constant; empty otherwise): FFmpegFile::seek() seeks to the byte position
+        // of the packet at or before its target, instead of decoding from the start of the file (issue #491).
+        std::vector<BytePacket> _bytePackets;
+        // The shift of the timestamps of the packets of the stream read since the last seek, if it was to a byte
+        // position of _bytePackets (0 otherwise): libavformat counts them again from the start (see FFmpegFile::seek()).
+        int64_t _byteSeekShift;
         int64_t _seekTargetTs; // the timestamp of the last seek (see armResync())
         int64_t _seekFirstTs; // the timestamp (PTS, else DTS, else _seekTargetTs) of the first packet read since the last
         // seek, if it may be the end of a frame cut by the seek (AV_NOPTS_VALUE otherwise), until a frame is used after
@@ -496,6 +512,8 @@ private:
             , _untimedPackets()
             , _untimedFrames(0)
             , _seekFallsBackToStart(false)
+            , _bytePackets()
+            , _byteSeekShift(0)
             , _seekTargetTs(AV_NOPTS_VALUE)
             , _seekFirstTs(AV_NOPTS_VALUE)
             , _lastGapPts(AV_NOPTS_VALUE)
@@ -1360,10 +1378,26 @@ public:
         return _streams[0]->_bitDepth > 8 ? sizeof(unsigned short) : sizeof(unsigned char);
     }
 
+    // The size of the buffer that decode() fills for the stream streamIndex (the first stream if there is no such
+    // stream; 0 if none): its output pixel format, packed (the linesizes of av_image_fill_linesizes(), see decode()).
+    // Set by the constructor only: no lock needed.
+    std::size_t getDecodeBufferSize(int streamIndex) const;
+
     // decode a single frame of the stream streamIndex (the view; the first stream if there is no such stream) into
     // the buffer. Thread safe.
     // If it fails and errorMsg is not null, *errorMsg is the error message of this frame.
     bool decode(const OFX::ImageEffect* plugin, int streamIndex, int frame, bool loadNearest, unsigned char* buffer, std::string* errorMsg = nullptr);
+
+    // The properties of the file and of its streams, as text (ReadFFmpeg's File Info): the container and the duration;
+    // each stream's codec, profile, pixel format, colour tags, field order and frame rate; the frame count and the
+    // Start Timecode (getTimecode()); and the metadata of the file. Thread safe.
+    std::string getFileInfo() const;
+
+    // The properties of the frame that decode() gives for the 1-based frame of the stream streamIndex, as text
+    // (ReadFFmpeg's Frame Info), which it decodes: its timecode, computed from the Start Timecode, and its per-frame
+    // timecodes; its picture type, keyframe and interlaced flags and field order; its PTS and DTS; and its decode
+    // flags (see FFmpegFile.cpp). Thread safe.
+    std::string getFrameInfo(int streamIndex, int frame, bool loadNearest);
 
     // get stream information
     bool getFPS(double& fps,
@@ -1406,6 +1440,12 @@ private:
     const Stream* getStream(int streamIndex) const;
     Stream* getStream(int streamIndex);
 
+    // decode(), with _lock held
+    bool decodeLocked(int streamIndex, int frame, bool loadNearest, unsigned char* buffer, std::string* errorMsg);
+
+    // getTimecode(), with _lock held
+    std::string timecodeLocked() const;
+
     // flush the decoder, or open it again after damage
     // (these are called by decode(), with _lock held, on the stream that it decodes)
     void flushDecoder(Stream* stream);
@@ -1414,6 +1454,9 @@ private:
     bool seekToTimestamp(Stream* stream, int64_t ts);
     bool seekToStart(Stream* stream);
     bool seek(Stream* stream, int64_t ts, int seekFlags);
+    bool seekToBytePacket(Stream* stream, int64_t ts);
+    // Whether pkt continues the packets of the stream streamIdx that are the bytes of the file (see FFmpegFile.cpp)
+    static bool ContinuesBytePackets(const std::vector<Stream::BytePacket>& packets, const AVPacket& pkt, int streamIdx);
 
     // decodeAsIntraOnly: each frame is decoded from its own packet, as for an intra-only codec (IsIntraOnly()), or for a
     // stream found to be all keyframes after damage (Stream::allKeyframesAfterDamage(), e.g. all-intra H.264): no taint,

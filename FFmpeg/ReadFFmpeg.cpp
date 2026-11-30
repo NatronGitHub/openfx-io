@@ -121,6 +121,20 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "tag of the video stream or of the file. Empty if the file has none, or if the file name has not changed since the "  \
     "project was saved by a version of the reader without this parameter."
 
+#define kParamFileInfo "fileInfo"
+#define kParamFileInfoLabel "File Info..."
+#define kParamFileInfoHint                                                                                                \
+    "Shows the properties of the file: its container and duration; the codec, profile, pixel format, colour tags, field " \
+    "order and frame rate of each stream; the frame count and the Start Timecode; and the metadata of the file."
+
+#define kParamFrameInfo "frameInfo"
+#define kParamFrameInfoLabel "Frame Info..."
+#define kParamFrameInfoHint                                                                                              \
+    "Shows the properties of the frame at the current time, which it decodes: its timecode, computed from the Start "    \
+    "Timecode and the frame rate (with drop-frame), and the timecodes the frame carries (SMPTE 12M or MPEG-2 GOP); its " \
+    "picture type, keyframe and interlaced flags and field order; its PTS and DTS; and the decode flags (e.g. a frame "  \
+    "whose damage the decoder concealed). It decodes the frame of the first view, as a render does."
+
 #define kParamLibraryInfo "libraryInfo"
 #define kParamLibraryInfoLabel "FFmpeg Info...", "Display information about the underlying library."
 
@@ -163,6 +177,12 @@ public:
 private:
     // Sets the Start Timecode param from the file (see ReadFFmpeg.cpp)
     void refreshTimecode();
+
+    // The File Info and Frame Info texts of the file at the time (see ReadFFmpeg.cpp)
+    string fileInfo(double time);
+    string frameInfo(double time);
+    // The open file at the time, or nullptr with *error set (what names the text, e.g. "file info")
+    std::shared_ptr<FFmpegFile> fileAtTime(double time, const char* what, string* filename, string* error);
 
     // The stream of a view: the view, or the first stream if kParamFirstTrackOnly (which does not animate)
     int streamIndexForView(int view) const
@@ -317,6 +337,10 @@ ReadFFmpegPlugin::changedParam(const InstanceChangedArgs& args,
 {
     if (paramName == kParamLibraryInfo) {
         sendMessage(Message::eMessageMessage, "", ffmpeg_versions());
+    } else if (paramName == kParamFileInfo) {
+        sendMessage(Message::eMessageMessage, "", fileInfo(args.time));
+    } else if (paramName == kParamFrameInfo) {
+        sendMessage(Message::eMessageMessage, "", frameInfo(args.time));
     } else {
         GenericReaderPlugin::changedParam(args, paramName);
         if ((paramName == kOfxImageEffectFileParamName) && (args.reason != eChangeTime)) {
@@ -346,6 +370,71 @@ ReadFFmpegPlugin::refreshTimecode()
     if (timecode != current) {
         _timecode->setValue(timecode);
     }
+}
+
+// The File Info and Frame Info buttons (issue #520), as ReadOIIO's Image Info: the file at the time, and for Frame
+// Info the frame that render() decodes at that time (the sequence time, see GenericReaderPlugin::getSequenceTime(), of
+// the first stream, with the Missing Frame option), which it decodes (FFmpegFile::getFrameInfo()).
+std::shared_ptr<FFmpegFile>
+ReadFFmpegPlugin::fileAtTime(double time,
+                             const char* what,
+                             string* filename,
+                             string* error)
+{
+    if ((getFilenameAtTime(time, filename) != kOfxStatOK) || filename->empty()) {
+        stringstream ss;
+        ss << "Cannot read the " << what << ": no file at time " << time << '.';
+        *error = ss.str();
+        return nullptr;
+    }
+    auto file = _manager.getOrCreate(this, *filename);
+    if (!file) {
+        *error = string("Cannot read the ") + what + ": cannot open " + *filename + '.';
+        return nullptr;
+    }
+    if (file->isInvalid()) {
+        *error = file->getFileInfo() + "Error: " + file->getError() + '\n';
+        return nullptr;
+    }
+
+    return file;
+}
+
+string
+ReadFFmpegPlugin::fileInfo(double time)
+{
+    string filename;
+    string error;
+    auto file = fileAtTime(time, "file info", &filename, &error);
+
+    return file ? file->getFileInfo() : error;
+}
+
+string
+ReadFFmpegPlugin::frameInfo(double time)
+{
+    string filename;
+    string error;
+    auto file = fileAtTime(time, "frame info", &filename, &error);
+    if (!file) {
+        return error;
+    }
+    stringstream at;
+    at << " at time " << time;
+    double sequenceTime;
+    switch (getSequenceTime(time, &sequenceTime)) {
+    case eGetSequenceTimeWithinSequence:
+    case eGetSequenceTimeBeforeSequence:
+    case eGetSequenceTimeAfterSequence:
+        break;
+    case eGetSequenceTimeBlack:
+    case eGetSequenceTimeError:
+        return "No frame of " + filename + at.str() + " (Before/After: black or error).";
+    }
+    // (as decode() does)
+    file->setColorOverrides((FFmpegFile::ColorMatrixEnum)_colorMatrix->getValue(), (FFmpegFile::ColorRangeEnum)_colorRange->getValue());
+
+    return "File: " + filename + '\n' + file->getFrameInfo(streamIndexForView(0), (int)sequenceTime, loadNearestFrame(getMissingFrame(time)));
 }
 
 /**
@@ -509,7 +598,8 @@ ReadFFmpegPlugin::decode(const string& filename,
     assert(sizeOfData == sizeof(unsigned char) || sizeOfData == sizeof(unsigned short));
 
     int srcRowBytes = width * numComponents * sizeOfData;
-    std::size_t bufferSize = (std::size_t)height * (std::size_t)srcRowBytes;
+    const std::size_t bufferSize = file->getDecodeBufferSize(streamIndex);
+    assert(bufferSize == (std::size_t)height * (std::size_t)srcRowBytes);
 
     RamBuffer bufferRaii(bufferSize);
     unsigned char* buffer = bufferRaii.getData();
@@ -1112,6 +1202,22 @@ ReadFFmpegPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         param->setStringType(eStringTypeLabel);
         param->setAnimates(false);
         param->setEvaluateOnChange(false);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        PushButtonParamDescriptor* param = desc.definePushButtonParam(kParamFileInfo);
+        param->setLabelAndHint(kParamFileInfoLabel, kParamFileInfoHint);
+        param->setLayoutHint(eLayoutHintNoNewLine, 1);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        PushButtonParamDescriptor* param = desc.definePushButtonParam(kParamFrameInfo);
+        param->setLabelAndHint(kParamFrameInfoLabel, kParamFrameInfoHint);
+        param->setLayoutHint(eLayoutHintNoNewLine, 1);
         if (page) {
             page->addChild(*param);
         }

@@ -1401,6 +1401,26 @@ check ramp_low_rate.flv "FLV (H.264, 0.5 fps, AAC audio)" libx264 0.5 \
 check_mkv_length ramp_length.mkv "Matroska (H.264, 24 fps, GOP 8, start time 0.5 s, duration written as a length, as mkvmerge does)" -g 8
 check_mkv_length ramp_length_gop.mkv "Matroska (H.264, 24 fps, default GOP, start time 0.5 s, duration written as a length)"
 check_flv_overhang ramp_overhang.flv "FLV (H.264 with B-frames, 24 fps, no duration metadata, AAC audio ending 40 ms after the video)"
+# Short FLVs (issue #518): libavformat estimates r_frame_rate from the few millisecond timestamps it reads, e.g. 143/6
+# (H.264) or 293/12 (FLV1) fps for 3 frames at 24 fps, 24000/1001 for 6 or 10 H.264 frames, 60000/1001 for 3 frames at
+# 60 fps, and 30 for 3 frames at 30000/1001: the reader must report the rate of the clip, and every frame.
+echo "== Short FLVs (H.264 and FLV1, 3 to 10 frames): frame rate and frame count =="
+for spec in libx264:24:3 libx264:24:4 libx264:24:6 libx264:24:10 flv:24:3 flv:24:4 libx264:60:3 libx264:30000/1001:3; do
+    IFS=: read -r encoder rate n <<<"$spec"
+    name="short_${encoder}_${rate%/*}_$n.flv"
+    if ! have_encoder "$encoder"; then
+        skip "no $encoder encoder in the ffmpeg CLI"
+        continue
+    fi
+    if ! ffmpeg -y -loglevel error -f lavfi -i "$(ramp "$rate")" -frames:v "$n" -c:v "$encoder" "$tmp/$name"; then
+        echo "FAIL: could not generate $name"
+        rc=1
+        continue
+    fi
+    fps=$(awk -v r="$rate" 'BEGIN { split(r, a, "/"); printf "%.4f", (a[2] ? a[1] / a[2] : a[1]) }')
+    # shellcheck disable=SC2086
+    "$bin" "$tmp/$name" --monotonic --tol 3 --ramp 16,4 --frames "$n" --fps "$fps" ${FFMPEG_READ_TEST_ARGS:-} || rc=1
+done
 # MPEG-TS and M2TS whose 33-bit timestamps wrap during the clip (#189): the frames before the wrap have negative
 # timestamps, and must be counted and displayed.
 check_ts_wrap ts_pcrwrap.ts "MPEG-TS (H.264 with B-frames, 25 fps, the timestamps wrap during the clip)" 25 95440
@@ -1516,6 +1536,50 @@ check_seek_reference seek_mpeg2_lowdelay.mpg "MPEG-PS (low-delay MPEG-2 video, n
 # frame, not rounded to frames
 SEEK_REFERENCE_RATE=30000/1001 check_seek_reference seek_mpeg1_nob_2997.mpg \
     "MPEG-PS (MPEG-1 video, 29.97 fps, no B-frames, 240 frames): every frame after seeks" mpeg1video -c:v mpeg1video -bf 0 -q:v 2 -f mpeg
+# An MPEG-1 PS without B-frames for 240 frames (whose runs of timestamps one frame too high are corrected, #481),
+# followed by 120 frames with B-frames (issue #517): two PS files joined, the second one with timestamps that follow
+# those of the first one. A decoded B-frame turned the correction off for the rest of the file: in reverse order (the
+# B-frames first), the runs of the first part were not corrected, and frames 174-183 were the previous picture; also
+# when read again after a seek, once the B-frames were read in order. Every frame must be the one the ffmpeg CLI
+# decodes, in every order.
+echo "== MPEG-PS (MPEG-1 video, 240 frames without B-frames, then 120 frames with B-frames): every frame after seeks =="
+if ! have_encoder mpeg1video || ! have_encoder ffv1; then
+    skip "no mpeg1video or ffv1 encoder in the ffmpeg CLI"
+elif ! command -v ffprobe >/dev/null 2>&1; then
+    skip "no ffprobe CLI"
+else
+    joined_src="color=c=gray:s=128x96:r=24,format=gray,geq=lum='16+mod(N*3\,200)':cb=128:cr=128,format=yuv420p"
+    # joined_b OFFSET: the second part, with -output_ts_offset OFFSET; first_dts: the DTS of its first packet (90 kHz)
+    joined_b() {
+        ffmpeg -y -loglevel error -f lavfi -i "$joined_src" -vf "trim=start_frame=240:end_frame=360,setpts=PTS-STARTPTS" \
+            -c:v mpeg1video -bf 2 -g 8 -q:v 2 -output_ts_offset "$1" -f mpeg "$tmp/joined_b.mpg" &&
+            first_dts=$(ffprobe -v error -select_streams v:0 -show_entries packet=dts -of csv=p=0 "$tmp/joined_b.mpg" | grep -v N/A | sed -n 1p) &&
+            [ -n "$first_dts" ]
+    }
+    # The muxer does not add the offset to its own start: the offset is corrected once from the first DTS it gives, so
+    # that the DTS of the second part follow those of the first part (the last one, plus one frame of 3750 ticks).
+    if ! ffmpeg -y -loglevel error -f lavfi -i "$joined_src" -frames:v 240 -c:v mpeg1video -bf 0 -q:v 2 -f mpeg "$tmp/joined_a.mpg" ||
+        ! last_dts=$(ffprobe -v error -select_streams v:0 -show_entries packet=dts -of csv=p=0 "$tmp/joined_a.mpg" | grep -v N/A | tail -n 1) ||
+        [ -z "$last_dts" ] || ! joined_b 10 ||
+        ! joined_b "$(awk -v a="$last_dts" -v b="$first_dts" 'BEGIN { printf "%.6f", 10 + (a + 3750 - b) / 90000 }')" ||
+        [ "$first_dts" != $((last_dts + 3750)) ] ||
+        ! cat "$tmp/joined_a.mpg" "$tmp/joined_b.mpg" > "$tmp/joined_ab.mpg" ||
+        ! ffmpeg -y -loglevel error -i "$tmp/joined_ab.mpg" -vf setpts=N/FRAME_RATE/TB -c:v ffv1 -f matroska "$tmp/ref_joined_ab.mkv"; then
+        echo "FAIL: could not generate joined_ab.mpg"
+        rc=1
+    else
+        for threads in 1 8; do
+            # shellcheck disable=SC2086
+            if ! FFMPEG_READ_TEST_THREADS=$threads "$bin" "$tmp/joined_ab.mpg" --frames 360 --reference "$tmp/ref_joined_ab.mkv" \
+                --reference-frames "$(seq 1 360 | paste -sd, -)" --order "$(seq 1 300 | paste -sd, -),$(seq 1 240 | paste -sd, -)" \
+                ${FFMPEG_READ_TEST_ARGS:-} 2>"$tmp/joined_ab.err"; then
+                grep '^FAIL' "$tmp/joined_ab.err" || echo "FAIL"
+                echo "(with $threads decoder threads)"
+                rc=1
+            fi
+        done
+    fi
+fi
 check_seek_reference seek_mpeg2.vob "VOB (MPEG-2 video, no B-frames, 240 frames): every frame after seeks" mpeg2video \
     -c:v mpeg2video -q:v 2 -f vob
 # MPEG-4 Part 2 without B-frames: libavformat interpolates the PTS of every packet (no reordering delay), and the
@@ -1573,6 +1637,41 @@ check_seek_reference seek_hevc.hevc "HEVC elementary stream (open GOPs, 240 fram
 check_seek_reference seek_png.pipe "PNG image pipe (240 frames): every frame after seeks" png -c:v png -f image2pipe
 SEEK_REFERENCE_FILTER=",noise=alls=30:allf=t" check_seek_reference seek_png_large.pipe \
     "PNG image pipe (240 frames of about 30 KB, with byte positions): every frame after seeks" png -c:v png -f image2pipe
+# The seeks of a PNG pipe do not decode from the start of the file (issue #491): the reader seeks to the byte position
+# of the PNG file, found at open (each request decoded every frame from the start).
+for name in seek_png.pipe seek_png_large.pipe; do
+    if [ -f "$tmp/$name" ]; then
+        echo "== $name: the seeks do not decode from the start of the file =="
+        # shellcheck disable=SC2086
+        "$bin" "$tmp/$name" --frames 240 --order 200,120,60,180,90,10,239,1 --order-no-start-seek --order-max-seeks 1 \
+            ${FFMPEG_READ_TEST_ARGS:-} || rc=1
+    else
+        echo "== $name: the seeks do not decode from the start of the file =="
+        skip "no $name: its check above did not generate it"
+    fi
+done
+# A PNG pipe whose frames 14 and 28 (1-based) are damaged (16 bytes of their image data overwritten, at their middle, so
+# that the PNG files keep their size and the decoder rejects them): their frame times show the previous frame, in every
+# order, and the intra-only back-off of the damaged frames (from 1, 2, 4... frames before) seeks to byte positions too,
+# without decoding from the start of the file (issue #491).
+echo "== PNG image pipe (frames 14 and 28 damaged): gaps, without decoding from the start of the file =="
+if ! have_encoder png; then
+    skip "no png encoder in the ffmpeg CLI"
+elif ! command -v ffprobe >/dev/null 2>&1 || ! command -v perl >/dev/null 2>&1; then
+    skip "no ffprobe CLI or perl"
+elif ! ffmpeg -y -loglevel error -f lavfi -i "$(ramp 24)" -frames:v "$NFRAMES" -c:v png -f image2pipe "$tmp/clean_damaged_png.pipe" ||
+    ! sizes=$(ffprobe -v error -select_streams v:0 -show_entries packet=size -of csv=p=0 "$tmp/clean_damaged_png.pipe" | paste -sd, -) ||
+    ! perl -e 'local $/; open(my $in, "<:raw", $ARGV[0]) or die; my $d = <$in>; my @s = split(/,/, $ARGV[1]); my $p = 0;
+        for my $i (0 .. $#s) { substr($d, $p + int($s[$i] / 2), 16) = "\xff" x 16 if ($i == 13 || $i == 27); $p += $s[$i] }
+        die "sizes do not add up\n" if $p != length($d); open(my $out, ">:raw", $ARGV[2]) or die; print $out $d' \
+        "$tmp/clean_damaged_png.pipe" "$sizes" "$tmp/damaged_png.pipe"; then
+    echo "FAIL: could not generate damaged_png.pipe"
+    rc=1
+else
+    # shellcheck disable=SC2086
+    "$bin" "$tmp/damaged_png.pipe" --tol 3 --ramp 16,4 --frames "$NFRAMES" --gaps 14,28 --order 30,14,10,28,40,2,27 \
+        --order-no-start-seek ${FFMPEG_READ_TEST_ARGS:-} || rc=1
+fi
 # A raw H.264 stream cut at its 6th packet (a capture that starts in a GOP; the keyframes repeat the parameter sets): the
 # packets before its first keyframe cannot be decoded, and are not counted (216 frames, as ffprobe -count_frames).
 SEEK_REFERENCE_CUT=5 SEEK_REFERENCE_FRAMES=216 check_seek_reference cut.h264 \

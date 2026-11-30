@@ -492,6 +492,8 @@ private:
      * a single image file.
      **/
     virtual bool isVideoStream(const std::string& filename) = 0;
+
+protected:
     enum GetSequenceTimeRetEnum {
         eGetSequenceTimeWithinSequence = 0,
         eGetSequenceTimeBeforeSequence,
@@ -501,9 +503,12 @@ private:
     };
 
     /**
-     * @brief compute the sequence/file time from time
+     * @brief compute the sequence/file time from time (the time that render() gives decode(); ReadFFmpeg's Frame
+     * Info uses it too)
      */
     GetSequenceTimeRetEnum getSequenceTime(double t, double* sequenceTime) const WARN_UNUSED_RETURN;
+
+private:
     // GetSequenceTimeRetEnum getSequenceTimeHold(double t, double *sequenceTime) const WARN_UNUSED_RETURN;
     GetSequenceTimeRetEnum getSequenceTimeBefore(const OfxRangeI& sequenceTimeDomain, BeforeAfterEnum beforeChoice, double* sequenceTime) const;
     GetSequenceTimeRetEnum getSequenceTimeAfter(const OfxRangeI& sequenceTimeDomain, BeforeAfterEnum afterChoice, double* sequenceTime) const;
