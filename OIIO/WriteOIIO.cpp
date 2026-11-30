@@ -46,6 +46,7 @@ GCC_DIAG_ON(unused-parameter)
 
 #include "GenericOCIO.h"
 #include "GenericWriter.h"
+#include "ICCProfile.h"
 
 #include <ofxsCoords.h>
 #include <ofxsMultiPlane.h>
@@ -468,6 +469,7 @@ private:
     ChoiceParam* _outputLayers;
     ChoiceParam* _parts;
     ChoiceParam* _views;
+    ICCProfileParams _icc; // Embed ICC Profile (#82)
     std::list<string> _currentInputComponents;
     std::list<string> _availableViews;
     // a file of this sequence render was written as zip instead of zstd (#171): set by endEncodeParts() (on render
@@ -493,6 +495,11 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     , _outputLayers(NULL)
     , _parts(NULL)
     , _views(NULL)
+#ifdef OFX_IO_USING_OCIO
+    , _icc(*this, _ocio.get())
+#else
+    , _icc(*this, nullptr)
+#endif
     , _currentInputComponents()
     , _availableViews()
 {
@@ -619,6 +626,8 @@ ocioInteropID(const OCIO::ConstConfigRcPtr& config,
 }
 #endif // OFX_IO_USING_OCIO
 
+static bool canEmbedICCProfile(const ImageOutput& output);
+
 void
 WriteOIIOPlugin::changedParam(const InstanceChangedArgs& args,
                               const string& paramName)
@@ -631,6 +640,11 @@ WriteOIIOPlugin::changedParam(const InstanceChangedArgs& args,
         string filename;
         _fileParam->getValue(filename);
         refreshParamsVisibility(filename);
+    } else if ((paramName == kParamICCProfileMode) || (paramName == kParamICCProfileSave)) {
+        string filename;
+        _fileParam->getValue(filename);
+        std::unique_ptr<ImageOutput> output = createFormatOutput(filename);
+        _icc.changedParam(args, paramName, output && canEmbedICCProfile(*output));
     } else if (paramName == kParamOutputChannels) {
     }
 
@@ -939,6 +953,29 @@ supportsTextureOutput(const ImageOutput& output)
     return output.supports("tiles") && (output.supports("mipmap") || output.supports("multiimage"));
 }
 
+// The formats whose OpenImageIO writer embeds the "ICCProfile" attribute of the spec in the file, and whose reader
+// reads it back (#82). OpenImageIO has no supports() query for it (#335), so they are listed by name; each one was
+// checked with a write and a read-back with OpenImageIO 3.1.17 (png_pvt.h:697-708, jpegoutput.cpp:322-351,
+// tiffoutput.cpp:884-893, jxloutput.cpp:544-558, webpoutput.cpp:144-207). PNG, JPEG and TIFF also write it in
+// OpenImageIO 2.4 and 2.5; WebP only from OpenImageIO 3.0.11 (webpoutput.cpp:149; none in 2.4.17, 2.5.19 or
+// 3.0.10); there is no JPEG XL writer before 3.0. Not HEIF/AVIF: its writer drops the profile (heifoutput.cpp has no
+// ICC code in 2.4.17, 2.5.19 or 3.1.17), and not PSD, which OpenImageIO only reads.
+static const char* const kICCProfileFormats[] = { "png", "jpeg", "tiff", "jpegxl" };
+constexpr int kOIIOVersionWebPICC = 30011; // OpenImageIO 3.0.11
+
+static bool
+canEmbedICCProfile(const ImageOutput& output)
+{
+    const char* const format = output.format_name();
+    for (const char* f : kICCProfileFormats) {
+        if (strcmp(format, f) == 0) {
+            return true;
+        }
+    }
+
+    return (strcmp(format, "webp") == 0) && (openimageio_version() >= kOIIOVersionWebPICC);
+}
+
 // Whether OpenImageIO's writer of output is its OpenEXR writer. OpenImageIO has no supports() query for what this is
 // used for (#335): the "openexr:lineOrder" attribute, which only the OpenEXR writer reads, several views in one file
 // (only the OpenEXR writer writes the "multiView" attribute), the compression names of the OpenEXR writer, and its
@@ -997,6 +1034,7 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         if (_parts) {
             _parts->setIsSecretAndDisabled(!output->supports("multiimage"));
         }
+        _icc.refresh(canEmbedICCProfile(*output));
     } else {
         _tileSize->setIsSecretAndDisabled(true);
         //_outputLayers->setIsSecretAndDisabled(true);
@@ -1019,6 +1057,7 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         if (_parts) {
             _parts->setIsSecretAndDisabled(true);
         }
+        _icc.refresh(false);
     }
 }
 
@@ -1702,6 +1741,32 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     }
     } // switch
 
+    // #82: the ICC profile, in the RGB and RGBA images of the formats that hold one (generated once, see
+    // ICCProfileCache; a failure fails the render with a persistent message)
+    if (canEmbedICCProfile(*data->output)) {
+        ICCProfilePtr icc;
+        for (ImageSpec& partSpec : data->specs) {
+            if (partSpec.nchannels < 3) {
+                continue;
+            }
+            if (!icc) {
+                icc = _icc.getProfile(time);
+                if (!icc) {
+                    break; // None
+                }
+            }
+            // (the size is at most kMaxICCProfileSize, or that of a generated profile)
+            partSpec.attribute("ICCProfile", TypeDesc(TypeDesc::UINT8, static_cast<int>(icc->size())), icc->data());
+            // The profile describes the colours, without other colour metadata: a PNG file should have at most one of
+            // iCCP and sRGB (PNG Third Edition, 11.3.2.5), and libpng 1.6.45 and later write both if asked. "unknown"
+            // is a name that no OpenImageIO from 2.4 to 3.2 takes for sRGB, a gamma or a CICP: with an empty or
+            // missing name, OpenImageIO 3.2 writes an sRGB chunk (v3.2.2.0 png_pvt.h:697, color_ocio.cpp:3599-3611),
+            // and so does 3.1 for the names and Color Interop IDs that are sRGB (v3.1.17.0 png_pvt.h:638-639,
+            // :689-694).
+            partSpec.attribute("oiio:ColorSpace", "unknown");
+        }
+    }
+
     // If the file exists (which means "overwrite" was checked), remove it first.
     // See https://github.com/NatronGitHub/Natron/issues/666
     if (Filesystem::exists(filename)) {
@@ -1888,12 +1953,18 @@ WriteOIIOPlugin::endEncodeParts(void* user_data)
 }
 
 void
-WriteOIIOPlugin::beginEncode(const string& /*filename*/,
+WriteOIIOPlugin::beginEncode(const string& filename,
                              const OfxRectI& /*rodPixel*/,
                              float /*pixelAspectRatio*/,
-                             const BeginSequenceRenderArguments& /*args*/)
+                             const BeginSequenceRenderArguments& args)
 {
     _zstdWrittenAsZip = false;
+    // #82: the ICC profile of From OCIO Colour Space, generated here (an RGB or RGBA output: the images that get one)
+    std::unique_ptr<ImageOutput> output = createFormatOutput(filename);
+    const int comps = _outputComponents->getValueAtTime(args.frameRange.min);
+    const bool rgb = (comps >= 0) && (comps < static_cast<int>(_outputComponentsTable.size()))
+        && ((_outputComponentsTable[comps] == ePixelComponentRGB) || (_outputComponentsTable[comps] == ePixelComponentRGBA));
+    _icc.beginSequence(args.frameRange.min, output && canEmbedICCProfile(*output), rgb);
 }
 
 void
@@ -1901,12 +1972,16 @@ WriteOIIOPlugin::endEncode(const EndSequenceRenderArguments& /*args*/)
 {
     // #171: shown after the sequence render, since GenericWriterPlugin::renderFile() clears the persistent message
     // after each frame. A warning, not an error, so that the projects that use zstd still render.
+    // #82: the warning of the ICC profile (a config without interchange roles)
+    string warning = _icc.warning();
     if (_zstdWrittenAsZip) {
         const string exrVersion = oiioOpenEXRVersion();
-        setPersistentMessage(Message::eMessageWarning, "",
-                             "The zstd compression needs OpenImageIO 3.2.1 or later, built with OpenEXR 3.5 or later (running with OpenImageIO "
-                                 + oiioVersionString(openimageio_version()) + ", OpenEXR " + (exrVersion.empty() ? string("unknown") : exrVersion)
-                                 + "): the EXR files were written with the zip compression.");
+        warning = "The zstd compression needs OpenImageIO 3.2.1 or later, built with OpenEXR 3.5 or later (running with OpenImageIO "
+            + oiioVersionString(openimageio_version()) + ", OpenEXR " + (exrVersion.empty() ? string("unknown") : exrVersion)
+            + "): the EXR files were written with the zip compression." + (warning.empty() ? string() : '\n' + warning);
+    }
+    if (!warning.empty()) {
+        setPersistentMessage(Message::eMessageWarning, "", warning);
     }
 }
 
@@ -2270,6 +2345,7 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
             }
         }
     }
+    describeICCProfileParams(desc, page);
     {
         PushButtonParamDescriptor* param = desc.definePushButtonParam(kParamLibraryInfo);
         param->setLabelAndHint(kParamLibraryInfoLabel);

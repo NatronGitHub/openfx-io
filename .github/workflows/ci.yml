@@ -555,7 +555,7 @@ jobs:
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
           sudo port -N selfupdate
           # python311, py311-nanobind, py311-numpy: openfx's ofxh module, the host of io-hostdemo
-          sudo port -N install pkgconfig cmake bison flex gsed libomp openimageio opencolorio openexr libraw ffmpeg8 libpng expat \
+          sudo port -N install pkgconfig cmake bison flex gsed libomp openimageio opencolorio openexr libraw ffmpeg8 libpng lcms2 expat \
             python311 py311-nanobind py311-numpy
           port installed
       - name: Target the runner's macOS
@@ -692,7 +692,7 @@ jobs:
           # python-numpy: openfx's ofxh module, the host of io-hostdemo)
           pacboy: >-
             cc:p pkgconf:p python:p python-numpy:p nanobind:p cmake:p ninja:p
-            openimageio:p opencolorio:p openexr:p libraw:p ffmpeg:p seexpr:p libpng:p fmt:p expat:p
+            openimageio:p opencolorio:p openexr:p libraw:p ffmpeg:p seexpr:p libpng:p lcms2:p fmt:p expat:p
             gdb:p
       - name: Build (release, C++17, CMake)
         run: |

@@ -174,6 +174,25 @@
  *     - a PNG file in a Display P3 color space with a Color Interop ID (issue #82; skipped without OpenColorIO 2.5,
  *       OpenImageIO 3.1 or a libpng with cICP): the file has the cICP chunk of Display P3, not the sRGB chunk
  *
+ *   The ICC profiles of WriteOIIO and WritePNG (issue #82), with the option --icc-profile (only this test; the OCIO
+ *   config tests/icc.ocio in $ICC_TEST_OCIO):
+ *     - the profiles generated from sRGB, Rec.709 (BT.1886), Display P3, ACEScg and a look: matrix/TRC profiles (ICC
+ *       2.4), and a CLUT one (ICC 4) for the look; through lcms2, a grid of file values gives the colours that
+ *       OpenColorIO gives, within a few times the measured Delta E (and the CLUT profile's B2A0 gives the values
+ *       inside the cube back); an OCIO 1 config without interchange roles, as Natron's, gives the same through the
+ *       fallback (scene_linear is linear Rec.709), with its warning; a data colour space, an unknown one and a config
+ *       without interchange and scene_linear roles fail with a message
+ *     - WritePNG and WriteOIIO (PNG, JPEG, TIFF, WebP, JPEG XL; skipped without the writer): From OCIO Colour Space
+ *       embeds the profile that Save ICC Profile... writes (a PNG file has iCCP and no sRGB chunk, also for a colour
+ *       space with the Color Interop ID of sRGB, with OpenColorIO 2.5), From File the file's; None embeds nothing
+ *       (JPEG XL files have libjxl's own profile), and writes the same file after a profile (a TIFF file: the same
+ *       image, without a profile); the params are disabled for EXR, and for WebP before OpenImageIO 3.0.11
+ *     - a sequence of 3 frames generates the profile once, a second render none, another colour space once more; an
+ *       alpha output: a profile only in an RGB or RGBA image; a data colour space fails beginSequenceRender; with the
+ *       OCIO 1 config, each of two overlapping one-frame sequence renders (as Natron's) ends with the fallback's
+ *       warning
+ *     - the version 2.4 profiles have zero header bytes 84-99 (no profile ID, a version 4 field)
+ *
  *   A writer of image files removes the partial file of a failed or aborted render (issue #251), with the option
  *   --writer-remove-partial-file (only this test):
  *     - a test writer (a non-ASCII file name) writes part of the file, then fails or the render is aborted: no file
@@ -260,13 +279,19 @@
  */
 #include "ofx_test_host.h"
 #include "GenericWriter.h" // the test writer of #251
+#include "ICCProfile.h" // the ICC profiles of #82 (OFX_IO_ICC_GENERATOR)
 #include "ofxsFileOpen.h" // fopen_utf8()
 #include "PixelFormat.h" // FFmpeg::pixelFormatCoding(), the test of #403
 #include "tuttle/ofxReadWrite.h" // kTuttleOfxImageEffectPropSupportedExtensions
 
 #include <OpenImageIO/imageio.h>
+#include <OpenImageIO/imagebuf.h> // the test of #82
+#include <OpenImageIO/imagebufalgo.h>
 #ifdef OFX_IO_USING_OCIO
 #include <OpenColorIO/OpenColorABI.h> // OCIO_VERSION_HEX, the test of #82
+#endif
+#ifdef OFX_IO_ICC_GENERATOR
+#include <lcms2.h> // the test of the ICC profiles (#82)
 #endif
 
 extern "C" {
@@ -3984,6 +4009,590 @@ int testWriteOIIOInteropColorSpace(const std::string& outFile)
 #endif
 }
 
+// ---- #82: the ICC profiles of WriteOIIO and WritePNG (option --icc-profile) ----
+
+static std::vector<unsigned char> readFileBytes(const std::string& file)
+{
+    std::vector<unsigned char> data;
+    std::FILE* f = std::fopen(file.c_str(), "rb");
+    if (!f) return data;
+    unsigned char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) data.insert(data.end(), buf, buf + n);
+    std::fclose(f);
+    return data;
+}
+
+// the chunk types of a PNG file, in order ("" if it is not one)
+static std::vector<std::string> pngChunks(const std::vector<unsigned char>& d)
+{
+    std::vector<std::string> chunks;
+    static const unsigned char sig[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    if ((d.size() < 8) || (std::memcmp(d.data(), sig, 8) != 0)) return chunks;
+    for (size_t i = 8; i + 8 <= d.size();) {
+        const size_t n = ((size_t)d[i] << 24) | ((size_t)d[i + 1] << 16) | ((size_t)d[i + 2] << 8) | (size_t)d[i + 3];
+        chunks.push_back(std::string(d.begin() + i + 4, d.begin() + i + 8));
+        i += 12 + n;
+    }
+    return chunks;
+}
+
+static bool hasChunk(const std::vector<std::string>& chunks, const char* type)
+{
+    return std::find(chunks.begin(), chunks.end(), type) != chunks.end();
+}
+
+// the ICCProfile attribute of the file, read back with OpenImageIO (empty if none)
+static std::vector<unsigned char> oiioICCProfile(const std::string& file)
+{
+    std::vector<unsigned char> icc;
+    auto in = OIIO::ImageInput::open(file);
+    if (!in) { (void)OIIO::geterror(); return icc; }
+    const OIIO::ParamValue* p = in->spec().find_attribute("ICCProfile");
+    if (p) {
+        const unsigned char* b = static_cast<const unsigned char*>(p->data());
+        icc.assign(b, b + p->type().size());
+    }
+    in->close();
+    return icc;
+}
+
+static bool paramIsEnabled(WriterSession& s, const char* name)
+{
+    const Effect& ctx = s.context();
+    const auto it = ctx.params.find(name);
+    int enabled = 0;
+    return (it != ctx.params.end()) && (pGetInt(PH(it->second.props), kOfxParamPropEnabled, 0, &enabled) == kOfxStatOK) && enabled;
+}
+
+#ifdef OFX_IO_ICC_GENERATOR
+// CIELAB (D50) of the XYZ (D65 white, Y = 1) colour xyz, adapted with the Bradford matrix, written here rather than
+// taken from lcms2 or OpenColorIO, which the profile generator uses
+static void xyzD65ToLabD50(const double xyz[3], const double white[3], double lab[3])
+{
+    static const double B[3][3] = { { 0.8951, 0.2664, -0.1614 }, { -0.7502, 1.7135, 0.0367 }, { 0.0389, -0.0685, 1.0296 } };
+    static const double Binv[3][3] = { { 0.9869929, -0.1470543, 0.1599627 }, { 0.4323053, 0.5183603, 0.0492912 }, { -0.0085287, 0.0400428, 0.9684867 } };
+    static const double D50[3] = { 0.9642, 1., 0.8249 };
+    double ls[3], ld[3], c[3], x[3];
+    for (int i = 0; i < 3; ++i) {
+        ls[i] = B[i][0] * white[0] + B[i][1] * white[1] + B[i][2] * white[2];
+        ld[i] = B[i][0] * D50[0] + B[i][1] * D50[1] + B[i][2] * D50[2];
+        c[i] = (B[i][0] * xyz[0] + B[i][1] * xyz[1] + B[i][2] * xyz[2]) * ld[i] / ls[i];
+    }
+    for (int i = 0; i < 3; ++i) x[i] = (Binv[i][0] * c[0] + Binv[i][1] * c[1] + Binv[i][2] * c[2]) / D50[i];
+    auto f = [](double t) { return (t > 216. / 24389.) ? std::cbrt(t) : (t * 24389. / 27. + 16.) / 116.; };
+    lab[0] = 116. * f(x[1]) - 16.;
+    lab[1] = 500. * (f(x[0]) - f(x[1]));
+    lab[2] = 200. * (f(x[1]) - f(x[2]));
+}
+
+#endif // OFX_IO_ICC_GENERATOR
+
+// Writes the OCIO 1 config of the fallback test in dir (as those that Natron 2.6 ships, e.g. nuke-default: no
+// interchange role, scene_linear is linear Rec.709, sRGB and rec709 are 1D LUTs to it), with its LUT files; its path
+static std::string writeOCIO1Config(const std::string& dir)
+{
+    auto writeLut = [&](const char* name, double (*decode)(double)) {
+        std::FILE* f = std::fopen((dir + "/" + name).c_str(), "w");
+        if (!f) return false;
+        const int n = 4096;
+        std::fprintf(f, "Version 1\nFrom 0.0 1.0\nLength %d\nComponents 1\n{\n", n);
+        for (int i = 0; i < n; ++i) std::fprintf(f, "%.9f\n", decode(i / (n - 1.)));
+        std::fprintf(f, "}\n");
+        return std::fclose(f) == 0;
+    };
+    const bool luts = writeLut("icc_srgb.spi1d", [](double v) { return (v <= 0.04045) ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); })
+        && writeLut("icc_rec709.spi1d", [](double v) { return (v < 0.081) ? v / 4.5 : std::pow((v + 0.099) / 1.099, 1. / 0.45); });
+    const std::string config = dir + "/icc_v1.ocio";
+    std::FILE* f = std::fopen(config.c_str(), "w");
+    const bool written = luts && f
+        && (std::fputs("ocio_profile_version: 1\n"
+                       "search_path: .\n"
+                       "strictparsing: true\n"
+                       "roles: {scene_linear: linear, default: linear, reference: linear, data: raw, color_picking: sRGB,"
+                       " color_timing: rec709, compositing_log: rec709, matte_paint: sRGB, texture_paint: sRGB}\n"
+                       "displays:\n  default:\n    - !<View> {name: None, colorspace: raw}\n"
+                       "active_displays: [default]\nactive_views: [None]\n"
+                       "colorspaces:\n"
+                       "  - !<ColorSpace> {name: linear, family: \"\", bitdepth: 32f, isdata: false, allocation: uniform}\n"
+                       "  - !<ColorSpace>\n    name: sRGB\n    bitdepth: 32f\n    isdata: false\n"
+                       "    to_reference: !<FileTransform> {src: icc_srgb.spi1d, interpolation: linear}\n"
+                       "  - !<ColorSpace>\n    name: rec709\n    bitdepth: 32f\n    isdata: false\n"
+                       "    to_reference: !<FileTransform> {src: icc_rec709.spi1d, interpolation: linear}\n"
+                       "  - !<ColorSpace> {name: raw, family: \"\", bitdepth: 32f, isdata: true, allocation: uniform}\n",
+                       f)
+            >= 0);
+    if (f && (std::fclose(f) != 0)) return std::string();
+    return written ? config : std::string();
+}
+
+#ifdef OFX_IO_ICC_GENERATOR
+// The profiles of the colour spaces of a config, through lcms2 (relative colorimetric, to Lab D50) vs OpenColorIO (the
+// reference: to CIE XYZ D65, adapted to D50 here) on a grid of file values. Each case: the expected kind, version
+// (2.4 for matrix/TRC, 4 for CLUT), the largest Delta E, and for a CLUT profile the largest B2A0 round-trip error
+// inside the cube (on its faces, the colours are on the boundary of the look's gamut, where B2A0's nodes out of the
+// gamut are clamped, and its interpolation is off by up to 0.07 at pure blue). The tolerances are about 3 times the
+// errors measured with OpenColorIO 2.6 and lcms2 2.20 (noted in the cases).
+struct ICCGeneratorCase {
+    const char* colorspace;
+    bool clut;
+    double maxDeltaE;
+    double maxRoundTrip;
+    bool fallback; // the warning of the fallback (no interchange role) is expected
+};
+
+static int checkICCProfiles(const OCIO_NAMESPACE::ConstConfigRcPtr& config, const std::vector<ICCGeneratorCase>& cases,
+                            const std::function<OCIO_NAMESPACE::ConstCPUProcessorRcPtr(const char*)>& reference)
+{
+    int failures = 0;
+    cmsHPROFILE lab = cmsCreateLab4Profile(nullptr); // (D50)
+    for (const ICCGeneratorCase& c : cases) {
+        OFX::IO::GeneratedICCProfile prof;
+        try {
+            prof = OFX::IO::generateICCProfile(config, config->getCurrentContext(), c.colorspace);
+        } catch (const std::exception& e) {
+            std::printf("  FAIL: %s: %s\n", c.colorspace, e.what());
+            ++failures;
+            continue;
+        }
+        const bool isCLUT = (prof.kind == OFX::IO::ICCProfileKind::eCLUT);
+        cmsHPROFILE h = cmsOpenProfileFromMem(prof.bytes.data(), static_cast<cmsUInt32Number>(prof.bytes.size()));
+        if (!h) { std::printf("  FAIL: %s: lcms2 can't open the profile\n", c.colorspace); ++failures; continue; }
+        char desc[256] = { 0 };
+        cmsGetProfileInfoASCII(h, cmsInfoDescription, "en", "US", desc, sizeof(desc));
+        const double version = cmsGetProfileVersion(h);
+        // the profile ID (header bytes 84-99): computed in a version 4 profile, reserved (zero) in a version 2 one
+        const bool zeroID = std::all_of(prof.bytes.begin() + 84, prof.bytes.begin() + 100, [](unsigned char b) { return b == 0; });
+        const bool hasB2A = cmsIsTag(h, cmsSigBToA0Tag);
+        cmsHTRANSFORM toLab = cmsCreateTransform(h, TYPE_RGB_DBL, lab, TYPE_Lab_DBL, INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOOPTIMIZE);
+        cmsHTRANSFORM fromLab = (isCLUT && hasB2A) ? cmsCreateTransform(lab, TYPE_Lab_DBL, h, TYPE_RGB_DBL, INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOOPTIMIZE) : nullptr;
+        const OCIO_NAMESPACE::ConstCPUProcessorRcPtr ref = reference(c.colorspace);
+        float w[3] = { 1.f, 1.f, 1.f };
+        ref->applyRGB(w);
+        const double white[3] = { w[0] / w[1], 1., w[2] / w[1] };
+        double maxDE = 0., maxRoundTrip = 0.;
+        const int N = 9;
+        for (int ir = 0; ir < N; ++ir) {
+            for (int ig = 0; ig < N; ++ig) {
+                for (int ib = 0; ib < N; ++ib) {
+                    const double rgb[3] = { ir / (N - 1.), ig / (N - 1.), ib / (N - 1.) };
+                    float p[3] = { static_cast<float>(rgb[0]), static_cast<float>(rgb[1]), static_cast<float>(rgb[2]) };
+                    ref->applyRGB(p);
+                    const double xyz[3] = { p[0] / w[1], p[1] / w[1], p[2] / w[1] };
+                    double expected[3];
+                    xyzD65ToLabD50(xyz, white, expected);
+                    double got[3];
+                    cmsDoTransform(toLab, rgb, got, 1);
+                    const double dE = std::sqrt((got[0] - expected[0]) * (got[0] - expected[0]) + (got[1] - expected[1]) * (got[1] - expected[1])
+                                                + (got[2] - expected[2]) * (got[2] - expected[2]));
+                    maxDE = (std::max)(maxDE, dE);
+                    const bool inside = (ir > 0) && (ir < N - 1) && (ig > 0) && (ig < N - 1) && (ib > 0) && (ib < N - 1);
+                    if (fromLab && inside) {
+                        double back[3];
+                        cmsDoTransform(fromLab, got, back, 1);
+                        for (int k = 0; k < 3; ++k) maxRoundTrip = (std::max)(maxRoundTrip, std::fabs(back[k] - rgb[k]));
+                    }
+                }
+            }
+        }
+        if (fromLab) cmsDeleteTransform(fromLab);
+        cmsDeleteTransform(toLab);
+        cmsCloseProfile(h);
+        std::printf("  %s: %s profile, version %.1f, %zu bytes, \"%s\"%s, max Delta E %.4f", c.colorspace, isCLUT ? "CLUT" : "matrix/TRC",
+                    version, prof.bytes.size(), desc, isCLUT ? (hasB2A ? ", with B2A0" : ", without B2A0") : "", maxDE);
+        if (fromLab) std::printf(", B2A0 round trip %.4f", maxRoundTrip);
+        std::printf("%s%s\n", prof.warning.empty() ? "" : ", warning: ", prof.warning.c_str());
+        if (isCLUT != c.clut) { std::printf("  FAIL: %s: expected a %s profile\n", c.colorspace, c.clut ? "CLUT" : "matrix/TRC"); ++failures; }
+        if (isCLUT ? !(version >= 4.) : !(std::fabs(version - 2.4) < 0.01)) { std::printf("  FAIL: %s: expected version %s\n", c.colorspace, isCLUT ? "4" : "2.4"); ++failures; }
+        if (zeroID == isCLUT) { std::printf("  FAIL: %s: the header bytes 84-99 must be %s\n", c.colorspace, isCLUT ? "the profile ID" : "zero (reserved in version 2)"); ++failures; }
+        if (!(maxDE <= c.maxDeltaE)) { std::printf("  FAIL: %s: Delta E above %.3f\n", c.colorspace, c.maxDeltaE); ++failures; }
+        if (std::string(desc).rfind(c.colorspace, 0) != 0) { std::printf("  FAIL: %s: the description is not the colour space\n", c.colorspace); ++failures; }
+        if (isCLUT && (!hasB2A || !(maxRoundTrip <= c.maxRoundTrip))) { std::printf("  FAIL: %s: no B2A0, or its round trip is above %.3f\n", c.colorspace, c.maxRoundTrip); ++failures; }
+        const bool fallback = (prof.warning.find("has no interchange role") != std::string::npos);
+        if (fallback != c.fallback) { std::printf("  FAIL: %s: the fallback was%s expected\n", c.colorspace, c.fallback ? "" : " not"); ++failures; }
+    }
+    cmsCloseProfile(lab);
+    return failures;
+}
+
+// #82: the profile of each colour space of tests/icc.ocio is a matrix/TRC one, or for the look a CLUT one, that gives
+// OpenColorIO's colours within a small Delta E, and whose description is the colour space's name; an OCIO 1 config as
+// Natron's (no interchange role) gives the same through the fallback (scene_linear is linear Rec.709), with its
+// warning; the colour spaces that can't be converted fail with a message: a data colour space, an unknown one, and a
+// config without interchange roles or scene_linear role.
+static int testICCProfileGenerator(const std::string& configFile, const std::string& dir)
+{
+    namespace OCIO = OCIO_NAMESPACE;
+    std::printf("==== ICC profiles generated from OCIO colour spaces, through lcms2 vs OpenColorIO (issue #82) ====\n");
+    int failures = 0;
+    OCIO::ConstConfigRcPtr config;
+    try {
+        config = OCIO::Config::CreateFromFile(configFile.c_str());
+    } catch (const OCIO::Exception& e) {
+        std::printf("  FAIL: cannot load %s: %s\n", configFile.c_str(), e.what());
+        return 1;
+    }
+    // (without processor cache: its key doesn't hold the values of the LUTs of createGroupTransform(), see
+    // ICCProfile.cpp makeToXYZ(), #526)
+    const OCIO::ConstConfigRcPtr raw = OCIO::Config::CreateRaw();
+    raw->setProcessorCacheFlags(OCIO::PROCESSOR_CACHE_OFF);
+    // the reference: the colour space to CIE XYZ D65 in the config (display-referred), or ACEScg to it with
+    // OpenColorIO's built-in transform
+    failures += checkICCProfiles(config,
+                                 {
+                                     { "sRGB - Display", false, 0.05, 0., false }, // (measured: 0.013)
+                                     { "Rec.1886 Rec.709 - Display", false, 0.05, 0., false }, // (0.008)
+                                     { "Display P3 - Display", false, 0.05, 0., false }, // (0.016)
+                                     { "ACEScg", false, 0.05, 0., false }, // (0.011)
+                                     { "sRGB - Display Desaturated", true, 0.02, 0.1, false }, // (0.005, round trip 0.036)
+                                 },
+                                 [&](const char* cs) {
+                                     if (std::string(cs) == "ACEScg") {
+                                         OCIO::BuiltinTransformRcPtr b = OCIO::BuiltinTransform::Create();
+                                         b->setStyle("UTILITY - ACES-AP1_to_CIE-XYZ-D65_BFD");
+                                         return raw->getProcessor(b)->getDefaultCPUProcessor();
+                                     }
+                                     return config->getProcessor(cs, "CIE-XYZ-D65")->getDefaultCPUProcessor();
+                                 });
+    // the fallback: an OCIO 1 config as nuke-default, with sRGB and Rec.709 LUTs; the reference: to scene_linear in
+    // the config, then linear Rec.709 to CIE XYZ (D65), as the fallback assumes
+    const std::string v1 = writeOCIO1Config(dir);
+    if (v1.empty()) {
+        std::printf("  FAIL: cannot write the OCIO 1 config in %s\n", dir.c_str());
+        ++failures;
+    } else {
+        try {
+            const OCIO::ConstConfigRcPtr config1 = OCIO::Config::CreateFromFile(v1.c_str());
+            failures += checkICCProfiles(config1,
+                                         {
+                                             { "sRGB", false, 0.05, 0., true }, // (measured: 0.012)
+                                             { "rec709", false, 0.05, 0., true }, // (0.007)
+                                             { "linear", false, 0.05, 0., true }, // (0.007)
+                                         },
+                                         [&](const char* cs) {
+                                             OCIO::GroupTransformRcPtr g = config1->getProcessor(cs, OCIO::ROLE_SCENE_LINEAR)->createGroupTransform();
+                                             OCIO::MatrixTransformRcPtr m = OCIO::MatrixTransform::Create();
+                                             const double rec709ToXYZ[16] = { 0.4123908, 0.3575843, 0.1804808, 0., 0.2126390, 0.7151687, 0.0721923, 0.,
+                                                                              0.0193308, 0.1191948, 0.9505322, 0., 0., 0., 0., 1. };
+                                             m->setMatrix(rec709ToXYZ);
+                                             g->appendTransform(m);
+                                             return raw->getProcessor(g)->getDefaultCPUProcessor();
+                                         });
+        } catch (const OCIO::Exception& e) {
+            std::printf("  FAIL: the OCIO 1 config %s: %s\n", v1.c_str(), e.what());
+            ++failures;
+        }
+    }
+    // the failures
+    struct Failure {
+        OCIO::ConstConfigRcPtr config;
+        const char* colorspace;
+        const char* expected; // in the message
+    };
+    OCIO::ConfigRcPtr noRoles = OCIO::Config::CreateRaw()->createEditableCopy();
+    {
+        OCIO::ColorSpaceRcPtr cs = OCIO::ColorSpace::Create();
+        cs->setName("Gamma 2.2");
+        OCIO::ExponentTransformRcPtr e = OCIO::ExponentTransform::Create();
+        const double v[4] = { 2.2, 2.2, 2.2, 1. };
+        e->setValue(v);
+        cs->setTransform(e, OCIO::COLORSPACE_DIR_TO_REFERENCE);
+        noRoles->addColorSpace(cs);
+    }
+    const Failure fails[] = {
+        { config, "Raw", "data" },
+        { config, "No Such Space", "no colour space" },
+        { noRoles, "Gamma 2.2", "no scene_linear role" },
+    };
+    for (const Failure& f : fails) {
+        try {
+            (void)OFX::IO::generateICCProfile(f.config, f.config->getCurrentContext(), f.colorspace);
+            std::printf("  FAIL: %s: a profile was generated\n", f.colorspace);
+            ++failures;
+        } catch (const std::exception& e) {
+            std::printf("  %s: \"%s\"\n", f.colorspace, e.what());
+            if (!std::strstr(e.what(), f.expected)) { std::printf("  FAIL: the message doesn't say \"%s\"\n", f.expected); ++failures; }
+        }
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+#endif // OFX_IO_ICC_GENERATOR
+
+// Whether the TIFF files a and b have the same image (size, channels, format and pixels), and b has no ICC profile.
+// Not their bytes or all their metadata: OpenImageIO's TIFF writer stores the write time, in the DateTime tag and in
+// its XMP packet (v3.2.2.0 tiffoutput.cpp:863-873 and :948-950), and the files of CI's Windows job (OpenImageIO
+// 3.2.2) also differed in metadata other than DateTime. What matters here is that None writes the same image without a
+// profile; the metadata that differ are printed as a NOTE.
+static bool sameTIFFImageWithoutProfile(const std::string& a, const std::string& b)
+{
+    OIIO::ImageBuf ia(a), ib(b);
+    if (!ia.read() || !ib.read()) { (void)OIIO::geterror(); return false; }
+    const OIIO::ImageSpec& sa = ia.spec();
+    const OIIO::ImageSpec& sb = ib.spec();
+    std::string differ;
+    for (const OIIO::ParamValue& p : sa.extra_attribs) {
+        const OIIO::ParamValue* q = sb.find_attribute(p.name());
+        if (!q || (q->get_string() != p.get_string())) differ += " " + std::string(p.name().string());
+    }
+    for (const OIIO::ParamValue& q : sb.extra_attribs) {
+        if (!sa.find_attribute(q.name())) differ += " " + std::string(q.name().string());
+    }
+    if (!differ.empty()) std::printf("  NOTE: %s and %s: metadata that differ:%s\n", a.c_str(), b.c_str(), differ.c_str());
+    if ((sa.width != sb.width) || (sa.height != sb.height) || (sa.nchannels != sb.nchannels) || (sa.format != sb.format)) return false;
+    if (sb.find_attribute("ICCProfile")) return false;
+    return OIIO::ImageBufAlgo::compare(ia, ib, 0., 0.).nfail == 0;
+}
+
+// #82: WritePNG and WriteOIIO embed the ICC profile: generated from the File Colorspace (From OCIO Colour Space,
+// the profile that "Save ICC Profile..." writes), or read from a file (From File), read back with OpenImageIO; a PNG
+// file has iCCP and no sRGB chunk, also for a colour space whose Color Interop ID is sRGB (OpenColorIO 2.5); the
+// profile is generated once per sequence render; None embeds nothing, and writes the same file after a profile;
+// WriteOIIO disables the params for formats that hold no profile (EXR, and WebP before OpenImageIO 3.0.11); a config
+// without interchange roles ends the render with the fallback's warning.
+static int testICCProfileWriters(const std::string& outFile, const std::string& configFile, const std::string& dir)
+{
+    std::printf("==== WritePNG and WriteOIIO embed ICC profiles (issue #82) ====\n");
+    int failures = 0;
+    const int W = 16, H = 8;
+    const std::string saved = outFile + ".saved.icc";
+    const ScopedRemove removeSaved { saved };
+    // the config: tests/icc.ocio, and with OpenColorIO 2.5, a copy of "sRGB - Display" with the Color Interop ID of
+    // sRGB, which OpenImageIO's PNG writer would tag with an sRGB chunk
+    std::string config = configFile;
+    std::string outputSpace = "Display P3 - Display";
+#if defined(OCIO_VERSION_HEX) && (OCIO_VERSION_HEX >= 0x02050000)
+    const std::string interopConfig = outFile + ".interop.ocio";
+    const ScopedRemove removeInteropConfig { interopConfig };
+    try {
+        namespace OCIO = OCIO_NAMESPACE;
+        OCIO::ConfigRcPtr c = OCIO::Config::CreateFromFile(configFile.c_str())->createEditableCopy();
+        c->setMajorVersion(2);
+        c->setMinorVersion(5);
+        OCIO::ColorSpaceRcPtr cs = c->getColorSpace("sRGB - Display")->createEditableCopy();
+        cs->setName("sRGB - Display Interop");
+        cs->setInteropID("srgb_rec709_display");
+        c->addColorSpace(cs);
+        std::ofstream os(interopConfig);
+        c->serialize(os);
+        os.close();
+        if (!os) throw std::runtime_error("cannot write " + interopConfig);
+        config = interopConfig;
+        outputSpace = "sRGB - Display Interop";
+    } catch (const std::exception& e) {
+        std::printf("  FAIL: the config with a Color Interop ID: %s\n", e.what());
+        ++failures;
+    }
+#else
+    std::printf("  SKIP: a colour space with the Color Interop ID of sRGB: OpenColorIO is older than 2.5\n");
+#endif
+    WriterParams wp;
+    wp.strings = { { "ocioConfigFile", config } };
+    struct Target {
+        const char* plugin;
+        const char* ext;
+    };
+    const Target targets[] = {
+        { "fr.inria.openfx.WritePNG", "png" },
+        { "fr.inria.openfx.WriteOIIO", "png" },
+        { "fr.inria.openfx.WriteOIIO", "jpg" },
+        { "fr.inria.openfx.WriteOIIO", "tif" },
+        { "fr.inria.openfx.WriteOIIO", "webp" },
+        { "fr.inria.openfx.WriteOIIO", "jxl" },
+    };
+    for (const Target& t : targets) {
+        const std::string label = std::string(t.plugin + 16) + " ." + t.ext;
+        {
+            std::unique_ptr<OIIO::ImageOutput> o(OIIO::ImageOutput::create(t.ext));
+            if (!o) { (void)OIIO::geterror(); std::printf("  SKIP: %s: OpenImageIO has no writer for it\n", label.c_str()); continue; }
+        }
+        const std::string none1 = outFile + ".none1." + t.ext, none2 = outFile + ".none2." + t.ext;
+        const std::string ocio = outFile + ".ocio." + t.ext, file = outFile + ".file." + t.ext;
+        const ScopedRemove removeFiles { none1, none2, ocio, file };
+        std::remove(saved.c_str());
+        WriterSession s;
+        if (s.create(none1, W, H, 1, wp, t.plugin)) { ++failures; continue; }
+        s.setString("ocioInputSpace", "Linear Rec.709 - Display"); // (display-referred, as the output)
+        s.setString("ocioOutputSpace", outputSpace);
+        // WebP: OpenImageIO's writer embeds a profile from 3.0.11 (WriteOIIO.cpp, kOIIOVersionWebPICC)
+        const bool canEmbed = (std::string(t.ext) != "webp") || (OIIO::openimageio_version() >= 30011);
+        if (paramIsEnabled(s, kParamICCProfileMode) != canEmbed) {
+            std::printf("  FAIL: %s: Embed ICC Profile is %s\n", label.c_str(), canEmbed ? "disabled" : "enabled");
+            ++failures;
+        }
+        if (!canEmbed) {
+            std::printf("  %s: OpenImageIO %d writes no profile: Embed ICC Profile is disabled\n", label.c_str(), OIIO::openimageio_version());
+            continue;
+        }
+        // None
+        if (s.renderAll(1)) { ++failures; continue; }
+        const std::vector<unsigned char> n1 = readFileBytes(none1);
+        if (const char* keep = std::getenv("ICC_TEST_KEEP")) {
+            // (a copy of the None file, to compare with the files of another build, e.g. master's)
+            std::FILE* k = std::fopen((std::string(keep) + "/" + (t.plugin + 16) + "." + t.ext).c_str(), "wb");
+            if (k) { std::fwrite(n1.data(), 1, n1.size(), k); std::fclose(k); }
+        }
+        // (OpenImageIO's JPEG XL writer embeds libjxl's own profile of its colour encoding, also with None)
+        const std::vector<unsigned char> noneICC = oiioICCProfile(none1);
+        if (!noneICC.empty()) std::printf("  NOTE: %s: None: the file has a profile (%zu bytes) that the plug-in didn't embed\n", label.c_str(), noneICC.size());
+        // From OCIO Colour Space, and the saved profile
+        if (!s.setChoice(kParamICCProfileMode, "From OCIO Colour Space")) { ++failures; continue; }
+        s.instanceChanged(kOfxTypeParameter, kParamICCProfileMode);
+        if (!paramIsEnabled(s, kParamICCProfileSave) || paramIsEnabled(s, kParamICCProfileFile)) {
+            std::printf("  FAIL: %s: From OCIO Colour Space: Save must be enabled, the file disabled\n", label.c_str());
+            ++failures;
+        }
+        s.setFilename(ocio);
+        if (s.renderAll(1)) { ++failures; continue; }
+#ifdef OFX_IO_ICC_GENERATOR
+        s.setString(kParamICCProfileSave, saved);
+        s.instanceChanged(kOfxTypeParameter, kParamICCProfileSave);
+        const std::vector<unsigned char> savedBytes = readFileBytes(saved);
+        const std::vector<unsigned char> embedded = oiioICCProfile(ocio);
+        std::printf("  %s: From OCIO Colour Space: %zu bytes embedded, %zu saved\n", label.c_str(), embedded.size(), savedBytes.size());
+        if (embedded.empty() || (embedded != savedBytes) || (embedded == noneICC)) { std::printf("  FAIL: %s: the embedded profile is not the saved one\n", label.c_str()); ++failures; }
+        if (std::string(t.ext) == "png") {
+            const std::vector<std::string> chunks = pngChunks(readFileBytes(ocio));
+            if (!hasChunk(chunks, "iCCP") || hasChunk(chunks, "sRGB")) { std::printf("  FAIL: %s: expected an iCCP chunk and no sRGB chunk\n", label.c_str()); ++failures; }
+        }
+        // From File: the saved profile
+        if (!s.setChoice(kParamICCProfileMode, "From File")) { ++failures; continue; }
+        s.instanceChanged(kOfxTypeParameter, kParamICCProfileMode);
+        if (!paramIsEnabled(s, kParamICCProfileFile)) { std::printf("  FAIL: %s: From File: the file is disabled\n", label.c_str()); ++failures; }
+        s.setString(kParamICCProfileFile, saved);
+        s.setFilename(file);
+        if (s.renderAll(1)) { ++failures; continue; }
+        if (oiioICCProfile(file) != savedBytes) { std::printf("  FAIL: %s: From File: the embedded profile is not the file's\n", label.c_str()); ++failures; }
+#else
+        std::printf("  SKIP: %s: From OCIO Colour Space and From File: this build has no ICC profile generator\n", label.c_str());
+#endif
+        // None again: the same file as the first one (a TIFF file: the same image, and no profile)
+        if (!s.setChoice(kParamICCProfileMode, "None")) { ++failures; continue; }
+        s.instanceChanged(kOfxTypeParameter, kParamICCProfileMode);
+        s.setFilename(none2);
+        if (s.renderAll(1)) { ++failures; continue; }
+        const bool same = (std::string(t.ext) == "tif") ? sameTIFFImageWithoutProfile(none1, none2) : (readFileBytes(none2) == n1);
+        if (!same) { std::printf("  FAIL: %s: None after a profile wrote another file\n", label.c_str()); ++failures; }
+    }
+    // a format that holds no profile: the params are disabled
+    {
+        const std::string exr = outFile + ".exr";
+        WriterSession s;
+        if (s.create(exr, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) return failures + 1;
+        if (paramIsEnabled(s, kParamICCProfileMode)) { std::printf("  FAIL: WriteOIIO .exr: Embed ICC Profile is enabled\n"); ++failures; }
+    }
+#ifdef OFX_IO_ICC_GENERATOR
+    // once per sequence: 3 frames generate it once, a second render of the same instance not again, another File
+    // Colorspace once more; a bad colour space fails beginSequenceRender with a message
+    {
+        const std::string seq = outFile + ".seq.####.png";
+        WriterSession s;
+        if (s.create(seq, W, H, 3, wp, "fr.inria.openfx.WritePNG")) return failures + 1;
+        s.setString("ocioInputSpace", "Linear Rec.709 - Display"); // (display-referred, as the output)
+        s.setString("ocioOutputSpace", "sRGB - Display Desaturated");
+        if (!s.setChoice(kParamICCProfileMode, "From OCIO Colour Space")) return failures + 1;
+        const unsigned long g0 = OFX::IO::iccProfileGenerations();
+        failures += s.renderAll(3);
+        const unsigned long g1 = OFX::IO::iccProfileGenerations();
+        failures += s.renderAll(3);
+        const unsigned long g2 = OFX::IO::iccProfileGenerations();
+        s.setString("ocioOutputSpace", "sRGB - Display");
+        failures += s.renderAll(3);
+        const unsigned long g3 = OFX::IO::iccProfileGenerations();
+        std::printf("  WritePNG, 3 frames: generated %lu, then %lu, then %lu (another colour space)\n", g1 - g0, g2 - g1, g3 - g2);
+        if ((g1 - g0 != 1) || (g2 - g1 != 0) || (g3 - g2 != 1)) { std::printf("  FAIL: expected 1, 0, 1\n"); ++failures; }
+        std::remove(seq.c_str()); // (this host gives the writer the file param's value, without a frame number)
+        s.setString("ocioOutputSpace", "Raw");
+        if (ok(s.begin(3))) { std::printf("  FAIL: a data colour space: beginSequenceRender succeeded\n"); ++failures; s.end(3); }
+        else { std::printf("  Raw: \"%s\"\n", persistentError().c_str()); }
+    }
+    // an alpha output (WriteOIIO: WritePNG has none): a profile only in an RGB or RGBA image, generated for it
+    {
+        const std::string alpha = outFile + ".alpha.png";
+        const ScopedRemove removeAlpha { alpha };
+        WriterSession s;
+        if (s.create(alpha, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) return failures + 1;
+        s.setString("ocioInputSpace", "Linear Rec.709 - Display");
+        s.setString("ocioOutputSpace", "Display P3 - Display");
+        if (!s.setChoice(kParamICCProfileMode, "From OCIO Colour Space") || !s.setChoice("outputComponents", "Alpha")) return failures + 1;
+        const unsigned long g0 = OFX::IO::iccProfileGenerations();
+        failures += s.renderAll(1);
+        const unsigned long g1 = OFX::IO::iccProfileGenerations();
+        int nchannels = 0;
+        if (auto in = OIIO::ImageInput::open(alpha)) { nchannels = in->spec().nchannels; in->close(); } else { (void)OIIO::geterror(); }
+        std::printf("  WriteOIIO, an alpha output: generated %lu (the file: %d channel(s), %zu bytes of profile)\n", g1 - g0, nchannels,
+                    oiioICCProfile(alpha).size());
+        // (the frames decide: in this host, a multi-plane one, WriteOIIO writes the input's RGBA plane whatever Output
+        // Components says, and that image gets the profile; beginSequenceRender only skips the generation)
+        const bool embedded = !oiioICCProfile(alpha).empty();
+        if ((embedded != (nchannels >= 3)) || ((g1 - g0) != (embedded ? 1u : 0u))) {
+            std::printf("  FAIL: expected a profile, generated once, only in an RGB or RGBA image\n");
+            ++failures;
+        }
+    }
+    // the fallback (an OCIO 1 config without interchange roles, as Natron's): every sequence render ends with its
+    // warning. As Natron renders an image sequence, frames 1 and 2 are two one-frame sequence renders that overlap:
+    // the end of frame 1 posts the warning, the end of frame 2's render clears the persistent message (as
+    // GenericWriterPlugin does after each frame: here, by the test), and the end of frame 2 must post it again.
+    {
+        const std::string v1 = writeOCIO1Config(dir);
+        // (one file name: this host gives the writer the file param's value, without a frame number)
+        const std::string seq = outFile + ".v1.png";
+        const ScopedRemove removePng { seq };
+        WriterParams wp1;
+        wp1.strings = { { "ocioConfigFile", v1 } };
+        WriterSession s;
+        if (v1.empty() || s.create(seq, W, H, 2, wp1, "fr.inria.openfx.WritePNG")) return failures + 1;
+        s.setString("ocioInputSpace", "linear");
+        s.setString("ocioOutputSpace", "sRGB");
+        if (!s.setChoice(kParamICCProfileMode, "From OCIO Colour Space")) return failures + 1;
+        auto takeWarning = []() {
+            std::lock_guard<std::mutex> lock(gMessagesMutex);
+            std::string w;
+            w.swap(gPersistentWarning);
+            return w;
+        };
+        (void)takeWarning();
+        const char* const expected = "assuming its scene_linear colour space has linear Rec.709 primaries";
+        OfxStatus st[6] = { s.begin(1., 1., 1.), s.render(1.), s.begin(2., 2., 1.), s.render(2.), s.end(1., 1., 1.), kOfxStatOK };
+        const std::string w1 = takeWarning(); // (cleared, as by the end of a frame)
+        st[5] = s.end(2., 2., 1.);
+        const std::string w2 = takeWarning();
+        const bool ok1 = std::all_of(std::begin(st), std::end(st), [](OfxStatus x) { return ok(x); });
+        std::printf("  OCIO 1 config, sRGB, overlapping frames (statuses %d %d %d %d %d %d): %zu bytes embedded; warning at the end "
+                    "of frame 1 \"%s\", of frame 2 \"%s\"\n",
+                    st[0], st[1], st[2], st[3], st[4], st[5], oiioICCProfile(seq).size(), w1.c_str(), w2.c_str());
+        if (!ok1 || oiioICCProfile(seq).empty() || (w1.find(expected) == std::string::npos)
+            || (w2.find(expected) == std::string::npos)) {
+            std::printf("  FAIL: expected a profile, and the fallback's warning at the end of both frames\n");
+            ++failures;
+        }
+    }
+#endif
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+int testICCProfile(const std::string& outFile)
+{
+    const char* config = std::getenv("ICC_TEST_OCIO");
+    if (!config || !config[0]) { std::printf("  FAIL: ICC_TEST_OCIO is not set (tests/icc.ocio)\n"); return 1; }
+    // (the directory of the OCIO 1 config and its LUTs: next to the output files)
+    const std::string dir = outFile + ".v1";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    int failures = 0;
+#ifdef OFX_IO_ICC_GENERATOR
+    failures += testICCProfileGenerator(config, dir);
+#else
+    std::printf("  SKIP: the ICC profile generator: not in this build (it needs OpenColorIO 2.2 and lcms2)\n");
+#endif
+    failures += testICCProfileWriters(outFile, config, dir);
+    std::filesystem::remove_all(dir, ec);
+    return failures;
+}
+
 // ---- #294, #296: the PFM plug-ins fail on write errors and on invalid headers (options --pfm-write-errors, --pfm-read-errors) ----
 
 // #476: WriteOIIO, a PFM file of more than 64 MiB (4096x1500 RGB float, 73.7 MB). Before OpenImageIO 3.2.1,
@@ -7669,6 +8278,8 @@ main(int argc, char** argv)
         } else if (mode == "--writeoiio-files") {
             failures = testWriteOIIOFiles(outFile) + testWriteOIIOEXRZstd(outFile) + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
                 + testWriteOIIOTextures(outFile) + testWriteOIIOInteropColorSpace(outFile);
+        } else if (mode == "--icc-profile") {
+            failures = testICCProfile(outFile);
         } else if (mode == "--writer-remove-partial-file") {
             failures = testWriterRemovePartialFile(outFile);
         } else if (mode == "--swscale-exact") {

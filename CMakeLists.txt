@@ -31,7 +31,8 @@
 #   BUILD_TESTING           build the tests of tests/ (tests/CMakeLists.txt), and run them with ctest; IO_TESTS_*:
 #                           see tests/README.md
 #   OFX_IO_WITH_<group>     build the group if its libraries are found (default ON): OCIO EXR FFMPEG OIIO LIBRAW
-#                           PNG SEEXPR RUNSCRIPT
+#                           PNG SEEXPR RUNSCRIPT LCMS2 (LCMS2: the ICC profiles that WriteOIIO and WritePNG generate
+#                           from the OCIO colour space)
 #   OFX_IO_REQUIRE_ALL      fail if a group that is not disabled can't be built (default OFF; for packagers)
 #   IO_HOSTDEMO_TESTS       build openfx's Python host (the ofxh module, OFX_PYTHON_BINDINGS: needs nanobind and
 #                           NumPy); ctest renders every plug-in of the installed bundle with its hostDemo command line,
@@ -111,10 +112,10 @@ message(STATUS "Platform: ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}, bundle
 # ---------------------------------------------------------------------------------------------------------------
 # Dependencies. Each one gives an imported target; a group of plug-ins is only built if its libraries are found,
 # and if its OFX_IO_WITH_<group> option is ON. CMAKE_DISABLE_FIND_PACKAGE_<package> also skips the pkg-config
-# fallbacks (packages: OpenColorIO OpenEXR OpenImageIO LibRaw PNG FFmpeg SeExpr); with OFX_IO_REQUIRE_ALL, that
+# fallbacks (packages: OpenColorIO OpenEXR OpenImageIO LibRaw PNG FFmpeg SeExpr LCMS2); with OFX_IO_REQUIRE_ALL, that
 # counts as "not found": disable the group with OFX_IO_WITH_<group>=OFF instead.
-foreach(_g OCIO EXR FFMPEG OIIO LIBRAW PNG SEEXPR RUNSCRIPT)
-  option(OFX_IO_WITH_${_g} "Build the ${_g} plug-ins (LIBRAW: RAW support in ReadOIIO) if the libraries are found" ON)
+foreach(_g OCIO EXR FFMPEG OIIO LIBRAW PNG SEEXPR RUNSCRIPT LCMS2)
+  option(OFX_IO_WITH_${_g} "Build the ${_g} plug-ins (LIBRAW: RAW support in ReadOIIO; LCMS2: the ICC profiles that WriteOIIO and WritePNG generate) if the libraries are found" ON)
 endforeach()
 # Packagers (e.g. Natron's build-plugins.sh): fail if a group that is not disabled can't be built, rather than
 # silently building a bundle without it
@@ -206,6 +207,13 @@ endif()
 # LibRaw (thread-safe libraw_r), for ReadOIIO's RAW options: PkgConfig::LIBRAW
 if(OFX_IO_WITH_LIBRAW AND NOT CMAKE_DISABLE_FIND_PACKAGE_LibRaw AND PKG_CONFIG_FOUND)
   pkg_check_modules(LIBRAW QUIET IMPORTED_TARGET libraw_r)
+endif()
+
+# LittleCMS 2, for the ICC profiles that WriteOIIO and WritePNG generate from the OCIO colour space (#82):
+# PkgConfig::LCMS2. Optional: without it (or without OpenColorIO 2.2), "From OCIO Colour Space" fails the render with
+# a message, and "From File" still works.
+if(OFX_IO_WITH_LCMS2 AND NOT CMAKE_DISABLE_FIND_PACKAGE_LCMS2 AND PKG_CONFIG_FOUND)
+  pkg_check_modules(LCMS2 QUIET IMPORTED_TARGET lcms2)
 endif()
 
 # libpng and zlib (ReadPNG and WritePNG use both): PkgConfig::LIBPNG, or CMake's PNG::PNG
@@ -334,7 +342,7 @@ endif()
 # /usr/include/opencv4 without libopencv-dev, which makes generation fail. Drop them, also in the targets they
 # link.
 ofx_target_filter_missing_includes(OpenColorIO::OpenColorIO OpenEXR::OpenEXR OpenImageIO::OpenImageIO
-                                   PkgConfig::LIBRAW io_png PkgConfig::FFMPEG SeExpr::SeExpr)
+                                   PkgConfig::LIBRAW io_png PkgConfig::FFMPEG SeExpr::SeExpr PkgConfig::LCMS2)
 
 # ---------------------------------------------------------------------------------------------------------------
 # The IO.ofx bundle
@@ -539,6 +547,29 @@ if(OFX_IO_WITH_RUNSCRIPT)
   io_resources( RunScript/fr.inria.openfx.RunScript.png RunScript/fr.inria.openfx.RunScript.svg)
 else()
   _io_not_built(RUNSCRIPT "RunScript")
+endif()
+
+# The ICC profiles of WriteOIIO and WritePNG (IOSupport/ICCProfile.h, #82), generated with LittleCMS 2 when the bundle
+# has OpenColorIO
+if(_io_src_OIIO OR _io_src_PNG)
+  target_sources(IO PRIVATE IOSupport/ICCProfile.cpp)
+  if(OFX_IO_WITH_OCIO AND TARGET OpenColorIO::OpenColorIO)
+    # the generator also needs OpenColorIO 2.2 (Config::IdentifyInterchangeSpace(), the built-in configs;
+    # IOSupport/ICCProfile.h)
+    set(_io_ocio_version "${OpenColorIO_VERSION}")
+    if(NOT _io_ocio_version)
+      set(_io_ocio_version "${OCIO_PC_VERSION}")
+    endif()
+    if(_io_ocio_version AND _io_ocio_version VERSION_LESS 2.2)
+      _io_not_built(LCMS2 "LCMS2(the ICC profile generator needs OpenColorIO 2.2, found ${_io_ocio_version})")
+    elseif(OFX_IO_WITH_LCMS2 AND TARGET PkgConfig::LCMS2)
+      string(APPEND _io_groups " (ICC profiles with LittleCMS ${LCMS2_VERSION})")
+      target_compile_definitions(IO PRIVATE OFX_IO_USING_LCMS2)
+      target_link_libraries(IO PRIVATE PkgConfig::LCMS2)
+    else()
+      _io_not_built(LCMS2 "LCMS2(lcms2)")
+    endif()
+  endif()
 endif()
 
 # OpenEXR's global thread pool, used by the EXR and OIIO plug-ins (IOSupport/ExrThreads.h)
