@@ -211,7 +211,7 @@ private:
     Int2DParam* _size;
     Double2DParam* _scale;
     BooleanParam* _preservePAR;
-    BooleanParam* _srcClipChanged; // set to true the first time the user connects src
+    BooleanParam* _srcClipChanged; // set to true the first time the user connects src, or edits the size, type or format (#523)
 };
 
 OIIOResizePlugin::OIIOResizePlugin(OfxImageEffectHandle handle)
@@ -627,11 +627,18 @@ OIIOResizePlugin::isIdentity(const IsIdentityArguments& args,
 } // OIIOResizePlugin::isIdentity
 
 void
-OIIOResizePlugin::changedParam(const InstanceChangedArgs& /*args*/,
+OIIOResizePlugin::changedParam(const InstanceChangedArgs& args,
                                const string& paramName)
 {
     // must clear persistent message, or render() is not called by Nuke after an error
     clearPersistentMessage();
+    // a user edit of the output size, type or format before the Source is first connected: changedClip() keeps it,
+    // instead of replacing it with the source's (#523). (An undo of that edit leaves the flag set: the first connection
+    // then keeps the restored values.)
+    if ((args.reason == eChangeUserEdit) && ((paramName == kParamType) || (paramName == kParamFormat) || (paramName == kParamSize))
+        && !_srcClipChanged->getValue()) {
+        _srcClipChanged->setValue(true);
+    }
     if (paramName == kParamType) {
         int type_i;
         _type->getValue(type_i);

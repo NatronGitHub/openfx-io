@@ -891,11 +891,10 @@ ReadEXRPlugin::decode(const string& filename,
     // renderWindow and bounds are in the pixels of the file, at full resolution: GenericReader scales the image
     // afterwards if the render scale is not 1 (or reads a proxy file), and renderScale is always (1,1)
     unused(renderScale);
-    /// we only support RGBA output clip
+    /// we only support RGBA output clip (a failure posts a message and returns kOfxStatFailed: the OFX spec lists no
+    /// other code for it in render, #494)
     if ((pixelComponents != ePixelComponentRGBA) || (pixelComponentCount != 4)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
+        persistentErrorAndThrow(*this, "ReadEXR: can only read RGBA images");
     }
     decodeView(filename, view, nullptr, renderWindow, pixelData, bounds, pixelComponentCount, rowBytes);
 }
@@ -924,9 +923,7 @@ ReadEXRPlugin::decodePlane(const string& filename,
     MultiPlane::ImagePlaneDesc plane, pairedPlane;
     MultiPlane::ImagePlaneDesc::mapOFXComponentsTypeStringToPlanes(rawComponents, &plane, &pairedPlane);
     if ((pixelComponentCount < 1) || (pixelComponentCount > 4) || (plane.getNumComponents() != pixelComponentCount)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
+        persistentErrorAndThrow(*this, "ReadEXR: the image of the layer " + rawComponents + " does not have the components of the layer");
     }
     decodeView(filename, view, &plane, renderWindow, pixelData, bounds, pixelComponentCount, rowBytes);
 }

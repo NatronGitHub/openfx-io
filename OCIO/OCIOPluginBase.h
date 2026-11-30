@@ -61,6 +61,29 @@ protected:
     // To call from changedParam(): records that the user set the premult checkbox.
     void changedPremultParam(const InstanceChangedArgs& args, const std::string& paramName);
 
+    // The checks of the images of the plug-ins (#494). Each fails the render with persistentErrorAndThrow():
+    // kOfxStatFailed and a message, "something wrong, but no error code appropriate, plugin to post message", the code
+    // that the OFX spec lists for render (ofxImageEffect.h, kOfxImageEffectActionRender; the plug-ins returned
+    // kOfxStatErrFormat or kOfxStatErrValue, and no message).
+    // - checkRenderImages(): render() and renderGPU(): checkCopyImage(), checkSameImages() and checkRenderWindow().
+    // - checkCopyImage(): a float RGBA, RGB or Alpha image (copyPixelData()).
+    // - checkSameImages(): the source and output images have the same depth and components (setupAndCopy()).
+    // - checkRenderWindow(): the render window is in the image (bounds).
+    // - checkProcessorComponents(): an RGBA or RGB image, the images that OCIOProcessor takes (apply()).
+    void checkRenderImages(BitDepthEnum srcBitDepth,
+                           PixelComponentEnum srcComponents,
+                           BitDepthEnum dstBitDepth,
+                           PixelComponentEnum dstComponents,
+                           const OfxRectI& renderWindow,
+                           const OfxRectI& dstBounds);
+    void checkCopyImage(BitDepthEnum dstBitDepth, PixelComponentEnum dstComponents);
+    void checkSameImages(BitDepthEnum srcBitDepth,
+                         PixelComponentEnum srcComponents,
+                         BitDepthEnum dstBitDepth,
+                         PixelComponentEnum dstComponents);
+    void checkRenderWindow(const OfxRectI& renderWindow, const OfxRectI& bounds);
+    void checkProcessorComponents(PixelComponentEnum components);
+
     // The processor that makeProcessor() returns, or, if it throws a std::runtime_error (an OCIO::Exception is one;
     // not OFX::Exception::Suite), persistentErrorAndThrow() with its message.
     template <typename F>

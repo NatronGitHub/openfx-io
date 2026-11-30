@@ -492,7 +492,7 @@ if(TARGET io_tests_ofx)
   endif()
 
   # test-oiio-edge: OIIOResize and OIIOText with degenerate inputs, and images they can't render (kOfxStatFailed and a
-  # message, #494), with OpenGL (OIIOText's interact)
+  # message, #494); OIIOResize keeps a size set before the Source is connected (#523); with OpenGL (OIIOText's interact)
   io_test_program(oiio_edge_test OFX SOURCES ${T}/oiio_edge_test.cpp ${_io_plugin_srcs} ${S}/OIIO/OIIOResize.cpp
                   ${S}/OIIO/OIIOText.cpp ${S}/SupportExt/ofxsOGLTextRenderer.cpp ${S}/SupportExt/ofxsOGLFontData.cpp
                   INCLUDES ${S}/openfx/Support/Plugins/include LIBS ${_io_gl_libs})

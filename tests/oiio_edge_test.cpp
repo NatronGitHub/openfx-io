@@ -14,6 +14,8 @@
  *  - OIIOText with a font that doesn't exist: ImageBufAlgo::render_text() fails, and so must the render
  *    (kOfxStatFailed, with an error message about the font); it succeeded, passing the source through without the
  *    text (#295).
+ *  - OIIOResize: the user sets the output Type, Size or Format before the Source is first connected; connecting it then
+ *    keeps them (it replaced them with the source's, #523), and sets the Size from the Source without such an edit.
  *  - OIIOResize and OIIOText with images they can't render (depths that differ or are not supported, a render window
  *    out of the output image): the render fails with kOfxStatFailed, the only failure code the OFX spec lists for it,
  *    and an error message (#494: kOfxStatErrImageFormat, ErrUnsupported, ErrFormat or ErrValue, and no message).
@@ -293,6 +295,70 @@ testChangedClipInfiniteRoD(OfxPlugin* p)
     check(ok(st) && w == INT_MAX && h == INT_MAX, "status %d, size %d x %d (expected %d x %d)", st, w, h, INT_MAX, INT_MAX);
 }
 
+// #523: the user sets the output Type, Size or Format before the Source is first connected (a user edit of the param);
+// connecting the Source then keeps them: it replaced them with the source's size (or a format of that size). The
+// Source is 8x8, which no format has (Type Size, size 8x8, replaced them).
+void
+testUserSizeBeforeConnection(OfxPlugin* p)
+{
+    std::printf("==== the Type, Size or Format set before the Source is first connected are kept (#523) ====\n");
+    const struct {
+        const char* param;
+        int type; // 0: Format, 1: Size, 2: Scale
+        int format; // the Format option (with Type Format)
+    } cases[] = {
+        { "size", 1, -1 },
+        { "type", 2, -1 },
+        { "format", 0, 3 },
+    };
+    for (const auto& c : cases) {
+        Resize r(p);
+        if (!r.created) {
+            check(false, "CreateInstance");
+
+            return;
+        }
+        setOverrideInt(&r.ctx, "type", c.type);
+        r.ctx.params["size"].hasOv = true;
+        r.ctx.params["size"].ov.i = { 100, 50 };
+        if (c.format >= 0) {
+            setOverrideInt(&r.ctx, "format", c.format);
+        }
+        OfxStatus st = instanceChanged(p, r.inst, c.param, kOfxChangeUserEdited, kOfxTypeParameter);
+        r.src()->connected = true;
+        setupClipImage(r.src(), 8, 8, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        r.setSrcRoD(0., 0., 8., 8.);
+        const OfxStatus clipSt = instanceChanged(p, r.inst, kOfxImageEffectSimpleSourceClipName, kOfxChangeUserEdited, kOfxTypeClip);
+        const ParamRec& type = r.ctx.params["type"];
+        const ParamRec& size = r.ctx.params["size"];
+        const ParamRec& format = r.ctx.params["format"];
+        const int t = type.ov.i.empty() ? -1 : type.ov.i[0];
+        const int w = size.ov.i.size() > 0 ? size.ov.i[0] : -1;
+        const int h = size.ov.i.size() > 1 ? size.ov.i[1] : -1;
+        const int f = format.ov.i.empty() ? -1 : format.ov.i[0];
+        check(ok(st) && ok(clipSt) && (t == c.type) && (w == 100) && (h == 50) && ((c.format < 0) || (f == c.format)),
+              "the user set %s, then the Source is connected: type %d, size %d x %d, format %d (expected type %d, size 100 x 50%s)",
+              c.param, t, w, h, f, c.type, (c.format < 0) ? "" : ", format 3");
+    }
+    // without a user edit, the first connection sets the size from the Source, as before
+    {
+        Resize r(p);
+        if (!r.created) {
+            check(false, "CreateInstance");
+
+            return;
+        }
+        r.src()->connected = true;
+        setupClipImage(r.src(), 8, 8, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        r.setSrcRoD(0., 0., 8., 8.);
+        const OfxStatus st = instanceChanged(p, r.inst, kOfxImageEffectSimpleSourceClipName, kOfxChangeUserEdited, kOfxTypeClip);
+        const ParamRec& size = r.ctx.params["size"];
+        const int w = size.ov.i.size() > 0 ? size.ov.i[0] : -1;
+        const int h = size.ov.i.size() > 1 ? size.ov.i[1] : -1;
+        check(ok(st) && (w == 8) && (h == 8), "no user edit, then the Source is connected: size %d x %d (expected 8 x 8)", w, h);
+    }
+}
+
 struct TextRender {
     OfxStatus st;
     int notSource; // the number of output values that are not the source (-1: not rendered)
@@ -425,6 +491,7 @@ main()
     testPreserveParHugeRoD(p);
     testChangedClipInfiniteRoD(p);
     testResizeBadImages(p);
+    testUserSizeBeforeConnection(p);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     testText();
 

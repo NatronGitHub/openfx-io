@@ -320,12 +320,7 @@ OCIOFileTransformPlugin::setupAndCopy(PixelProcessorFilterBase& processor,
 {
     assert(srcPixelData && dstPixelData);
 
-    // make sure bit depths are sane
-    if ((srcPixelDepth != dstPixelDepth) || (srcPixelComponents != dstPixelComponents)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
+    checkSameImages(srcPixelDepth, srcPixelComponents, dstPixelDepth, dstPixelComponents);
 
     std::unique_ptr<const Image> orig((_srcClip && _srcClip->isConnected()) ? _srcClip->fetchImage(time) : nullptr);
 
@@ -380,11 +375,7 @@ OCIOFileTransformPlugin::copyPixelData(bool unpremult,
 {
     assert(srcPixelData && dstPixelData);
     // do the rendering
-    if ((dstBitDepth != eBitDepthFloat) || ((dstPixelComponents != ePixelComponentRGBA) && (dstPixelComponents != ePixelComponentRGB) && (dstPixelComponents != ePixelComponentAlpha))) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
+    checkCopyImage(dstBitDepth, dstPixelComponents);
     if (!unpremult && !premult && !maskmix) {
         copyPixels(*this, renderWindow, renderScale,
                    srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
@@ -509,13 +500,8 @@ OCIOFileTransformPlugin::apply(double time,
                                int pixelComponentCount,
                                int rowBytes)
 {
-    // are we in the image bounds
-    if ((renderWindow.x1 < bounds.x1) || (renderWindow.x1 >= bounds.x2) || (renderWindow.y1 < bounds.y1) || (renderWindow.y1 >= bounds.y2) || (renderWindow.x2 <= bounds.x1) || (renderWindow.x2 > bounds.x2) || (renderWindow.y2 <= bounds.y1) || (renderWindow.y2 > bounds.y2)) {
-        throw std::runtime_error("OCIO: render window outside of image bounds");
-    }
-    if ((pixelComponents != ePixelComponentRGBA) && (pixelComponents != ePixelComponentRGB)) {
-        throw std::runtime_error("OCIO: invalid components (only RGB and RGBA are supported)");
-    }
+    checkRenderWindow(renderWindow, bounds);
+    checkProcessorComponents(pixelComponents);
 
     OCIOProcessor processor(*this);
     // set the images
@@ -616,27 +602,9 @@ OCIOFileTransformPlugin::renderGPU(const RenderArguments& args)
     BitDepthEnum srcBitDepth = srcImg->getPixelDepth();
     PixelComponentEnum srcComponents = srcImg->getPixelComponents();
     BitDepthEnum dstBitDepth = dstImg->getPixelDepth();
-    if ((dstBitDepth != eBitDepthFloat) || (dstBitDepth != srcBitDepth)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
-
     PixelComponentEnum dstComponents = dstImg->getPixelComponents();
-    if (((dstComponents != ePixelComponentRGBA) && (dstComponents != ePixelComponentRGB) && (dstComponents != ePixelComponentAlpha)) || (dstComponents != srcComponents)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
-
-    // are we in the image bounds
     OfxRectI dstBounds = dstImg->getBounds();
-    if ((args.renderWindow.x1 < dstBounds.x1) || (args.renderWindow.x1 >= dstBounds.x2) || (args.renderWindow.y1 < dstBounds.y1) || (args.renderWindow.y1 >= dstBounds.y2) || (args.renderWindow.x2 <= dstBounds.x1) || (args.renderWindow.x2 > dstBounds.x2) || (args.renderWindow.y2 <= dstBounds.y1) || (args.renderWindow.y2 > dstBounds.y2)) {
-        throwSuiteStatusException(kOfxStatErrValue);
-
-        return;
-        // throw std::runtime_error("render window outside of image bounds");
-    }
+    checkRenderImages(srcBitDepth, srcComponents, dstBitDepth, dstComponents, args.renderWindow, dstBounds);
 
     OCIOOpenGLContextData* contextData = NULL;
     if (getImageEffectHostDescription()->isNatron && !args.openGLContextData) {
@@ -721,27 +689,9 @@ OCIOFileTransformPlugin::render(const RenderArguments& args)
     checkBadRenderScaleOrField(dstImg, args);
 
     BitDepthEnum dstBitDepth = dstImg->getPixelDepth();
-    if ((dstBitDepth != eBitDepthFloat) || (dstBitDepth != srcBitDepth)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
-
     PixelComponentEnum dstComponents = dstImg->getPixelComponents();
-    if (((dstComponents != ePixelComponentRGBA) && (dstComponents != ePixelComponentRGB) && (dstComponents != ePixelComponentAlpha)) || (dstComponents != srcComponents)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
-
-    // are we in the image bounds
     OfxRectI dstBounds = dstImg->getBounds();
-    if ((args.renderWindow.x1 < dstBounds.x1) || (args.renderWindow.x1 >= dstBounds.x2) || (args.renderWindow.y1 < dstBounds.y1) || (args.renderWindow.y1 >= dstBounds.y2) || (args.renderWindow.x2 <= dstBounds.x1) || (args.renderWindow.x2 > dstBounds.x2) || (args.renderWindow.y2 <= dstBounds.y1) || (args.renderWindow.y2 > dstBounds.y2)) {
-        throwSuiteStatusException(kOfxStatErrValue);
-
-        return;
-        // throw std::runtime_error("render window outside of image bounds");
-    }
+    checkRenderImages(srcBitDepth, srcComponents, dstBitDepth, dstComponents, args.renderWindow, dstBounds);
 
     const void* srcPixelData = NULL;
     OfxRectI bounds;

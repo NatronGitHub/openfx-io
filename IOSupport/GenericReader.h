@@ -562,6 +562,13 @@ private:
                         const OfxRectI& dstBounds,
                         int dstRowBytes);
 
+    // Can premultPixelData() and unPremultPixelData() process these images? (float RGBA, the same for the source and
+    // the destination)
+    bool isPremultSupported(OFX::PixelComponentEnum srcPixelComponents,
+                            OFX::BitDepthEnum srcPixelDepth,
+                            OFX::PixelComponentEnum dstPixelComponents,
+                            OFX::BitDepthEnum dstBitDepth) const;
+
     void premultPixelData(const OfxRectI& renderWindow,
                           const OfxPointD& renderScale,
                           const void* srcPixelData,

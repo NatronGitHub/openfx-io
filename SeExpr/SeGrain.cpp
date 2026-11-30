@@ -514,8 +514,10 @@ SeGrainPlugin::setupAndProcess(SeGrainProcessorBase& processor,
         checkBadRenderScaleOrField(src, args);
         BitDepthEnum srcBitDepth = src->getPixelDepth();
         PixelComponentEnum srcComponents = src->getPixelComponents();
+        // (the render failures post a message and return kOfxStatFailed: the OFX spec lists no other code for them,
+        // #494)
         if ((srcBitDepth != dstBitDepth) || (srcComponents != dstComponents)) {
-            throwSuiteStatusException(kOfxStatErrImageFormat);
+            OFX::IO::persistentErrorAndThrow(*this, "SeGrain: the source and output images have different bit depths or components.");
         }
     }
     bool doMasking = ((!_maskApply || _maskApply->getValueAtTime(time)) && _maskClip && _maskClip->isConnected());
@@ -585,9 +587,7 @@ SeGrainPlugin::render(const RenderArguments& args)
         renderForComponents<1>(args);
         break;
     default:
-        // std::cout << "components usupported\n";
-        throwSuiteStatusException(kOfxStatErrUnsupported);
-        break;
+        OFX::IO::persistentErrorAndThrow(*this, std::string("SeGrain: unsupported components of the output image: ") + mapPixelComponentEnumToStr(_dstClip->getPixelComponents()));
     } // switch
       // std::cout << "render! OK\n";
 }
@@ -611,8 +611,7 @@ SeGrainPlugin::renderForComponents(const RenderArguments& args)
         renderForBitDepth<float, nComponents, 1>(args);
         break;
     default:
-        // std::cout << "depth usupported\n";
-        throwSuiteStatusException(kOfxStatErrUnsupported);
+        OFX::IO::persistentErrorAndThrow(*this, std::string("SeGrain: unsupported bit depth of the output image: ") + mapBitDepthEnumToStr(dstBitDepth));
     }
 }
 

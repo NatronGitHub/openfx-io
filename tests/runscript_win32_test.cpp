@@ -9,7 +9,10 @@
  * the interpreter search (PATH only, not the current directory), "x.bat." (CVE-2024-43402), a process started
  * with "start" that keeps stderr open, and abort. When RUNSCRIPT_TEST_MODE is set, the child instead floods stderr
  * ("flood"), or prints "\r"-only progress output ("cr"), to test abort and the line splitting (#111), or prints the
- * DACL of a directory ("acl"). PowerShell scripts, wsl, CR line endings and the private temporary directory (#126).
+ * DACL of a directory ("acl"), or where NoDefaultCurrentDirectoryInExePath is in its environment block ("env").
+ * PowerShell scripts, wsl, CR line endings and the private temporary directory (#126). The child's environment
+ * block is sorted, and WSL's bash.exe (in the system directory) is skipped by "#!bash" and rejected by its full path
+ * (#131).
  *
  * MS Windows only (RunScript uses RunScriptPosix.h elsewhere): it does not compile on other systems, where
  * tests/CMakeLists.txt does not build it (#309).
@@ -17,6 +20,11 @@
 
 #if defined(_WIN32) || defined(__WIN32__) || defined(WIN32)
 
+// CompareStringOrdinal (the "env" child mode) is Vista's (as in RunScriptWin32.cpp)
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -25,6 +33,7 @@
 #include <shellapi.h>
 
 #include <cstdio>
+#include <cwchar> // wcslen
 #include <cwctype>
 #include <string>
 #include <vector>
@@ -211,6 +220,36 @@ childModeMain(const wstring& mode)
             return 2;
         }
         std::fprintf(stderr, "aces=%d protected=%d\n", (present && dacl) ? (int)dacl->AceCount : -1, (control & SE_DACL_PROTECTED) ? 1 : 0);
+
+        return 0;
+    }
+    if (mode == L"env") {
+        // print where NoDefaultCurrentDirectoryInExePath is in the environment block: "in order" if the names before
+        // and after it sort before and after it (case-insensitive, ordinal: the order of a sorted block, #131)
+        const wstring name = L"NoDefaultCurrentDirectoryInExePath";
+        vector<wstring> names;
+        wchar_t* block = GetEnvironmentStringsW();
+        for (const wchar_t* e = block; e && *e; e += wcslen(e) + 1) {
+            const wstring entry(e);
+            names.push_back(entry.substr(0, entry.find(L'=', 1)));
+        }
+        if (block) {
+            FreeEnvironmentStringsW(block);
+        }
+        auto compare = [](const wstring& a, const wstring& b) {
+            return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()), TRUE);
+        };
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (compare(names[i], name) == CSTR_EQUAL) {
+                const bool before = (i == 0) || (compare(names[i - 1], name) == CSTR_LESS_THAN);
+                const bool after = (i + 1 == names.size()) || (compare(names[i + 1], name) == CSTR_GREATER_THAN);
+                std::fprintf(stderr, "%s %s (after %s, before %s)\n", wideToUtf8(name).c_str(), (before && after) ? "in order" : "out of order",
+                             (i == 0) ? "-" : wideToUtf8(names[i - 1]).c_str(), (i + 1 == names.size()) ? "-" : wideToUtf8(names[i + 1]).c_str());
+
+                return 0;
+            }
+        }
+        std::fprintf(stderr, "%s is not set\n", wideToUtf8(name).c_str());
 
         return 0;
     }
@@ -738,6 +777,38 @@ main()
             DeleteFileW((dirPath + L"\\cmd.exe").c_str());
             DeleteFileW((dirPath + L"\\powershell.exe").c_str());
             RemoveDirectoryW(dirPath.c_str());
+        }
+
+        // #131: the child's environment block, with NoDefaultCurrentDirectoryInExePath, is sorted, as CreateProcess
+        // wants it (the variable was appended at the end)
+        {
+            SetEnvironmentVariableW(L"RUNSCRIPT_TEST_MODE", L"env");
+            wstring app, cmd;
+            vector<string> errLines;
+            unsigned long code = 0;
+            const bool ok = buildCommandLine(self, L"", vector<wstring>(), &app, &cmd, &cleared(error))
+                && (runProcess(app, cmd, &errLines, &code, &cleared(error)) == eRunOK);
+            SetEnvironmentVariableW(L"RUNSCRIPT_TEST_MODE", NULL);
+            CHECK(ok && (code == 0) && (errLines.size() == 1) && (errLines[0].find("NoDefaultCurrentDirectoryInExePath in order") == 0),
+                  ("the environment block of the child is sorted: " + error + show(errLines)).c_str());
+        }
+
+        // #131: WSL's bash.exe, in the system directory, is skipped by "#!bash" (another bash in the PATH, or none, is
+        // found), and rejected by its full path, as wsl is (skipped if WSL is not installed)
+        {
+            const wstring wslBash = sys + L"\\bash.exe";
+            if (GetFileAttributesW(wslBash.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                std::printf("  SKIPPED: no %s (WSL)\n", wideToUtf8(wslBash).c_str());
+            } else {
+                SetEnvironmentVariableW(L"PATH", sys.c_str());
+                const bool found = resolveProgram(L"bash", false, &path, &cleared(error));
+                CHECK(!found, ("#!bash does not find WSL's bash.exe in the system directory: " + (found ? wideToUtf8(path) : error)).c_str());
+                SetEnvironmentVariableW(L"PATH", oldPath.c_str());
+                vector<string> errLines;
+                unsigned long code = 0;
+                CHECK(runScript("#!" + wideToUtf8(wslBash) + "\n", args, &errLines, &code, &cleared(error)) == eRunFailed,
+                      ("#!<system directory>\\bash.exe is an error: " + error).c_str());
+            }
         }
 
         // the script is in a private directory, removed afterwards

@@ -403,8 +403,11 @@ public:
     {
     }
 
+    // checks the image before the processing threads start: RGBA or RGB (#494)
+    void preProcess() OVERRIDE;
+
     // and do some processing
-    void multiThreadProcessImages(const OfxRectI& procWindow, const OfxPointD& rs);
+    void multiThreadProcessImages(const OfxRectI& procWindow, const OfxPointD& rs) OVERRIDE;
 
     void setProcessor(const OCIO_NAMESPACE::ConstProcessorRcPtr& proc)
     {

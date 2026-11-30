@@ -1146,8 +1146,10 @@ ReadPNGPlugin::decode(const string& filename,
                       int rowBytes)
 {
     if ((pixelComponents != ePixelComponentRGBA) && (pixelComponents != ePixelComponentRGB) && (pixelComponents != ePixelComponentXY) && (pixelComponents != ePixelComponentAlpha)) {
+        // (the failures of decode() post a message and return kOfxStatFailed, the code that the OFX spec lists for
+        // render, #494)
         setPersistentMessage(Message::eMessageError, "", "ReadPNG: can only read RGBA, RGB, XY or Alpha components images");
-        throwSuiteStatusException(kOfxStatErrFormat);
+        throwSuiteStatusException(kOfxStatFailed);
 
         return;
     }
@@ -1170,7 +1172,7 @@ ReadPNGPlugin::decode(const string& filename,
     int interlaceType = PNG_INTERLACE_NONE;
     if (!getPNGInfo(f.png, f.info, f.file, &x1, &y1, &width, &height, &par, &nChannels, &bitdepth, &realbitdepth, &colorType, 0, 0, &interlaceType, 0, 0, 0, 0, 0, 0, 0, 0)) {
         setPersistentMessage(Message::eMessageError, "", "ReadPNG: cannot read " + filename + ": " + f.error.text());
-        throwSuiteStatusException(kOfxStatErrFormat);
+        throwSuiteStatusException(kOfxStatFailed);
 
         return;
     }
@@ -1191,7 +1193,7 @@ ReadPNGPlugin::decode(const string& filename,
         break;
     default:
         setPersistentMessage(Message::eMessageError, "", "This plug-in only supports images with 1 to 4 channels");
-        throwSuiteStatusException(kOfxStatErrFormat);
+        throwSuiteStatusException(kOfxStatFailed);
 
         return;
     }
@@ -1237,7 +1239,7 @@ ReadPNGPlugin::decode(const string& filename,
 
     if (!readPNGRows(f.png, interlaced, interlaced ? &row_pointers[0] : NULL, tmpData, firstRow, lastRow, pngRowBytes)) {
         setPersistentMessage(Message::eMessageError, "", "ReadPNG: cannot read " + filename + ": " + f.error.text());
-        throwSuiteStatusException(kOfxStatErrFormat);
+        throwSuiteStatusException(kOfxStatFailed);
 
         return;
     }
