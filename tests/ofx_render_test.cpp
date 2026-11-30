@@ -140,7 +140,8 @@
  *     - each DNxHR profile below 256x120 (FFmpeg's encoder limit, issue #248): beginSequenceRender fails with a message
  *       that gives the limit and the image size; at 256x120 and 257x121, the movie is encoded with the CID of the profile
  *     - 1080i with the Field Order (issue #332), the thin-raster sizes 1440x1080 and 960x720 (issue #314) and DNxHR 444
- *       Y'CbCr (issue #315): the CID, interlacing, size, sample aspect ratio and pixel format, or a clear error
+ *       Y'CbCr (issue #315): the CID, interlacing, size, sample aspect ratio and pixel format, or a clear error; a
+ *       resized image keeps its shape: its sample aspect ratio is scaled (issue #514)
  *
  *   WriteFFmpeg Field Order (issue #332), with --field-order; Codec menu FourCCs and Y'CbCr tags (issues #344, #340),
  *   with --generic-tags; refusal reasons of WriteFFmpeg and ReadFFmpeg (issue #209), with --refusal-messages; the alpha
@@ -190,7 +191,8 @@
  *     - a sequence of 3 frames generates the profile once, a second render none, another colour space once more; an
  *       alpha output: a profile only in an RGB or RGBA image; a data colour space fails beginSequenceRender; with the
  *       OCIO 1 config, each of two overlapping one-frame sequence renders (as Natron's) ends with the fallback's
- *       warning
+ *       warning; not after a sequence that embedded no profile (WriteOIIO, an EXR file after a PNG file), and never
+ *       instead of the error of a failed frame (issue #527)
  *     - the version 2.4 profiles have zero header bytes 84-99 (no profile ID, a version 4 field)
  *
  *   A writer of image files removes the partial file of a failed or aborted render (issue #251), with the option
@@ -4568,6 +4570,59 @@ static int testICCProfileWriters(const std::string& outFile, const std::string& 
             ++failures;
         }
     }
+    // #527: the fallback's warning only after a sequence render that embedded the profile, and never instead of the
+    // error of a failed frame
+    {
+        const std::string v1 = writeOCIO1Config(dir);
+        const std::string png = outFile + ".i527.png", exr = outFile + ".i527.exr";
+        const ScopedRemove removePng { png }, removeExr { exr };
+        WriterParams wp1;
+        wp1.strings = { { "ocioConfigFile", v1 } };
+        const char* const expected = "assuming its scene_linear colour space has linear Rec.709 primaries";
+        auto warning = []() { std::lock_guard<std::mutex> lock(gMessagesMutex); return gPersistentWarning; };
+        {
+            // WriteOIIO: a PNG file embeds the profile (the warning), then the file is an EXR one, which holds none
+            WriterSession s;
+            if (v1.empty() || s.create(png, W, H, 1, wp1, "fr.inria.openfx.WriteOIIO")) return failures + 1;
+            s.setString("ocioInputSpace", "linear");
+            s.setString("ocioOutputSpace", "sRGB");
+            if (!s.setChoice(kParamICCProfileMode, "From OCIO Colour Space")) return failures + 1;
+            msgClear(nullptr);
+            const int failedPng = s.renderAll(1);
+            const std::string wPng = warning();
+            s.setFilename(exr);
+            s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName);
+            s.setString("ocioOutputSpace", "sRGB"); // (the file change guessed another one: the profile's again)
+            msgClear(nullptr);
+            const int failedExr = s.renderAll(1);
+            const std::string wExr = warning();
+            std::printf("  WriteOIIO, OCIO 1 config: warning after the PNG file \"%s\", after the EXR file \"%s\"\n", wPng.c_str(), wExr.c_str());
+            if (failedPng || failedExr || (wPng.find(expected) == std::string::npos) || !wExr.empty()) {
+                std::printf("  FAIL: expected the fallback's warning after the PNG file only (issue #527)\n");
+                ++failures;
+            }
+        }
+        {
+            // WritePNG: frame 1 is written, frame 2 fails (its directory does not exist): the end keeps frame 2's error
+            WriterSession s;
+            if (v1.empty() || s.create(png, W, H, 2, wp1, "fr.inria.openfx.WritePNG")) return failures + 1;
+            s.context().params[kOfxImageEffectFileParamName].stringAtTime = [&](double t) {
+                return (t < 2.) ? png : dir + "/i527-no-such-dir/frame2.png";
+            };
+            s.setString("ocioInputSpace", "linear");
+            s.setString("ocioOutputSpace", "sRGB");
+            if (!s.setChoice(kParamICCProfileMode, "From OCIO Colour Space")) return failures + 1;
+            msgClear(nullptr);
+            const OfxStatus st[4] = { s.begin(1., 2., 1.), s.render(1.), s.render(2.), s.end(1., 2., 1.) };
+            const std::string error = persistentError();
+            std::printf("  WritePNG, OCIO 1 config, frame 2 fails (statuses %d %d %d %d): error after the end \"%s\", warning \"%s\"\n",
+                        st[0], st[1], st[2], st[3], error.c_str(), warning().c_str());
+            if (!ok(st[0]) || !ok(st[1]) || ok(st[2]) || !ok(st[3]) || (error.find("frame2.png") == std::string::npos)) {
+                std::printf("  FAIL: expected frame 2's error after the end of the sequence render (issue #527)\n");
+                ++failures;
+            }
+        }
+    }
 #endif
     if (!failures) std::printf("  PASS\n");
     return failures;
@@ -4787,6 +4842,7 @@ int testWriterRenderScale(const std::string& outFile)
         for (int t = 1; t <= N; ++t) failed += ok(s.render(t)) ? 0 : 1;
         expect(!failed, "beginSequenceRender and the renders at scale 1 succeed (error: \"" + persistentError() + "\")");
         msgClear(nullptr);
+        // (#507: no begin was rejected, so an end at another render scale than the active render's is its end)
         const OfxStatus st = s.end(N, 0.5);
         const std::string error = persistentError();
         expect(ok(st) && error.empty(), "endSequenceRender at scale 0.5 succeeds (" + std::to_string(st) + "), without a message: \"" + error + "\"");
@@ -7062,6 +7118,7 @@ int testWriterNoOverwrite(const std::string& outFile)
         OfxStatus st = s.begin(N);
         const OfxStatus overlapping = s.begin(N);
         const std::string error = persistentError();
+        s.end(N); // (its end, as Natron sends it after a failed begin: it does not end the active one, #507)
         expect(!ok(overlapping) && (error.find("Another render") != std::string::npos),
                "a sequence render that begins while one is active fails (" + std::to_string(overlapping) + ", \"" + error + "\")");
         msgClear(nullptr);
@@ -7100,6 +7157,87 @@ int testWriterNoOverwrite(const std::string& outFile)
         expect(!failedAgain && (y1 >= 0) && (y1 != y0),
                "with Overwrite checked, the movie is written again, with the other image: Y' " + std::to_string(y1) + ", was " + std::to_string(y0)
                    + " (error: \"" + persistentError() + "\")");
+    }
+    std::remove(file.c_str());
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #507: a sequence render of a movie that begins while another one is active fails, and its endSequenceRender, if
+// the host sends it (Natron does; the OFX spec does not say), must not end the active render: it used to close the
+// movie, whose next frames then failed. GenericWriter tells the ends apart by their arguments (render scale,
+// interactive), and by the rejected begins it saw. The hosts:
+//   - "end": the rejected begin's end comes at once (Natron), with the same arguments (scale 1: counted), or at
+//     render scale 0.5 (writers render at scale 1 only);
+//   - "no end": no end for the rejected begin, at scale 0.5 or interactive (other arguments): the active render's own
+//     end must still end it (a counted end would leave the movie without its trailer, and the instance locked);
+//   - "reverse": a begin at scale 0.5 is rejected while nothing is active, and its end comes after a new begin;
+//   - "another end": a begin at scale 0.5 is rejected and ended, then the active render is ended at scale 0.5 (a
+//     host whose end has other arguments than its begin, as test-writer-render-scale's): that end is its end.
+// The active render must write all its frames, and the next render of the instance must work.
+int testWriterOverlappingBeginEnd(const std::string& outFile)
+{
+    const int W = 64, H = 48, N = 3;
+    const std::string file = outFile + ".i507.mov";
+    std::printf("==== WriteFFmpeg: the end of a rejected begin does not end the active movie render (issue #507) ====\n");
+    int failures = 0;
+    const Expect expect { failures };
+    struct Case {
+        const char* name;
+        double scale;     // the render scale of the rejected begin
+        bool interactive; // kOfxPropIsInteractive of the rejected begin
+        bool end;         // the host sends the end of the rejected begin
+        bool reverse;     // rejected before the active render begins, ended after
+        double endScale = 1.; // the render scale of the active render's end
+    };
+    const Case cases[] = {
+        { "overlapping, scale 1, then its end", 1., false, true, false },
+        { "overlapping, scale 0.5, then its end", 0.5, false, true, false },
+        { "overlapping, scale 0.5, no end", 0.5, false, false, false },
+        { "overlapping, interactive, no end", 1., true, false, false },
+        { "scale 0.5 while nothing is active, its end after a new begin", 0.5, false, true, true },
+        { "overlapping, scale 0.5, then its end, and the active render's end at scale 0.5", 0.5, false, true, false, 0.5 },
+    };
+    for (const Case& c : cases) {
+        std::remove(file.c_str());
+        WriterSession s;
+        if (s.create(file, W, H, N, WriterParams())) return failures + 1;
+        msgClear(nullptr);
+        OfxStatus st = kOfxStatOK, rejected = kOfxStatOK, rejectedEnd = kOfxStatOK;
+        std::string error;
+        auto reject = [&]() {
+            s.setInteractive(c.interactive);
+            rejected = s.begin(N, c.scale);
+            error = persistentError();
+            s.setInteractive(false);
+        };
+        auto endRejected = [&]() {
+            s.setInteractive(c.interactive);
+            rejectedEnd = s.end(N, c.scale);
+            s.setInteractive(false);
+        };
+        if (c.reverse) {
+            reject();
+            st = s.begin(N);
+            endRejected();
+        } else {
+            st = s.begin(N);
+            reject();
+            if (c.end) endRejected();
+        }
+        expect(ok(st) && !ok(rejected), std::string(c.name) + ": the begin is rejected (" + std::to_string(rejected) + ", \"" + error + "\")");
+        msgClear(nullptr);
+        int failed = ok(rejectedEnd) ? 0 : 1;
+        for (int t = 1; t <= N; ++t) failed += ok(s.render(t)) ? 0 : 1;
+        failed += ok(s.end(N, c.endScale)) ? 0 : 1;
+        int nFrames = 0, nIFrames = 0;
+        expect(!failed && !probeVideoFrames(file, &nFrames, &nIFrames) && (nFrames == N),
+               std::string(c.name) + ": the active render writes the movie: " + std::to_string(nFrames) + " frames (error: \"" + persistentError() + "\")");
+        std::remove(file.c_str());
+        msgClear(nullptr);
+        const int failedAgain = s.renderAll(N);
+        expect(!failedAgain && !probeVideoFrames(file, &nFrames, &nIFrames) && (nFrames == N),
+               std::string(c.name) + ": the next render writes the movie: " + std::to_string(nFrames) + " frames");
     }
     std::remove(file.c_str());
     if (!failures) std::printf("  PASS\n");
@@ -7221,12 +7359,13 @@ int testWriteFFmpegInteractive(const std::string& outFile)
 
 // #457: GenericWriter's Input Premult (WritePFM) follows the premultiplication of the input when it is connected (a user
 // edit of the Source clip), unless the user set it: some hosts connect the input of a loaded project with a user edit,
-// which overwrote the saved value. The saved inputPremultSet param tells that the user set it.
+// which overwrote the saved value. The saved inputPremultSet param tells that the user set it. The Output Components
+// are kept (#522: DEBUG builds set them from the input).
 int testWriterInputConnect(const std::string& outFile)
 {
     const int W = 16, H = 8;
     const std::string file = outFile + ".i457.pfm";
-    std::printf("==== WritePFM: connecting the input sets Input Premult, unless the user set it (issue #457) ====\n");
+    std::printf("==== WritePFM: connecting the input sets Input Premult, unless the user set it, and keeps the Output Components (issues #457, #522) ====\n");
     int failures = 0;
     const Expect expect { failures };
     // the user connects the Source clip, with premultiplication premult (Input Premult: 0 Opaque, 1 PreMultiplied,
@@ -7258,6 +7397,20 @@ int testWriterInputConnect(const std::string& outFile)
             ++failures;
         } else {
             expect(ok(connect(s, kOfxImageOpaque)) && (premult(s) == 2), "a loaded project, set by the user: kept (" + std::to_string(premult(s)) + ")");
+        }
+    }
+    {
+        // #522: the Output Components of a loaded project (RGB) are kept when an RGBA input is connected: DEBUG builds
+        // (test-writer-input-connect-debug) set them from the input
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WritePFM") || !s.setChoice("outputComponents", "RGB")) {
+            ++failures;
+        } else {
+            const int rgb = choiceIndex(s.context(), "outputComponents", "RGB");
+            const OfxStatus st = connect(s, kOfxImagePreMultiplied);
+            const int comps = paramInt(&s.context().params["outputComponents"], 0);
+            expect(ok(st) && (comps == rgb), "Output Components RGB, then an RGBA input is connected: kept (" + std::to_string(comps)
+                       + ", RGB is " + std::to_string(rgb) + ")");
         }
     }
     if (!failures) std::printf("  PASS\n");
@@ -7422,6 +7575,10 @@ const DNxHDFieldsCase kDNxHDFieldsCases[] = {
     { "DNxHD 145 960x720p, PAR 4/3", 8, 960, 720, 0, 23.976, 4. / 3., 1258, nullptr, 960, 720, AV_FIELD_PROGRESSIVE, "yuv422p" },
     // the other DNxHD profiles have no thin-raster CID: resized to 1920x1080, as before
     { "DNxHD 220 1440x1080p: resized to 1920x1080", 7, 1440, 1080, 0, 25., 1., 1238, nullptr, 1920, 1080, AV_FIELD_PROGRESSIVE, "yuv422p" },
+    // #514: resized to 1920x1080, with the pixel aspect ratio that keeps the shape of the image: 1:1 for HDV (PAR
+    // 4/3), 3:4 for PAL 4:3 (PAR 16/15)
+    { "DNxHD 220 1440x1080p, PAR 4/3: resized to 1920x1080, square pixels", 7, 1440, 1080, 0, 25., 4. / 3., 1238, nullptr, 1920, 1080, AV_FIELD_PROGRESSIVE, "yuv422p" },
+    { "DNxHD 36 720x576p, PAR 16/15: resized to 1920x1080, PAR 3/4", 9, 720, 576, 0, 25., 16. / 15., 1253, nullptr, 1920, 1080, AV_FIELD_PROGRESSIVE, "yuv422p" },
     // #315: DNxHR 444 as Y'CbCr 4:4:4 (new option), and DNxHR 444 still RGB
     { "DNxHR 444 Y'CbCr", 10, 1920, 1080, 0, 25., 1., 1270, nullptr, 1920, 1080, AV_FIELD_PROGRESSIVE, "yuv444p10le" },
     { "DNxHR 444 (RGB)", 0, 1920, 1080, 0, 25., 1., 1270, nullptr, 1920, 1080, AV_FIELD_PROGRESSIVE, "gbrp10le" },
@@ -7473,9 +7630,10 @@ int testDNxHDFieldsAndRasters(const std::string& outFile)
                    + " (" + fieldOrderName(c.outField) + ")");
         expect((v.width == c.outW) && (v.height == c.outH), "size " + std::to_string(v.width) + "x" + std::to_string(v.height) + ", expected "
                    + std::to_string(c.outW) + "x" + std::to_string(c.outH));
-        const AVRational expectedSar = av_d2q(c.par, 255);
+        // the shape of the image is kept when it is resized (#514): the input's PAR, times inW*outH/(outW*inH)
+        const AVRational expectedSar = av_d2q(c.par * c.W * c.outH / ((double)c.outW * c.H), 255);
         const bool squarePixels = (v.sar.num == 0) || (v.sar.num == v.sar.den); // (0:1: unknown, i.e. square)
-        expect((c.par == 1.) ? squarePixels : (av_cmp_q(v.sar, expectedSar) == 0), "sample aspect ratio " + std::to_string(v.sar.num) + ":" + std::to_string(v.sar.den) + ", expected "
+        expect((expectedSar.num == expectedSar.den) ? squarePixels : (av_cmp_q(v.sar, expectedSar) == 0), "sample aspect ratio " + std::to_string(v.sar.num) + ":" + std::to_string(v.sar.den) + ", expected "
                    + std::to_string(expectedSar.num) + ":" + std::to_string(expectedSar.den));
         if (c.pixFmt) expect(v.pixFmt == c.pixFmt, "pixel format " + v.pixFmt + ", expected " + c.pixFmt);
         if (c.profile == 10) {
@@ -8310,6 +8468,8 @@ main(int argc, char** argv)
             failures = testReadPFMHeaderSize(outFile);
         } else if (mode == "--writer-no-overwrite") {
             failures = testWriterNoOverwrite(outFile);
+        } else if (mode == "--writer-overlapping-begin-end") {
+            failures = testWriterOverlappingBeginEnd(outFile);
         } else if (mode == "--writer-image-overlapping-begins") {
             failures = testWriterImageOverlappingBegins(outFile);
         } else if (mode == "--writer-file-change-during-render") {

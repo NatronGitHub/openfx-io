@@ -31,7 +31,7 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
 * `IO_TESTS_TIMEOUT` (1800): the time limit of each test, in seconds (`test-ffmpeg`: twice as much);
 * `IO_TESTS_FUZZ_OPS` (2000): the operations of each short fuzz run of `test-ocio-anim`;
 * `IO_TESTS_SANITIZERS` (OFF): also `test-ofx14-scan-asan` (and `-full`), `test-exr-tsan`, `test-exr-ubsan`,
-  `test-exr-multiplanar-tsan`, `test-exr-multiplanar-ubsan`, `test-oiio-layer-menu-tsan`, `test-oiio-threads-tsan`,
+  `test-exr-multiplanar-tsan`, `test-exr-multiplanar-ubsan`, `test-writer-input-connect-ubsan-debug`, `test-oiio-layer-menu-tsan`, `test-oiio-threads-tsan`,
   `test-ocio-processor-cache-tsan` (and `-renders-tsan`), `test-exr-tsan-debug`, `test-reader-hooks-tsan-debug`,
   `test-readffmpeg-views-concurrent-tsan` and `test-writeffmpeg-codec-edit-during-begin-tsan` (it needs a compiler with
   `-fsanitize=address,thread,undefined`, and does nothing on MS Windows, where MinGW has no sanitizer runtime):
@@ -73,7 +73,7 @@ test-ofx      # OFX entry-point + action tests (plugin code linked directly)
 test-render   # full WriteFFmpeg encode -> ReadFFmpeg decode round-trip
 test-dnxhr444-noise # WriteFFmpeg DNxHR 444 on binary RGB noise: FFmpeg's encoder must not abort (#267)
 test-writeffmpeg-begin-failure # WriteFFmpeg: a failed beginSequenceRender after a render, then endSequenceRender (#289)
-test-writeffmpeg-dnxhd-profiles # WriteFFmpeg: each DNxHD/DNxHR profile in 1080p and 720p uses the expected CID (#305); DNxHR below 256x120 fails clearly (#248); 1080i (#332), thin raster (#314), DNxHR 444 Y'CbCr (#315)
+test-writeffmpeg-dnxhd-profiles # WriteFFmpeg: each DNxHD/DNxHR profile in 1080p and 720p uses the expected CID (#305); DNxHR below 256x120 fails clearly (#248); 1080i (#332), thin raster (#314), DNxHR 444 Y'CbCr (#315); a resized image keeps its shape (#514)
 test-writeffmpeg-field-order # WriteFFmpeg: ProRes and v210 movies have the field order of the Field Order param (#332)
 test-writeffmpeg-generic-tags # WriteFFmpeg: Codec menu FourCCs, Y'CbCr range and NCLC tags from FFmpeg's generic API (#344, #340)
 test-writeffmpeg-rawvideo-riff # WriteFFmpeg rawvideo in AVI and Matroska: the RIFF pixel formats round-trip, and the selected formats (#344)
@@ -83,7 +83,7 @@ test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd warning (#171); PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82)
-test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82)
+test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527)
 test-writer-remove-partial-file # a failed or aborted render of an image file leaves no partial file (#251; the WritePNG part: not on MS Windows, needs libpng)
 test-swscale-exact # ReadFFmpeg/WriteFFmpeg Y'CbCr <-> RGB conversions give exact values (#207, #220, #316)
 test-writeffmpeg-param-change # WriteFFmpeg: param and clip changes, sync private data, during a render (#304)
@@ -100,10 +100,12 @@ test-pfm-write-errors # WritePFM fails the render on a full disk (#294; not on M
 test-pfm-read-errors # ReadPFM's RoD fails on a header with an invalid size (#296)
 test-writer-render-scale # a writer at render scales 0.5 and 0.75 fails with an error message (#438, #194); its end succeeds
 test-writer-no-overwrite # WriteFFmpeg, Overwrite unchecked: a new movie is written; an existing one fails the render and is kept (#470)
+test-writer-overlapping-begin-end # WriteFFmpeg: the end of a rejected begin (or none) doesn't end the active movie render (#507)
 test-writer-image-overlapping-begins # two overlapping one-frame sequence renders of an image writer both succeed (#470)
 test-writer-file-change-during-render # WriteFFmpeg: a file change from .mov to .png during a render doesn't block the next one (#470)
 test-writeffmpeg-interactive # WriteFFmpeg writes a movie when the host sets kOfxPropIsInteractive for several frames (#460)
-test-writer-input-connect # connecting the input keeps the Input Premult that the user set (#457)
+test-writer-input-connect # connecting the input keeps the Input Premult that the user set (#457), and the Output Components (#522)
+test-writer-input-connect-ubsan-debug # the same in a DEBUG build, with UBSan (#522; IO_TESTS_SANITIZERS)
 test-spec-statuses # the writers fail with kOfxStatFailed and a message; the test host brackets instanceChanged (#473, #474)
 test-writer-int-ranges # GenericWriter and WriteFFmpeg with host values out of the range of int, with UBSan (#184)
 test-readffmpeg-views-concurrent # ReadFFmpeg: concurrent renders of the views of a stereo movie get their own view (#291)
@@ -399,6 +401,9 @@ aspect ratio and pixel format:
   DNxHR, and 1280x720 interlaced must fail with a message that says why;
 - thin raster: DNxHD 145 writes 1440x1080p (CID 1259), 1440x1080i (1244) and 960x720p (1258) as they are, with the
   4/3 pixel aspect ratio of the input (the project's); DNxHD 220 still resizes 1440x1080 to 1920x1080 (CID 1238);
+- a resized image keeps its shape (issue [#514](https://github.com/NatronGitHub/openfx-io/issues/514)): the sample
+  aspect ratio is the input's times inW·outH/(outW·inH), so DNxHD 220 makes 1440x1080 PAR 4/3 square pixels (1:1), and
+  DNxHD 36 makes 720x576 PAR 16/15 into 1920x1080 with 3:4 (on master, both kept the input's PAR);
 - DNxHR 444 Y'CbCr is CID 1270 in `yuv444p10le`, with the BT.709 matrix and video range; DNxHR 444 stays `gbrp10le`.
 
 `test-writeffmpeg-field-order` (issue [#332](https://github.com/NatronGitHub/openfx-io/issues/332)) runs
@@ -624,7 +629,7 @@ the file, instead of giving the host that RoD; a valid 3x2 header gives the RoD 
 (GenericWriter) at render scales 0.5 and 0.75. `beginSequenceRender` and `render` must fail with an error message
 that says why, and write no file; `isIdentity` must say "not an identity", without a message (it used to fail with no
 message, #194); `endSequenceRender` must succeed, without a message (it fetches no image either), and end WriteFFmpeg's
-movie, which must have all its frames before the instance is destroyed (the end used to fail with no message, and
+movie (no begin was rejected, #507), which must have all its frames before the instance is destroyed (the end used to fail with no message, and
 leave the movie open); `getRegionOfDefinition` must fail without a message, since Natron calls it at scale 0.5 to find
 out whether a plug-in supports render scales. At scale 1, the same instance writes the file. `test-runscript` checks
 the same message for RunScript's render (`runscript_render_test`, POSIX only), which also checks that a short write of
@@ -636,10 +641,20 @@ succeed, and update RunScript's params (they used to fail with no message, #194:
 `test-writer-no-overwrite` (issue #470) runs `ofx_render_test OUT --writer-no-overwrite`: WriteFFmpeg with
 "Overwrite" unchecked renders 3 frames to a new movie, which must have 3 frames (on master, `beginEncode()` created
 the file, which `renderFile()` took for an existing one: every frame was skipped and the render failed). A second
-`beginSequenceRender` during that render must fail with "Another render is currently active", and the first render
-must still write its 3 frames. A second instance renders another image to the same movie: its `beginSequenceRender` must
+`beginSequenceRender` during that render must fail with "Another render is currently active", and after its
+`endSequenceRender` (#507) the first render must still write its 3 frames. A second instance renders another image to the same movie: its `beginSequenceRender` must
 fail, with an error that says that the movie exists and "Overwrite" is unchecked, and the movie must be unchanged
 byte for byte. With "Overwrite" checked, the movie is written again.
+
+`test-writer-overlapping-begin-end` (issue #507) runs `ofx_render_test OUT --writer-overlapping-begin-end`: on a
+WriteFFmpeg instance, a sequence render of 3 frames begins, and a second `beginSequenceRender` is rejected. Five host
+orders: its `endSequenceRender` follows at once (as Natron sends it), at render scale 1 or 0.5; no end at all, for
+a begin at scale 0.5 or an interactive one; a begin at scale 0.5 rejected while nothing is active, whose end comes
+after the active render began; and a rejected begin at scale 0.5 and its end, then the active render's end at scale
+0.5 (an end with other arguments than its begin, which is still its end). The active render must then write its 3
+frames and end, and the next render of the instance must write the movie again. On master, the rejected begin's end
+closed the movie: the frames failed. GenericWriter tells the ends apart by their arguments (render scale,
+interactive) and by the rejected begins it saw.
 
 `test-writer-image-overlapping-begins` (issue #470) runs `ofx_render_test OUT --writer-image-overlapping-begins`:
 the guard against overlapping sequence renders is for movies only. A host renders each frame of an image writer as
@@ -663,6 +678,9 @@ WritePFM (GenericWriter) is connected with a user edit (`kOfxActionInstanceChang
 hosts do when they load a project. On a new instance, its premultiplication sets Input Premult, also for another
 input; once the user set Input Premult (a user edit of the param), connecting an input keeps it. An instance created
 with the saved values of a project in which the user set it (`inputPremultSet`) keeps it when the input is connected.
+Output Components set to RGB is kept when an RGBA input is connected (issue #522). `test-writer-input-connect-ubsan-debug` (with `IO_TESTS_SANITIZERS`) runs the same in
+`ofx_render_test_ubsan_debug`, a DEBUG build with UBSan's checks of `ofx_render_test_ubsan`: on master, DEBUG builds
+set the Output Components from the input.
 
 `test-spec-statuses` (issues #473 and #474) runs `ofx_render_test OUT --spec-statuses`. A failed `render` or
 `beginSequenceRender` of a writer must return `kOfxStatFailed` with a persistent error message, the failure that the

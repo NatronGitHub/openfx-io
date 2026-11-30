@@ -5519,7 +5519,16 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     setColorTags(avCodecContext, _streamVideo.stream, targetPixelFormat);
 
     avCodecContext->bits_per_raw_sample = FFmpeg::pixelFormatBitDepth(targetPixelFormat);
-    avCodecContext->sample_aspect_ratio = av_d2q(pixelAspectRatio, 255);
+    // #514: an image that configureVideoStream() resized (e.g. DNxHD, to 1920x1080) keeps its shape: the pixel aspect
+    // ratio, times srcWidth*dstHeight/(dstWidth*srcHeight) (e.g. 1:1 for 1440x1080 at 4/3)
+    const int srcWidth = rodPixel.x2 - rodPixel.x1;
+    const int srcHeight = rodPixel.y2 - rodPixel.y1;
+    double sar = pixelAspectRatio;
+    if ((srcWidth > 0) && (srcHeight > 0) && (avCodecContext->width > 0) && (avCodecContext->height > 0)
+        && ((srcWidth != avCodecContext->width) || (srcHeight != avCodecContext->height))) {
+        sar *= ((double)srcWidth * avCodecContext->height) / ((double)avCodecContext->width * srcHeight);
+    }
+    avCodecContext->sample_aspect_ratio = av_d2q(sar, 255);
     // configureVideoStream() set the stream's sample aspect ratio to QuickTime's value for the usual pixel aspect
     // ratios, or else to 1:1. avformat_write_header() fails ("Aspect ratio mismatch between muxer and encoder
     // layer") if the stream's and the codec's differ (by more than 0.4%), e.g. for a PAR of 16/15 (PAL SD,

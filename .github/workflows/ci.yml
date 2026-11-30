@@ -329,7 +329,7 @@ jobs:
           # can't suppress without "unlock of an unlocked mutex" reports (see there): test-ocio-processor-cache-tsan (its
           # purges during renders; test-ocio-processor-cache-renders-tsan runs the rest) and the exr-*-tsan tests. They
           # stay registered and run locally (e.g. macOS, where TSan ignores uninstrumented libraries). Runs here: the ASan
-          # and UBSan tests, and 6 TSan tests (10 tests).
+          # and UBSan tests (with test-writer-input-connect-ubsan-debug, #522), and 6 TSan tests (11 tests).
           ctest --test-dir build --output-on-failure --no-tests=error -R '[-](a|t|ub)san([-]|$)' \
             -E '^test-(ocio-processor-cache-tsan|exr-tsan|exr-multiplanar-tsan|exr-tsan-debug)$'
 
