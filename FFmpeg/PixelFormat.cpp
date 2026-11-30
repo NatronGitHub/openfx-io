@@ -22,6 +22,8 @@
 #include <algorithm>
 
 extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 }
 
@@ -145,6 +147,76 @@ namespace FFmpeg {
             return ePixelCodingNone;
         }
     } // pixelFormatCoding
+
+    // #344 (row 18 of #335): the rawvideo pixel formats of a muxer with codec_tag tables are those whose rawvideo tag
+    // (avcodec_pix_fmt_to_codec_tag(), the tag that the rawvideo encoder writes, libavcodec/rawenc.c:42-43 in n9.0.2)
+    // maps to rawvideo in these tables (av_codec_get_id()): the muxer keeps those, and when the table's own rawvideo tag
+    // is 0 or 'raw ' (as in AVI and Matroska), it resets any other tag to it (validate_codec_tag(),
+    // libavformat/mux.c:153-183 and 304-313, the same in n8.0.1).
+    // For AVI and Matroska, these are the rawvideo FourCCs of the RIFF table (libavformat/riff.c:649 in n9.0.2, the same
+    // rawvideo entries in n8.0.1); the mov muxer's table gives none of the formats it really writes (see WriteFFmpeg's
+    // rawvideoPixelFormats()). Only the formats that swscale can write are kept (sws_isSupportedOutput(): e.g. not
+    // uyyvyy411, libswscale/format.c:69 in n9.0.2, :53 in n8.0.1), since WriteFFmpeg converts every frame with it, and
+    // not the deprecated YUVJ formats, which have the tags of their non-J formats.
+    // When the table's rawvideo tag is 0 (BI_RGB, riff.c:219), the muxer writes the formats without a FourCC as BI_RGB,
+    // which AVI reads as BGR24 or BGRA (avienc.c:788-797); Matroska refuses it ("Raw RGB is not supported Natively in
+    // Matroska", matroskaenc.c:2030-2044 in n9.0.2, :1967-1979 in n8.0.1) unless its allow_raw_vfw option is set
+    // (off by default): a muxer with that option gets no BI_RGB.
+    // The order: first the formats of the lists that WriteFFmpeg 1.4 had (I420, UYVY, and BI_RGB's BGR24 and BGRA), so
+    // that its choices with the 8-bit 4:2:0, 4:2:2 and RGB Pref. params stay the same (getPixelFormatsFromList() keeps
+    // the first of the formats that fit equally, e.g. UYVY before YUY2), then v410 (V30XLE), which the v410 encoder of a
+    // saved project wrote (missingCodecReplacement()), before Y410 (XV30LE), then the others in the order of
+    // AVPixelFormat (libavutil/pixfmt.h, whose values are part of FFmpeg's ABI), Y'CbCr before RGB, so that a Y'CbCr
+    // Pref. Pixel Coding with Alpha gets a Y'CbCr format (AYUV, not RGBA in Matroska).
+    // A format that getPixelFormatsFromList() can not tell from an earlier one (the same coding, depth, alpha and bits
+    // per pixel, e.g. YUY2, Y42B and YVYU after UYVY, NV12 and NV21 after I420, RGBA after BGRA in AVI) is left out:
+    // it would never be preferred, and could only be picked among equals by avcodec_find_best_pix_fmt_of_list(), by
+    // FFmpeg's loss function.
+    std::vector<AVPixelFormat>
+    rawvideoPixelFormatsOfMuxer(const AVOutputFormat* fmt)
+    {
+        std::vector<AVPixelFormat> formats;
+        if (!fmt || !fmt->codec_tag) {
+            return formats;
+        }
+        auto isRawvideo = [fmt](AVPixelFormat pf) {
+            const unsigned int tag = avcodec_pix_fmt_to_codec_tag(pf);
+            return tag && (av_codec_get_id(fmt->codec_tag, tag) == AV_CODEC_ID_RAWVIDEO) && sws_isSupportedOutput(pf);
+        };
+        unsigned int rawvideoTag = 1;
+        // (with AV_OPT_SEARCH_FAKE_OBJ, av_opt_find() searches the class without a muxer instance, through a pointer to the
+        // AVClass pointer, which it only reads)
+        const bool refusesRawVfw = fmt->priv_class
+            && av_opt_find(const_cast<const AVClass**>(&fmt->priv_class), "allow_raw_vfw", nullptr, 0, AV_OPT_SEARCH_FAKE_OBJ);
+        const bool biRgb = av_codec_get_tag2(fmt->codec_tag, AV_CODEC_ID_RAWVIDEO, &rawvideoTag) && (rawvideoTag == 0) && !refusesRawVfw;
+        for (const AVPixelFormat pf : { AV_PIX_FMT_YUV420P, AV_PIX_FMT_UYVY422, AV_PIX_FMT_BGR24, AV_PIX_FMT_BGRA, AV_PIX_FMT_V30XLE }) {
+            const bool tag0 = (pf == AV_PIX_FMT_BGR24) || (pf == AV_PIX_FMT_BGRA);
+            if (tag0 ? biRgb : isRawvideo(pf)) {
+                formats.push_back(pf);
+            }
+        }
+        // a format that getPixelFormatsFromList() can not tell from one before it
+        auto isEquivalent = [&formats](AVPixelFormat pf) {
+            return std::any_of(formats.begin(), formats.end(), [pf](AVPixelFormat f) {
+                return (pixelFormatCoding(f) == pixelFormatCoding(pf)) && (pixelFormatBitDepth(f) == pixelFormatBitDepth(pf))
+                    && (pixelFormatAlpha(f) == pixelFormatAlpha(pf)) && (pixelFormatBPP(f) == pixelFormatBPP(pf));
+            });
+        };
+        for (const bool rgb : { false, true }) {
+            for (const AVPixFmtDescriptor* desc = av_pix_fmt_desc_next(nullptr); desc; desc = av_pix_fmt_desc_next(desc)) {
+                const AVPixelFormat pf = av_pix_fmt_desc_get_id(desc);
+                if (!(desc->flags & (AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_BITSTREAM)) && (!(desc->flags & AV_PIX_FMT_FLAG_RGB) == !rgb)
+                    && (nonJpegPixelFormat(pf) == pf) && isRawvideo(pf) && !isEquivalent(pf)) {
+                    formats.push_back(pf);
+                }
+            }
+        }
+        if (!formats.empty()) {
+            formats.push_back(AV_PIX_FMT_NONE);
+        }
+
+        return formats;
+    } // rawvideoPixelFormatsOfMuxer
 
     int
     pixelFormatBPPFromSpec(PixelCodingEnum coding, int bitdepth, bool alpha)

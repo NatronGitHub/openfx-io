@@ -54,6 +54,7 @@
 #include <string>
 #include <tuple>
 #include <utility> // std::move
+#include <vector>
 #ifdef DEBUG
 #include <cstdio>
 #define DBG(x) x
@@ -164,14 +165,14 @@ codecPixelFormats(const AVCodec* codec)
 //   NUT muxer keeps (its default rawvideo tag is not 0, libavformat/nut.c:44-50, so mux.c:304-313 does not reset
 //   them), and which the demuxer gives back to the rawvideo decoder.
 //   All the formats of these lists were checked to round-trip exactly with FFmpeg 9.
-// - AVI: BI_RGB (BGR24, BGRA, whose rows the muxer writes bottom-up, libavformat/avienc.c:791-797 in n9.0) and the
-//   Y'CbCr FourCCs of the RIFF table (I420 and UYVY, libavformat/riff.c:221-255 in n9.0): the muxer resets any other
-//   rawvideo tag to BI_RGB (libavformat/mux.c:304-313 in n9.0), which would make the file unreadable. (Y42B, yuv422p,
-//   is not listed: it has the same coding, depth and size as UYVY, which comes first, so it would never be selected.)
-// - Matroska: the same Y'CbCr FourCCs, since the muxer checks the tags against the RIFF table too (mux.c:304-313),
-//   and writes them as the ColourSpace of the V_UNCOMPRESSED codec (libavformat/matroskaenc.c:1922-1925 in n9.0).
-//   Raw RGB, whose tag is reset to BI_RGB, is refused ("Raw RGB is not supported Natively in Matroska",
-//   matroskaenc.c:2031-2044 in n9.0).
+// - The other muxers of the Container menu (FFmpegFile::isFormatAllowedForWriting()) whose own codec_tag tables
+//   (AVOutputFormat::codec_tag) map rawvideo tags, i.e. AVI and Matroska (#344): the pixel formats that FFmpeg::rawvideoPixelFormatsOfMuxer() computes from those tables, in WriteFFmpeg's
+//   order of preference (PixelFormat.cpp). Matroska writes them as the ColourSpace of the V_UNCOMPRESSED codec
+//   (libavformat/matroskaenc.c:1921-1925 in n9.0.2), AVI in the BITMAPINFOHEADER, and AVI also has BI_RGB (BGR24 and
+//   BGRA, tag 0, whose rows the muxer writes bottom-up, avienc.c:788-797).
+// The mov and NUT muxers are named: mov tags rawvideo with its own table (mov_pix_fmt_tags), which is not public and
+// differs from its codec_tag tables; NUT's tables (ff_nut_video_tags) map about 150 formats, of which the list above
+// is the set that was checked to round-trip.
 static const AVPixelFormat*
 rawvideoPixelFormats(const AVOutputFormat* fmt)
 {
@@ -204,29 +205,34 @@ rawvideoPixelFormats(const AVOutputFormat* fmt)
         AV_PIX_FMT_RGBA64LE,
         AV_PIX_FMT_NONE
     };
-    static const AVPixelFormat aviFormats[] = {
-        AV_PIX_FMT_YUV420P, // I420
-        AV_PIX_FMT_UYVY422, // UYVY
-        AV_PIX_FMT_BGR24, // BI_RGB (24 bits)
-        AV_PIX_FMT_BGRA, // BI_RGB (32 bits)
-        AV_PIX_FMT_NONE
-    };
-    static const AVPixelFormat mkvFormats[] = {
-        AV_PIX_FMT_YUV420P, // I420
-        AV_PIX_FMT_UYVY422, // UYVY
-        AV_PIX_FMT_NONE
-    };
     if (!strcmp(fmt->name, "mov")) {
         return movFormats;
     }
     if (!strcmp(fmt->name, "nut")) {
         return nutFormats;
     }
-    if (!strcmp(fmt->name, "matroska")) {
-        return mkvFormats;
-    }
-    if (!strcmp(fmt->name, "avi")) {
-        return aviFormats;
+    // The other muxers, computed once (the pixel formats and the tag tables of an FFmpeg build do not change), when
+    // first used (thread-safe: C++ Core Guidelines I.22, https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#ri-global-init).
+    // Never freed, so that no static destructor runs when the plug-in is unloaded (see #503).
+    static const std::map<const AVOutputFormat*, vector<AVPixelFormat>>* const kMuxerFormats = [] {
+        auto* formats = new std::map<const AVOutputFormat*, vector<AVPixelFormat>>();
+        void* opaque = nullptr;
+        while (const AVOutputFormat* muxer = av_muxer_iterate(&opaque)) {
+            // only the muxers of the Container menu: others have such tables too (asf, wtv), but were never checked,
+            // and a file name with their extension must not select them for rawvideo
+            if (!muxer->name || !FFmpegFile::isFormatAllowedForWriting(muxer->name)) {
+                continue;
+            }
+            vector<AVPixelFormat> list = FFmpeg::rawvideoPixelFormatsOfMuxer(muxer);
+            if (!list.empty()) {
+                (*formats)[muxer] = std::move(list);
+            }
+        }
+        return formats;
+    }();
+    const auto it = kMuxerFormats->find(fmt);
+    if (it != kMuxerFormats->end()) {
+        return it->second.data();
     }
 
     return nullptr;
@@ -283,8 +289,8 @@ pixelCodingName(FFmpeg::PixelCodingEnum coding)
 }
 
 // rawvideo: the warning shown when the container has no pixel format with the Pref. Pixel Coding, Bit Depth and
-// Alpha (see rawvideoPixelFormats(): e.g. QuickTime has no RGB with more than 8 bits, and Matroska has no 4:4:4 and no
-// alpha), or an empty string.
+// Alpha (see rawvideoPixelFormats(): e.g. QuickTime has no RGB with more than 8 bits, and Matroska has no RGB without
+// alpha and no alpha above 8 bits, where 8-bit AYUV is written), or an empty string.
 static string
 rawvideoFallbackMessage(const AVOutputFormat* fmt,
                         const AVCodec* codec,
@@ -306,6 +312,10 @@ rawvideoFallbackMessage(const AVOutputFormat* fmt,
     string msg = string("rawvideo has no pixel format with ") + pixelCodingName(prefCoding) + ", " + std::to_string(prefBitDepth)
         + " bits" + (prefAlpha ? " and alpha" : "") + " in the " + fmt->name + " container: the " + name + " pixel format ("
         + pixelCodingName(coding) + ", " + std::to_string(depth) + " bits" + (alpha ? ", with alpha" : "") + ") is written.";
+    if (depth < prefBitDepth) {
+        // e.g. Matroska with Alpha above 8 bits, which writes 8-bit AYUV
+        msg += " The bit depth is reduced from " + std::to_string(prefBitDepth) + " to " + std::to_string(depth) + " bits.";
+    }
     if (!strcmp(fmt->name, "mov") && (prefCoding == FFmpeg::ePixelCodingRGB) && (prefBitDepth > 8)) {
         msg += " (16-bit RGB, b48r, is not written: QuickTime reads it byte-swapped.)";
     }
@@ -333,7 +343,7 @@ rawvideoFallbackMessage(const AVOutputFormat* fmt,
     "The recommended Codec/Container configurations for encoding digital intermediates are (see also https://trac.ffmpeg.org/wiki/Encode/VFX):\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         \
     "- ProRes inside QuickTime: all ProRes profiles are 10-bit and are intra-frame (each frame is encoded separately). ProRes 4444 and 4444 XQ can also encode the alpha channel.\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      \
     "- Avid DNxHR inside QuickTime: the codec is intra-frame. DNxHR profiles are resolution-independent and are available with 8-bit or 10-bit depth. The alpha channel cannot be encoded.\n" \
-    "- Uncompressed inside QuickTime: v210 (10-bit 4:2:2, even widths only), or raw (rawvideo), whose pixel format is selected with the Pref. Pixel Coding, Bit Depth and Alpha params among the ones QuickTime has a tag for: 2vuy (8-bit 4:2:2), raw (8-bit RGB, or ARGB with alpha or if the width is odd), v308 (8-bit 4:4:4), v408 (8-bit 4:4:4:4) and v410 (10-bit 4:4:4), which replace the v308, v408 and v410 encoders that FFmpeg 9 removed. QuickTime has no uncompressed RGB with more than 8 bits that it reads correctly (it reads b48r byte-swapped): 8-bit RGB is written, with a warning. QuickTime Player (AVFoundation) only decodes 2vuy, raw and v410 if the width is a multiple of 8, and does not decode v308 and v408. In NUT, rawvideo writes planar Y'CbCr 4:2:0, 4:2:2 or 4:4:4 (8, 10 or 16 bits, with or without alpha) or packed RGB (8 or 16 bits, with or without alpha); in AVI, I420, UYVY or BI_RGB (BGR, BGRA); in Matroska, I420 or UYVY (8-bit Y'CbCr).\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             \
+    "- Uncompressed inside QuickTime: v210 (10-bit 4:2:2, even widths only), or raw (rawvideo), whose pixel format is selected with the Pref. Pixel Coding, Bit Depth and Alpha params among the ones QuickTime has a tag for: 2vuy (8-bit 4:2:2), raw (8-bit RGB, or ARGB with alpha or if the width is odd), v308 (8-bit 4:4:4), v408 (8-bit 4:4:4:4) and v410 (10-bit 4:4:4), which replace the v308, v408 and v410 encoders that FFmpeg 9 removed. QuickTime has no uncompressed RGB with more than 8 bits that it reads correctly (it reads b48r byte-swapped): 8-bit RGB is written, with a warning. QuickTime Player (AVFoundation) only decodes 2vuy, raw and v410 if the width is a multiple of 8, and does not decode v308 and v408. In NUT, rawvideo writes planar Y'CbCr 4:2:0, 4:2:2 or 4:4:4 (8, 10 or 16 bits, with or without alpha) or packed RGB (8 or 16 bits, with or without alpha); in AVI and Matroska, the formats of their tag tables: I420 (8-bit 4:2:0), UYVY (8-bit 4:2:2), Y210 and Y216 (10- and 16-bit 4:2:2), v308 (8-bit 4:4:4), v410 and Y416 (10- and 16-bit 4:4:4), and AYUV (8-bit 4:4:4:4); in Matroska also RGBA, and in AVI also BI_RGB (BGR, BGRA), which comes first for 8-bit 4:4:4 and alpha.\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             \
     "- HEVC (hev1/libx265) inside Matroska, MP4, QuickTime or MPEG-TS and Output Quality set to Lossless or Perceptually Lossless. libx265 supports 8-bit, 10-bit and 12-bit depth (if libx265 was compiled with high bit depth support). Lossless may not be playable in real-time for high resolutions. Set the Encoding Speed to Ultra Fast for faster encoding but worse compression, or Very Slow for best compression.\n" /*"- Photo JPEG inside MP4 (or QuickTime) and Global Quality set to 1: intra-frame and 8-bit. qscale=1 ensure almost lossless encoding.\n"*/ /*"- H.264 (avc1/libx264/libx264rgb) inside MP4 or QuickTime and Output Quality set to Lossless or Perceptually Lossless: 10-bit(*), and can be made intra-frame by setting Keyframe Interval to 1 and Max B-Frames to 0. Lossless may not be playable in real-time for high resolutions. Set the Encoding Speed to Ultra Fast for faster encoding but worse compression, or Very Slow for best compression.\n"*/ /*"\n"*/ /*"(*) The H.264 output may be 8-bit if libx264 was not compiled with 10-bit support. Check the information displayed by clicking on the Show Avail. button.\n"*/ \
     "\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  \
     "To write videos intended for distribution (as media files or for streaming), the most popular codecs are mp4v (mpeg4 or libxvid), avc1 (libx264), H264 (libopenh264), hev1 (libx265), VP80 (libvpx) and VP90 (libvpx-vp9). The quality of mp4v may be set using the Global Quality parameter (between 1 and 31, 1 being the highest quality), and the quality of avc1, hev1, VP80 and VP90 may be set using the Output Quality parameter. More information can be found at https://trac.ffmpeg.org/wiki#Encoding\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  \
