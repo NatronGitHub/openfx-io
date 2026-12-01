@@ -1,0 +1,59 @@
+# OpenColorIO 2 config of the OCIO plug-in tests (test-ocio-v2, ocio_v2_test.cpp, #354): viewing rules, shared views
+# (one with a view transform), and named transforms. The transforms are scales, so that a rendered value shows which
+# ones were applied.
+# There is no default, color_timing, texture_paint or matte_paint role: GenericOCIO must not take a named transform
+# for one of these missing roles (canonicalizeColorSpace()).
+ocio_profile_version: 2.1
+search_path: ""
+strictparsing: true
+roles:
+  reference: linear
+  scene_linear: linear
+  compositing_log: log
+  color_picking: video
+  data: raw
+file_rules:
+  - !<Rule> {name: Default, colorspace: linear}
+# The View menu of OCIODisplay shows the views whose rule matches the input colorspace (by its name or its encoding),
+# and the views without a rule.
+viewing_rules:
+  - !<Rule> {name: scene, encodings: [scene-linear, log]}
+  - !<Rule> {name: video, encodings: sdr-video}
+  - !<Rule> {name: data, colorspaces: raw}
+shared_views:
+  # (a view transform, x4, to the display colorspace named after the display)
+  - !<View> {name: Film, view_transform: film, display_colorspace: <USE_DISPLAY_NAME>, rule: scene}
+  - !<View> {name: Video, colorspace: video, rule: video}
+  - !<View> {name: Raw, colorspace: raw, rule: data}
+  # (no rule: for every colorspace)
+  - !<View> {name: Always, colorspace: linear}
+displays:
+  monitor:
+    - !<Views> [Film, Video, Raw, Always]
+  projector:
+    - !<View> {name: Plain, colorspace: linear}
+  # (every view has a rule: no view for some colorspaces)
+  studio:
+    - !<Views> [Raw]
+view_transforms:
+  - !<ViewTransform>
+    name: film
+    from_scene_reference: !<MatrixTransform> {matrix: [4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 1]}
+display_colorspaces:
+  - !<ColorSpace> {name: monitor, family: display, encoding: sdr-video, bitdepth: 32f}
+colorspaces:
+  - !<ColorSpace> {name: linear, family: scene, encoding: scene-linear, bitdepth: 32f}
+  - !<ColorSpace> {name: log, family: scene, encoding: log, bitdepth: 32f}
+  - !<ColorSpace> {name: video, family: display, encoding: sdr-video, bitdepth: 32f}
+  - !<ColorSpace> {name: raw, family: data, encoding: data, bitdepth: 32f, isdata: true}
+named_transforms:
+  - !<NamedTransform>
+    name: double
+    family: utility
+    description: Multiplies by 2.
+    transform: !<MatrixTransform> {matrix: [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1]}
+  - !<NamedTransform>
+    name: triple
+    family: utility
+    description: Multiplies by 3.
+    transform: !<MatrixTransform> {matrix: [3, 0, 0, 0, 0, 3, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1]}

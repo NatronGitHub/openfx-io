@@ -252,6 +252,20 @@ intersectWindow(const OfxRectI& renderWindow,
 }
 
 /**
+ * @brief true if the render window is in the image bounds: x1 is in [bounds.x1, bounds.x2) and x2 in
+ * (bounds.x1, bounds.x2], and likewise in y. The render actions check it before they write the render window into an
+ * image with these bounds (#534: OCIOPluginBase, GenericOCIO, GenericReader and OIIOText). It accepts an empty or a
+ * reversed window (x1 >= x2 or y1 >= y2) whose ends are in the bounds.
+ **/
+inline bool
+renderWindowInBounds(const OfxRectI& renderWindow,
+                     const OfxRectI& bounds)
+{
+    return (bounds.x1 <= renderWindow.x1) && (renderWindow.x1 < bounds.x2) && (bounds.y1 <= renderWindow.y1) && (renderWindow.y1 < bounds.y2)
+        && (bounds.x1 < renderWindow.x2) && (renderWindow.x2 <= bounds.x2) && (bounds.y1 < renderWindow.y2) && (renderWindow.y2 <= bounds.y2);
+}
+
+/**
  * @brief The pixel aspect ratio par if it is valid, else 1. A PAR of 0 or less (or NaN) is invalid: the host and the
  * plug-ins divide by it.
  **/

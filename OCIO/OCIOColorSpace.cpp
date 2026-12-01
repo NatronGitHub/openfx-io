@@ -53,7 +53,11 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginDescription "ColorSpace transformation using OpenColorIO configuration file."
 #define kPluginIdentifier "fr.inria.openfx.OCIOColorSpace"
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 3 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 4 // Increment this when you have fixed a bug or made it faster.
+
+// the entries of the colorspace menus (of the GenericOCIO and of its descriptors): with the named transforms (since
+// version 1.4, #354), which the processor, a ColorSpaceTransform, applies
+constexpr OCIOColorspaceMenu kColorspaceMenu = OCIOColorspaceMenu::withNamedTransforms;
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -197,7 +201,7 @@ OCIOColorSpacePlugin::OCIOColorSpacePlugin(OfxImageEffectHandle handle)
     , _maskClip(NULL)
     , _mix(NULL)
     , _maskInvert(NULL)
-    , _ocio(new GenericOCIO(this))
+    , _ocio(new GenericOCIO(this, kColorspaceMenu))
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     , _openGLContextData(NULL)
 #endif
@@ -720,8 +724,8 @@ OCIOColorSpacePluginFactory::describeInContext(ImageEffectDescriptor& desc,
     // make some pages and to things in
     PageParamDescriptor* page = desc.definePageParam("Controls");
     // insert OCIO parameters
-    GenericOCIO::describeInContextInput(desc, context, page, OCIO::ROLE_REFERENCE);
-    GenericOCIO::describeInContextOutput(desc, context, page, OCIO::ROLE_REFERENCE);
+    GenericOCIO::describeInContextInput(desc, context, page, OCIO::ROLE_REFERENCE, kOCIOParamInputSpaceLabel, kColorspaceMenu);
+    GenericOCIO::describeInContextOutput(desc, context, page, OCIO::ROLE_REFERENCE, kOCIOParamOutputSpaceLabel, kColorspaceMenu);
     GenericOCIO::describeInContextInverseAndSwap(desc, context, page);
     GenericOCIO::describeInContextContext(desc, context, page);
     {

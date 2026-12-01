@@ -155,11 +155,25 @@ public:
 };
 #endif
 
+// The entries of the colorspace menus of a GenericOCIO (its constructor and its describeInContextInput() and
+// describeInContextOutput() must get the same one): the active colorspaces of the config, and with
+// withNamedTransforms, then its active named transforms (#354). Only for an effect that processes the input and output
+// colorspaces with a ColorSpaceTransform (getOrCreateProcessor()), which applies a named transform forward as the
+// source and inverted as the destination: OCIO's DisplayViewTransform and LookTransform need colorspaces.
+enum class OCIOColorspaceMenu {
+    colorspaces,
+    withNamedTransforms,
+};
+
+#if defined(OFX_IO_USING_OCIO) && defined(OFX_OCIO_CHOICE)
+struct OCIOMenuEntries; // (GenericOCIO.cpp)
+#endif
+
 class GenericOCIO {
     friend class OCIOProcessor;
 
 public:
-    GenericOCIO(OFX::ImageEffect* parent);
+    explicit GenericOCIO(OFX::ImageEffect* parent, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);
     bool isIdentity(double time) const;
 
 #if defined(OFX_IO_USING_OCIO) && defined(OFX_SUPPORTS_OPENGLRENDER)
@@ -199,8 +213,8 @@ public:
     bool configIsDefault() const;
 
     // Each of the following functions re-reads the OCIO config: Not optimal but more clear.
-    static void describeInContextInput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* inputSpaceNameDefault, const char* inputSpaceLabel = kOCIOParamInputSpaceLabel);
-    static void describeInContextOutput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* outputSpaceNameDefault, const char* outputSpaceLabel = kOCIOParamOutputSpaceLabel);
+    static void describeInContextInput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* inputSpaceNameDefault, const char* inputSpaceLabel = kOCIOParamInputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);
+    static void describeInContextOutput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* outputSpaceNameDefault, const char* outputSpaceLabel = kOCIOParamOutputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);
     static void describeInContextContext(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page);
 
     // update the choice menus (and their state) from the string params, at time
@@ -278,6 +292,8 @@ private:
     void syncChoicesFromStrings();
     // set the string param of a side from its menu, after a user edit of the menu at time
     void changedChoice(Side& side, double time);
+    // the entries of the colorspace menus, from the config on the main thread (mainConfig())
+    OCIOMenuEntries menuEntries() const;
 #endif
 
 #ifdef OFX_IO_USING_OCIO
@@ -306,6 +322,7 @@ private:
     bool _created;
     int _instanceChangedDepth; //< see InstanceChanged
 #ifdef OFX_IO_USING_OCIO
+    const OCIOColorspaceMenu _menu; //< the entries of the colorspace menus
     bool _settingColorspaces; //< see SettingColorspaces
     std::string _ocioConfigFileName;
     OFX::StringParam* _ocioConfigFile; //< filepath of the OCIO config file

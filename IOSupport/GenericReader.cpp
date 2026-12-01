@@ -1745,7 +1745,7 @@ GenericReaderPlugin::render(const RenderArguments& args)
     }
 
     // are we in the image bounds
-    if ((args.renderWindow.x1 < firstBounds.x1) || (args.renderWindow.x1 >= firstBounds.x2) || (args.renderWindow.y1 < firstBounds.y1) || (args.renderWindow.y1 >= firstBounds.y2) || (args.renderWindow.x2 <= firstBounds.x1) || (args.renderWindow.x2 > firstBounds.x2) || (args.renderWindow.y2 <= firstBounds.y1) || (args.renderWindow.y2 > firstBounds.y2)) {
+    if (!renderWindowInBounds(args.renderWindow, firstBounds)) {
         persistentErrorAndThrow(*this, "OFX Host gave a render window that is not in the output image");
     }
 
