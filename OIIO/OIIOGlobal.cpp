@@ -50,8 +50,8 @@ GCC_DIAG_ON(unused-parameter)
 // clang-format on
 
 // (also checked by CMakeLists.txt; this file is in every build of the OIIO plug-ins)
-#if OIIO_VERSION < 20400
-#error "The OpenImageIO plug-ins (ReadOIIO, WriteOIIO, OIIOText, OIIOResize) require OpenImageIO 2.4 or later"
+#if OIIO_VERSION < OIIO_MAKE_VERSION(2, 5, 3)
+#error "The OpenImageIO plug-ins (ReadOIIO, WriteOIIO, OIIOText, OIIOResize) require OpenImageIO 2.5.3 or later"
 #endif
 
 OIIO_NAMESPACE_USING
@@ -87,7 +87,7 @@ startOIIOThreads()
 {
     // See https://github.com/lgritz/oiio/commit/7f7934fafc127a9f3bc51b6aa5e2e77b1b8a26db
     // OpenEXR uses all threads (exr_threads 0), and so do OIIO's image processing functions (threads 0). Both
-    // attributes exist in every supported OpenImageIO (2.4 or later).
+    // attributes exist in every supported OpenImageIO (2.5.3 or later).
     attribute("exr_threads", 0);
     attribute("threads", 0);
 }
@@ -99,24 +99,9 @@ startOIIOThreads()
 static void
 shutdownOIIOThreads()
 {
-#if defined(_WIN32) || defined(__WIN32__) || defined(WIN32)
     // (OpenEXR's pool is stopped by the last ExrThreadsUser, and by OIIOPluginUnloaded() if none is alive,
     // ExrThreads.h: not here, while ReadEXR or WriteEXR instances may still use it, #132)
-
-    // TODO: Remove the code in the following #if block once all platforms have been updated to an OpenImageIO
-    // version that defines default_thread_pool_shutdown().
-#if NATRON_OIIO_HAS_DEFAULT_THREAD_POOL_SHUTDOWN != 1 && OIIO_VERSION < OIIO_MAKE_VERSION(2,5,3)
-    // Workaround to a bug: https://github.com/OpenImageIO/oiio/issues/1795
-    // see also https://github.com/LuxCoreRender/LuxCore/commit/607bfc9bff519ecc32c02ff3203b7ec71d201fde
-    OIIO::attribute("threads", 1);
-#endif
-#endif
-
-// TODO: Remove #if once all platforms have been updated to an OpenImageIO version that defines
-// default_thread_pool_shutdown().
-#if NATRON_OIIO_HAS_DEFAULT_THREAD_POOL_SHUTDOWN == 1 || OIIO_VERSION >= OIIO_MAKE_VERSION(2,5,3)
     default_thread_pool_shutdown();
-#endif
 }
 
 void

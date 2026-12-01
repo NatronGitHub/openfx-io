@@ -6,12 +6,12 @@
 #
 # Usage: tests/hostdemo/reader_window.sh <reader_window> <dir with the bundle> [work dir]
 #
-# The files are written in the work directory by oiiotool (PNG, TIFF, EXR), reader_window --write-pfm (PFM: not every
-# oiiotool writes it) and ffmpeg (MOV); a file that can't be written is skipped, with its reason. Each reader is
-# rendered with both filePremult values that select the two paths of GenericReader::render() at scale 1: decode()
-# straight into the output image (an Opaque RGB file, a PreMultiplied RGBA file), and decode() into a temporary
-# image that GenericReader then premultiplies (UnPreMultiplied); and at scale 1/2 (decode() into the temporary image,
-# that GenericReader then downscales).
+# The files are written in the work directory by oiiotool (PNG, TIFF, EXR), reader_window --write-pfm (PFM:
+# OpenImageIO's oiiotool writes it only from 2.5.12) and ffmpeg (MOV); a file that can't be written is skipped, with
+# its reason. Each reader is rendered with both filePremult values that select the two paths of GenericReader::render()
+# at scale 1: decode() straight into the output image (an Opaque RGB file, a PreMultiplied RGBA file), and decode()
+# into a temporary image that GenericReader then premultiplies (UnPreMultiplied); and at scale 1/2 (decode() into the
+# temporary image, that GenericReader then downscales).
 # Environment:
 #   OCIO       default: tests/test.ocio
 #   OIIOTOOL   default: oiiotool, on PATH

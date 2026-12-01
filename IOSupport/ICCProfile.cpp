@@ -57,7 +57,7 @@ using std::string;
     "profile has the primaries, white point and tone curves of the colour space, or 3D tables if it is not made of "   \
     "them (e.g. a look or a gamut mapping).\n"                                                                          \
     "From File: the ICC Profile file (an RGB profile)."
-#define kParamICCProfileModeNoGenerator " This build can't generate profiles (OpenColorIO 2.2 and LittleCMS are needed): it fails the render."
+#define kParamICCProfileModeNoGenerator " This build can't generate profiles (OpenColorIO and LittleCMS are needed): it fails the render."
 #define kParamICCProfileModeOptionNone "None", "No ICC profile.", "none"
 #define kParamICCProfileModeOptionFromOCIO "From OCIO Colour Space", "A profile generated from the File Colorspace.", "ocio"
 #define kParamICCProfileModeOptionFromFile "From File", "The profile of the ICC Profile file.", "file"
@@ -876,7 +876,7 @@ ICCProfileParams::getGeneratedProfile(double time,
 #else
     (void)time;
     (void)_ocio;
-    *error = "Cannot generate the ICC profile: this build of the plug-in has no ICC profile generator (it needs OpenColorIO 2.2 and LittleCMS)";
+    *error = "Cannot generate the ICC profile: this build of the plug-in has no ICC profile generator (it needs OpenColorIO and LittleCMS)";
 #endif
 
     return ICCProfileEntry();

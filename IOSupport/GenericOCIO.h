@@ -50,8 +50,8 @@
 #ifdef OFX_IO_USING_OCIO
 #include <OpenColorIO/OpenColorIO.h>
 
-#if OCIO_VERSION_HEX < 0x02000000
-#error "The OpenColorIO plug-ins and readers/writers require OpenColorIO 2.0 or later"
+#if OCIO_VERSION_HEX < 0x02050000
+#error "The OpenColorIO plug-ins and readers/writers require OpenColorIO 2.5 or later"
 #endif
 
 namespace OCIO_NAMESPACE {

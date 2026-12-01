@@ -13,7 +13,7 @@
 #   reports ("spdx:..." entries, and the legacy names of LEGACY_SPDX) are copied once, from SPDX's licence list
 #   (SPDX_LICENSE_LIST), into <licence directory>/spdx/<id>.txt, and PACKAGE-INFO.txt ends with a
 #   "Licence texts (SPDX):" line that lists them (" none" for "custom" licences).
-# - none (a library that CI builds, e.g. FFmpeg or SeExpr, in <prefix>/lib): the only directory of
+# - none (a library that CI builds, i.e. SeExpr, in <prefix>/lib): the only directory of
 #   <prefix>/share/licenses, into which the CI step that builds the library copies its licence files.
 # <licence directory>/LIBRARIES.txt lists each library, its package and the package's version ("-" for the libraries
 # that CI builds). check_bundled_licenses.sh checks the result.

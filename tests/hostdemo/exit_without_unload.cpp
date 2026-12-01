@@ -69,19 +69,10 @@
 #include "hostDemoClipInstance.h"
 // clang-format on
 
-#include <OpenImageIO/oiioversion.h>
 #include <OpenImageIO/sysutil.h>
 #include <OpenImageIO/thread.h>
 
 namespace {
-
-// OpenImageIO >= 2.5.3 (or a patched version) can stop its pool (OIIOGlobal.cpp): with an older one (e.g. 2.4, in
-// Ubuntu 24.04), shutdownOIIOThreads() can't, and the pool size after the destruction is not checked
-#if defined(NATRON_OIIO_HAS_DEFAULT_THREAD_POOL_SHUTDOWN) || OIIO_VERSION >= OIIO_MAKE_VERSION(2, 5, 3)
-const bool kHasPoolShutdown = true;
-#else
-const bool kHasPoolShutdown = false;
-#endif
 
 int
 poolSize()
@@ -233,11 +224,7 @@ main(int argc, char** argv)
         sizeWithInstance = poolSize();
     } // the instance is destroyed (kOfxActionDestroyInstance)
     const int sizeAfter = poolSize();
-    if (!kHasPoolShutdown) {
-        std::printf("note OpenImageIO %s has no default_thread_pool_shutdown(): the pool size is not checked "
-                    "(%d threads with the instance, %d after it was destroyed)\n",
-                    OIIO_VERSION_STRING, sizeWithInstance, sizeAfter);
-    } else if ((expected > 0) && (sizeWithInstance == expected)) {
+    if ((expected > 0) && (sizeWithInstance == expected)) {
         // the plug-in uses this program's OpenImageIO
         std::printf("%s OpenImageIO's pool: %d threads with the instance, %d after it was destroyed (0 expected)\n",
                     sizeAfter == 0 ? "ok  " : "FAIL", sizeWithInstance, sizeAfter);

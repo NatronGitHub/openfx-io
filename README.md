@@ -56,13 +56,13 @@ to checkout a given tag.
 - A C++17 compiler. The plug-ins also compile as C++20.
 - On Linux, GCC 9 or later (`std::filesystem` without `-lstdc++fs`;
   [OpenImageIO](https://github.com/AcademySoftwareFoundation/OpenImageIO/blob/main/INSTALL.md) 3.x needs 9.3 or later)
-- [OpenColorIO](https://opencolorio.org) 2.x
-- [OpenImageIO](https://github.com/AcademySoftwareFoundation/OpenImageIO) 2.4 or later (the build stops with an
-  older one), with [LibRaw](https://www.libraw.org) for the RAW formats
+- [OpenColorIO](https://opencolorio.org) 2.5 or later (the build stops with an older one)
+- [OpenImageIO](https://github.com/AcademySoftwareFoundation/OpenImageIO) 2.5.3 or later (the build stops with an
+  older one; 2.5.3 is the first with `default_thread_pool_shutdown()`, and 2.5.4.0 the first 2.5 release), with
+  [LibRaw](https://www.libraw.org) for the RAW formats
 - [OpenEXR](https://openexr.com) and [Imath](https://github.com/AcademySoftwareFoundation/Imath)
 - [LittleCMS](https://www.littlecms.com) 2 (lcms2, optional): the ICC profiles that WriteOIIO and WritePNG generate
-  from the OCIO colour space. They need OpenColorIO 2.2 or later: with an older one, the bundle is built without them
-  (also with `OFX_IO_REQUIRE_ALL`), and "From OCIO Colour Space" fails the render with a message
+  from the OCIO colour space. Without it, "From OCIO Colour Space" fails the render with a message
 - [FFmpeg](https://ffmpeg.org) 8.0.1 to 9 (the [n8.0 release](https://github.com/FFmpeg/FFmpeg/blob/n8.0/doc/APIchanges)'s
   libavcodec 62.11.100, libavformat 62.3.100, libavutil 60.8.100 and libswscale 9.1.100, or later), but not 8.0 itself,
   whose libswscale truncates in its range conversions ([fixed in
@@ -83,8 +83,7 @@ packages to install and the commands to run on each platform. It builds with [CM
 [`ctest`](https://cmake.org/cmake/help/latest/manual/ctest.1.html): a Release C++17 build on every push to master,
 `RB-*` and tags, and on pull requests once they are ready for review (draft pull requests run no CI). Weekly (on
 Saturdays) and on demand, it also builds a Debug C++20 variant, with the same tests. The weekly run builds on Linux,
-Windows and macOS every week, since Ubuntu's updates, MSYS2 and MacPorts move. Natron's Linux testing bundle (`linux-natron`) is built on pushes to master, `RB-*` and tags, on demand,
-and in the weekly run only if master changed since the last one.
+Windows and macOS every week, since Ubuntu's updates, MSYS2 and MacPorts move.
 [Natron](https://github.com/NatronGitHub/Natron) 2.6 builds the plug-ins on [Rocky Linux](https://rockylinux.org) 9 (see [Linux runtime requirements](#linux-runtime-requirements)), on macOS 14 and later (arm64 and x86_64), and on
 MSYS2 UCRT64.
 
@@ -144,7 +143,7 @@ bundles' `README.txt`). CI checks each testing bundle in two ways:
 
 1. strictly: every library that a file of the bundle needs (`DT_NEEDED`) and that the bundle doesn't carry must be one
    of the sonames that these packages provide (`RUNTIME_SONAMES`);
-2. it loads `IO.ofx` (with `RTLD_NOW`) in a clean `ubuntu:24.04` or `ubuntu:26.04` container where only these packages
+2. it loads `IO.ofx` (with `RTLD_NOW`) in a clean `ubuntu:26.04` container where only these packages
    and their dependencies are installed (`libgl1`, for instance, brings Mesa's GLX driver).
 
 The other system libraries above (e.g. `libgbm`, `libglapi`, `libdrm_*`, `libEGL`, `libOpenGL`, `libGLES*`,
@@ -179,7 +178,7 @@ libraries are not found, unless `OFX_IO_REQUIRE_ALL` is ON. Options:
 
 | Option | Default | Description |
 |---|---|---|
-| `OFX_IO_WITH_<group>` | ON | Build the group if its libraries are found. Groups: `OCIO`, `EXR`, `FFMPEG`, `OIIO`, `LIBRAW` (RAW support in ReadOIIO), `PNG`, `SEEXPR`, `RUNSCRIPT`, `LCMS2` (the ICC profiles that WriteOIIO and WritePNG generate, with OpenColorIO 2.2 or later). |
+| `OFX_IO_WITH_<group>` | ON | Build the group if its libraries are found. Groups: `OCIO`, `EXR`, `FFMPEG`, `OIIO`, `LIBRAW` (RAW support in ReadOIIO), `PNG`, `SEEXPR`, `RUNSCRIPT`, `LCMS2` (the ICC profiles that WriteOIIO and WritePNG generate). |
 | `OFX_IO_REQUIRE_ALL` | OFF | Fail if a group that is not disabled can't be built (for packagers). |
 | `SEEXPR_HOME` | empty (CMake's search paths) | SeExpr 2.11 prefix (`include/SeExpression.h`, `lib/libSeExpr`). |
 | `FFMPEG_PKG_CONFIG_PATH` | empty (pkg-config's search path) | pkg-config directory of the FFmpeg to use, e.g. `/opt/local/libexec/ffmpeg8/lib/pkgconfig` for MacPorts' [`ffmpeg8`](https://ports.macports.org/port/ffmpeg8/) port, which MacPorts' OpenImageIO links. |
@@ -251,8 +250,16 @@ on RB-2.6) tests Natron with the plug-ins of the assets of openfx-io's
 
 | Asset | Natron's job | Built by (CI job, artifact) |
 |-------|--------------|-----------------------------|
-| `openfx-io-build-ubuntu_24-testing.zip` | Linux, `ubuntu-24.04` | `linux-natron` (Ubuntu 24.04, FFmpeg 9.0.2 built from source and bundled, since Ubuntu 24.04's FFmpeg 6.1 is too old), `openfx-io-build-ubuntu_24-testing` |
+| `openfx-io-build-ubuntu_24-testing.zip` | Linux, `ubuntu-24.04` | no longer built (see below) |
 | `openfx-io-build-windows_ucrt64-testing.zip` | Windows, MSYS2 | `windows` (MSYS2 UCRT64), `openfx-io-build-windows_ucrt64-testing` |
+
+openfx-io's CI no longer produces the `ubuntu_24` asset: the plug-ins need OpenColorIO 2.5 and OpenImageIO 2.5.3,
+which Ubuntu 24.04 doesn't have. The Linux testing bundle will be built by a CI job in a
+[Rocky Linux](https://rockylinux.org) 9 container with Natron's prebuilt Linux SDK. Until then, Natron's Linux CI
+keeps downloading the last `ubuntu_24` asset (a stale build works, since the OFX ABI is stable), so it stays on the
+`natron_testing` release and must not be deleted until Natron's Linux CI has switched
+([NatronGitHub/Natron#2223](https://github.com/NatronGitHub/Natron/issues/2223)). The new job, and the coverage it
+must bring back, are tracked in [#541](https://github.com/NatronGitHub/openfx-io/issues/541).
 
 Natron unzips each asset into its `Plugins` directory: the zip holds `IO.ofx.bundle` (with its libraries) and a
 `README.txt` at its root.
@@ -263,8 +270,7 @@ Each testing bundle carries the licences of its libraries in `IO.ofx.bundle/Cont
 - Ubuntu's libraries: the [Debian copyright file](https://www.debian.org/doc/debian-policy/ch-docs.html) of each
   package, and in `common-licenses` the licences of `/usr/share/common-licenses` that these files refer to (GPL-2,
   LGPL-2.1, Apache-2.0...);
-- the [FFmpeg](https://ffmpeg.org/legal.html) and [SeExpr](https://github.com/wdas/SeExpr) that CI builds: their
-  licence files;
+- the [SeExpr](https://github.com/wdas/SeExpr) that CI builds: its licence files;
 - Windows: the licence files (`share/licenses`) and the [`pacman -Qi`](https://man.archlinux.org/man/pacman.8)
   information (`PACKAGE-INFO.txt`) of each [MSYS2](https://www.msys2.org/) package. Some MSYS2 packages (e.g. ffmpeg,
   giflib) install no licence file: for those, when pacman reports SPDX ids (or legacy names that map to them), `spdx`
@@ -278,11 +284,10 @@ hand, from a run of the commit to test (e.g. master, after a merge that Natron's
 ```sh
 gh workflow run ci.yml -R NatronGitHub/openfx-io --ref master   # then wait for the run: gh run watch
 run=$(gh run list -R NatronGitHub/openfx-io --workflow ci.yml --event workflow_dispatch --branch master --limit 1 --json databaseId --jq '.[0].databaseId')
-for a in ubuntu_24 windows_ucrt64; do
-  gh run download "$run" -R NatronGitHub/openfx-io -n "openfx-io-build-$a-testing" -D "$a"
-  (cd "$a" && zip -qr "../openfx-io-build-$a-testing.zip" .)
-  gh release upload natron_testing "openfx-io-build-$a-testing.zip" -R NatronGitHub/openfx-io --clobber
-done
+a=windows_ucrt64
+gh run download "$run" -R NatronGitHub/openfx-io -n "openfx-io-build-$a-testing" -D "$a"
+(cd "$a" && zip -qr "../openfx-io-build-$a-testing.zip" .)
+gh release upload natron_testing "openfx-io-build-$a-testing.zip" -R NatronGitHub/openfx-io --clobber
 ```
 
 [`tools/compare_bundles.sh`](tools/compare_bundles.sh) `BUNDLE_A BUNDLE_B` compares two bundles on Linux or macOS, e.g. the `IO.ofx.bundle`

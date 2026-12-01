@@ -25,8 +25,8 @@
  *   reader_window <identifier> <major> [--scale s] [--time t] [name=value...] [--window x1,y1,x2,y2]...
  *   reader_window --write-pfm <file> <width> <height>
  *
- * --write-pfm writes an RGB PFM file (a gradient that differs along x and y) for reader_window.sh, and exits: not every
- * oiiotool writes PFM (OpenImageIO 2.4, in Ubuntu 24.04, doesn't).
+ * --write-pfm writes an RGB PFM file (a gradient that differs along x and y) for reader_window.sh, and exits:
+ * OpenImageIO's oiiotool writes PFM only from 2.5.12 (src/pnm.imageio/pnmoutput.cpp:71 in v2.5.12.0).
  *
  * The OFX spec only says that a plug-in without tiles gets full RoD images (kOfxImageEffectPropSupportsTiles: "If a
  * clip or plugin does not support tiled images, then the host should supply full RoD images to the effect whenever

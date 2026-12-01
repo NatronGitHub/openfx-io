@@ -172,8 +172,8 @@
  *       100 (the default) is lossless, and quality 50 is lossy and smaller
  *     - EXR and TIFF textures (issue #81): the Texture Format param is visible for both (it was EXR-only), the file is
  *       tiled and MIP-mapped, and the Wrap Mode param is written as its "wrapmodes" attribute
- *     - a PNG file in a Display P3 color space with a Color Interop ID (issue #82; skipped without OpenColorIO 2.5,
- *       OpenImageIO 3.1 or a libpng with cICP): the file has the cICP chunk of Display P3, not the sRGB chunk
+ *     - a PNG file in a Display P3 color space with a Color Interop ID (issue #82; skipped without OpenImageIO 3.1 or
+ *       a libpng with cICP): the file has the cICP chunk of Display P3, not the sRGB chunk
  *
  *   WriteOIIO, the clip preferences of the call that finds the output plane again (issue #536), with the option
  *   --writeoiio-clip-prefs (only this test; a multi-planar host), in the Writer and General contexts:
@@ -302,7 +302,7 @@
 #include <OpenImageIO/imagebuf.h> // the test of #82
 #include <OpenImageIO/imagebufalgo.h>
 #ifdef OFX_IO_USING_OCIO
-#include <OpenColorIO/OpenColorABI.h> // OCIO_VERSION_HEX, the test of #82
+#include <OpenColorIO/OpenColorABI.h> // OCIO_NAMESPACE, the test of #82
 #endif
 #ifdef OFX_IO_ICC_GENERATOR
 #include <lcms2.h> // the test of the ICC profiles (#82)
@@ -3961,17 +3961,12 @@ int testWriteOIIOTextures(const std::string& outFile)
 // #82: WriteOIIO, a PNG file in a color space that the plug-in has no OpenImageIO name for, but that has a Color Interop
 // ID in the OCIO config (OpenColorIO 2.5): the ID is given to OpenImageIO as oiio:ColorSpace, and OpenImageIO 3.1 writes
 // the matching cICP chunk (Display P3: primaries 12, P3-D65, and transfer 13, sRGB). It wrote the sRGB chunk, its
-// default, so that other applications read the file as sRGB. Skipped without OpenColorIO 2.5, OpenImageIO 3.1, or a
-// libpng that writes cICP chunks (ImageOutput::supports("cicp")).
+// default, so that other applications read the file as sRGB. Skipped without OpenImageIO 3.1, or a libpng that writes
+// cICP chunks (ImageOutput::supports("cicp")).
 int testWriteOIIOInteropColorSpace(const std::string& outFile)
 {
     const int W = 16, H = 8;
     std::printf("==== WriteOIIO PNG, a Display P3 color space with a Color Interop ID: a cICP chunk (issue #82) ====\n");
-#if !defined(OCIO_VERSION_HEX) || (OCIO_VERSION_HEX < 0x02050000)
-    (void)outFile;
-    std::printf("  SKIPPED: OpenColorIO is older than 2.5 (no Color Interop IDs)\n");
-    return 0;
-#else
     std::unique_ptr<OIIO::ImageOutput> png(OIIO::ImageOutput::create("png"));
     if ((OIIO::openimageio_version() < 30100) || !png || !png->supports("cicp")) {
         (void)OIIO::geterror();
@@ -4020,7 +4015,6 @@ int testWriteOIIOInteropColorSpace(const std::string& outFile)
     }
     std::printf("  PASS\n");
     return 0;
-#endif
 }
 
 // ---- #82: the ICC profiles of WriteOIIO and WritePNG (option --icc-profile) ----
@@ -4371,11 +4365,10 @@ static int testICCProfileWriters(const std::string& outFile, const std::string& 
     const int W = 16, H = 8;
     const std::string saved = outFile + ".saved.icc";
     const ScopedRemove removeSaved { saved };
-    // the config: tests/icc.ocio, and with OpenColorIO 2.5, a copy of "sRGB - Display" with the Color Interop ID of
+    // the config: tests/icc.ocio, and a copy of "sRGB - Display" with the Color Interop ID of
     // sRGB, which OpenImageIO's PNG writer would tag with an sRGB chunk
     std::string config = configFile;
     std::string outputSpace = "Display P3 - Display";
-#if defined(OCIO_VERSION_HEX) && (OCIO_VERSION_HEX >= 0x02050000)
     const std::string interopConfig = outFile + ".interop.ocio";
     const ScopedRemove removeInteropConfig { interopConfig };
     try {
@@ -4397,9 +4390,6 @@ static int testICCProfileWriters(const std::string& outFile, const std::string& 
         std::printf("  FAIL: the config with a Color Interop ID: %s\n", e.what());
         ++failures;
     }
-#else
-    std::printf("  SKIP: a colour space with the Color Interop ID of sRGB: OpenColorIO is older than 2.5\n");
-#endif
     WriterParams wp;
     wp.strings = { { "ocioConfigFile", config } };
     struct Target {
@@ -4478,7 +4468,7 @@ static int testICCProfileWriters(const std::string& outFile, const std::string& 
         if (s.renderAll(1)) { ++failures; continue; }
         if (oiioICCProfile(file) != savedBytes) { std::printf("  FAIL: %s: From File: the embedded profile is not the file's\n", label.c_str()); ++failures; }
 #else
-        // without the generator (OpenColorIO older than 2.2, or no lcms2), From OCIO Colour Space fails the render
+        // without the generator (no lcms2), From OCIO Colour Space fails the render
         // with its message (and the host ends the sequence render)
         {
             const OfxStatus st = s.begin(1);
@@ -4664,7 +4654,7 @@ int testICCProfile(const std::string& outFile)
 #ifdef OFX_IO_ICC_GENERATOR
     failures += testICCProfileGenerator(config, dir);
 #else
-    std::printf("  SKIP: the ICC profile generator: not in this build (it needs OpenColorIO 2.2 and lcms2)\n");
+    std::printf("  SKIP: the ICC profile generator: not in this build (it needs lcms2)\n");
 #endif
     failures += testICCProfileWriters(outFile, config, dir);
     std::filesystem::remove_all(dir, ec);

@@ -4,14 +4,14 @@ name: Continuous Integration
 # (Natron's Qt5 builds); and the sanitizer tests, on Linux (linux-sanitizers, in parallel with the others). Extra
 # variants (Debug builds with C++20, Natron's Qt6 builds, also with CMake, and their tests) only run weekly or on demand.
 # Every build, test and dependency build uses CMake (and ctest), openfx-io's only build system. Natron's Linux testing
-# bundle (linux-natron: Ubuntu 24.04, with its own FFmpeg build) is built on pushes, weekly and on demand, not for pull
-# requests.
+# bundle will be built by a job in a Rocky Linux 9 container with Natron's prebuilt Linux SDK (#541); until then, no
+# job builds it, and the last natron_testing asset openfx-io-build-ubuntu_24-testing.zip stays and must not be deleted
+# until Natron's Linux CI has switched (https://github.com/NatronGitHub/Natron/issues/2223; see "Natron's testing
+# bundles" in README.md).
 #
-# Weekly run (Saturdays): the jobs whose upstream moves (linux: Ubuntu 26.04's updates and runner image; windows:
-# MSYS2 UCRT64, a rolling distribution; macos: MacPorts, updated by "port selfupdate") run every week, even if master
-# didn't change, so that an upstream update that breaks the build is seen within a week. linux-natron (FFmpeg pinned
-# and cached, also built on every push to master) only runs if master changed since the last weekly run (the
-# "changes" job).
+# Weekly run (Saturdays): every job's upstream moves (linux: Ubuntu 26.04's updates and runner image; windows: MSYS2
+# UCRT64, a rolling distribution; macos: MacPorts, updated by "port selfupdate"), so they all run every week, even if
+# master didn't change, so that an upstream update that breaks the build is seen within a week.
 #
 # Frugal CI (NatronGitHub runners are shared by all repos): one run per change. The macOS job (scarce runners)
 # only runs after the Linux and Windows jobs passed; merging requires only Linux and Windows. Pushes run CI only on
@@ -21,7 +21,7 @@ name: Continuous Integration
 on:
   workflow_dispatch: {}
   schedule:
-    - cron: '17 3 * * 6' # weekly, Saturdays 03:17 UTC: extra variants (linux-natron skipped if master didn't change)
+    - cron: '17 3 * * 6' # weekly, Saturdays 03:17 UTC: every job, with the extra variants
   push:
     branches: [master, 'RB-*']
     tags: ['*']
@@ -76,39 +76,11 @@ env:
     0008-seexpr-2.11-flex-buffer-state.patch
 
 jobs:
-  # Skip linux-natron in the weekly run if master didn't change since the last completed weekly run (this job only
-  # runs on schedule): once per commit, even if that run failed. Only runs that succeeded or failed count: a cancelled
-  # (or skipped, timed out...) run didn't build its commit, which the next weekly run builds. Compare commits rather
-  # than dates: commit dates may be older than the push. If the API call (or this job) fails, or no such run exists,
-  # run anyway. master_changed is only read by linux-natron,
-  # whose upstream doesn't move; linux, windows and macos run every week.
-  changes:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: read
-    outputs:
-      master_changed: ${{ steps.check.outputs.master_changed }}
-    steps:
-      - id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          last=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event schedule --status completed --limit 20 \
-            --json headSha,conclusion --jq '[.[] | select(.conclusion == "success" or .conclusion == "failure")][0].headSha // empty') || last=
-          if [ -n "$last" ] && [ "$last" = "$GITHUB_SHA" ]; then
-            echo "master_changed=false" >> "$GITHUB_OUTPUT"
-            echo "master ($GITHUB_SHA) didn't change since the last weekly run: skipping linux-natron."
-          else
-            echo "master_changed=true" >> "$GITHUB_OUTPUT"
-          fi
-
   linux:
     name: Linux (Ubuntu 26.04)
     # No CI for draft pull requests. Ubuntu 26.04 moves (apt-get update installs its updates of FFmpeg, OpenImageIO,
     # OpenColorIO, LibRaw..., and the runner image changes weekly): the weekly run builds on Linux every week, even if
-    # master didn't change (no "needs: changes").
+    # master didn't change.
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     # Ubuntu 26.04: its FFmpeg is 8.0.1 (the minimum, see README.md), and its OpenImageIO links the same FFmpeg
     runs-on: ubuntu-26.04
@@ -117,8 +89,8 @@ jobs:
       # pkg-config directory of the FFmpeg to build against; empty: Ubuntu's (libavcodec-dev, ...: FFmpeg 8.0.1)
       FFMPEG_PKG_CONFIG_PATH: ""
       # OIIOText's default font (OpenImageIO's FreeMono, from fonts-freefont-ttf): OpenImageIO 2.5 only looks for fonts
-      # in its font directories (e.g. /usr/share/fonts) and the directories just below them, not deeper as 2.4 did,
-      # so not in /usr/share/fonts/truetype/freefont (enumerate_fonts(),
+      # in its font directories (e.g. /usr/share/fonts) and the directories just below them, so not
+      # in /usr/share/fonts/truetype/freefont (enumerate_fonts(),
       # https://github.com/AcademySoftwareFoundation/OpenImageIO/blob/v2.5.19.1/src/libOpenImageIO/imagebufalgo_draw.cpp#L790-L846)
       OPENIMAGEIO_FONTS: /usr/share/fonts/truetype/freefont
       # seexpr211_build.sh's extra CMake arguments (part of the SeExpr cache key): none
@@ -244,7 +216,7 @@ jobs:
         run: bash tests/ctest_skips.sh build build-debug
       - name: Generate testing bundle
         run: |
-          # A self-contained bundle for testing on Ubuntu 26.04 (Natron's CI uses linux-natron's, for Ubuntu 24.04). It
+          # A self-contained bundle for testing on Ubuntu 26.04 (Natron's CI doesn't use it). It
           # carries the libraries of Ubuntu 26.04 (including the OpenCL ICD loader libOpenCL.so.1, which libavutil
           # needs, #270), but no system libraries (glibc, the GCC runtime, GLVND, libdrm, libselinux, libudev, X11: see
           # find_and_copy_deps.py and "Linux runtime requirements" in README.md), so it needs Ubuntu 26.04's. Release
@@ -276,8 +248,7 @@ jobs:
         with:
           name: openfx-io-build-ubuntu_26-testing
           path: TestingBundle
-          # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it (Natron's
-          # testing assets are made from these bundles)
+          # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it
           retention-days: 90
 
   linux-sanitizers:
@@ -332,182 +303,6 @@ jobs:
           # and UBSan tests (with test-writer-input-connect-ubsan-debug, #522), and 6 TSan tests (11 tests).
           ctest --test-dir build --output-on-failure --no-tests=error -R '[-](a|t|ub)san([-]|$)' \
             -E '^test-(ocio-processor-cache-tsan|exr-tsan|exr-multiplanar-tsan|exr-tsan-debug)$'
-
-  linux-natron:
-    # Natron's Linux testing bundle. Natron's CI (RB-2.6 .github/workflows/ci.yml) runs its Linux tests on
-    # ubuntu-24.04 (there is no pyside2 on 26.04), with the openfx-io-build-ubuntu_24-testing.zip asset of the
-    # natron_testing release (see "Natron's testing bundles" in README.md): the bundle must load on Ubuntu 24.04,
-    # whose FFmpeg is older than the plug-ins' minimum (8.0.1). This job builds FFmpeg (cached, like SeExpr) and
-    # IO.ofx against it on ubuntu-24.04, bundles that FFmpeg (and Ubuntu's other libraries), and checks that the bundle
-    # loads (verify_plugin_loads) and renders (hostDemo) without LD_LIBRARY_PATH. The rest of the CI (tests, weekly
-    # variants) is the "linux" job's, on 26.04.
-    # Not per pull request (which stays at three builds: Linux 26.04, Windows, macOS): on pushes to master, RB-* and
-    # tags (so that a merge that breaks the bundle Natron uses is seen at once), weekly if master changed, and on
-    # demand (the runs whose artifact replaces the natron_testing asset).
-    name: Linux testing bundle for Natron (Ubuntu 24.04, FFmpeg 9.0.2)
-    needs: changes
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.master_changed == 'true') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      # The FFmpeg of the bundle: the FFmpeg 9.0 of Natron's SDKs (macOS: MacPorts' 9.0.2). FFMPEG_CONFIGURE: its
-      # configure options (also in the cache key: changing them rebuilds it). A shared GPL build without the
-      # programs and without autodetected libraries (they would be bundled too), with FFmpeg's own codecs and
-      # libx264, libx265 and libvpx, as WriteFFmpeg and ReadFFmpeg offer with Ubuntu's FFmpeg.
-      FFMPEG_VERSION: n9.0.2
-      FFMPEG_CONFIGURE: --enable-shared --disable-static --disable-programs --disable-doc --disable-autodetect --enable-gpl --enable-zlib --enable-libx264 --enable-libx265 --enable-libvpx
-      # seexpr211_build.sh's extra CMake arguments (part of the SeExpr cache key): none
-      SEEXPR_CMAKE_ARGS: ""
-      # linuxCheckBundle.sh's symbol version limits: this build uses Ubuntu's libraries, so none (99). A Rocky Linux 9
-      # build would use the defaults (EL9's limits).
-      OFX_ABI_GLIBC: 99
-      OFX_ABI_GLIBCXX: 99
-      OFX_ABI_CXXABI: 99
-      OFX_ABI_GCC: 99
-      OFX_ABI_GOMP: 99
-      OFX_ABI_LIBATOMIC: 99
-      OFX_ABI_ZLIB: 99
-    defaults:
-      run:
-        shell: bash -eo pipefail {0}
-    steps:
-      - name: Checkout branch
-        uses: actions/checkout@v4.1.1
-        with:
-          submodules: recursive
-      - name: Install Ubuntu system packages
-        run: |
-          sudo apt-get update
-          # no libav*-dev (Ubuntu 24.04's FFmpeg 6.1 is too old): nasm, zlib1g-dev, libx264-dev, libx265-dev and
-          # libvpx-dev build FFmpeg; openimageio-tools (oiiotool) and fonts-freefont-ttf for hostDemo
-          sudo apt-get install -y cmake bison flex nasm zlib1g-dev libx264-dev libx265-dev libvpx-dev \
-            libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
-            libgl-dev libegl-dev liblcms2-dev libraw-dev libwebp-dev libtiff-dev libopenjp2-7-dev libpng-dev \
-            patchelf libexpat1-dev fonts-freefont-ttf
-      - name: Cache FFmpeg
-        id: cache-ffmpeg
-        uses: actions/cache@v4
-        with:
-          path: FFmpegBuild
-          # v2: the v1 entries have FFmpegSrc/../FFmpegBuild in their .pc files, which doesn't resolve on a cache hit;
-          # v3: FFmpeg's licences in FFmpegBuild/share/licenses/FFmpeg
-          key: ffmpeg-v3-${{ env.FFMPEG_VERSION }}-ubuntu-24.04-${{ env.FFMPEG_CONFIGURE }}
-      - name: Build FFmpeg
-        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
-        run: |
-          git clone -q --depth 1 -b "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git FFmpegSrc
-          cd FFmpegSrc
-          # an absolute prefix without "..": it is written into the .pc files, and on a cache hit FFmpegSrc doesn't
-          # exist, so FFmpegSrc/../FFmpegBuild wouldn't resolve
-          # shellcheck disable=SC2086
-          ./configure --prefix="$GITHUB_WORKSPACE/FFmpegBuild" $FFMPEG_CONFIGURE
-          make -j4
-          make install
-          # its licences, for the testing bundle (copy_bundled_licenses.sh)
-          mkdir -p "$GITHUB_WORKSPACE/FFmpegBuild/share/licenses/FFmpeg"
-          cp LICENSE.md COPYING.* "$GITHUB_WORKSPACE/FFmpegBuild/share/licenses/FFmpeg/"
-      - name: Cache SeExpr
-        id: cache-seexpr
-        uses: actions/cache@v4
-        with:
-          path: SeExprBuild
-          key: seexpr-2.11-ubuntu-24.04-LinuxSDK-${{ hashFiles('.github/workflows/seexpr211_build.sh') }}-${{ env.NATRON_SEEXPR_COMMIT }}-${{ env.NATRON_SEEXPR_PATCHES }}-${{ env.SEEXPR_CMAKE_ARGS }}
-      - name: Build SeExpr 2.11
-        if: steps.cache-seexpr.outputs.cache-hit != 'true'
-        run: |
-          # with the patches of Natron's Linux SDK (see NATRON_SEEXPR_PATCHES)
-          # shellcheck disable=SC2086 # SEEXPR_CMAKE_ARGS: a space-separated list
-          .github/workflows/seexpr211_build.sh "$GITHUB_WORKSPACE/SeExprBuild" LinuxSDK $SEEXPR_CMAKE_ARGS
-      - name: Build (release, C++17, CMake)
-        run: |
-          # BUILD_EXAMPLE_HOSTS: openfx's C++ hostDemo (not built by default: openfx is EXCLUDE_FROM_ALL), and
-          # io_verify_plugin_loads, for the checks below (only the load checks of ctest are run: the other tests,
-          # including io-hostdemo, on openfx's Python host, are the "linux" job's)
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME=$PWD/SeExprBuild \
-            -DFFMPEG_PKG_CONFIG_PATH="$PWD/FFmpegBuild/lib/pkgconfig" -DCMAKE_INSTALL_PREFIX=$PWD -DPLUGIN_INSTALLDIR=Bundle \
-            -DBUILD_EXAMPLE_HOSTS=ON
-          cmake --build build -j4
-          cmake --build build -j4 --target hostDemo
-          # installs Bundle/IO.ofx.bundle
-          cmake --install build
-      - name: Load the build-tree and installed IO.ofx (ctest io-load, io-icons, io-load-installed)
-        # Without LD_LIBRARY_PATH: the DT_RPATH of IO.ofx must have the in-tree FFmpegBuild/lib and SeExprBuild/lib,
-        # for IO.ofx and FFmpeg's own dependencies (#273)
-        run: |
-          n=0
-          for f in $(find build Bundle -path '*/Contents/Linux-x86-64/IO.ofx' -type f); do
-            n=$((n + 1))
-            readelf -d "$f" | grep -E 'R(UN)?PATH'
-            readelf -d "$f" | grep -q '(RPATH).*FFmpegBuild/lib' || { echo "$f: no DT_RPATH with FFmpegBuild/lib"; exit 1; }
-          done
-          [ "$n" -ge 2 ] || { echo "found $n IO.ofx, expected the build-tree and installed ones"; exit 1; }
-          unset LD_LIBRARY_PATH
-          ctest --test-dir build --output-on-failure -R '^io-(load|icons|load-installed)$'
-      - name: Generate testing bundle
-        run: |
-          # The libraries of Ubuntu 24.04 (including the OpenCL ICD loader libOpenCL.so.1, which Ubuntu's libavutil.so.58
-          # needs, #270) and FFmpeg 9.0.2 (FFmpegBuild, which ldd finds through IO.ofx's DT_RPATH, #273), but no system
-          # libraries (see find_and_copy_deps.py). Ubuntu's
-          # OpenImageIO links Ubuntu's FFmpeg 6.1 (libavcodec.so.60), which is bundled too: the plug-ins' FFmpeg has
-          # other sonames (libavcodec.so.63) and versioned symbols, so that both load in the same process.
-          cp -r Bundle TestingBundle
-          printf '%s\n' "Ubuntu 24.04 testing build (FFmpeg ${FFMPEG_VERSION#n}), not a release." \
-            "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-            "It carries FFmpeg and Ubuntu's libraries (including the OpenCL ICD loader, libOpenCL.so.1), but no system libraries:" \
-            "glibc, libstdc++, libgcc_s, libgomp, libatomic, libGL (GLVND), libdrm, libselinux, libudev and the desktop" \
-            "libraries (libX11, libxcb...) come from the system, and those of Ubuntu 24.04 (glibc 2.39) or later are" \
-            "needed. Ubuntu packages:" "$(.github/workflows/check_testing_bundle.sh --packages)" \
-            "The licences of the bundled libraries are in IO.ofx.bundle/Contents/Resources/Licenses: the Debian" \
-            "copyright file of each package, and the licences they refer to in common-licenses (LIBRARIES.txt: the" \
-            "package of each library). Release builds target Rocky Linux 9." \
-            > TestingBundle/README.txt
-          BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64
-          # Its libraries (from FFmpegBuild, SeExprBuild and Ubuntu) and their licences, checked (see the script)
-          bash .github/workflows/make_linux_testing_bundle.sh ${BINARY_PATH} FFmpegBuild/lib SeExprBuild/lib /usr/lib \
-            /usr/lib/x86_64-linux-gnu
-          for l in avformat avcodec avutil swscale; do
-            ls ${BINARY_PATH}/lib${l}.so.* > /dev/null || { echo "lib${l} is not in the bundle"; exit 1; }
-          done
-          ls ${BINARY_PATH}
-      - name: Check the testing bundle (verify_plugin_loads, hostDemo)
-        env:
-          OCIO: ${{ github.workspace }}/tests/test.ocio
-        run: |
-          # Without LD_LIBRARY_PATH: the bundle must find its FFmpeg by itself. ldd shows which FFmpeg each library
-          # gets.
-          unset LD_LIBRARY_PATH
-          BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64
-          ldd ${BINARY_PATH}/IO.ofx | grep -E 'libav|libsw|OpenImageIO'
-          hd=$(find build -type f -name hostDemo -perm -u+x | head -1)
-          vp=$(find build -type f -name io_verify_plugin_loads -perm -u+x | head -1)
-          test -n "$hd" && test -n "$vp"
-          # Load check (io_verify_plugin_loads: RTLD_NOW, so that missing symbols make loading fail)
-          "$vp" ${BINARY_PATH}/IO.ofx
-          # hostDemo renders every plug-in of the testing bundle (tests/hostdemo/run.sh, as io-hostdemo), including
-          # ReadOIIO (Ubuntu's FFmpeg 6.1, through OpenImageIO) and Read/WriteFFmpeg (FFmpeg 9.0.2) in one process
-          bash tests/hostdemo/run.sh "$hd" TestingBundle/IO.ofx.bundle "$vp" "$PWD/hostdemo-testing"
-      - name: Check the testing bundle on a clean Ubuntu 24.04 (docker)
-        # The runner has more libraries than a user's system (e.g. the OpenCL ICD loader, a build dependency, #270):
-        # check that the bundle needs no undocumented system library, and load IO.ofx (RTLD_NOW) in a clean ubuntu:24.04
-        # container, with only the documented runtime packages and their dependencies.
-        run: .github/workflows/check_testing_bundle.sh TestingBundle/IO.ofx.bundle ubuntu:24.04 build/io_verify_plugin_loads
-      - name: Upload the hostDemo test outputs
-        if: failure()
-        uses: actions/upload-artifact@v4.3.1
-        with:
-          name: openfx-io-hostdemo-ubuntu_24-testing
-          path: hostdemo-testing/out
-          if-no-files-found: ignore
-      - name: Upload testing artifacts
-        if: env.UPLOAD_BUNDLES == 'true'
-        uses: actions/upload-artifact@v4.3.1
-        with:
-          # the name of the natron_testing asset that Natron's CI downloads
-          name: openfx-io-build-ubuntu_24-testing
-          path: TestingBundle
-          # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it (Natron's
-          # testing assets are made from these bundles)
-          retention-days: 90
 
   macos:
     name: macOS 15 (Xcode clang, MacPorts)
@@ -659,7 +454,7 @@ jobs:
   windows:
     name: Windows (MSYS2 UCRT64)
     # No CI for draft pull requests. MSYS2 is a rolling distribution (e.g. its FFmpeg moves): the weekly run builds on
-    # Windows every week, even if master didn't change (no "needs: changes").
+    # Windows every week, even if master didn't change.
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: windows-latest
     timeout-minutes: 120
