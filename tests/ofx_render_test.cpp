@@ -175,6 +175,13 @@
  *     - a PNG file in a Display P3 color space with a Color Interop ID (issue #82; skipped without OpenColorIO 2.5,
  *       OpenImageIO 3.1 or a libpng with cICP): the file has the cICP chunk of Display P3, not the sRGB chunk
  *
+ *   WriteOIIO, the clip preferences of the call that finds the output plane again (issue #536), with the option
+ *   --writeoiio-clip-prefs (only this test; a multi-planar host), in the Writer and General contexts:
+ *     - Output Components RGB, an RGBA Source clip without planes: getClipPreferences hides Output Components; once the
+ *       clip has its Color plane, a single getClipPreferences must show it and the Process R, G and B checkboxes, and
+ *       ask for RGB on the Source and Output clips (Writer context: RGB or nothing, issue #538); the PNG file of the
+ *       render must have 3 channels
+ *
  *   The ICC profiles of WriteOIIO and WritePNG (issue #82), with the option --icc-profile (only this test; the OCIO
  *   config tests/icc.ocio in $ICC_TEST_OCIO):
  *     - the profiles generated from sRGB, Rec.709 (BT.1886), Display P3, ACEScg and a look: matrix/TRC profiles (ICC
@@ -7498,6 +7505,103 @@ int testWriterInputConnect(const std::string& outFile)
     return failures;
 }
 
+// #536: WriteOIIO hides Output Components while the output plane can not be found, e.g. before its input gives its
+// planes. It showed it again after GenericWriter had read it as hidden, in the same getClipPreferences: that call then
+// set neither the clip components nor the Process checkboxes from it, and the host does not call it again for a param
+// that is shown (no value change). In a multi-planar host (dynamic choices), in the given context (Writer or General):
+// a first getClipPreferences while the Source clip has no planes hides Output Components; once the Source clip has its
+// Color plane (RGBA), a single getClipPreferences must show it, with the Process R, G and B checkboxes (Output
+// Components is RGB), and ask for RGB on the Source and Output clips (in the Writer context, RGB or nothing: #538);
+// the host then gives the images that it asks for, and the PNG file has 3 channels (not the 4 of the input).
+int testWriteOIIOClipPreferencesAfterPlaneFound(const std::string& outFile, const char* context)
+{
+    const int W = 8, H = 4;
+    const bool general = !std::strcmp(context, kOfxImageEffectContextGeneral);
+    const std::string file = outFile + (general ? ".i536.general.png" : ".i536.writer.png");
+    std::printf("==== WriteOIIO, %s context: the output plane is found, the same getClipPreferences sets the clips and the Process checkboxes from Output Components (issue #536) ====\n",
+                general ? "General" : "Writer");
+    std::remove(file.c_str());
+    const ScopedRemove removeFile { file };
+    OfxPlugin* p = findPlugin("fr.inria.openfx.WriteOIIO");
+    if (!p) { std::printf("  FAIL: WriteOIIO not found\n"); return 1; }
+    int failures = 0;
+    const Expect expect { failures };
+    Effect ctx;
+    if (loadAndDescribe(p, ctx, ctx, context) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+    setOverrideString(&ctx, kOfxImageEffectFileParamName, file);
+    const int rgb = choiceIndex(ctx, "outputComponents", "RGB");
+    if ((rgb < 0) || !ctx.params.count(kNatronOfxParamOutputChannels)) {
+        std::printf("  FAIL: no RGB Output Components (%d), or no output layer param (not a multi-planar host)\n", rgb);
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    setOverrideInt(&ctx, "outputComponents", rgb);
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, W, H, 1, context);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+        std::printf("  FAIL: CreateInstance\n");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    setDefaultCheckboxesSecret(ctx);
+    Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
+    src->connected = true;
+    setupClipImage(src, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+    Clip* dst = ctx.clips[kOfxImageEffectOutputClipName];
+    setupClipImage(dst, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+    auto isSecret = [&ctx](const char* name) {
+        int secret = 1;
+        const auto it = ctx.params.find(name);
+        return (it == ctx.params.end()) || (pGetInt(PH(it->second.props), kOfxParamPropSecret, 0, &secret) != kOfxStatOK) || secret;
+    };
+    // the components that the clip preferences ask for on the clip, or "" (not set)
+    auto prefComponents = [](const PropSet& outArgs, const char* clip) {
+        const auto it = outArgs.props.find(std::string("OfxImageClipPropComponents_") + clip);
+        return ((it == outArgs.props.end()) || it->second.s.empty()) ? std::string() : it->second.s[0];
+    };
+    {
+        // the Source clip has no planes yet: the output plane is not found
+        PropSet outArgs;
+        p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs));
+        expect(isSecret("outputComponents"), "no plane: Output Components is hidden");
+    }
+    // the Source clip gives its Color plane; one getClipPreferences
+    pSetString(PH(&src->props), kFnOfxImageEffectPropComponentsPresent, 0, kFnOfxImagePlaneColour);
+    PropSet outArgs;
+    p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs));
+    expect(!isSecret("outputComponents"), "the plane is found: Output Components is shown");
+    const bool boxes = !isSecret(kNatronOfxParamProcessR) && !isSecret(kNatronOfxParamProcessG) && !isSecret(kNatronOfxParamProcessB) && isSecret(kNatronOfxParamProcessA);
+    expect(boxes, "in the same call, the Process R, G and B checkboxes are shown, and A is hidden");
+    const std::string srcComps = prefComponents(outArgs, kOfxImageEffectSimpleSourceClipName);
+    const std::string dstComps = prefComponents(outArgs, kOfxImageEffectOutputClipName);
+    if (general) {
+        expect((srcComps == kOfxImageComponentRGB) && (dstComps == kOfxImageComponentRGB),
+               "in the same call, the clip preferences ask for RGB (Output Components) on the Source and Output clips (Source: \"" + srcComps + "\", Output: \"" + dstComps + "\")");
+    } else {
+        // (the spec does not let an effect remap the mandated clips in the Writer context, which GenericWriter does
+        // for Natron, #538: RGB or nothing)
+        auto rgbOrUnset = [](const std::string& comps) { return comps.empty() || (comps == kOfxImageComponentRGB); };
+        expect(rgbOrUnset(srcComps) && rgbOrUnset(dstComps),
+               "in the same call, the clip preferences ask for no other components than RGB (Output Components) on the Source and Output clips (Source: \"" + srcComps + "\", Output: \"" + dstComps + "\")");
+    }
+    // the host gives the images that the clip preferences ask for (the Source clip's components if not set)
+    const char* const inComps = (srcComps == kOfxImageComponentRGB) ? kOfxImageComponentRGB : kOfxImageComponentRGBA;
+    setupClipImage(src, W, H, inComps, kOfxBitDepthFloat, true);
+    pSetString(PH(&src->props), kFnOfxImageEffectPropComponentsPresent, 0, kFnOfxImagePlaneColour);
+    std::fill(reinterpret_cast<float*>(src->buffer.data()), reinterpret_cast<float*>(src->buffer.data()) + (size_t)W * H * componentCount(inComps), 0.5f);
+    setupClipImage(dst, W, H, (dstComps == kOfxImageComponentRGB) ? kOfxImageComponentRGB : kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+    PropSet a = makeRenderInArgs(1., W, H);
+    const OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    OIIO::ImageSpec spec;
+    const bool rendered = ok(st) && !readPixelsOIIO<unsigned char>(file, &spec).empty();
+    expect(rendered && (spec.nchannels == 3), "the file has the 3 channels of Output Components RGB (render: " + std::to_string(st)
+               + ", " + std::to_string(rendered ? spec.nchannels : 0) + " channels, error: \"" + persistentError() + "\")");
+    return failures;
+}
+
 // #473: the writers fail render and beginSequenceRender with kOfxStatFailed and a persistent message, the failure that
 // the spec lists for these actions ("kOfxStatFailed, something wrong, but no error code appropriate, plugin to post
 // message", ofxImageEffect.h). They returned kOfxStatErrImageFormat or kOfxStatErrFormat, which are not listed.
@@ -8559,6 +8663,11 @@ main(int argc, char** argv)
             failures = testWriteFFmpegInteractive(outFile);
         } else if (mode == "--writer-input-connect") {
             failures = testWriterInputConnect(outFile);
+        } else if (mode == "--writeoiio-clip-prefs") {
+            // a Natron-like host (this test runs by itself): WriteOIIO has the output layer param
+            setMultiPlanarHost();
+            failures = testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextWriter)
+                + testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextGeneral);
         } else if (mode == "--spec-statuses") {
             failures = testWriterStatusCodes(outFile) + testHostInstanceChangedBracketing();
         } else if (mode == "--readffmpeg-timecode") {

@@ -284,6 +284,16 @@ namespace IO {
          **/
         virtual bool displayWindowSupportedByFormat(const std::string& /*filename*/) const { return false; }
 
+        /**
+         * @brief Override to show or hide the Output Components param (and to hide the Process checkboxes with it)
+         * from the clips or the plane selection. getClipPreferences() calls it after
+         * MultiPlaneEffect::getClipPreferences(), which rebuilds the plane menus, and before it reads whether
+         * Output Components is shown, so that the clip preferences and the Process checkboxes of the same call follow
+         * it. (Showing or hiding a param is not a value change: the host does not call getClipPreferences() again
+         * for it, #536.)
+         **/
+        virtual void refreshOutputComponentsVisibility() { }
+
         OFX::Clip* _inputClip; //< Mantated input clip
         OFX::Clip* _outputClip; //< Mandated output clip
         OFX::StringParam* _fileParam; //< The output file

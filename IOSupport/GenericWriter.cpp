@@ -2673,6 +2673,8 @@ void
 GenericWriterPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
 {
     MultiPlaneEffect::getClipPreferences(clipPreferences);
+    // after the plane menus are rebuilt, and before Output Components is read (#536)
+    refreshOutputComponentsVisibility();
     if (!_outputComponents->getIsSecret()) {
         int index;
         _outputComponents->getValue(index);

@@ -367,6 +367,7 @@ private:
     virtual LayerViewsPartsEnum getPartsSplittingPreference() const OVERRIDE FINAL;
     virtual int getViewToRender() const OVERRIDE FINAL;
     virtual void onOutputFileChanged(const string& filename, bool setColorSpace) OVERRIDE FINAL;
+    virtual void refreshOutputComponentsVisibility() OVERRIDE FINAL;
 
     /**
      * @brief Does the given filename support alpha channel.
@@ -651,26 +652,34 @@ WriteOIIOPlugin::changedParam(const InstanceChangedArgs& args,
     GenericWriterPlugin::changedParam(args, paramName);
 }
 
+// Output Components is hidden while the output plane can not be found (e.g. an input that is not connected yet). This
+// runs inside GenericWriterPlugin::getClipPreferences(), which then sets the clip preferences and the Process
+// checkboxes from it in the same call (#536).
+void
+WriteOIIOPlugin::refreshOutputComponentsVisibility()
+{
+    if (!gIsMultiplanarV2) {
+        return;
+    }
+    MultiPlane::ImagePlaneDesc plane;
+    OFX::Clip* clip = 0;
+    int channelIndex = -1;
+    MultiPlane::MultiPlaneEffect::GetPlaneNeededRetCodeEnum stat = getPlaneNeeded(_outputLayers->getName(), &clip, &plane, &channelIndex);
+
+    if (stat == MultiPlane::MultiPlaneEffect::eGetPlaneNeededRetCodeFailed) {
+        _outputComponents->setIsSecretAndDisabled(true);
+        for (int i = 0; i < 4; ++i) {
+            _processChannels[i]->setIsSecretAndDisabled(true);
+        }
+    } else {
+        _outputComponents->setIsSecretAndDisabled(false);
+    }
+}
+
 void
 WriteOIIOPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
 {
     GenericWriterPlugin::getClipPreferences(clipPreferences);
-
-    if (gIsMultiplanarV2) {
-        MultiPlane::ImagePlaneDesc plane;
-        OFX::Clip* clip = 0;
-        int channelIndex = -1;
-        MultiPlane::MultiPlaneEffect::GetPlaneNeededRetCodeEnum stat = getPlaneNeeded(_outputLayers->getName(), &clip, &plane, &channelIndex);
-
-        if (stat == MultiPlane::MultiPlaneEffect::eGetPlaneNeededRetCodeFailed) {
-            _outputComponents->setIsSecretAndDisabled(true);
-            for (int i = 0; i < 4; ++i) {
-                _processChannels[i]->setIsSecretAndDisabled(true);
-            }
-        } else {
-            _outputComponents->setIsSecretAndDisabled(false);
-        }
-    }
 
     if (_views) {
         // Now build the views choice

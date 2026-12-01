@@ -342,6 +342,10 @@ if(TARGET io_tests_ofx)
   # zstd; a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
   # lossless; EXR and TIFF textures with their Wrap Mode (#81); a Display P3 PNG has its cICP chunk (#82)
   io_render_test(test-writeoiio-files --writeoiio-files OUT "${B}/.render_out.i362")
+  # test-writeoiio-clip-prefs (#536): WriteOIIO in a multi-planar host, Writer and General contexts: the
+  # getClipPreferences that finds the output plane again shows Output Components and sets the clip components and the
+  # Process checkboxes from it in the same call (the PNG file has the 3 channels of Output Components RGB)
+  io_render_test(test-writeoiio-clip-prefs --writeoiio-clip-prefs OUT "${B}/.render_out")
   # test-icc-profile (#82): the ICC profiles generated from OCIO colour spaces (tests/icc.ocio: sRGB, Rec.709, Display
   # P3, ACEScg, a look; an OCIO 1 config, written by the test, through the fallback) match OCIO through lcms2; WritePNG
   # and WriteOIIO embed them (and From File profiles), generated once per sequence; None embeds nothing
