@@ -1331,6 +1331,19 @@ OCIOOptimizedProcessorLock::OCIOOptimizedProcessorLock()
 {
 }
 
+// The image is RGBA or RGB, the components that OCIO::PackedImageDesc takes here. Otherwise the render fails with
+// kOfxStatFailed and a message, the code that the OFX spec lists for render (it failed with kOfxStatErrFormat, and no
+// message, #494). Checked on the render thread, before multiThreadProcessImages() runs on the processing threads.
+// (Alpha is refused, although checkCopyImage() accepts it: the OCIO plug-ins declare RGBA and RGB clips only, and
+// their apply() and GenericOCIO::apply() refuse Alpha before they create an OCIOProcessor.)
+void
+OCIOProcessor::preProcess()
+{
+    if ((_dstPixelComponents != ePixelComponentRGBA) && (_dstPixelComponents != ePixelComponentRGB)) {
+        persistentErrorAndThrow(*_instance, string("OCIO: invalid components (only RGB and RGBA are supported): ") + mapPixelComponentEnumToStr(_dstPixelComponents));
+    }
+}
+
 void
 OCIOProcessor::multiThreadProcessImages(const OfxRectI& renderWindow, const OfxPointD& renderScale)
 {
@@ -1353,9 +1366,9 @@ OCIOProcessor::multiThreadProcessImages(const OfxRectI& renderWindow, const OfxP
     case ePixelComponentRGB:
         numChannels = 3;
         break;
-    // case ePixelComponentAlpha: pixelBytes = 1; break;
     default:
-        throwSuiteStatusException(kOfxStatErrFormat);
+        // (preProcess() posted the message)
+        throwSuiteStatusException(kOfxStatFailed);
 
         return;
     }

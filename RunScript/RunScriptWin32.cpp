@@ -46,6 +46,7 @@
 
 #include <cstdio> // snprintf, _snwprintf
 #include <cctype> // tolower
+#include <cstddef> // ptrdiff_t
 #include <cwchar> // wcslen
 #include <cwctype>
 #include <string>
@@ -377,6 +378,11 @@ resolveProgram(const wstring& programName,
             return true;
         }
     }
+    // WSL's bash.exe is in the system directory: like wsl, it would pass the script to the Linux shell (see
+    // runScript()). "#!bash" skips the system directory, as a Unix-style name does, so that another bash later in the
+    // PATH (e.g. Git for Windows' or MSYS2's) is found (#131).
+    const wstring lowerName = toLower(name);
+    const bool skipSystemDir = fromUnixPath || (lowerName == L"bash") || (lowerName == L"bash.exe") || (lowerName == L"bash.com");
     wstring path;
     DWORD n = GetEnvironmentVariableW(L"PATH", NULL, 0);
     if (n > 0) {
@@ -398,8 +404,9 @@ resolveProgram(const wstring& programName,
             dir = dir.substr(1, dir.size() - 2);
         }
         dir = withoutTrailingBackslash(dir);
-        // skip relative directories (relative to the current directory), and the system directory for Unix names
-        if (!isAbsolutePath(dir) || (fromUnixPath && toLower(dir) == systemDir)) {
+        // skip relative directories (relative to the current directory), and the system directory for Unix names and
+        // bash
+        if (!isAbsolutePath(dir) || (skipSystemDir && toLower(dir) == systemDir)) {
             continue;
         }
         for (size_t i = 0; i < candidates.size(); ++i) {
@@ -542,29 +549,42 @@ inheritableCopy(HANDLE h)
 // the environment of the host, with NoDefaultCurrentDirectoryInExePath set, so that cmd.exe (when it runs a batch
 // file) does not search the programs in the current directory first; empty if the host's environment cannot be
 // read (the child then inherits it unchanged, rather than getting an environment without PATH or SystemRoot)
+// The block is sorted, as CreateProcess wants it: "All strings in the environment block must be sorted alphabetically
+// by name. The sort is case-insensitive, Unicode order, without regard to locale" (Microsoft Learn, Changing
+// Environment Variables). The variable is inserted before the first name that does not sort before it, which keeps
+// the host's block sorted (it was appended at the end, #131).
 static vector<wchar_t>
 childEnvironment()
 {
     vector<wchar_t> env;
-    const wstring var = L"NoDefaultCurrentDirectoryInExePath=";
+    const wstring name = L"NoDefaultCurrentDirectoryInExePath";
+    const wstring var = name + L"=";
+    vector<wstring> entries;
     wchar_t* block = GetEnvironmentStringsW();
     if (!block) {
         return env;
     }
-    {
-        for (const wchar_t* p = block; *p; p += wcslen(p) + 1) {
-            const wstring entry(p);
-            if (toLower(entry.substr(0, var.size())) == toLower(var)) {
-                continue;
-            }
-            env.insert(env.end(), entry.begin(), entry.end());
-            env.push_back(L'\0');
+    for (const wchar_t* p = block; *p; p += wcslen(p) + 1) {
+        const wstring entry(p);
+        if (toLower(entry.substr(0, var.size())) != toLower(var)) {
+            entries.push_back(entry);
         }
-        FreeEnvironmentStringsW(block);
     }
-    const wstring mine = var + L"1";
-    env.insert(env.end(), mine.begin(), mine.end());
-    env.push_back(L'\0');
+    FreeEnvironmentStringsW(block);
+    size_t at = 0;
+    for (; at < entries.size(); ++at) {
+        // the name of the entry: up to its first '=' after the first character (the current directories of the
+        // drives are "=C:=C:\dir")
+        const wstring entryName = entries[at].substr(0, entries[at].find(L'=', 1));
+        if (CompareStringOrdinal(entryName.c_str(), static_cast<int>(entryName.size()), name.c_str(), static_cast<int>(name.size()), TRUE) != CSTR_LESS_THAN) {
+            break;
+        }
+    }
+    entries.insert(entries.begin() + static_cast<std::ptrdiff_t>(at), var + L"1");
+    for (size_t i = 0; i < entries.size(); ++i) {
+        env.insert(env.end(), entries[i].begin(), entries[i].end());
+        env.push_back(L'\0');
+    }
     env.push_back(L'\0');
 
     return env;
@@ -815,6 +835,20 @@ static bool
 isCmdExe(const wstring& program)
 {
     return isProgram(program, L"cmd");
+}
+
+// true if the full path of a program is in the system directory (compared as paths, case-insensitive)
+static bool
+isInSystemDirectory(const wstring& program)
+{
+    wchar_t sysdir[MAX_PATH + 1];
+    const UINT n = GetSystemDirectoryW(sysdir, MAX_PATH + 1);
+    const size_t sep = program.find_last_of(L"\\/");
+    if ((n == 0) || (n > MAX_PATH) || (sep == wstring::npos)) {
+        return false;
+    }
+
+    return toLower(withoutTrailingBackslash(program.substr(0, sep))) == toLower(withoutTrailingBackslash(wstring(sysdir, n)));
 }
 
 // true if the lowercase option name n (without its dashes) is a prefix of the PowerShell parameter name p, at least
@@ -1159,6 +1193,14 @@ runScript(const string& scriptContents,
             // and would parse the arguments again (expanding $(...), for example)
             *error = "interpreter on the first line of the script: wsl cannot run a script (it passes the arguments to the "
                      "Linux shell, which would interpret them): use a Windows interpreter";
+
+            return eRunFailed;
+        } else if (isProgram(interpreter, L"bash") && isInSystemDirectory(interpreter)) {
+            // WSL's bash.exe (in the system directory, given by its full path: "#!bash" skips it, see resolveProgram())
+            // passes the script to the Linux shell, as wsl does (#131)
+            *error = "interpreter on the first line of the script: the bash.exe of the system directory is WSL's, which "
+                     "cannot run a script (it passes the arguments to the Linux shell, which would interpret them): use "
+                     "another bash (e.g. Git for Windows' or MSYS2's)";
 
             return eRunFailed;
         } else if (isProgram(interpreter, L"powershell") || isProgram(interpreter, L"pwsh")) {

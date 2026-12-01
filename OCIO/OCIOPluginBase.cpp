@@ -56,6 +56,66 @@ OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle)
 
 OCIOPluginBase::~OCIOPluginBase() { }
 
+static std::string
+imageDescription(BitDepthEnum bitDepth,
+                 PixelComponentEnum components)
+{
+    return std::string(mapBitDepthEnumToStr(bitDepth)) + ' ' + mapPixelComponentEnumToStr(components);
+}
+
+void
+OCIOPluginBase::checkRenderImages(BitDepthEnum srcBitDepth,
+                                  PixelComponentEnum srcComponents,
+                                  BitDepthEnum dstBitDepth,
+                                  PixelComponentEnum dstComponents,
+                                  const OfxRectI& renderWindow,
+                                  const OfxRectI& dstBounds)
+{
+    checkCopyImage(dstBitDepth, dstComponents);
+    checkSameImages(srcBitDepth, srcComponents, dstBitDepth, dstComponents);
+    checkRenderWindow(renderWindow, dstBounds);
+}
+
+void
+OCIOPluginBase::checkCopyImage(BitDepthEnum dstBitDepth,
+                               PixelComponentEnum dstComponents)
+{
+    if ((dstBitDepth != eBitDepthFloat)
+        || ((dstComponents != ePixelComponentRGBA) && (dstComponents != ePixelComponentRGB) && (dstComponents != ePixelComponentAlpha))) {
+        persistentErrorAndThrow(*this, "The image must be a 32-bit float RGBA, RGB or Alpha image (" + imageDescription(dstBitDepth, dstComponents) + ").");
+    }
+}
+
+void
+OCIOPluginBase::checkSameImages(BitDepthEnum srcBitDepth,
+                                PixelComponentEnum srcComponents,
+                                BitDepthEnum dstBitDepth,
+                                PixelComponentEnum dstComponents)
+{
+    if ((srcBitDepth != dstBitDepth) || (srcComponents != dstComponents)) {
+        persistentErrorAndThrow(*this, "The source and output images must have the same bit depth and components (source: "
+                                    + imageDescription(srcBitDepth, srcComponents) + ", output: " + imageDescription(dstBitDepth, dstComponents) + ").");
+    }
+}
+
+void
+OCIOPluginBase::checkRenderWindow(const OfxRectI& renderWindow,
+                                  const OfxRectI& bounds)
+{
+    if ((renderWindow.x1 < bounds.x1) || (renderWindow.x1 >= bounds.x2) || (renderWindow.y1 < bounds.y1) || (renderWindow.y1 >= bounds.y2)
+        || (renderWindow.x2 <= bounds.x1) || (renderWindow.x2 > bounds.x2) || (renderWindow.y2 <= bounds.y1) || (renderWindow.y2 > bounds.y2)) {
+        persistentErrorAndThrow(*this, "The render window is not in the image.");
+    }
+}
+
+void
+OCIOPluginBase::checkProcessorComponents(PixelComponentEnum components)
+{
+    if ((components != ePixelComponentRGBA) && (components != ePixelComponentRGB)) {
+        persistentErrorAndThrow(*this, std::string("OCIO: invalid components (only RGB and RGBA are supported): ") + mapPixelComponentEnumToStr(components));
+    }
+}
+
 // static
 void
 OCIOPluginBase::defineEnableGPUParam(ImageEffectDescriptor& desc, PageParamDescriptor* page)

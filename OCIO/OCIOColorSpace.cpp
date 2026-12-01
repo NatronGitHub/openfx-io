@@ -243,12 +243,7 @@ OCIOColorSpacePlugin::setupAndCopy(PixelProcessorFilterBase& processor,
 {
     assert(srcPixelData && dstPixelData);
 
-    // make sure bit depths are sane
-    if ((srcPixelDepth != dstPixelDepth) || (srcPixelComponents != dstPixelComponents)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
+    checkSameImages(srcPixelDepth, srcPixelComponents, dstPixelDepth, dstPixelComponents);
 
     std::unique_ptr<const Image> orig(_srcClip->fetchImage(time));
 
@@ -305,11 +300,7 @@ OCIOColorSpacePlugin::copyPixelData(bool unpremult,
 {
     assert(srcPixelData && dstPixelData);
     // do the rendering
-    if ((dstBitDepth != eBitDepthFloat) || ((dstPixelComponents != ePixelComponentRGBA) && (dstPixelComponents != ePixelComponentRGB) && (dstPixelComponents != ePixelComponentAlpha))) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
+    checkCopyImage(dstBitDepth, dstPixelComponents);
     if (((!unpremult && !premult) || (unpremult && premult)) && !maskmix) {
         copyPixels(*this, renderWindow, renderScale,
                    srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
@@ -469,27 +460,9 @@ OCIOColorSpacePlugin::renderGPU(const RenderArguments& args)
     BitDepthEnum srcBitDepth = srcImg->getPixelDepth();
     PixelComponentEnum srcComponents = srcImg->getPixelComponents();
     BitDepthEnum dstBitDepth = dstImg->getPixelDepth();
-    if ((dstBitDepth != eBitDepthFloat) || (dstBitDepth != srcBitDepth)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
-
     PixelComponentEnum dstComponents = dstImg->getPixelComponents();
-    if (((dstComponents != ePixelComponentRGBA) && (dstComponents != ePixelComponentRGB) && (dstComponents != ePixelComponentAlpha)) || (dstComponents != srcComponents)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
-
-    // are we in the image bounds
     OfxRectI dstBounds = dstImg->getBounds();
-    if ((args.renderWindow.x1 < dstBounds.x1) || (args.renderWindow.x1 >= dstBounds.x2) || (args.renderWindow.y1 < dstBounds.y1) || (args.renderWindow.y1 >= dstBounds.y2) || (args.renderWindow.x2 <= dstBounds.x1) || (args.renderWindow.x2 > dstBounds.x2) || (args.renderWindow.y2 <= dstBounds.y1) || (args.renderWindow.y2 > dstBounds.y2)) {
-        throwSuiteStatusException(kOfxStatErrValue);
-
-        return;
-        // throw std::runtime_error("render window outside of image bounds");
-    }
+    checkRenderImages(srcBitDepth, srcComponents, dstBitDepth, dstComponents, args.renderWindow, dstBounds);
 
     OCIOOpenGLContextData* contextData = NULL;
     if (getImageEffectHostDescription()->isNatron && !args.openGLContextData) {
@@ -580,27 +553,9 @@ OCIOColorSpacePlugin::render(const RenderArguments& args)
     checkBadRenderScaleOrField(dstImg, args);
 
     BitDepthEnum dstBitDepth = dstImg->getPixelDepth();
-    if ((dstBitDepth != eBitDepthFloat) || (dstBitDepth != srcBitDepth)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
-
     PixelComponentEnum dstComponents = dstImg->getPixelComponents();
-    if (((dstComponents != ePixelComponentRGBA) && (dstComponents != ePixelComponentRGB) && (dstComponents != ePixelComponentAlpha)) || (dstComponents != srcComponents)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
-
-    // are we in the image bounds
     OfxRectI dstBounds = dstImg->getBounds();
-    if ((args.renderWindow.x1 < dstBounds.x1) || (args.renderWindow.x1 >= dstBounds.x2) || (args.renderWindow.y1 < dstBounds.y1) || (args.renderWindow.y1 >= dstBounds.y2) || (args.renderWindow.x2 <= dstBounds.x1) || (args.renderWindow.x2 > dstBounds.x2) || (args.renderWindow.y2 <= dstBounds.y1) || (args.renderWindow.y2 > dstBounds.y2)) {
-        throwSuiteStatusException(kOfxStatErrValue);
-
-        return;
-        // throw std::runtime_error("render window outside of image bounds");
-    }
+    checkRenderImages(srcBitDepth, srcComponents, dstBitDepth, dstComponents, args.renderWindow, dstBounds);
 
     const void* srcPixelData = NULL;
     OfxRectI bounds;

@@ -283,10 +283,12 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginIdentifier "fr.inria.openfx.SeExpr"
 #define kPluginIdentifierSimple "fr.inria.openfx.SeExprSimple"
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 1 // Increment this when you have fixed a bug or made it faster.
 // History:
 // version 1: initial version
 // version 2: $scale replaced with $scalex, $scaley; added $par, $cx, $cy; getPixel replaced by cpixel/apixel
+// version 2.1: no half float images (render() could not render them); cpixel()/apixel() arguments that are infinite
+//   or beyond 1e100 give black (#489)
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -296,25 +298,52 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kSourceClipCount 10
 
 // The arguments of cpixel() and apixel() are computed by the expression, possibly from pixel values: they may be NaN,
-// infinite, or out of the range of int. They are tested with OFX::IsNaN() and OFX::IsInfinite(), which test the bits
-// and work even if the compiler assumes that there are no NaNs or infinities (-ffast-math), unlike comparisons.
+// infinite, or out of the range of int. The render uses an argument only if it is bounded: at most kSeExprValueLimit
+// (1e100) in magnitude, the bound of the values of the frames-needed analysis (kStubValueLimit). This is tested on the
+// bits of the value (valueIsBounded()), as an integer comparison of its magnitude with the bound, and never by
+// comparing doubles: there is no NaN-specific test, only a magnitude bound checked on the bits, which NaN, the
+// infinities and the finite values beyond 1e100 all fail (they take the same path),
+// and the test is the same whatever the floating-point options (-ffinite-math-only lets the compiler assume that a
+// double is never NaN or infinite, and fold comparisons accordingly).
+// - A coordinate or frame that is not bounded gives a black pixel (#489: an infinite frame was clamped to the range of
+//   int and fetched, but the analysis never declares a frame computed from an infinite value; an infinite coordinate
+//   gave the edge pixel).
 // - The coordinates are clamped to [-kSeExprMaxArg, kSeExprMaxArg] (far out of any image, so that the result is the same
 //   as without clamping: the edge pixel for coordinates out of the image) before their conversion to int.
 // - The frame is clamped to the range of int (OfxTime is a double, but hosts convert frames to int, #184): every int
 //   frame is used as is.
-// - A NaN coordinate or frame gives a black pixel.
+// - An input index or a filter that is not bounded is the first input, or the impulse filter.
 #define kSeExprMaxArg 1e9
+constexpr double kSeExprValueLimit = 1e100;
 
-// Clamp a coordinate of cpixel() or apixel() to [-kSeExprMaxArg, kSeExprMaxArg]. Returns false if it is NaN.
+// Is |v| at most kSeExprValueLimit? The bits of a double without its sign, as an unsigned integer, are in the order of
+// its magnitude, and those of the infinities and NaNs are above those of every finite value: |v| is compared with the
+// bound as integers (OFX::DoubleWords(): the high word without the sign bit, then the low word), not as doubles.
+// The words of kSeExprValueLimit (1e100: 0x54B249AD, 0x2594C37D), computed once
+struct BoundWords {
+    unsigned int hi;
+    unsigned int lo;
+    BoundWords() { OFX::DoubleWords(kSeExprValueLimit, hi, lo); }
+};
+
+static bool
+valueIsBounded(double v)
+{
+    static const BoundWords limit; // (thread-safe initialization)
+    unsigned int hi, lo;
+    OFX::DoubleWords(v, hi, lo);
+
+    return (hi < limit.hi) || ((hi == limit.hi) && (lo <= limit.lo));
+}
+
+// Clamp a coordinate of cpixel() or apixel() to [-kSeExprMaxArg, kSeExprMaxArg]. Returns false if it is not bounded.
 static bool
 clampPixelArg(double* v)
 {
-    if (OFX::IsNaN(*v)) {
+    if (!valueIsBounded(*v)) {
         return false;
     }
-    if (OFX::IsInfinite(*v)) {
-        *v = (*v > 0.) ? kSeExprMaxArg : -kSeExprMaxArg;
-    } else if (*v > kSeExprMaxArg) {
+    if (*v > kSeExprMaxArg) {
         *v = kSeExprMaxArg;
     } else if (*v < -kSeExprMaxArg) {
         *v = -kSeExprMaxArg;
@@ -323,18 +352,18 @@ clampPixelArg(double* v)
     return true;
 }
 
-// A frame (not NaN) clamped to [INT_MIN, INT_MAX] (#184): hosts convert frames to int
+// A frame (bounded) clamped to [INT_MIN, INT_MAX] (#184): hosts convert frames to int
 static double
 clampFrameToIntRange(double v)
 {
     return (v > (double)INT_MAX) ? (double)INT_MAX : ((v < (double)INT_MIN) ? (double)INT_MIN : v);
 }
 
-// The frame of cpixel() or apixel(), clamped to [INT_MIN, INT_MAX] (#184). Returns false if it is NaN.
+// The frame of cpixel() or apixel(), clamped to [INT_MIN, INT_MAX] (#184). Returns false if it is not bounded.
 static bool
 clampPixelFrame(double* v)
 {
-    if (OFX::IsNaN(*v)) {
+    if (!valueIsBounded(*v)) {
         return false;
     }
     *v = clampFrameToIntRange(*v);
@@ -343,11 +372,11 @@ clampPixelFrame(double* v)
 }
 
 // The input index (0 to kSourceClipCount - 1) of the first argument of cpixel() and apixel(), rounded and clamped (without
-// converting a value that is not in the range of int, or NaN, to int).
+// converting a value that is not in the range of int to int; 0 if it is not bounded).
 static int
 pixelInputIndex(double v)
 {
-    if (OFX::IsNaN(v)) {
+    if (!valueIsBounded(v)) {
         return 0;
     }
     const double r = SeExpr::round(v);
@@ -373,7 +402,7 @@ rectSize(int x1,
 static bool
 pixelInputIndexIsValid(double v)
 {
-    if (OFX::IsNaN(v)) {
+    if (!valueIsBounded(v)) {
         return false;
     }
     // compared once rounded, as before #176 (0.49999999999999994 rounds to 1 with SeExpr::round())
@@ -593,6 +622,13 @@ public:
 
 private:
     void setupAndProcess(SeExprProcessorBase& processor, const RenderArguments& args);
+
+    // Fails the render with kOfxStatFailed and an error message (the OFX spec lists no other code for a bad image,
+    // #494): the output image has a bit depth that this plug-in did not declare.
+    [[noreturn]] void unsupportedBitDepth(BitDepthEnum bitDepth)
+    {
+        OFX::IO::persistentErrorAndThrow(*this, std::string("SeExpr: unsupported bit depth of the output image: ") + mapBitDepthEnumToStr(bitDepth));
+    }
 
     PixelComponentEnum getOutputComponents(double time) const;
 
@@ -961,10 +997,11 @@ private:
         FilterEnum interp = eFilterImpulse;
         if (node->nargs() == 5) {
             node->child(4)->eval(v);
-            // rounded and clamped to 0..eFilterNotch (without converting a value out of the range of int to int)
+            // rounded and clamped to 0..eFilterNotch (without converting a value out of the range of int to int; impulse
+            // if it is not bounded)
             const double interpArg = v[0];
             // compared once rounded, as before #176
-            const double r = OFX::IsNaN(interpArg) ? 0. : SeExpr::round(interpArg);
+            const double r = valueIsBounded(interpArg) ? SeExpr::round(interpArg) : 0.;
             if ((0. <= r) && (r <= (double)eFilterNotch)) {
                 interp = (FilterEnum)(int)r;
             } else if (r > (double)eFilterNotch) {
@@ -974,7 +1011,7 @@ private:
         double frameClamped = frameArg;
         const bool argsInRange = clampPixelFrame(&frameClamped) && clampPixelArg(&x) && clampPixelArg(&y);
         if (!argsInRange) {
-            // the frame or the coordinates are NaN
+            // the frame or the coordinates are not bounded (NaN, infinite or beyond kSeExprValueLimit)
             result = SeExpr2::Vec3d(0., 0., 0.);
 
             return;
@@ -1190,7 +1227,7 @@ stubFbmBound(double p,
 // may give NaN or an infinite value from them (a division, a domain such as sqrt(x < 0), an overflow such as
 // exp(1000)) are evaluated only if their operands are in their domain (stubOperatorIsDefined(),
 // stubFunctionIsDefined()). (The one infinite intermediate value is inside contrast(): see stubFunctionIsDefined().)
-constexpr double kStubValueLimit = 1e100;
+constexpr double kStubValueLimit = kSeExprValueLimit; // (the bound of the render too: valueIsBounded())
 
 // Is a value in [-kStubValueLimit, kStubValueLimit]? (It is finite: no NaN is computed by the analysis. A number of the
 // expression that is too large for a double, e.g. 1e400, is infinite, and it is not in the range.)
@@ -2009,8 +2046,8 @@ stubAddUnknown(int input,
     (*frames)[input];
 }
 
-// A frame of an input, computed from the frame and constants (finite: the analysis computes no NaN or infinite value):
-// it is clamped to the range of int as in the render (clampFrameToIntRange()), and rounded as before #176 (bc4c45c)
+// A frame of an input, computed from the frame and constants (bounded: the analysis computes no NaN or infinite value,
+// and the render uses no frame beyond kSeExprValueLimit): it is clamped to the range of int as in the render (clampFrameToIntRange()), and rounded as before #176 (bc4c45c)
 static void
 stubAddFrame(int input,
              double frame,
@@ -2460,13 +2497,12 @@ private:
         return (it != _firstAssignmentEnd.end()) && (_order.find(var)->second >= it->second);
     }
 
-    // the values of an expression, or unknown (see the class description); allowLarge: the frame of a call, which the
-    // render clamps to the range of int, may be larger than kStubValueLimit (but finite)
+    // the values of an expression, or unknown (see the class description): bounded values (stubIsBounded()), the
+    // only ones that the render uses (valueIsBounded())
     StubValues evaluate(const SeExprNode* node,
-                        const StubState& state,
-                        bool allowLarge = false) const
+                        const StubState& state) const
     {
-        StubValues result = evaluateWhole(node, state, allowLarge);
+        StubValues result = evaluateWhole(node, state);
         if (!result.known) {
             StubValues partial = evaluatePartial(node, state);
             if (partial.known || (partial.values.size() > result.values.size())) {
@@ -2944,8 +2980,7 @@ private:
     }
 
     StubValues evaluateWhole(const SeExprNode* node,
-                             const StubState& state,
-                             bool allowLarge) const
+                             const StubState& state) const
     {
         vector<const SeExprVarNode*> varNodes;
         if (overBudget() || !stubIsPureExpression(node, &varNodes)) {
@@ -2989,7 +3024,7 @@ private:
             }
             _expr.resetTouched();
             const std::optional<SeVec3d> v = evaluateChecked(node);
-            if (!v || (!allowLarge && !stubIsBounded(*v))) {
+            if (!v || !stubIsBounded(*v)) {
                 // it depends on a variable that is not known, or it is not defined (or too large) for these values
                 return StubValues();
             }
@@ -3027,7 +3062,7 @@ private:
             return;
         }
         const StubValues indexes = evaluate(node->child(0), state);
-        const StubValues frameValues = evaluate(node->child(1), state, /*allowLarge=*/true);
+        const StubValues frameValues = evaluate(node->child(1), state);
         vector<int> inputs;
         bool allInputs = !indexes.known; // (all the inputs: those of the known values among them)
         for (std::size_t i = 0; !allInputs && (i < indexes.values.size()); ++i) {
@@ -3798,8 +3833,9 @@ SeExprPlugin::render(const RenderArguments& args)
     _outputComponents->getValueAtTime(args.time, outputComponents_i);
     PixelComponentEnum outputComponents = gOutputComponentsMap[outputComponents_i];
     if (dstComponents != outputComponents) {
-        setPersistentMessage(Message::eMessageError, "", "SeExpr: OFX Host did not take into account output components");
-        throwSuiteStatusException(kOfxStatErrImageFormat);
+        // (the render failures post a message and return kOfxStatFailed: the OFX spec lists no other code for them,
+        // #494)
+        OFX::IO::persistentErrorAndThrow(*this, "SeExpr: OFX Host did not take into account output components");
     }
 
     if (dstComponents == ePixelComponentRGBA) {
@@ -3820,9 +3856,7 @@ SeExprPlugin::render(const RenderArguments& args)
             break;
         }
         default:
-            throwSuiteStatusException(kOfxStatErrUnsupported);
-
-            return;
+            unsupportedBitDepth(dstBitDepth);
         }
     } else if (dstComponents == ePixelComponentRGB) {
         switch (dstBitDepth) {
@@ -3842,9 +3876,7 @@ SeExprPlugin::render(const RenderArguments& args)
             break;
         }
         default:
-            throwSuiteStatusException(kOfxStatErrUnsupported);
-
-            return;
+            unsupportedBitDepth(dstBitDepth);
         }
     } else {
         assert(dstComponents == ePixelComponentAlpha);
@@ -3865,9 +3897,7 @@ SeExprPlugin::render(const RenderArguments& args)
             break;
         }
         default:
-            throwSuiteStatusException(kOfxStatErrUnsupported);
-
-            return;
+            unsupportedBitDepth(dstBitDepth);
         }
     }
 } // SeExprPlugin::render
@@ -4713,7 +4743,7 @@ SeExprPluginFactory<simple>::describe(ImageEffectDescriptor& desc)
     // add supported pixel depths
     desc.addSupportedBitDepth(eBitDepthUByte);
     desc.addSupportedBitDepth(eBitDepthUShort);
-    desc.addSupportedBitDepth(eBitDepthHalf);
+    // (not half float: render() has no processor for it, and failed)
     desc.addSupportedBitDepth(eBitDepthFloat);
     // desc.addSupportedBitDepth(eBitDepthCustom);
 

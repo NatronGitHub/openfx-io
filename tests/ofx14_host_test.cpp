@@ -34,6 +34,9 @@
  *   - in every context, each param keeps its display range in a host that resets it when the range is set (OFX 1.5.1
  *     ofxParam.h, kOfxParamPropMin: "Setting this will also reset ::kOfxParamPropDisplayMin"): the plug-in must set
  *     the range first.
+ * Each filter and reader then renders with half float images (#494), a depth that only RunScript declares:
+ * a plug-in that did not declare it must fail with kOfxStatFailed and an error message (the code that the OFX spec
+ * lists for render: "something wrong, but no error code appropriate, plugin to post message").
  * Each writer also gets an InstanceChanged on its filename, its time domain must be its input's frame range (1..3:
  * the default frame range is the time line's, and the host never has the optional TimeLine suite), and its RoD the
  * input's, also with the input format (formatType 0, without Natron's kOfxImageClipPropFormat).
@@ -978,6 +981,51 @@ testPlugin(OfxPlugin* p,
         const long sz = fileSize(file);
         std::printf("  wrote %s (%ld bytes)\n", file.c_str(), sz);
         if (sz <= 0) fail("did not write %s", file.c_str());
+    }
+
+    // #494: a host that gives images in a bit depth that the plug-in did not declare (half float): the render
+    // must fail with kOfxStatFailed and an error message, the code that the OFX spec lists for render ("something
+    // wrong, but no error code appropriate, plugin to post message", ofxImageEffect.h, kOfxImageEffectActionRender).
+    // GenericReader, the OCIO plug-ins and SeExpr, SeGrain and SeNoise returned kOfxStatErrFormat,
+    // kOfxStatErrImageFormat or kOfxStatErrUnsupported, mostly without a message. A plug-in that declares half float
+    // (RunScript) may render it, or fail the same way. In an OFX 1.1 host, which has no Message suite V2, the message
+    // can't be posted. (Not the writers: a failed render removes their file, which the
+    // readers read, and test-spec-statuses checks them.)
+    if ((s.kind != eWriter) && !gVariant.rowLayouts) {
+        if (errorMessages(&msgs)) fail("error messages: %s", msgs.c_str());
+        msgs.clear();
+        bool declaresHalf = false;
+        {
+            const auto it = desc.props.props.find(kOfxImageEffectPropSupportedPixelDepths);
+            if (it != desc.props.props.end()) {
+                declaresHalf = std::find(it->second.s.begin(), it->second.s.end(), std::string(kOfxBitDepthHalf)) != it->second.s.end();
+            }
+        }
+        // (the source too: the plug-ins that don't support multiple clip depths may assert that they are the same)
+        if (src) {
+            setupImage(src, full, srcComps, kOfxBitDepthHalf);
+        }
+        setupImage(out, rod, outComps, kOfxBitDepthHalf);
+        PropSet a = makeRenderInArgs(t, kW, kH);
+        int win[4] = { rod[0], rod[1], rod[2], rod[3] };
+        pSetIntN(PH(&a), kOfxImageEffectPropRenderWindow, 4, win);
+        st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+        std::string error;
+        const bool posted = errorMessages(&error);
+        // (an OFX 1.1 host has no Message suite V2: no persistent message can be posted there)
+        const bool persistentMessages = !gOfx14Only || (gOfxLevel >= 12) || gKeepMessageSuiteV2;
+        if ((st == kOfxStatFailed) && (posted || !persistentMessages)) {
+            std::printf("  half float output image%s: kOfxStatFailed, %s\n", declaresHalf ? "" : " (not declared)", error.c_str());
+        } else if (declaresHalf && ok(st)) {
+            std::printf("  half float output image: rendered\n");
+        } else {
+            fail("half float output image%s: Render = %d (expected kOfxStatFailed = %d and an error message), error: %s",
+                 declaresHalf ? "" : " (not declared)", st, kOfxStatFailed, posted ? error.c_str() : "(none)");
+        }
+        if (src) {
+            setupImage(src, full, srcComps);
+        }
+        setupImage(out, rod, outComps);
     }
 
     st = p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);

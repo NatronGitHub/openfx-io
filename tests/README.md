@@ -117,13 +117,13 @@ test-ocio-filetransform # OCIOFileTransform's CCC Id param, with AddressSanitize
 test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402)
 test-ocio-processor-cache-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-ocio-anim # GenericOCIO's animated colorspaces, in a Natron-like host (menus, keys, Swap, undo)
-test-runscript # RunScript: stderr line splitting (all systems); on MS Windows, quoting, program/batch/shebang launch, abort; on POSIX, an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), InstanceChanged and getRegionsOfInterest at scales 0.75 and 0.5 succeed (#194), and a script that can only be written in part (RLIMIT_FSIZE of 64 bytes) fails the render instead of running
+test-runscript # RunScript: stderr line splitting (all systems); on MS Windows, quoting, program/batch/shebang launch, abort, a sorted environment block and WSL's bash.exe skipped or rejected (#131); on POSIX, an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), InstanceChanged and getRegionsOfInterest at scales 0.75 and 0.5 succeed (#194), and a script that can only be written in part (RLIMIT_FSIZE of 64 bytes) fails the render instead of running
 test-oiio-threads # OIIO's thread pool is stopped by the last OIIO instance's destruction and the last OIIO plug-in's unload
 test-oiio-threads-tsan # the same with ThreadSanitizer (instances counted from several threads)
 test-exit-without-unload # a host renders ReadOIIO, destroys the instance and exits without kOfxActionUnload (10 times)
 test-raw-unload # a host renders a DNG file with ReadOIIO (LibRaw, OpenMP), unloads IO.ofx, keeps running, exits (5 times)
 test-sequence-parsing # SequenceParsing: its own test (patterns, views, UTF-8, negative frames, %d, padding, int limits) and UTF-8 cases (UBSan)
-test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images they can't render fail with kOfxStatFailed and a message (#494)
+test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images they can't render fail with kOfxStatFailed and a message (#494); OIIOResize keeps a Type, Size or Format set before the Source is connected (#523)
 test-exr      # ReadEXR: pixels, data/display windows, UINT, truncated file, concurrent renders, layers, views
 test-exr-tsan # test-exr, built with ThreadSanitizer
 test-exr-ubsan # test-exr, built with UndefinedBehaviorSanitizer
@@ -131,13 +131,13 @@ test-exr-tsan-debug # test-exr and test-reader-hooks, DEBUG builds with ThreadSa
 test-reader-window # ReadOIIO, ReadPFM, ReadPNG: narrow render windows, render scales (1/2, 1/4, 0.75, 1/3, 0.5 x 0.75, 1 x 0.5, 2), rewritten files, ReadOIIO windows at the limits of int (#466, #485), ReadOIIO display window params shown for the formats with a display window (#335) (ASan, UBSan, guard pages)
 test-oiio-layer-menu # ReadOIIO: the output-layer menu rebuilt by a file change while renders and isIdentity run on other threads (#298)
 test-oiio-layer-menu-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
-test-png-corrupt # ReadPNG and WritePNG on libpng errors: corrupt PNG files fail cleanly (ASan, UBSan, no leak)
+test-png-corrupt # ReadPNG and WritePNG on libpng errors: corrupt PNG files fail cleanly, with kOfxStatFailed (#494) (ASan, UBSan, no leak)
 test-reader-window-host # the same readers and ReadFFmpeg in a host built on openfx's HostSupport (needs expat, oiiotool, ffmpeg)
-test-ofx14    # every plug-in described, instantiated and rendered in an OFX 1.4-only host (and the full host)
+test-ofx14    # every plug-in described, instantiated and rendered in an OFX 1.4-only host (and the full host); half float images that a filter or reader didn't declare fail with kOfxStatFailed and a message (#494)
 test-ofx14-scan # the same after a plug-in scan (Load, Describe, then Unload of every plug-in, openfx #174)
 test-ofx14-scan-asan # the same, built with AddressSanitizer
 test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow check (#456)
-test-seexpr   # SeExpr's frames needed, cpixel() domain and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME)
+test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME)
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
 
@@ -1013,6 +1013,10 @@ test depend on the network.
 * **OIIOText**: a text position of +-DBL_MAX or 1e12 renders the source (it was converted to int).
 * **OIIOText, a font that doesn't exist**: the render fails (`kOfxStatFailed`) with OpenImageIO's error message
   about the font (it succeeded, and passed the source through without the text, #295).
+* **OIIOResize, Type, Size or Format set before the Source is connected**
+  ([#523](https://github.com/NatronGitHub/openfx-io/issues/523)): the user sets one of them (a user edit), then
+  connects an 8x8 Source: the Type, the Size (100x50) and the Format are kept; they were replaced by the source's. Without
+  such an edit, the first connection still sets the Size to the source's.
 
 OIIOText needs one of OpenImageIO's default fonts (DroidSans, cour, Courier New or FreeMono; on Ubuntu:
 `fonts-freefont-ttf`), or a directory with one of them in `OPENIMAGEIO_FONTS` (OpenImageIO only searches the system
@@ -1054,6 +1058,12 @@ PFM, TIFF, MOV), whose images must be the writer's input; the writers' time doma
 (1..3: the default frame range is the time line's, and the host has no TimeLine suite, which is optional), and their
 RoD the input's, also with the input format (`formatType` 0: the host has no `kOfxImageClipPropFormat`); the OCIO
 plug-ins that are an identity with `test.ocio` must output their input. A plug-in of the binary without a test fails.
+Each filter and reader then renders once more with a half float output image (and source)
+([#494](https://github.com/NatronGitHub/openfx-io/issues/494)), a depth that only RunScript declares: a plug-in that
+did not declare it must fail with `kOfxStatFailed` and an error message, the code that the OFX spec lists for render
+("plugin to post message"; no message in the OFX 1.1 host, which has no Message suite V2); GenericReader, the OCIO plug-ins, SeExpr, SeGrain and SeNoise returned
+`kOfxStatErrFormat`, `kOfxStatErrImageFormat` or `kOfxStatErrUnsupported`, mostly without a message. (Not the
+writers: a failed render removes their file, which the readers read; `test-spec-statuses` checks them.)
 It also checks some host quirks of
 [openfx-misc's README-hosts.txt](https://github.com/NatronGitHub/openfx-misc/blob/master/README-hosts.txt), for every
 plug-in and context: every XY or XYAbsolute param with a non-zero default sets `kOfxParamPropDefaultCoordinateSystem`
@@ -1305,7 +1315,9 @@ them: an invalid IHDR with a valid CRC (zero width, bit depth 7), a bad IHDR CRC
 and just after it, garbage after the signature, a bad CRC in the only IDAT chunk and in the first of several, IDAT data
 truncated, corrupt zlib data (with a valid CRC), a bad signature and an empty file. For each one, it creates a ReadPNG
 instance, asks for the Image Info, the RoD and renders it: the RoD (corrupt header) or the render (corrupt image data)
-must fail with a persistent error message that has libpng's message (`libpng error: ...`). It also renders an image
+must fail with a persistent error message that has libpng's message (`libpng error: ...`), and a failed render with
+`kOfxStatFailed`, the code that the OFX spec lists for render (it was `kOfxStatErrFormat`,
+[#494](https://github.com/NatronGitHub/openfx-io/issues/494)). It also renders an image
 wider than libpng's limit (1000001 pixels) with WritePNG, which must fail with libpng's message. ReadPNG must reject an
 image offset (oFFs chunk) for which `x1 + width` or `y1 + height` is `INT_MAX` (which is `kOfxFlagInfiniteMax`) or more
 (#297): the test is also built with UBSan's `-fsanitize=signed-integer-overflow -fno-sanitize-recover`, which aborts on
@@ -1374,11 +1386,17 @@ with the SeExpr of the CMake build), in the Filter context:
   The FE-flag checks are evidence at -O2 only (no FENV_ACCESS); at -Ofast, the evidence is the exact frames.
   The work of the whole evaluations is capped (5e6 nodes): `floor(sin(sin(...(a + b))))` with two locals of 32
   values is exact with 90 nested functions, and gives the default range with 100 (in well under 2 s).
-* **render**: `cpixel()` with coordinates of 1e9, 1e12 or -1e300 gives the edge pixel, as before (they are clamped to
-  +-1e9 before their conversion to int); the frame is clamped to the range of int (1e12 and infinite frames; and in
-  the frames needed, `frame + 1e12` and `frame - 1e12` give `INT_MAX` or `INT_MIN`, since hosts convert frames to
-  int, #184; `frame + 2e9` is an int frame, used as is); a NaN
-  coordinate or frame (`sqrt(x - 100)`) gives black. The parameter variables (`x1`, `pos1`, `color1`) and `mix`,
+* **render**: `cpixel()` with coordinates of 1e9, 1e12 or -1e99 gives the edge pixel, as before (they are clamped to
+  +-1e9 before their conversion to int); the frame is clamped to the range of int (1e12; and in the frames needed,
+  `frame + 1e12` and `frame - 1e12` give `INT_MAX` or `INT_MIN`, since hosts convert frames to int, #184;
+  `frame + 2e9` is an int frame, used as is); a coordinate or frame that is NaN (`sqrt(x - 100)`), infinite (`x +
+  1e400`) or beyond 1e100 (`x - 1e300`) gives black
+  ([#489](https://github.com/NatronGitHub/openfx-io/issues/489)): the render uses only the values that the frames-needed
+  analysis can compute (at most 1e100 in magnitude), tested on the bits of the value rather than by comparing
+  doubles, so that no NaN is detected and the result is the same at -Ofast. An infinite frame (`frame + 1e400`,
+  `exp(frame * 100)`) or one beyond 1e100 (`frame * 1e60 * 1e60`) gives black, and the frames needed are the default
+  range and the current frame, not `INT_MAX` or `INT_MIN`: the render clamped an infinite frame and fetched it, but
+  the analysis did not declare it. The parameter variables (`x1`, `pos1`, `color1`) and `mix`,
   animated by a param suite whose `paramGetValueAtTime(t)` gives their value at `t` and `paramGetValue()` their
   value at another time (70), have their value at the render time (10, then 20), even when the variable is only
   read at one pixel (`x == 3 && y == 3 ? color1 : 0`): it was not initialized on its first evaluation. The RoD
@@ -1904,14 +1922,14 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `oiio_layer_menu_test.cpp`  | ReadOIIO's output-layer menu, rebuilt by file changes on the main thread while 4 threads render one instance and call isIdentity, in a Natron-like host (`test-oiio-layer-menu`, `test-oiio-layer-menu-tsan`, #298). |
 | `png_corrupt_test.cpp`      | ReadPNG and WritePNG on libpng errors (`test-png-corrupt`): corrupt and truncated PNG files, an image too wide for libpng, an oFFs offset out of range, text chunk labels, an 8 TB image, with ASan, UBSan (signed overflow) and a leak check. |
 | `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (`test-reader-window-host`, ctest `io-reader-window`). |
-| `oiio_edge_test.cpp`        | OIIOResize and OIIOText with degenerate inputs (`test-oiio-edge`). |
+| `oiio_edge_test.cpp`        | OIIOResize and OIIOText with degenerate inputs and images they can't render, OIIOResize's size set before the Source is connected (`test-oiio-edge`). |
 | `oiio_threadpool_test.cpp`  | OpenImageIO's thread pool, started and stopped by the OIIO plug-ins' instances, loads and unloads, also from several threads (`test-oiio-threads`, `test-oiio-threads-tsan`, #118, #250, #256). |
 | `ocio_colorspace_anim_test.cpp` | GenericOCIO's animated colorspaces (OCIOColorSpace, WriteOIIO, ReadOIIO) and Swap Colorspaces, with a Natron-like animated param suite. |
 | `ocio_anim_fuzz.cpp`        | Random user actions on the same host, checking invariants (`test-ocio-anim`). |
 | `ofx14_host_test.cpp`       | Every plug-in in an OFX 1.4-only host, and in the full host (`test-ofx14`, `test-ofx14-rowbytes`). |
 | `runscript_output_test.cpp` | RunScript's stderr line splitting (`test-runscript`, all systems). |
 | `runscript_render_test.cpp` | RunScript's render: an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), a short write of the script file (RLIMIT_FSIZE of 64 bytes) fails the render with "cannot write the script" instead of running the truncated script, and a script file that can't be created (RLIMIT_NOFILE) with "cannot create the script file" (`test-runscript`, POSIX only). |
-| `runscript_win32_test.cpp`  | RunScript on MS Windows: quoting, program/batch/shebang launch, abort (`test-runscript`, MS Windows only). |
+| `runscript_win32_test.cpp`  | RunScript on MS Windows: quoting, program/batch/shebang launch, abort, the child's environment block sorted and WSL's bash.exe skipped by `#!bash` and rejected by its full path (#131) (`test-runscript`, MS Windows only). |
 | `hostdemo/exit_without_unload.cpp`, `hostdemo/exit_without_unload.sh` | A host that renders ReadOIIO, destroys the instance and exits without kOfxActionUnload (`test-exit-without-unload`, #250). |
 | `hostdemo/raw_unload.cpp`, `hostdemo/raw_unload.sh` | A host that renders a DNG file with ReadOIIO (LibRaw, OpenMP), unloads the plug-ins and keeps running; the binary must be unmapped (`test-raw-unload`, #239, #264). |
 | `ofx14_names.h`             | The names defined by the OFX 1.4 headers, for the OFX 1.4-only mode of `ofx_test_host.h`. |

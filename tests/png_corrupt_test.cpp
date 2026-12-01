@@ -33,7 +33,8 @@
  *    file that is not a PNG file (bad signature) and an empty file;
  *  - for each one, creates a ReadPNG instance (guessParamsFromFilename), asks for the image info (metadata()),
  *    the RoD (getFrameBounds) and renders the whole RoD (decode): the plug-in must not crash, and the RoD or the render
- *    must fail with a persistent error message (libpng's message for the libpng errors: "libpng error: ...");
+ *    must fail with a persistent error message (libpng's message for the libpng errors: "libpng error: ..."), and a
+ *    failed render with kOfxStatFailed, the code that the OFX spec lists for render (it was kOfxStatErrFormat, #494);
  *  - renders an image wider than libpng's limit (1000001 pixels: png_set_IHDR fails) with WritePNG: the render must
  *    fail with libpng's message;
  *  - an image offset (oFFs chunk) whose RoD edge (x1 + width) is INT_MAX or more (#297): the RoD and the render must
@@ -592,7 +593,9 @@ testCorrupt(OfxPlugin* p,
         const OfxStatus st = r.render(r.rod);
         err = persistentError();
         if (verbose) {
-            check(!ok(st) && err.find("libpng error: ") != std::string::npos, "%s: render = %d (failure), error: %s", c.name.c_str(), st, err.c_str());
+            // (kOfxStatFailed, the code that the OFX spec lists for render, with the message: it was kOfxStatErrFormat, #494)
+            check((st == kOfxStatFailed) && err.find("libpng error: ") != std::string::npos, "%s: render = %d (expected kOfxStatFailed = %d), error: %s", c.name.c_str(), st,
+                  kOfxStatFailed, err.c_str());
         }
     } else if (verbose) {
         const char* expected = (c.name == "bad-signature" || c.name == "empty") ? "Not a PNG file" : "libpng error: ";
@@ -605,7 +608,7 @@ testCorrupt(OfxPlugin* p,
         const OfxStatus st = r.render(window);
         err = persistentError();
         if (verbose) {
-            check(!ok(st) && !err.empty(), "%s: render = %d (failure), error: %s", c.name.c_str(), st, err.c_str());
+            check((st == kOfxStatFailed) && !err.empty(), "%s: render = %d (expected kOfxStatFailed = %d), error: %s", c.name.c_str(), st, kOfxStatFailed, err.c_str());
         }
     }
 }
@@ -724,7 +727,7 @@ testOffset(OfxPlugin* p,
     const OfxRectI window = { 0, 0, kW, kH };
     const OfxStatus st = r.render(window);
     err = persistentError();
-    check(!ok(st) && err.find("oFFs") != std::string::npos, "oFFs: render = %d (failure), error: %s", st, err.c_str());
+    check((st == kOfxStatFailed) && err.find("oFFs") != std::string::npos, "oFFs: render = %d (expected kOfxStatFailed = %d), error: %s", st, kOfxStatFailed, err.c_str());
 }
 
 // The Image Info of a tEXt and a zTXt chunk: each is labelled with its own compression (#297)

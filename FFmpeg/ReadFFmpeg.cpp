@@ -463,9 +463,8 @@ ReadFFmpegPlugin::decode(const string& filename,
 
     /// we only support RGB or RGBA output clip
     if ((pixelComponents != ePixelComponentRGB) && (pixelComponents != ePixelComponentRGBA) && (pixelComponents != ePixelComponentAlpha)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
+        // (kOfxStatFailed and a message, the code that the OFX spec lists for render, #494)
+        persistentErrorAndThrow(*this, "ReadFFmpeg: can only read RGBA, RGB or Alpha images");
     }
     assert((pixelComponents == ePixelComponentRGB && pixelComponentCount == 3) || (pixelComponents == ePixelComponentRGBA && pixelComponentCount == 4) || (pixelComponents == ePixelComponentAlpha && pixelComponentCount == 1));
 

@@ -5,14 +5,13 @@
  *  - getFramesNeeded(): the frames fetched by cpixel() are found by an analysis of the parse tree: a frame argument
  *    made only of frame, numbers, operators, ?: and deterministic builtin functions is evaluated (whether or not the
  *    call would be evaluated: a superset); anything else (another variable, a local variable, a pixel value, an
- *    assignment to frame, an input index that is not computable) gives the input frame range param. The frames of
- *    the evaluation of the expression with NaN for the other variables, as before #176, are added (a NaN frame gives the
- *    default range, tested with OFX::IsNaN()): the frames are at least those before #176 (checked on the corpus of the
- *    review, seexpr_test_pre176.inc).
- *  - render: the coordinates of cpixel() may be out of the range of int (or infinite): they are clamped to +-1e9
- *    before their conversion to int, which gives the edge pixel, as before; the frame is clamped to the range of int,
- *    in the render and in getFramesNeeded(), since hosts convert frames to int (#184); a NaN coordinate or frame gives
- *    black.
+ *    assignment to frame, an input index that is not computable) gives the input frame range param. The frames are
+ *    at least those before #176 (checked on the corpus of the review, seexpr_test_pre176.inc).
+ *  - render: the coordinates of cpixel() may be out of the range of int: they are clamped to +-1e9 before their
+ *    conversion to int, which gives the edge pixel, as before; the frame is clamped to the range of int, in the render
+ *    and in getFramesNeeded(), since hosts convert frames to int (#184); a coordinate or frame that is NaN, infinite or
+ *    beyond 1e100 gives black (#489: an infinite frame was clamped and fetched, but not declared by getFramesNeeded(),
+ *    which declares no frame beyond 1e100).
  *  - render: the parameter variables (x1, pos1, color1) and mix have their value at the render time
  *    (paramGetValueAtTime), not at the host's current time (paramGetValue), from the first evaluation of the
  *    expression on (it returned an uninitialized value when the variable was first read at a pixel, in a branch that
@@ -1059,25 +1058,53 @@ main(int /*argc*/,
         }
     }
 
-    std::printf("==== render: cpixel() coordinates far out of the image give the edge pixel, NaN gives black ====\n");
+    std::printf("==== render: cpixel() coordinates far out of the image give the edge pixel, arguments that are not bounded give black ====\n");
     {
-        const char* const nanScripts[] = { "cpixel(1, frame, sqrt(x - 100), y)", "cpixel(1, sqrt(frame - 20), x, y)" };
-        for (const char* script : nanScripts) {
+        // NaN, infinite, or beyond 1e100 (#489): the frames-needed analysis declares no frame computed from them
+        const char* const blackScripts[] = {
+            "cpixel(1, frame, sqrt(x - 100), y)",
+            "cpixel(1, sqrt(frame - 20), x, y)",
+            "cpixel(1, frame, x - 1e300, y)",
+            "cpixel(1, frame, x + 1e400, y)",
+        };
+        for (const char* script : blackScripts) {
             const float v = renderRed(p, ctx, inst, out, script, 10., W, H8, 3, 3);
-            check(v == 0.f, "%s: %g (expected 0, a NaN argument)", script, v);
+            check(v == 0.f, "%s: %g (expected 0, an argument that is NaN, infinite or beyond 1e100)", script, v);
         }
     }
     const char* const renderScripts[] = {
         "cpixel(1, frame, x, y)",
         "cpixel(1, frame, x + 1e12, y)",
         "cpixel(1, frame, x, y + 1e9)",
-        "cpixel(1, frame, x - 1e300, y)",
+        "cpixel(1, frame, x - 1e99, y)",
         "cpixel(1, frame + 1e12, x, y)", // the frame is clamped to INT_MAX (the test host has every frame)
-        "cpixel(1, frame + 1e400, x, y)", // an infinite frame too
     };
     for (const char* script : renderScripts) {
         const float v = renderRed(p, ctx, inst, out, script, 10., W, H8, 3, 3);
         check(v == 0.5f, "%s: %g (expected 0.5, the source pixel or the edge pixel)", script, v);
+    }
+
+    // #489: the render and the frames-needed analysis agree on frames that are infinite or beyond 1e100. The render
+    // clamped them to INT_MAX or INT_MIN and fetched that frame, which the analysis did not declare for an infinite
+    // frame (only the Input Frame Range and the current frame). Now the render gives black, and the analysis declares
+    // no frame out of [-1e100, 1e100] (it declared INT_MAX for frame * 1e60 * 1e60, a finite value computed from bounded
+    // operands).
+    std::printf("==== render and getFramesNeeded(): no fetched frame is undeclared for infinite frames or frames beyond 1e100 (#489) ====\n");
+    {
+        const char* const scripts[] = {
+            "cpixel(1, frame + 1e400, x, y)",
+            "cpixel(1, frame - 1e400, x, y)",
+            "cpixel(1, exp(frame * 100), x, y)",
+            "cpixel(1, frame * 1e60 * 1e60, x, y)",
+        };
+        for (const char* script : scripts) {
+            const std::vector<double> r = framesNeeded(p, ctx, inst, script, 10.);
+            const bool clamped = std::any_of(r.begin(), r.end(), [](double f) { return (f == (double)INT_MAX) || (f == (double)INT_MIN); });
+            const float v = renderRed(p, ctx, inst, out, script, 10., W, H8, 3, 3);
+            check(!clamped && covers(r, { 5., 15., 10., 10. }) && (v == 0.f),
+                  "%s at 10: frames %s (expected the default range and the current frame, not INT_MAX or INT_MIN), render %g (expected 0)", script,
+                  rangesString(r).c_str(), v);
+        }
     }
 
     testParamsAtTime(p, ctx, inst, out, W, H8);

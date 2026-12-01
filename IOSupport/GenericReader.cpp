@@ -1190,42 +1190,35 @@ GenericReaderPlugin::scalePixelData(const OfxRectI& originalRenderWindow,
     unused(renderScale);
     assert(srcPixelData && dstPixelData);
 
-    // do the rendering
+    // do the rendering (the failures post a message and return kOfxStatFailed: the OFX spec lists no other code for
+    // them, #494)
     if ((dstPixelDepth != eBitDepthFloat) || ((dstPixelComponents != ePixelComponentRGBA) && (dstPixelComponents != ePixelComponentRGB) && (dstPixelComponents != ePixelComponentXY) && (dstPixelComponents != ePixelComponentAlpha) && (dstPixelComponents != ePixelComponentCustom)) || (dstPixelDepth != srcPixelDepth) || (dstPixelComponents != srcPixelComponents) || (dstPixelComponentCount != srcPixelComponentCount)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
+        persistentErrorAndThrow(*this, string("Scaling to the render scale: the images must be 32-bit float RGBA, RGB, XY, Alpha or custom images with the same components (source: ")
+                                    + mapBitDepthEnumToStr(srcPixelDepth) + ' ' + mapPixelComponentEnumToStr(srcPixelComponents) + ", output: "
+                                    + mapBitDepthEnumToStr(dstPixelDepth) + ' ' + mapPixelComponentEnumToStr(dstPixelComponents) + ").");
     }
 
     if (dstPixelComponents == ePixelComponentRGBA) {
         if (!_supportsRGBA) {
-            throwSuiteStatusException(kOfxStatErrFormat);
-
-            return;
+            persistentErrorAndThrow(*this, "Scaling to the render scale: this reader does not support RGBA images");
         }
         buildMipMapLevel<float, 4>(this, originalRenderWindow, renderWindow, levels, (const float*)srcPixelData,
                                    srcBounds, srcRowBytes, (float*)dstPixelData, dstBounds, dstRowBytes);
     } else if (dstPixelComponents == ePixelComponentRGB) {
         if (!_supportsRGB) {
-            throwSuiteStatusException(kOfxStatErrFormat);
-
-            return;
+            persistentErrorAndThrow(*this, "Scaling to the render scale: this reader does not support RGB images");
         }
         buildMipMapLevel<float, 3>(this, originalRenderWindow, renderWindow, levels, (const float*)srcPixelData,
                                    srcBounds, srcRowBytes, (float*)dstPixelData, dstBounds, dstRowBytes);
     } else if (dstPixelComponents == ePixelComponentXY) {
         if (!_supportsXY) {
-            throwSuiteStatusException(kOfxStatErrFormat);
-
-            return;
+            persistentErrorAndThrow(*this, "Scaling to the render scale: this reader does not support XY images");
         }
         buildMipMapLevel<float, 2>(this, originalRenderWindow, renderWindow, levels, (const float*)srcPixelData,
                                    srcBounds, srcRowBytes, (float*)dstPixelData, dstBounds, dstRowBytes);
     } else if (dstPixelComponents == ePixelComponentAlpha) {
         if (!_supportsAlpha) {
-            throwSuiteStatusException(kOfxStatErrFormat);
-
-            return;
+            persistentErrorAndThrow(*this, "Scaling to the render scale: this reader does not support Alpha images");
         }
         buildMipMapLevel<float, 1>(this, originalRenderWindow, renderWindow, levels, (const float*)srcPixelData,
                                    srcBounds, srcRowBytes, (float*)dstPixelData, dstBounds, dstRowBytes);
@@ -1293,12 +1286,9 @@ setupAndProcess(PixelProcessorFilterBase& processor,
 {
     assert(srcPixelData && dstPixelData);
 
-    // make sure bit depths are sane
-    if ((srcPixelDepth != dstPixelDepth) || (srcPixelComponents != dstPixelComponents)) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
-    }
+    // unPremultPixelData() and premultPixelData() checked that the bit depths and components are the same
+    // (isPremultSupported())
+    assert((srcPixelDepth == dstPixelDepth) && (srcPixelComponents == dstPixelComponents));
 
     // set the images
     processor.setDstImg(dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstPixelDepth, dstRowBytes);
@@ -1311,6 +1301,19 @@ setupAndProcess(PixelProcessorFilterBase& processor,
 
     // Call the base class process member, this will call the derived templated process code
     processor.process();
+}
+
+// unPremultPixelData() and premultPixelData() take float RGBA images, with the same components and bit depth for the
+// source and the destination (as GenericWriter's). The callers only pass RGBA images (render(): mustPremult, and the
+// unpremultiplication of RGBA files), so the failure is a sanity check.
+bool
+GenericReaderPlugin::isPremultSupported(PixelComponentEnum srcPixelComponents,
+                                        BitDepthEnum srcPixelDepth,
+                                        PixelComponentEnum dstPixelComponents,
+                                        BitDepthEnum dstBitDepth) const
+{
+    return (dstBitDepth == eBitDepthFloat) && (dstPixelComponents == ePixelComponentRGBA) && _supportsRGBA
+        && (srcPixelDepth == dstBitDepth) && (srcPixelComponents == dstPixelComponents);
 }
 
 void
@@ -1331,24 +1334,14 @@ GenericReaderPlugin::unPremultPixelData(const OfxRectI& renderWindow,
 {
     assert(srcPixelData && dstPixelData);
 
-    // do the rendering
-    if ((dstBitDepth != eBitDepthFloat) || ((dstPixelComponents != ePixelComponentRGBA) && (dstPixelComponents != ePixelComponentRGB) && (dstPixelComponents != ePixelComponentAlpha))) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
+    // do the rendering (only RGBA images are unpremultiplied)
+    if (!isPremultSupported(srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth)) {
+        persistentErrorAndThrow(*this, string("Unpremultiplying: the images must be 32-bit float RGBA images (source: ") + mapBitDepthEnumToStr(srcPixelDepth) + ' '
+                                    + mapPixelComponentEnumToStr(srcPixelComponents) + ", output: " + mapBitDepthEnumToStr(dstBitDepth) + ' '
+                                    + mapPixelComponentEnumToStr(dstPixelComponents) + ").");
     }
-    if (dstPixelComponents == ePixelComponentRGBA) {
-        if (!_supportsRGBA) {
-            throwSuiteStatusException(kOfxStatErrFormat);
-
-            return;
-        }
-        PixelCopierUnPremult<float, 4, 1, float, 4, 1> fred(*this);
-        setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-    } else {
-        /// other pixel components means you want to copy only...
-        assert(false);
-    }
+    PixelCopierUnPremult<float, 4, 1, float, 4, 1> fred(*this);
+    setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
 }
 
 void
@@ -1369,25 +1362,14 @@ GenericReaderPlugin::premultPixelData(const OfxRectI& renderWindow,
 {
     assert(srcPixelData && dstPixelData);
 
-    // do the rendering
-    if ((dstBitDepth != eBitDepthFloat) || ((dstPixelComponents != ePixelComponentRGBA) && (dstPixelComponents != ePixelComponentRGB) && (dstPixelComponents != ePixelComponentAlpha))) {
-        throwSuiteStatusException(kOfxStatErrFormat);
-
-        return;
+    // do the rendering (only RGBA images are premultiplied)
+    if (!isPremultSupported(srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth)) {
+        persistentErrorAndThrow(*this, string("Premultiplying: the images must be 32-bit float RGBA images (source: ") + mapBitDepthEnumToStr(srcPixelDepth) + ' '
+                                    + mapPixelComponentEnumToStr(srcPixelComponents) + ", output: " + mapBitDepthEnumToStr(dstBitDepth) + ' '
+                                    + mapPixelComponentEnumToStr(dstPixelComponents) + ").");
     }
-
-    if (dstPixelComponents == ePixelComponentRGBA) {
-        if (!_supportsRGBA) {
-            throwSuiteStatusException(kOfxStatErrFormat);
-
-            return;
-        }
-        PixelCopierPremult<float, 4, 1, float, 4, 1> fred(*this);
-        setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-    } else {
-        /// other pixel components means you want to copy only...
-        assert(false);
-    }
+    PixelCopierPremult<float, 4, 1, float, 4, 1> fred(*this);
+    setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
 }
 
 bool
@@ -1713,10 +1695,10 @@ GenericReaderPlugin::render(const RenderArguments& args)
         OfxRectI bounds;
         BitDepthEnum bitDepth;
         getImageData(outputImages[i], &dstPixelData, &bounds, &plane.comps, &bitDepth, &plane.rowBytes);
+        // (the failures of the checks of the host's images post a message and return kOfxStatFailed: the OFX spec lists
+        // no other code for them, #494)
         if (bitDepth != eBitDepthFloat) {
-            throwSuiteStatusException(kOfxStatErrFormat);
-
-            return;
+            persistentErrorAndThrow(*this, string("OFX Host gave an output image that is not 32-bit float: ") + mapBitDepthEnumToStr(bitDepth));
         }
         if (!firstImageSet) {
             firstBounds = bounds;
@@ -1752,10 +1734,7 @@ GenericReaderPlugin::render(const RenderArguments& args)
 #endif
             PixelComponentEnum outputComponents = getOutputComponents();
             if (plane.comps != outputComponents) {
-                setPersistentMessage(Message::eMessageError, "", "OFX Host dit not take into account output components");
-                throwSuiteStatusException(kOfxStatErrImageFormat);
-
-                return;
+                persistentErrorAndThrow(*this, "OFX Host did not take into account output components");
             }
 #ifdef OFX_EXTENSIONS_NUKE
         }
@@ -1767,10 +1746,7 @@ GenericReaderPlugin::render(const RenderArguments& args)
 
     // are we in the image bounds
     if ((args.renderWindow.x1 < firstBounds.x1) || (args.renderWindow.x1 >= firstBounds.x2) || (args.renderWindow.y1 < firstBounds.y1) || (args.renderWindow.y1 >= firstBounds.y2) || (args.renderWindow.x2 <= firstBounds.x1) || (args.renderWindow.x2 > firstBounds.x2) || (args.renderWindow.y2 <= firstBounds.y1) || (args.renderWindow.y2 > firstBounds.y2)) {
-        throwSuiteStatusException(kOfxStatErrValue);
-
-        // throw std::runtime_error("render window outside of image bounds");
-        return;
+        persistentErrorAndThrow(*this, "OFX Host gave a render window that is not in the output image");
     }
 
     double sequenceTime;
@@ -2752,8 +2728,10 @@ GenericReaderPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
     PreMultiplicationEnum premult = (PreMultiplicationEnum)premult_i;
     switch (outputComponents) {
     case ePixelComponentAlpha:
+        // (the Output Components menu has only the supported components: kOfxStatFailed, which OFX 1.5.1 lists for
+        // this action, #494; no persistent message, which a host may not clear after this action)
         if (!_supportsAlpha) {
-            throwSuiteStatusException(kOfxStatErrFormat);
+            throwSuiteStatusException(kOfxStatFailed);
 
             return;
         }
@@ -2765,7 +2743,7 @@ GenericReaderPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
         break;
     default:
         if (!_supportsRGB) {
-            throwSuiteStatusException(kOfxStatErrFormat);
+            throwSuiteStatusException(kOfxStatFailed);
 
             return;
         }
