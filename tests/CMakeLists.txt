@@ -691,6 +691,16 @@ if(TARGET io_tests_ofx)
     io_test(test-ofx14-resolve DIR "${B}/.ofx14-resolve" ENV "${_io_ocio_env}" OFX14_GL=1 OFX14_HOSTNAME=DaVinciResolve
             COMMAND ${_p} "${B}/.ofx14-resolve")
     io_test(test-ofx14-full DIR "${B}/.ofx14full" ENV "${_io_ocio_env}" COMMAND ${_p} --full "${B}/.ofx14full")
+    # instanceChanged (kOfxChangePluginEdited) sent from inside the plug-ins' setValue (#459): every plug-in in the
+    # full host, once the instance is created (as Natron does on its main thread); SeNoise in the OFX 1.1 host, also
+    # during CreateInstance (beyond the spec, ofxCore.h), where its conversion of its default center must not count as
+    # a user edit
+    io_test(test-ofx14-full-setvalue DIR "${B}/.ofx14full-setvalue" ENV "${_io_ocio_env}" OFX14_SETVALUE_CHANGED=1
+            COMMAND ${_p} --full "${B}/.ofx14full-setvalue")
+    if(_io_t_seexpr)
+      io_test(test-ofx14-11-setvalue DIR "${B}/.ofx14-11-setvalue" ENV "${_io_ocio_env}" OFX14_LEVEL=11
+              OFX14_SETVALUE_CHANGED=2 COMMAND ${_p} --only net.sf.openfx.SeNoise "${B}/.ofx14-11-setvalue")
+    endif()
     # render scales 0.75 (not a power of two) and 0.5, the writers at scale 1 (#194)
     io_test(test-ofx14-scale075 DIR "${B}/.ofx14-scale075" ENV "${_io_ocio_env}" OFX14_SCALE=0.75
             COMMAND ${_p} "${B}/.ofx14-scale075")

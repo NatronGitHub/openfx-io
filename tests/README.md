@@ -9,7 +9,7 @@ with the compiler, C++ standard (`OFX_CXX_STANDARD`) and FFmpeg (`FFMPEG_PKG_CON
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ...   # from the repository root
 cmake --build build -j4
-ctest --test-dir build --output-on-failure          # everything (with io-load, io-icons, io-no-tlv, io-hostdemo: ../README.md)
+ctest --test-dir build --output-on-failure          # everything (with io-load, io-icons, io-plugin-unload, io-hostdemo: ../README.md)
 ctest --test-dir build -R '^test-ofx-actions$'        # one test
 ctest --test-dir build -R '^test-ofx14(-11|-gl|-resolve|-full|-scale075|-scale05)?$'   # the runs of test-ofx14
 cmake --build build --target ofx_render_test          # one test program
@@ -20,8 +20,8 @@ the others, and `assert()` enabled), whatever the build type. Each ctest test is
 of runs shares a name prefix (`test-<name>`, plus a suffix for each further run: `test-ofx-entrypoints` and
 `test-ofx-actions` are `test-ofx`; `test-ocio-anim`, `test-ocio-anim-not-natron` and the `test-ocio-anim-fuzz-*`
 runs are `test-ocio-anim`; `test-ofx14`, `test-ofx14-11`, `test-ofx14-gl`, `test-ofx14-resolve`, `test-ofx14-full`,
-`test-ofx14-scale075` and `test-ofx14-scale05` are `test-ofx14`; `test-ofx14-scan` and `test-ofx14-scan-full` are
-`test-ofx14-scan`; `test-ofx14-rowbytes` and `test-ofx14-rowbytes-full` are `test-ofx14-rowbytes`;
+`test-ofx14-11-setvalue`, `test-ofx14-full-setvalue`, `test-ofx14-scale075` and `test-ofx14-scale05` are
+`test-ofx14`; `test-ofx14-scan` and `test-ofx14-scan-full` are `test-ofx14-scan`; `test-ofx14-rowbytes` and `test-ofx14-rowbytes-full` are `test-ofx14-rowbytes`;
 `test-runscript-win32` (MS Windows only), `test-runscript-output` and `test-runscript-render` (POSIX only) are
 `test-runscript`). A test is only added if the bundle has the plug-ins
 it links (e.g. `test-seexpr`, with the SeExpr of the build). The programs run in `build/tests`, where they write their
@@ -738,6 +738,10 @@ host of `ofx_test_host.h`, linked with `GenericReader.cpp` and its dependencies 
 * **A proxy file whose aspect ratio is not the original's** (#439): a 16x8 file with a 10x5 proxy, rendered at scale
   1/2 in a 10x5 window: the proxy's pixels are written in the RoD (8x4 at that scale) only, the rest is transparent
   black.
+* **An up-to-date RoD at a pixel aspect ratio of 40/33** (#163, #465): a 1920-pixel-wide file, whose canonical RoD
+  (`x2 = 1920 * 40/33`) converts back to 1921 pixels with IEEE division (1920.0000000000002) and to 1920 in a host
+  built with fast-math: renders of windows of both pixel RoDs must not call `refreshFrameBounds()`. The two pixel RoDs
+  are given, not computed, so that the test is the same at `-Ofast`.
 * **Time Offset frame mode** (#260): the user's time offset is kept when the file changes to a sequence with another
   first frame, with or without `originalFrameRange` (Natron sets it first); the starting time follows. In Starting
   Time mode, the starting time is kept.
@@ -967,8 +971,9 @@ outlive the render: ReadOIIO keeps the OpenMP runtime loaded (`pinOpenMPRuntime(
   templates) in the dynamic symbol table make `dlclose()` a no-op. On macOS, dyld never unloads an image that has
   thread-local variables (the `MH_HAS_TLV_DESCRIPTORS` header flag): the per-thread values of GenericReader, of
   openfx's Support library and of SupportExt's overlays use `OFX::MultiThread::ThreadScope` (ofxsMultiThread.h).
-  This test unloads the test bundle, which has only the readers; `io-no-tlv` (CMake, macOS) checks that the real
-  IO.ofx has no thread-local variables either (`otool -hv`, `check_no_tlv.cmake`).
+  This test unloads the test bundle, which has only the readers; `io-plugin-unload` (CMake, not on Windows) unloads
+  the real IO.ofx twice with openfx's `plugin-unload-test`, which also checks that it has no thread-local variables
+  (`MH_HAS_TLV_DESCRIPTORS` on macOS, a `PT_TLS` program header on Linux), #524.
 
 It also prints the thread counts (Linux, MS Windows). macOS does not exercise the pin: MacPorts' LibRaw has no OpenMP,
 so the test bundle links no OpenMP runtime.
@@ -1046,7 +1051,8 @@ host that resets the display range when the range is set, as OFX 1.5.1 asks (`of
 "Setting this will also reset ::kOfxParamPropDisplayMin"; `gResetDisplayRangeOnSetRange` in `ofx_test_host.h`): every
 param must keep its display range there, i.e. the plug-in sets the range before the display range.
 
-`test-ofx14` runs it in five hosts, then twice more in the OFX 1.4-only host:
+`test-ofx14` runs it in five hosts, twice more with instanceChanged from setValue, and twice more in the OFX 1.4-only
+host:
 
 * OFX 1.4 only;
 * OFX 1.1 (`OFX14_LEVEL=11`): also without the properties of OFX 1.2 to 1.4 (e.g.
@@ -1057,6 +1063,19 @@ param must keep its display range there, i.e. the plug-in sets the range before 
   which rejects `kOfxParamPropDefaultCoordinateSystem`, as Resolve does: the OCIO plug-ins must disable their
   `enableGPU` param there, and SeNoise's default transform center must still be the project centre;
 * the full host (`--full`), where an OverlayInteractV2 also requires an OverlayInteractV1;
+* instanceChanged sent from inside the plug-ins' setValue (`OFX14_SETVALUE_CHANGED`,
+  [#459](https://github.com/NatronGitHub/openfx-io/issues/459)): every `paramSetValue` and `paramSetValueAtTime` of a
+  plug-in sends `kOfxActionInstanceChanged` with `kOfxChangePluginEdited` from inside the call, on the calling thread,
+  nested in the action that set it, and each of these actions must succeed. `test-ofx14-full-setvalue` runs every
+  plug-in in the full host with `OFX14_SETVALUE_CHANGED=1`: once the instance is created, as Natron does on its main
+  thread (Natron delivers a change made on another thread later, on its main thread, and sends none while it loads a
+  project). `test-ofx14-11-setvalue` runs SeNoise in the OFX 1.1 host with `OFX14_SETVALUE_CHANGED=2`: also during
+  `kOfxActionCreateInstance`, which is beyond the spec (`kOfxActionInstanceChanged` requires that
+  `kOfxActionCreateInstance` "has been called on the instance handle", `ofxCore.h`), but which SeNoise handles: its
+  conversion of its default center to the project centre must not set its "center changed" flag. Only SeNoise: the
+  readers and writers (GenericReader, GenericWriter) crash with 2, because the `GenericOCIO` constructor sets params
+  while their members are initialized, and their `changedParam()` uses it before it is assigned. In every host, a new source (twice as
+  large) must re-centre SeNoise's center, with the flag still clear;
 * render scales 0.75 (not a power of two) and 0.5 (`OFX14_SCALE`: the render scale of the plug-ins that support
   multiple resolutions, except the writers, which render at scale 1 only, `test-writer-render-scale`): the readers
   read the writers' files at that scale, and every plug-in that supports multiple resolutions writes its whole render
@@ -1776,6 +1795,17 @@ DrawSuite, plane suite V2 or Vegas suites), no `OfxSetHost`, no StrChoice or Byt
 files are `<prefix>.<t>.ppm`, without the `l`/`r` suffix). Readers, writers and filters must work there as in the
 default host.
 
+`io-hostdemo-ofx11` ([#478](https://github.com/NatronGitHub/openfx-io/issues/478)) runs them with openfx's C++
+`hostDemo` (`IO_HOSTDEMO_TESTS` turns on `BUILD_EXAMPLE_HOSTS`; the Python host has no OFX 1.1 profile) and `--ofx11`
+(work directory `build/hostdemo-ofx11`): a host that imitates an OFX 1.1 host such as VEGAS Pro, with only the OFX 1.1
+host properties and suites, no interact suite, no tiles, no multiple resolutions, no overlays, byte and float depths,
+a single clip PAR, no `kOfxImageEffectInstancePropSequentialRender`, no normalised defaults and one view. Every
+plug-in must work there too. In a host without multiple resolutions, the RoDs, images and project sizes "are exactly
+the same, always" (`ofxProcessingArch.rst`): HostSupport replaces each RoD with the project extent at the origin
+(`getSingleResolutionFrame()`), so the EXR data and display window tests check that RoD (hostDemo's PAL frame,
+720x576) instead of the files' windows. There, where the readers put an offset or cropped data window inside the frame
+is only compared between ReadEXR and ReadOIIO, which both go through GenericReader; the other two runs check it.
+
 `hostdemo/run.sh` lists the plug-ins of the bundle with `io_verify_plugin_loads`, and renders each one with
 `hostDemo` (frames 0 and 1, two views, default parameters, `OCIO=tests/test.ocio`, on hostDemo's PAL SD input: at
 time t, the left view is red and the right view cyan, at grey level t, so both are black at t=0):
@@ -1879,9 +1909,8 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `run_oiio_roundtrip_test.sh`| OpenImageIO format roundtrip sanity check. |
 | `ffmpeg_syntax_check.sh`    | Compile check of the FFmpeg plug-ins against the FFmpeg found by pkg-config (e.g. a given FFmpeg version). |
 | `hostdemo/run.sh`           | Renders every plug-in of the installed bundle with a host with hostDemo's command line: openfx's Python host, `ofxhost.hostdemo` (ctest `io-hostdemo`), or the C++ hostDemo (CI's Linux testing-bundle check). |
-| `verify_plugin_loads.cpp`   | Loads an `IO.ofx` with openfx's HostSupport and lists its plug-ins (ctest `io-load`, the CI load checks, `tools/compare_bundles.sh`); linked with a copy of openfx's `ofxhBinary.cpp` that uses `RTLD_NOW` instead of `RTLD_LAZY`, so that a missing symbol makes loading fail. |
+| `verify_plugin_loads.cpp`   | Loads an `IO.ofx` with openfx's HostSupport and lists its plug-ins (ctest `io-load`, the CI load checks, `tools/compare_bundles.sh`); linked with a copy of openfx's `ofxhBinary.cpp` that uses `RTLD_NOW` instead of `RTLD_LAZY`, so that a missing symbol makes loading fail, and with `ofxhUtilities.cpp` (its `OFX::Host::logMessage()`). |
 | `check_icons.cmake`         | Every plug-in of the CMake build tree's bundle has its icon, `Contents/Resources/<identifier>.png` (ctest `io-icons`). |
-| `check_no_tlv.cmake`        | macOS: the CMake build tree's `IO.ofx` has no thread-local variables (no `MH_HAS_TLV_DESCRIPTORS` in `otool -hv`), which dyld never unloads (ctest `io-no-tlv`, #264). |
 | `hostdemo/compare.py`       | Compares a reader's images with its writer's, from hostDemo's `--report` files (for `run.sh`). |
 | `hostdemo/check_report.py`  | Checks the param values and keys, and the mean of each render, in a hostDemo `--report` file (for `run.sh`). |
 | `hostdemo/hang.sh`          | Writes the native stacks of a hung test program with gdb or lldb, then kills it (sourced by `run.sh`, `reader_window.sh` and `raw_unload.sh`, #244). |
