@@ -299,6 +299,16 @@ private:
         int64_t _restartPts; // the PTS of the keyframe where the decoder restarted, until it decodes (AV_NOPTS_VALUE if none)
         bool _verifyNextPacket; // the next packet sent is a restart keyframe, to verify (see verifyRestart())
         std::vector<int64_t> _candidatePts; // the PTS of the packets sent since the restart keyframe, until it is verified
+        int _restartKeyPackets; // the other packets with the keyframe flag sent since the restart keyframe, until it is verified
+        // After a restart whose frame the decoder held back, the restart point is that many keyframes after the restart
+        // (see settleRestart()), as the two keyframes back of earlierRestartTs()
+        static constexpr int kRestartKeyframes = 2;
+        // A restart whose frame the decoder held back (see settleRestart()): the packets with the keyframe flag still
+        // to send before the restart point (0 if none), the PTS of that restart keyframe, and whether the restart
+        // keyframe being verified (_restartPts) is that restart point
+        int _recoveryKeysLeft;
+        int64_t _heldBackRestartPts;
+        bool _restartAfterRecovery;
         BoundedPtsSet _suspectKeyPts; // the PTS of the packets with a keyframe flag that did not decode as a clean keyframe
         std::vector<int64_t> _recentPts; // the PTS of the last packets sent (as many as the frame threads)
         bool _tainted; // long-GOP codecs: damage was found since the last restart of the decoder (see taint())
@@ -408,7 +418,8 @@ private:
         int64_t _seekFramePts; // eAwaitFrame: the PTS of the first packet sent since the last seek
         bool _seekFrameKey; // eAwaitFrame: that packet has the keyframe flag
         // Whether the last demuxAndDecode() stopped because its seek did not land on a restart point (see
-        // checkSeekFrame()), and why; reset by each demuxAndDecode()
+        // checkSeekFrame()), or a restart after damage was held back by the decoder (eHeldBack, see settleRestart()),
+        // and why; reset by each demuxAndDecode()
         enum class SeekLanding {
             eRestartPoint, // (or not checked)
             ePredicted, // the frame of the first packet was a predicted frame
@@ -491,6 +502,10 @@ private:
             , _restartPts(AV_NOPTS_VALUE)
             , _verifyNextPacket(false)
             , _candidatePts()
+            , _restartKeyPackets(0)
+            , _recoveryKeysLeft(0)
+            , _heldBackRestartPts(AV_NOPTS_VALUE)
+            , _restartAfterRecovery(false)
             , _suspectKeyPts(kMaxSuspectKeyPts)
             , _recentPts()
             , _tainted(false)
@@ -660,6 +675,7 @@ private:
             if (_restartPts != int64_t(AV_NOPTS_VALUE)) {
                 verifyRestart(false); // damage before the restart keyframe was verified
             }
+            _recoveryKeysLeft = 0; // damage after a restart that the decoder held back (see settleRestart())
             _tainted = true;
             for (int64_t pts : _recentPts) {
                 addTaintedPts(pts);
@@ -691,6 +707,7 @@ private:
             }
             _candidatePts.clear();
             _restartPts = AV_NOPTS_VALUE;
+            _restartAfterRecovery = false;
         }
 
         // damage was found in a stream whose frames decoded without an error are all keyframes (see decode()), at least
@@ -730,6 +747,24 @@ private:
             _verifyNextPacket = false;
             _awaitRestartFrame = false;
             _candidatePts.clear();
+            _recoveryKeysLeft = 0;
+            _heldBackRestartPts = AV_NOPTS_VALUE;
+            _restartAfterRecovery = false;
+        }
+
+        // A packet with the keyframe flag, at which demuxAndDecode() would restart the decoder (tainted): false if it
+        // does; true if it does not, because the decoder is recovering from a restart whose frame it held back (see
+        // settleRestart()), and then the last of these kRestartKeyframes packets is the restart point to verify.
+        bool skipRestartAfterHeldBack()
+        {
+            if (_recoveryKeysLeft <= 0) {
+                return false;
+            }
+            if (--_recoveryKeysLeft == 0) {
+                _verifyNextPacket = true;
+                _restartAfterRecovery = true;
+            }
+            return true;
         }
 
         // Flush the decoder: it gets the palette again with the next packet (see attachPalette()). This is defensive: no
@@ -814,6 +849,9 @@ private:
             if (_verifyNextPacket) {
                 _verifyNextPacket = false;
                 _restartPts = pts;
+                _restartKeyPackets = 0;
+            } else if (key && (_restartPts != int64_t(AV_NOPTS_VALUE))) {
+                ++_restartKeyPackets;
             }
             if (_tainted) {
                 if (_restartPts != int64_t(AV_NOPTS_VALUE)) {

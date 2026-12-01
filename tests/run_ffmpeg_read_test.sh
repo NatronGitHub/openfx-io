@@ -1677,6 +1677,19 @@ fi
 SEEK_REFERENCE_CUT=5 SEEK_REFERENCE_FRAMES=216 check_seek_reference cut.h264 \
     "H.264 elementary stream cut in its first GOP (240 frames, 216 from the first keyframe): every frame after seeks" \
     libx264 -c:v libx264 -g 24 -bf 2 -x264-params repeat-headers=1 -pix_fmt yuv420p -f h264
+# A raw HEVC stream cut in its first GOP, so that it starts at an open-GOP CRA picture (fixed GOPs of 24 frames with 3
+# B-frames): the decoder does not output the RASL pictures that follow the CRA picture in decoding order (they are
+# displayed before it, and reference pictures before the cut), and the stream has the 216 frames from the CRA picture
+# on, as ffprobe -count_frames; it counted 219, and frame 1 failed (issue #492).
+SEEK_REFERENCE_CUT=5 SEEK_REFERENCE_FRAMES=216 check_seek_reference cut_cra.hevc \
+    "HEVC elementary stream cut in its first GOP, starting at an open-GOP CRA picture (216 frames from it): every frame after seeks" \
+    libx265 -c:v libx265 -x265-params log-level=error:keyint=24:min-keyint=24:scenecut=0:bframes=3:b-adapt=0:open-gop=1 \
+    -pix_fmt yuv420p -f hevc
+# The same for H.264 with open GOPs (x264 open-gop=1, fixed GOPs of 24 frames with 2 B-frames): the decoder does not
+# output the leading B-frames of the first I-frame, and the stream has the 216 frames from it on; it counted 218.
+SEEK_REFERENCE_CUT=5 SEEK_REFERENCE_FRAMES=216 check_seek_reference cut_opengop.h264 \
+    "H.264 elementary stream cut in its first GOP, starting at an open-GOP I-frame (216 frames from it): every frame after seeks" \
+    libx264 -c:v libx264 -g 24 -bf 2 -x264-params repeat-headers=1:open-gop=1:b-adapt=0:scenecut=0 -pix_fmt yuv420p -f h264
 # The cost of the open: the packets of a raw H.264 stream are read once (the file was read twice), plus what
 # avformat_find_stream_info() reads first (6.6 MB here).
 if have_encoder libx264; then
@@ -1876,6 +1889,49 @@ else
             rc=1
         fi
     done
+    # The same with damage (issue #516): the decoder restarted at each keyframe after the damage, before it recovered
+    # from the previous one (it outputs nothing until the recovery frame count), and every frame after the damage
+    # failed. The decoder now goes on from the first recovery point after the damage, and the frames are used from the
+    # second keyframe after it (#442: after a restart at a recovery point whose frame_num is 0, the decoder outputs
+    # wrong frames up to the end of the next refresh). In every order, with 1 and 8 decoder threads, also in Matroska:
+    # - first (and only) IDR picture damaged: the restart is at frame 25; frames 1-72 must fail, and frames 73-240 must
+    #   be those of the clean file;
+    # - packet 80 damaged (frame 81): the restart is at frame 97, a recovery point whose frame_num is 0; every frame
+    #   must be that of a reference made from the clean file with frames 81-144 frozen on frame 80 (FFV1): the damaged
+    #   frame and the frames up to the restart point show frame 80 (a gap); from frame 121, the first keyframe after
+    #   the restart, they would be wrong.
+    if ! ffmpeg -y -loglevel error -i "$tmp/intra_refresh.mp4" -c copy "$tmp/intra_refresh.mkv" ||
+        ! ffmpeg -y -loglevel error -i "$tmp/intra_refresh.mp4" -vf "split[a][b];[a][b]freezeframes=first=80:last=143:replace=79" -c:v ffv1 \
+            "$tmp/intra_refresh_frozen80.mkv"; then
+        echo "FAIL: could not generate intra_refresh.mkv or intra_refresh_frozen80.mkv"
+        rc=1
+    else
+        for damage in "0 $(seq -s, 73 240) $(seq -s, 1 72) -" "80 $(seq -s, 1 240) - intra_refresh_frozen80.mkv"; do
+            read -r packet refs fails ref <<<"$damage"
+            failArgs=()
+            [ "$fails" = "-" ] || failArgs=(--fail "$fails")
+            for ext in mp4 mkv; do
+                damaged="intra_refresh_damaged$packet.$ext"
+                reference="$ref"
+                [ "$reference" = "-" ] && reference="intra_refresh.$ext"
+                if ! ffmpeg -y -loglevel error -i "$tmp/intra_refresh.$ext" -c copy -bsf:v "noise=amount='if(eq(n,$packet),1,0)'" \
+                    "$tmp/$damaged"; then
+                    echo "FAIL: could not generate $damaged"
+                    rc=1
+                    continue
+                fi
+                for threads in 1 8; do
+                    # shellcheck disable=SC2086
+                    if ! FFMPEG_READ_TEST_THREADS=$threads "$bin" "$tmp/$damaged" --frames 240 --reference "$tmp/$reference" \
+                        --reference-frames "$refs" ${failArgs[@]+"${failArgs[@]}"} ${FFMPEG_READ_TEST_ARGS:-} 2>"$tmp/$damaged.err"; then
+                        grep '^FAIL' "$tmp/$damaged.err" || echo "FAIL"
+                        echo "($damaged, with $threads decoder threads)"
+                        rc=1
+                    fi
+                done
+            done
+        done
+    fi
 fi
 # Damaged packets (GOP 8: I0 P3 B1 B2 P6 B4 B5 P7 in decoding order, without scene cuts): the damaged
 # frame is a gap, and the frames of its GOP (and the last ones of the previous GOP, which the decoder

@@ -980,12 +980,27 @@ FFmpegFile::getStreamStartTime(Stream& stream)
         // Only if the first decoded frame is within the reordering delay of the first packet: a later one is
         // after frames that cannot be decoded (e.g. an MPEG-PS cut in the middle of a GOP, whose first packets
         // have no PTS), and whether the decoder outputs it within the packets read depends on its threads.
+        // Except in a stream without timestamps (see indexUntimedPackets()), whose packets are counted from the first
+        // keyframe: the decoder may not output the pictures after it in decoding order that reference pictures before
+        // it, e.g. the RASL pictures of an HEVC stream cut at an open-GOP CRA picture (H.265 8.1.3; hevc/hevcdec.c:
+        // 3547-3553 in FFmpeg n9.0.2, 3552-3557 in n8.0.1), or the leading B-frames of an H.264 open GOP, which are
+        // displayed before it. Each frame is placed at the DTS of the packet
+        // after which the decoder outputs it, so that the first decoded frame comes later by the number of such
+        // pictures, past the reordering delay (has_b_frames, also with frame threads): the stream starts at that frame,
+        // and has that many frames less, as ffprobe -count_frames counts them (issue #492).
         const int64_t frameTicks = stream.frameTicks();
+        const bool untimed = !stream._untimedPackets.empty();
         if ((firstFramePTS != int64_t(AV_NOPTS_VALUE)) && (firstDTS != int64_t(AV_NOPTS_VALUE)) &&
-            (firstFramePTS - firstDTS <= (stream._codecContext->has_b_frames + 1) * frameTicks)) {
+            (untimed || (firstFramePTS - firstDTS <= (stream._codecContext->has_b_frames + 1) * frameTicks))) {
 #if TRACE_FILE_OPEN
             std::cout << "        Packets have no PTS, start from the first decoded frame=" << firstFramePTS << " ticks" << std::endl;
 #endif
+            if (untimed) {
+                const int64_t notOutput = int64_t(stream.ptsToFrame(firstFramePTS)) - stream.ptsToFrame(firstDTS) - stream._codecContext->has_b_frames;
+                if ((notOutput > 0) && (notOutput < stream._untimedFrames)) {
+                    stream._untimedFrames -= notOutput;
+                }
+            }
             startPTS = firstFramePTS;
             stream._startFromDecodedFrame = true;
         }
@@ -3680,6 +3695,30 @@ FFmpegFile::Stream::isCleanRestartFrame(const AVFrame* f) const
 //   (e.g. an H.264 recovery point with a recovery frame count, whose frames are only output from the recovery point
 //   on, libavcodec/h264_slice.c:1372-1384 and 1649-1681 in FFmpeg 9.0.2, 1373-1385 and 1644-1676 in 8.0.1): no clean
 //   restart.
+// In that last case, if that frame does not conceal damage and no other packet with the keyframe flag was sent since
+// the restart keyframe (_restartKeyPackets), the decoder held the frames back until it recovered (gradual decoding
+// refresh: H.264 marks a frame "recovered" at the frame_num that the recovery point SEI gives, h264_slice.c:1649-1676,
+// and outputs only recovered frames, h264_slice.c:1372-1384, h264dec.c:927-929 in 9.0.2; the ffmpeg CLI decodes once
+// and uses every frame that the decoder outputs, fftools/ffmpeg_dec.c:719-772, and ffplay flushes it only on a seek,
+// ffplay.c:632-637). Restarting it again at the next keyframe would flush it before it recovers from that one too,
+// and the stream would stay tainted to its end (issue #516). The decoder is then not restarted at the next
+// kRestartKeyframes packets with the keyframe flag (skipRestartAfterHeldBack()), and the last one is the restart point:
+// its frame is clean if the decoder outputs it without concealing damage (_restartAfterRecovery), with no keyframe
+// flag or picture type needed (a recovery point with a recovery frame count is a P-frame, which the decoder does not
+// flag as a keyframe, h264dec.c:880-881). Not the first one: after a restart at a recovery point whose frame_num is 0,
+// the H.264 decoder sees no frame_num gap and lacks references, and its frames differ from the sequential ones
+// without any flag up to the end of the refresh of the next recovery point (issue #442, the same rule as the two
+// keyframes back of earlierRestartTs()). The frames from the restart keyframe to the restart point stay tainted, and
+// damage in between taints them again as usual (taint()).
+// This assumes, as earlierRestartTs() does, that each refresh ends before the next keyframe, and that no frame from the
+// restart point on references a picture before the restart keyframe (e.g. refreshes of about the same length, as
+// libx264 writes them). _restartKeyPackets == 0 checks the first part for the restart keyframe: the decoder output a
+// frame before the next keyframe packet. A stream whose refresh spans the next keyframe (e.g. libx264 intra refresh
+// with B-frames, whose recovery frame count is in reference frames) keeps the old behaviour: the decoder restarts at
+// each keyframe. So does a stream whose packets all have the keyframe flag (e.g. a MOV without a sync-sample table,
+// libavformat/mov.c:4947): the frame that shows the hold-back comes after the next packet, which has the flag, so that
+// a predicted frame that the MPEG-4 Part 2 decoder decodes from a gray frame after it skipped a B-frame
+// (libavcodec/h263dec.c:545-547) is not used.
 void
 FFmpegFile::Stream::settleRestart(const AVFrame* f)
 {
@@ -3687,13 +3726,25 @@ FFmpegFile::Stream::settleRestart(const AVFrame* f)
         return;
     }
     if (f->pts == _restartPts) {
-        verifyRestart(isCleanRestartFrame(f));
+        const bool recovered = _restartAfterRecovery && !ConcealsDamage(f);
+        if (recovered) {
+            _suspectKeyPts.erase(_heldBackRestartPts); // a real recovery point (see seek())
+        }
+        verifyRestart(recovered || isCleanRestartFrame(f));
     } else if (f->pts > _restartPts) {
         if (IsCleanKeyframe(f)) {
             _restartPts = f->pts;
             verifyRestart(true);
         } else {
+            const bool heldBack = !_restartAfterRecovery && (_restartKeyPackets == 0) && !ConcealsDamage(f);
+            const int64_t restartPts = _restartPts;
             verifyRestart(false);
+            if (heldBack) {
+                _recoveryKeysLeft = kRestartKeyframes;
+                _heldBackRestartPts = restartPts;
+                // (a request before the restart point then retries from two keyframes before, see decode())
+                _seekLanding = SeekLanding::eHeldBack;
+            }
         }
     }
 }
@@ -4459,8 +4510,11 @@ FFmpegFile::demuxAndDecode(Stream* stream, AVFrame* avFrameOut, int64_t frame, b
         // without a sync-sample table, libavformat/mov.c:4947 in FFmpeg 9.0.2, or a Matroska block whose header is
         // damaged): the drain would give its frame, and then lose the decoder state that the next frames need, so
         // that the decoder restarted at a leading picture after the real keyframe (issue #441).
-        if (!resending && !decodeAsIntraOnly && stream->_tainted && (avPacket->flags & AV_PKT_FLAG_KEY) && !stream->_verifyNextPacket &&
-            (stream->_restartPts == int64_t(AV_NOPTS_VALUE))) {
+        // After a restart whose frame the decoder held back, the decoder is not restarted at the next keyframes (see
+        // Stream::settleRestart()).
+        const bool restartKey = !resending && !decodeAsIntraOnly && stream->_tainted && (avPacket->flags & AV_PKT_FLAG_KEY) &&
+                                !stream->_verifyNextPacket && (stream->_restartPts == int64_t(AV_NOPTS_VALUE));
+        if (restartKey && !stream->skipRestartAfterHeldBack()) {
             const bool stop = drainAll(/*skipRecent=*/false);
             flushDecoder(stream);
             // The frames of the packets from here on are used once this keyframe decodes cleanly (see
