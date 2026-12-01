@@ -3,7 +3,7 @@
  * Support library and driven by the in-process host of ofx_test_host.h, in the Filter context:
  *
  *  - render an empty source image (0x0) into a 32x32 output, with the "default" filter: it must not crash (it
- *    segfaulted in ImageBufAlgo::resize() with OpenImageIO 2.4), and the output must be black.
+ *    segfaulted in ImageBufAlgo::resize()), and the output must be black.
  *  - getRegionOfDefinition, type Size with Preserve PAR, for a source RoD of +-DBL_MAX or +-inf: the coordinates of
  *    the source are clamped to +-5e289, so that the sizes and ratios are finite (inf / inf gave NaN, converted to int),
  *    and the RoD is the expected one; a size above INT_MAX (an infinite x and y 0..3e9) gives the same RoD as before.

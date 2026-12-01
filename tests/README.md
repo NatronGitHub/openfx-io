@@ -86,7 +86,7 @@ test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be writte
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd warning (#171); PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
-test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (OpenColorIO older than 2.2, or no lcms2), From OCIO Colour Space fails the render with its message
+test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
 test-writer-remove-partial-file # a failed or aborted render of an image file leaves no partial file (#251; the WritePNG part: not on MS Windows, needs libpng)
 test-swscale-exact # ReadFFmpeg/WriteFFmpeg Y'CbCr <-> RGB conversions give exact values (#207, #220, #316)
 test-writeffmpeg-param-change # WriteFFmpeg: param and clip changes, sync private data, during a render (#304)
@@ -989,7 +989,7 @@ It sets `OCIO=test.ocio`.
 (`hostdemo/exit_without_unload.sh`, with a 120 s watchdog each) with the bundle of `test-reader-window-host`: it renders
 a TIFF file (written by `oiiotool`) with ReadOIIO, destroys the instance, and returns from `main()` without
 kOfxActionUnload. Each run must exit. When the plug-in uses the program's OpenImageIO (the bundle is not deployed with
-its own copy), and OpenImageIO can stop its pool (2.5.3 or later; not Ubuntu 24.04's 2.4), the pool must have
+its own copy), the pool must have
 `hardware_concurrency() - 1` threads with the instance, and 0 after it was destroyed.
 
 `test-raw-unload` (when the build has HostSupport, #239) builds `hostdemo/raw_unload.cpp`,
@@ -1027,7 +1027,7 @@ test depend on the network.
 `oiio_edge_test.cpp` links the OIIO plug-ins with `OIIOResize.cpp` and `OIIOText.cpp`, in the Filter context:
 
 * **OIIOResize, empty source**: an empty (0x0) source image resized to 32x32 with the default filter renders black
-  (it segfaulted in `ImageBufAlgo::resize()` with OpenImageIO 2.4).
+  (it segfaulted in `ImageBufAlgo::resize()`).
 * **OIIOResize, Preserve PAR**: the coordinates of a source RoD of +-DBL_MAX or +-inf are clamped to +-5e289 before
   the sizes and ratios (inf / inf was NaN, converted to int): 100x100, and 100x0 for DBL_MAX x 10; sizes above INT_MAX
   give the same RoD as before (an infinite x and y 0..3e9: 100x69); 200x100 into 100x100 gives 100x50.
@@ -1357,24 +1357,24 @@ It sets `OCIO=test.ocio`.
 ### 1k. `test-reader-window-host` — the readers in a host built on HostSupport (#232)
 
 `hostdemo/reader_window.cpp` (adapted from openfx-arena's `tests/readerwindow/reader_window.cpp`) is a host built on
-openfx's HostSupport and hostDemo's host classes (`openfx/HostSupport/examples`; hostDemo itself renders the whole RoD
-of a plug-in without tiles, whatever its `--window`). `test-reader-window-host` builds it (with expat, from
+openfx's HostSupport and hostDemo's host classes (`openfx/HostSupport/examples`; hostDemo itself renders the whole
+RoD of a plug-in without tiles, whatever its `--window`). `test-reader-window-host` builds it (with expat, from
 `pkg-config`) and a bundle of ReadOIIO, ReadPFM, ReadPNG and ReadFFmpeg (`.reader_window_host/plugins`), then
 `hostdemo/reader_window.sh` writes files with `oiiotool` (8-bit RGB and 16-bit RGBA PNG, float RGB and RGBA TIFF, an
-EXR with a data window, a tiled EXR), `reader_window --write-pfm` (an RGB PFM: OpenImageIO 2.4's oiiotool, in Ubuntu
-24.04, has no PFM writer) and `ffmpeg` (a ProRes MOV); a file that can't be written is skipped, with the reason (with
-`IO_HOSTDEMO_STRICT=1`, as in CI, it fails the test, as does a missing bundle or oiiotool, or no passed run). It
-renders each reader with both `filePremult` paths, at scale 1 and 1/2. A reference render of the whole RoD, then
-windows in the image (the middle, edges, a row, a column, a pixel) and partly or entirely out of the RoD, each in a
-new image of the RoD and the window (and, for a reader that supports tiles, of the window only), filled with
-hostDemo's NaN sentinel: the window must have the reference's bits in the RoD and transparent black out of it, and
-nothing outside the window may be written. The OFX spec allows such windows: "A host can ask an effect to render an
-arbitrary window of pixels, generally these should be clipped to an effect's region of definition, however, depending
-on the host, they may not be. [...] If an effect is asked to render outside of its region of definition, it should
-fill those pixels in with black transparent pixels"
+EXR with a data window, a tiled EXR), `reader_window --write-pfm` (an RGB PFM: OpenImageIO's oiiotool writes PFM
+only from 2.5.12, pnmoutput.cpp:71 in v2.5.12.0) and `ffmpeg` (a ProRes MOV); a file that can't be written is
+skipped, with the reason (with `IO_HOSTDEMO_STRICT=1`, as in CI, it fails the test, as does a missing bundle or
+oiiotool, or no passed run). It renders each reader with both `filePremult` paths, at scale 1 and 1/2. A reference
+render of the whole RoD, then windows in the image (the middle, edges, a row, a column, a pixel) and partly or
+entirely out of the RoD, each in a new image of the RoD and the window (and, for a reader that supports tiles, of
+the window only), filled with hostDemo's NaN sentinel: the window must have the reference's bits in the RoD and
+transparent black out of it, and nothing outside the window may be written. The OFX spec allows such windows: "A
+host can ask an effect to render an arbitrary window of pixels, generally these should be clipped to an effect's
+region of definition, however, depending on the host, they may not be. [...] If an effect is asked to render outside
+of its region of definition, it should fill those pixels in with black transparent pixels"
 ([ofxRendering.rst](https://github.com/AcademySoftwareFoundation/openfx/blob/main/Documentation/sources/Reference/ofxRendering.rst)).
-It is skipped without `oiiotool`, and ReadFFmpeg without `ffmpeg`. ctest runs it as `test-reader-window-host` when the
-build has HostSupport (`-DIO_HOSTDEMO_TESTS=ON`, as in CI), and `io-reader-window` runs the same script on the
+It is skipped without `oiiotool`, and ReadFFmpeg without `ffmpeg`. ctest runs it as `test-reader-window-host` when
+the build has HostSupport (`-DIO_HOSTDEMO_TESTS=ON`, as in CI), and `io-reader-window` runs the same script on the
 installed `IO.ofx` bundle. The 2-part EXR run of `test-reader-window` is `test-reader-window-multiplane`.
 
 ### 1l. `test-seexpr` — SeExpr, SeNoise and SeGrain
@@ -1860,7 +1860,7 @@ OFXHOST_PYTHON=/opt/local/bin/python3.11 PYTHONPATH=$PWD/build/openfx/HostSuppor
 ```
 
 `run.sh` also runs with openfx's C++ `hostDemo` as its first argument (built with `-DBUILD_EXAMPLE_HOSTS=ON` and
-`cmake --build build --target hostDemo`), as CI's Linux testing-bundle check does.
+`cmake --build build --target hostDemo`), as ctest `io-hostdemo-ofx11` does.
 
 `io-hostdemo-ofx14` runs the same tests with `--ofx14` (`HOSTDEMO_ARGS=--ofx14`, work directory
 `build/hostdemo-ofx14`), a host that implements only OFX 1.4: only the OFX 1.4 host properties and suites (no
@@ -1982,7 +1982,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ffmpeg_read_strict_test.sh` | The strict mode of `run_ffmpeg_read_test.sh` (`FFMPEG_READ_TEST_STRICT`), with `ffmpeg` stubs (`test-ffmpeg-strict`). |
 | `run_oiio_roundtrip_test.sh`| OpenImageIO format roundtrip sanity check. |
 | `ffmpeg_syntax_check.sh`    | Compile check of the FFmpeg plug-ins against the FFmpeg found by pkg-config (e.g. a given FFmpeg version). |
-| `hostdemo/run.sh`           | Renders every plug-in of the installed bundle with a host with hostDemo's command line: openfx's Python host, `ofxhost.hostdemo` (ctest `io-hostdemo`), or the C++ hostDemo (CI's Linux testing-bundle check). |
+| `hostdemo/run.sh`           | Renders every plug-in of the installed bundle with a host with hostDemo's command line: openfx's Python host, `ofxhost.hostdemo` (ctest `io-hostdemo`), or the C++ hostDemo (ctest `io-hostdemo-ofx11`). |
 | `verify_plugin_loads.cpp`   | Loads an `IO.ofx` with openfx's HostSupport and lists its plug-ins (ctest `io-load`, the CI load checks, `tools/compare_bundles.sh`); linked with a copy of openfx's `ofxhBinary.cpp` that uses `RTLD_NOW` instead of `RTLD_LAZY`, so that a missing symbol makes loading fail, and with `ofxhUtilities.cpp` (its `OFX::Host::logMessage()`). |
 | `check_icons.cmake`         | Every plug-in of the CMake build tree's bundle has its icon, `Contents/Resources/<identifier>.png` (ctest `io-icons`). |
 | `hostdemo/compare.py`       | Compares a reader's images with its writer's, from hostDemo's `--report` files (for `run.sh`). |

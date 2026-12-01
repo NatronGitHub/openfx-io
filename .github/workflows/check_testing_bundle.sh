@@ -3,7 +3,7 @@
 # ("Linux runtime requirements" in README.md), so that a library that is neither bundled nor documented fails CI
 # (#270: libOpenCL.so.1, NEEDED by Ubuntu's libavutil, was not bundled, and the runners have it installed).
 #
-#   check_testing_bundle.sh <IO.ofx.bundle> <docker image, e.g. ubuntu:24.04> <verify_plugin_loads>
+#   check_testing_bundle.sh <IO.ofx.bundle> <docker image, e.g. ubuntu:26.04> <verify_plugin_loads>
 #   check_testing_bundle.sh --packages    # prints RUNTIME_PACKAGES, on one line
 #
 # 1. The strict part: every NEEDED library of the bundle's ELF files that is not in the bundle must be in

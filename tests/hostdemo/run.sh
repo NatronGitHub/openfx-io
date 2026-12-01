@@ -1,7 +1,7 @@
 #!/bin/bash
 # Load and render every plug-in of an IO.ofx bundle with a host that has the command line of openfx's hostDemo
 # (HostSupport/examples): ctest's io-hostdemo uses openfx's Python host, ofxhost.hostdemo (its hostdemo-inprocess
-# wrapper, #261), which writes the same files and --report fields; CI's Linux testing-bundle check uses the C++ hostDemo.
+# wrapper, #261), which writes the same files and --report fields; ctest's io-hostdemo-ofx11 uses the C++ hostDemo.
 #
 # The plug-ins are listed by the bundle itself (verify_plugin_loads). Each one must be covered by a test below, or by
 # an explicit skip with its reason (SKIPS): a plug-in of the bundle that is neither fails the test, so that a new

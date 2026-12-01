@@ -32,7 +32,7 @@
 #                           see tests/README.md
 #   OFX_IO_WITH_<group>     build the group if its libraries are found (default ON): OCIO EXR FFMPEG OIIO LIBRAW
 #                           PNG SEEXPR RUNSCRIPT LCMS2 (LCMS2: the ICC profiles that WriteOIIO and WritePNG generate
-#                           from the OCIO colour space, with OpenColorIO 2.2 or later)
+#                           from the OCIO colour space)
 #   OFX_IO_REQUIRE_ALL      fail if a group that is not disabled can't be built (default OFF; for packagers)
 #   IO_HOSTDEMO_TESTS       build openfx's Python host (the ofxh module, OFX_PYTHON_BINDINGS: needs nanobind and
 #                           NumPy); ctest renders every plug-in of the installed bundle with its hostDemo command line,
@@ -147,20 +147,24 @@ macro(_io_pkg_config_path prefix path)
 endmacro()
 
 # OpenColorIO: OpenColorIO::OpenColorIO
-# (OpenColorIO 2.0 or later, as checked in IOSupport/GenericOCIO.h)
+# (OpenColorIO 2.5 or later, as checked in IOSupport/GenericOCIO.h; an older one fails, rather than silently building
+# without the OpenColorIO plug-ins)
 if(OFX_IO_WITH_OCIO)
-  find_package(OpenColorIO 2.0 CONFIG QUIET) # (OCIO 2.x: its version file accepts only its own major)
+  find_package(OpenColorIO CONFIG QUIET) # (no version: its version file accepts only its own major)
+  if(OpenColorIO_FOUND AND OpenColorIO_VERSION VERSION_LESS 2.5)
+    message(FATAL_ERROR "The OpenColorIO plug-ins require OpenColorIO 2.5 or later, but CMake found OpenColorIO "
+            "${OpenColorIO_VERSION} (in ${OpenColorIO_DIR}). Build without them with -DOFX_IO_WITH_OCIO=OFF.")
+  endif()
 endif()
 if(OFX_IO_WITH_OCIO AND NOT CMAKE_DISABLE_FIND_PACKAGE_OpenColorIO AND NOT TARGET OpenColorIO::OpenColorIO AND PKG_CONFIG_FOUND)
-  pkg_check_modules(OCIO_PC QUIET IMPORTED_TARGET "OpenColorIO>=2.0")
+  pkg_check_modules(OCIO_PC QUIET IMPORTED_TARGET "OpenColorIO>=2.5")
   if(OCIO_PC_FOUND)
     add_library(OpenColorIO::OpenColorIO INTERFACE IMPORTED)
     target_link_libraries(OpenColorIO::OpenColorIO INTERFACE PkgConfig::OCIO_PC)
   else()
-    # an older OpenColorIO: fail, rather than silently building without the OpenColorIO plug-ins
     pkg_check_modules(_IO_OCIO_ANY QUIET OpenColorIO)
     if(_IO_OCIO_ANY_FOUND)
-      message(FATAL_ERROR "The OpenColorIO plug-ins require OpenColorIO 2.0 or later, but pkg-config found "
+      message(FATAL_ERROR "The OpenColorIO plug-ins require OpenColorIO 2.5 or later, but pkg-config found "
               "OpenColorIO ${_IO_OCIO_ANY_VERSION} (in ${_IO_OCIO_ANY_PREFIX}). Build without them with "
               "-DOFX_IO_WITH_OCIO=OFF.")
     endif()
@@ -184,24 +188,24 @@ if(NOT CMAKE_DISABLE_FIND_PACKAGE_OpenEXR AND NOT TARGET OpenEXR::OpenEXR AND PK
 endif()
 
 # OpenImageIO: OpenImageIO::OpenImageIO
-# (OpenImageIO 2.4 or later, as checked in OIIO/OIIOGlobal.cpp; an older one fails, rather than silently building
+# (OpenImageIO 2.5.3 or later, as checked in OIIO/OIIOGlobal.cpp; an older one fails, rather than silently building
 # without the OpenImageIO plug-ins)
 if(OFX_IO_WITH_OIIO)
   find_package(OpenImageIO CONFIG QUIET) # (no version: its version file accepts only its own major)
-  if(OpenImageIO_FOUND AND OpenImageIO_VERSION VERSION_LESS 2.4)
-    message(FATAL_ERROR "The OpenImageIO plug-ins require OpenImageIO 2.4 or later, but CMake found OpenImageIO "
+  if(OpenImageIO_FOUND AND OpenImageIO_VERSION VERSION_LESS 2.5.3)
+    message(FATAL_ERROR "The OpenImageIO plug-ins require OpenImageIO 2.5.3 or later, but CMake found OpenImageIO "
             "${OpenImageIO_VERSION} (in ${OpenImageIO_DIR}). Build without them with -DOFX_IO_WITH_OIIO=OFF.")
   endif()
 endif()
 if(OFX_IO_WITH_OIIO AND NOT CMAKE_DISABLE_FIND_PACKAGE_OpenImageIO AND NOT TARGET OpenImageIO::OpenImageIO AND PKG_CONFIG_FOUND)
-  pkg_check_modules(OIIO_PC QUIET IMPORTED_TARGET "OpenImageIO>=2.4")
+  pkg_check_modules(OIIO_PC QUIET IMPORTED_TARGET "OpenImageIO>=2.5.3")
   if(OIIO_PC_FOUND)
     add_library(OpenImageIO::OpenImageIO INTERFACE IMPORTED)
     target_link_libraries(OpenImageIO::OpenImageIO INTERFACE PkgConfig::OIIO_PC)
   else()
     pkg_check_modules(_IO_OIIO_ANY QUIET OpenImageIO)
     if(_IO_OIIO_ANY_FOUND)
-      message(FATAL_ERROR "The OpenImageIO plug-ins require OpenImageIO 2.4 or later, but pkg-config found "
+      message(FATAL_ERROR "The OpenImageIO plug-ins require OpenImageIO 2.5.3 or later, but pkg-config found "
               "OpenImageIO ${_IO_OIIO_ANY_VERSION} (in ${_IO_OIIO_ANY_PREFIX}). Build without them with "
               "-DOFX_IO_WITH_OIIO=OFF.")
     endif()
@@ -215,7 +219,7 @@ endif()
 
 # LittleCMS 2, for the ICC profiles that WriteOIIO and WritePNG generate from the OCIO colour space (#82):
 # PkgConfig::LCMS2. Optional: without it, "From OCIO Colour Space" fails the render with a message, and "From File"
-# still works. It is only used with OpenColorIO 2.2 or later (see IOSupport/ICCProfile.cpp below).
+# still works. It is only used with OpenColorIO (see IOSupport/ICCProfile.cpp below).
 if(OFX_IO_WITH_LCMS2 AND NOT CMAKE_DISABLE_FIND_PACKAGE_LCMS2 AND PKG_CONFIG_FOUND)
   pkg_check_modules(LCMS2 QUIET IMPORTED_TARGET lcms2)
 endif()
@@ -342,9 +346,9 @@ if(OFX_IO_WITH_SEEXPR AND NOT CMAKE_DISABLE_FIND_PACKAGE_SeExpr AND SEEXPR_INCLU
     INTERFACE_INCLUDE_DIRECTORIES "${SEEXPR_INCLUDE_DIR}")
 endif()
 
-# Imported targets may list include directories that don't exist: e.g. Ubuntu 24.04's OpenImageIO config has
-# /usr/include/opencv4 without libopencv-dev, which makes generation fail. Drop them, also in the targets they
-# link.
+# Imported targets may list include directories that don't exist: e.g. a distribution's OpenImageIO config may list
+# /usr/include/opencv4 while libopencv-dev is not installed, which makes generation fail. Drop them, also in the
+# targets they link.
 ofx_target_filter_missing_includes(OpenColorIO::OpenColorIO OpenEXR::OpenEXR OpenImageIO::OpenImageIO
                                    PkgConfig::LIBRAW io_png PkgConfig::FFMPEG SeExpr::SeExpr PkgConfig::LCMS2)
 
@@ -354,8 +358,8 @@ ofx_target_filter_missing_includes(OpenColorIO::OpenColorIO OpenEXR::OpenEXR Ope
 # Install rpath (Linux, FreeBSD), which the build-tree IO.ofx has too (OFX_PLUGIN_BUILD_WITH_INSTALL_RPATH):
 # add_ofx_plugin's $ORIGIN/../../Libraries, then the directories of the linked libraries
 # (INSTALL_RPATH_USE_LINK_PATH), which skips system directories and the libraries of the source and build trees, e.g.
-# CI's SeExprBuild and linux-natron's FFmpegBuild: add SeExpr's and FFmpeg's directories explicitly when they are in
-# one of those trees. (Other dependencies installed in the source or build tree need OFX_PLUGIN_RPATH.) Not on
+# CI's SeExprBuild, or an FFmpeg built in the source tree: add SeExpr's and FFmpeg's directories explicitly when they
+# are in one of those trees. (Other dependencies installed in the source or build tree need OFX_PLUGIN_RPATH.) Not on
 # macOS, where the libraries have absolute install names (and ofx_deploy_bundle rewrites them).
 set(_io_extra_rpath "")
 if(UNIX AND NOT APPLE)
@@ -381,7 +385,7 @@ add_ofx_plugin(IO INFO_PLIST IO/Info.plist RPATH ${_io_extra_rpath})
 if(_io_extra_rpath)
   # DT_RPATH instead of DT_RUNPATH: a DT_RUNPATH only applies to IO.ofx's own (direct) dependencies, not to theirs
   # (ld.so(8)), and an in-tree FFmpeg's libraries have no rpath of their own, e.g. libavformat needs
-  # libswresample, which is in FFmpegBuild/lib too. The DT_RPATH of IO.ofx also applies to them, as in the testing
+  # libswresample, which is in the same directory. The DT_RPATH of IO.ofx also applies to them, as in the testing
   # bundle (patchelf --force-rpath). The side effect, a DT_RPATH taking precedence over LD_LIBRARY_PATH, only
   # applies to these builds with an in-tree SeExpr or FFmpeg.
   target_link_options(IO PRIVATE "LINKER:--disable-new-dtags")
@@ -553,22 +557,13 @@ else()
   _io_not_built(RUNSCRIPT "RunScript")
 endif()
 
-# The ICC profiles of WriteOIIO and WritePNG (IOSupport/ICCProfile.h, #82), generated with LittleCMS 2 when the bundle
-# has OpenColorIO 2.2 or later (Config::IdentifyInterchangeSpace(), the built-in configs). An older OpenColorIO is not
-# a missing library, even with OFX_IO_REQUIRE_ALL: the bundle is built without the generator ("From File" works, "From
-# OCIO Colour Space" fails the render with a message), and lcms2 is not needed.
+# The ICC profiles of WriteOIIO and WritePNG (IOSupport/ICCProfile.h, #82), generated with LittleCMS 2 from the OCIO
+# colour space. Without LittleCMS, "From OCIO Colour Space" fails the render with a message, and "From File" works.
 set(_io_icc_generator OFF)
-set(_io_unavailable "")
 if(_io_src_OIIO OR _io_src_PNG)
   target_sources(IO PRIVATE IOSupport/ICCProfile.cpp)
   if(OFX_IO_WITH_OCIO AND TARGET OpenColorIO::OpenColorIO)
-    set(_io_ocio_version "${OpenColorIO_VERSION}")
-    if(NOT _io_ocio_version)
-      set(_io_ocio_version "${OCIO_PC_VERSION}")
-    endif()
-    if(OFX_IO_WITH_LCMS2 AND _io_ocio_version AND _io_ocio_version VERSION_LESS 2.2)
-      string(APPEND _io_unavailable " the ICC profile generator (needs OpenColorIO 2.2, found ${_io_ocio_version})")
-    elseif(OFX_IO_WITH_LCMS2 AND TARGET PkgConfig::LCMS2)
+    if(OFX_IO_WITH_LCMS2 AND TARGET PkgConfig::LCMS2)
       set(_io_icc_generator ON)
       string(APPEND _io_groups " (ICC profiles with LittleCMS ${LCMS2_VERSION})")
       target_compile_definitions(IO PRIVATE OFX_IO_USING_LCMS2)
@@ -600,9 +595,6 @@ if(_io_missing)
 endif()
 if(_io_disabled)
   message(STATUS "IO.ofx: disabled (OFX_IO_WITH_<group>=OFF):${_io_disabled}")
-endif()
-if(_io_unavailable)
-  message(STATUS "IO.ofx: not available with these library versions:${_io_unavailable}")
 endif()
 if(OFX_IO_REQUIRE_ALL AND _io_missing)
   message(FATAL_ERROR "IO.ofx: OFX_IO_REQUIRE_ALL is ON, but the libraries of these plug-in groups were not found:"

@@ -601,13 +601,12 @@ oiioWritesEXRZstd()
 }
 
 #ifdef OFX_IO_USING_OCIO
-// The Color Interop ID of the color space colorspace in config (ColorSpace::getInteropID(), OpenColorIO 2.5 and
-// later), or an empty string (no such color space, no ID, or an older OpenColorIO)
+// The Color Interop ID of the color space colorspace in config (ColorSpace::getInteropID()), or an empty string (no
+// such color space, or no ID)
 static string
 ocioInteropID(const OCIO::ConstConfigRcPtr& config,
               const string& colorspace)
 {
-#if OCIO_VERSION_HEX >= 0x02050000
     if (config) {
         try {
             const OCIO::ConstColorSpaceRcPtr cs = config->getColorSpace(colorspace.c_str());
@@ -618,10 +617,6 @@ ocioInteropID(const OCIO::ConstConfigRcPtr& config,
         } catch (const OCIO::Exception&) {
         }
     }
-#else
-    (void)config;
-    (void)colorspace;
-#endif
 
     return string();
 }
@@ -966,9 +961,9 @@ supportsTextureOutput(const ImageOutput& output)
 // reads it back (#82). OpenImageIO has no supports() query for it (#335), so they are listed by name; each one was
 // checked with a write and a read-back with OpenImageIO 3.1.17 (png_pvt.h:697-708, jpegoutput.cpp:322-351,
 // tiffoutput.cpp:884-893, jxloutput.cpp:544-558, webpoutput.cpp:144-207). PNG, JPEG and TIFF also write it in
-// OpenImageIO 2.4 and 2.5; WebP only from OpenImageIO 3.0.11 (webpoutput.cpp:149; none in 2.4.17, 2.5.19 or
-// 3.0.10); there is no JPEG XL writer before 3.0. Not HEIF/AVIF: its writer drops the profile (heifoutput.cpp has no
-// ICC code in 2.4.17, 2.5.19 or 3.1.17), and not PSD, which OpenImageIO only reads.
+// OpenImageIO 2.5; WebP only from OpenImageIO 3.0.11 (webpoutput.cpp:149; none in 2.5.19 or 3.0.10); there is no
+// JPEG XL writer before 3.0. Not HEIF/AVIF: its writer drops the profile (heifoutput.cpp has no ICC code in 2.5.19
+// or 3.1.17), and not PSD, which OpenImageIO only reads.
 static const char* const kICCProfileFormats[] = { "png", "jpeg", "tiff", "jpegxl" };
 constexpr int kOIIOVersionWebPICC = 30011; // OpenImageIO 3.0.11
 

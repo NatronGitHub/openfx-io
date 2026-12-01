@@ -43,10 +43,9 @@
 #include <OpenColorIO/OpenColorIO.h>
 #endif
 
-// The profile generator: OpenColorIO 2.2 or later (Config::IdentifyInterchangeSpace(), the built-in configs) and
-// LittleCMS (OFX_IO_USING_LCMS2, set by CMake when lcms2 is found). Without it, "From OCIO Colour Space" fails the
-// render with a message; "From File" works in every build.
-#if defined(OFX_IO_USING_OCIO) && defined(OFX_IO_USING_LCMS2) && (OCIO_VERSION_HEX >= 0x02020000)
+// The profile generator: OpenColorIO and LittleCMS (OFX_IO_USING_LCMS2, set by CMake when lcms2 is found). Without
+// it, "From OCIO Colour Space" fails the render with a message; "From File" works in every build.
+#if defined(OFX_IO_USING_OCIO) && defined(OFX_IO_USING_LCMS2)
 #define OFX_IO_ICC_GENERATOR 1
 #endif
 

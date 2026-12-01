@@ -34,7 +34,6 @@
 #include "OIIOGlobal.h"
 
 #include <OpenImageIO/imageio.h>
-#include <OpenImageIO/oiioversion.h>
 #include <OpenImageIO/sysutil.h>
 #include <OpenImageIO/thread.h>
 
@@ -55,13 +54,6 @@ int poolSize() { return OIIO::default_thread_pool()->size(); }
 // The pool size while an OIIO plug-in instance exists: the first one (OIIOThreadsUser) sets the "threads" attribute to 0
 // (all the cores), i.e. a pool of hardware_concurrency() - 1 threads (the calling thread is the other one).
 int expectedPoolSize() { return (int)OIIO::Sysutil::hardware_concurrency() - 1; }
-
-// OpenImageIO >= 2.5.3 (or a patched version) can stop its pool (OIIOGlobal.cpp)
-#if defined(NATRON_OIIO_HAS_DEFAULT_THREAD_POOL_SHUTDOWN) || OIIO_VERSION >= OIIO_MAKE_VERSION(2, 5, 3)
-const bool kHasPoolShutdown = true;
-#else
-const bool kHasPoolShutdown = false;
-#endif
 
 OfxPlugin* findPluginVersion(const char* id, int major)
 {
@@ -175,7 +167,7 @@ int main()
         return 1;
     }
     const int expected = expectedPoolSize();
-    std::printf("hardware_concurrency() - 1 = %d, default_thread_pool_shutdown(): %s\n", expected, kHasPoolShutdown ? "yes" : "no");
+    std::printf("hardware_concurrency() - 1 = %d\n", expected);
     if (expected <= 0) {
         // a 1-core machine has no pool threads: "the pool keeps its threads" would pass trivially
         std::printf("SKIP: hardware_concurrency() is 1, the pool has no threads to keep\n");
@@ -252,25 +244,19 @@ int main()
         }
         check(liveOIIOInstances() == 0, "no live instance");
         std::printf("  pool size: %d\n", poolSize());
-        if (kHasPoolShutdown) {
-            check(poolSize() == 0, "the pool is stopped (#250: a host may exit without kOfxActionUnload)");
-        }
+        check(poolSize() == 0, "the pool is stopped (#250: a host may exit without kOfxActionUnload)");
         std::printf("== a new instance\n");
         check(r.create(), "OIIOResize CreateInstance");
         check(poolSize() == expected, "the pool has hardware_concurrency() - 1 threads again");
         check(r.render(), "OIIOResize renders");
         r.destroy();
-        if (kHasPoolShutdown) {
-            check(poolSize() == 0, "the pool is stopped");
-        }
+        check(poolSize() == 0, "the pool is stopped");
 
         std::printf("== unload WriteOIIO, then OIIOResize, the last OIIO plug-in loaded\n");
         check(unload(write), "WriteOIIO unload");
         check(unload(resize), "OIIOResize unload");
         std::printf("  pool size: %d\n", poolSize());
-        if (kHasPoolShutdown) {
-            check(poolSize() == 0, "the pool stays stopped");
-        }
+        check(poolSize() == 0, "the pool stays stopped");
     }
 
     std::printf("== load OIIOResize again, render, unload\n");
@@ -282,13 +268,9 @@ int main()
         check(poolSize() == expected, "the pool has hardware_concurrency() - 1 threads again");
         check(r.render(), "OIIOResize renders");
         r.destroy();
-        if (kHasPoolShutdown) {
-            check(poolSize() == 0, "the pool is stopped by the destruction of the instance");
-        }
+        check(poolSize() == 0, "the pool is stopped by the destruction of the instance");
         check(unload(resize), "OIIOResize unload");
-        if (kHasPoolShutdown) {
-            check(poolSize() == 0, "the pool stays stopped");
-        }
+        check(poolSize() == 0, "the pool stays stopped");
     } else {
         check(false, "OIIOResize found");
     }
@@ -317,9 +299,7 @@ int main()
         std::printf("  the pool was not running %d times while an OIIOThreadsUser existed\n", notRunning.load());
         check(notRunning == 0, "the pool runs while an OIIOThreadsUser exists");
         check(liveOIIOInstances() == 0, "no live instance");
-        if (kHasPoolShutdown) {
-            check(poolSize() == 0, "the pool is stopped");
-        }
+        check(poolSize() == 0, "the pool is stopped");
     }
 
     if (gFailures) {

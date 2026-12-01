@@ -1644,7 +1644,7 @@ oiioReadsScanlinesNearIntMax()
 
 // The rows of the chunks in which OpenImageIO before 3.1.19 and 3.2.2 reads the scanlines of spec that it converts, as
 // its ImageInput::read_scanlines() computes them (3.1.17 imageinput.cpp:36-40 and :425-427; v2.5.19.1 :315 and
-// :357-359; v2.4.17.0 :285 and :327-329): about 64 MB of scanlines, at least the "read_chunk" attribute (default
+// :357-359): about 64 MB of scanlines, at least the "read_chunk" attribute (default
 // 256), rounded up to the "tiff:RowsPerStrip" attribute (64 if it is not positive). Every reader may set that
 // attribute, which the ImageInput base class reads for every format (it is not a format-name test), and the TIFF
 // reader sets it unclamped, so it may exceed the height. In 64 bits; past INT_MAX if OpenImageIO's own rounding

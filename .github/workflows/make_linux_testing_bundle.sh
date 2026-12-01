@@ -1,5 +1,5 @@
 #!/bin/bash
-# Make a Linux testing bundle self-contained, and check it (the linux and linux-natron jobs of ci.yml):
+# Make a Linux testing bundle self-contained, and check it (the linux job of ci.yml):
 #
 #   make_linux_testing_bundle.sh <binary directory of the bundle> <search directories...>
 #
