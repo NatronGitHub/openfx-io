@@ -25,12 +25,14 @@
 #ifndef Io_GenericWriter_h
 #define Io_GenericWriter_h
 
+#include "IOMutex.h"
 #include "IOUtility.h"
 #include "ofxsCopier.h" // for copyPixels
 #include "ofxsMacros.h"
 #include "ofxsPixelProcessor.h" // for getImageData
 #include <atomic>
 #include <memory>
+#include <vector>
 #include <ofxsImageEffect.h>
 #include <ofxsMultiPlane.h>
 
@@ -251,6 +253,13 @@ namespace IO {
          **/
         bool sequenceRenderFailed() const { return _sequenceRenderFailed; }
 
+        /**
+         * @brief Post warning as the persistent message at the end of a sequence render (endEncode()), unless a
+         * render or the beginSequenceRender failed with a persistent error since GenericWriter last cleared it: that
+         * error is kept (#527).
+         **/
+        void setEndOfSequenceWarning(const std::string& warning);
+
         virtual LayerViewsPartsEnum getPartsSplittingPreference() const { return eLayerViewsSinglePart; }
 
         /**
@@ -319,6 +328,49 @@ namespace IO {
         // whether a sequence render of a movie is active (between beginSequenceRender and endSequenceRender): an
         // overlapping one fails (#470)
         std::atomic<bool> _sequenceRenderActive { false };
+        // The arguments of a beginSequenceRender that endSequenceRender gets too (the Support library's
+        // EndSequenceRenderArguments has no frame range or step, NatronGitHub/openfx#443), which tell the end of the active movie render from the end of a rejected begin
+        // (#507). Not the view: kFnOfxImageEffectPropView is a Nuke extension, 0 when a host does not set it.
+        struct SequenceArgs {
+            double renderScaleX;
+            double renderScaleY;
+            bool isInteractive;
+            bool operator==(const SequenceArgs& o) const
+            {
+                // (values copied from the host's properties, never computed: == is exact)
+                return (renderScaleX == o.renderScaleX) && (renderScaleY == o.renderScaleY) && (isInteractive == o.isInteractive);
+            }
+        };
+        // #507: the ends of the begins that failed without claiming a movie render (rejected), which may come (Natron
+        // sends them) or not, and must not end the active render:
+        //   - _otherRejected: the arguments of each one rejected while no render with the same arguments was active
+        //     (in any state, not reset when a begin claims, at most kMaxOtherRejected, the oldest dropped). An end
+        //     with those arguments removes one and does nothing. Any other end with other arguments than the active
+        //     render's is still its end (e.g. a host that ends at another render scale).
+        //   - _identicalRejected: the ones rejected while the active render had the same arguments, whose ends can't
+        //     be told from its own: that many matching ends do nothing (reset when a begin claims). With a host that
+        //     sends no end for such a begin, the active render's end does nothing: that movie gets no trailer, and
+        //     the instance refuses movie renders until it is recreated (no begin can claim again, so the reset never
+        //     comes). Natron sends the end.
+        // _sequenceArgsMutex guards _activeArgs and both; it is never held across a call to the host or to
+        // beginEncode()/endEncode(), and no other lock is taken while it is held.
+        static constexpr std::size_t kMaxOtherRejected = 16;
+        IOMutex _sequenceArgsMutex;
+        // after a failed beginSequenceRender: _errorPending, _identicalRejected or _otherRejected (#507)
+        void noteFailedBegin(bool claimed, const SequenceArgs& sequenceArgs, OfxStatus status);
+        SequenceArgs _activeArgs {};
+        int _identicalRejected = 0;
+        std::vector<SequenceArgs> _otherRejected;
+        // whether a render or the beginSequenceRender failed with a persistent error since GenericWriter last
+        // cleared the persistent message (renderFile(), changedParam(), changedClip()): setEndOfSequenceWarning()
+        // then keeps that error (#527). A failure with kOfxStatFailed (persistentErrorAndThrow()) or
+        // kOfxStatErrMemory (WritePNG posts an error with it) sets it; a bare one, with no message, sets it too, and
+        // the warning is then dropped. It tracks GenericWriter's clears only: a subclass that clears or replaces the
+        // persistent message itself (e.g. WriteFFmpeg) must not rely on it. Two image frames that render
+        // concurrently may leave it false while the error of the one that failed is shown: a window of two
+        // statements, and the next frame that succeeds clears that error anyway, as the persistent message always
+        // did.
+        std::atomic<bool> _errorPending { false };
 
         // Whether "Overwrite" is unchecked and filename exists
         bool existsWithoutOverwrite(const std::string& filename) const;

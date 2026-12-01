@@ -595,10 +595,7 @@ WritePNGPlugin::endEncode(const EndSequenceRenderArguments& /*args*/)
 {
     // #82: the warning of the ICC profile (a config without interchange roles), after the frames (GenericWriterPlugin
     // clears the persistent message after each frame)
-    const string warning = _icc.warning();
-    if (!warning.empty()) {
-        setPersistentMessage(Message::eMessageWarning, "", warning);
-    }
+    setEndOfSequenceWarning(_icc.warning()); // (not instead of the error of a failed frame, #527)
 }
 
 template <int srcNComps, int dstNComps>

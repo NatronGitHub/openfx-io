@@ -370,6 +370,10 @@ if(TARGET io_tests_ofx)
   # test-writer-no-overwrite (#470): WriteFFmpeg with "Overwrite" unchecked writes a new movie; for an existing one,
   # beginSequenceRender fails with an error, and the movie is kept
   io_render_test(test-writer-no-overwrite --writer-no-overwrite)
+  # test-writer-overlapping-begin-end (#507): WriteFFmpeg, the endSequenceRender of a rejected beginSequenceRender
+  # (overlapping, at render scale 0.5, interactive; ended at once, never, or after a new begin) does not end the
+  # active movie render
+  io_render_test(test-writer-overlapping-begin-end --writer-overlapping-begin-end)
   # test-writer-image-overlapping-begins (#470): two overlapping one-frame sequence renders on one WritePFM instance
   # (as Natron renders image files) both succeed and write their files
   io_render_test(test-writer-image-overlapping-begins --writer-image-overlapping-begins OUT "${B}/.render_out")
@@ -379,9 +383,18 @@ if(TARGET io_tests_ofx)
   # test-writeffmpeg-interactive (#460): WriteFFmpeg writes a movie of several frames when the host sets
   # kOfxPropIsInteractive, and refuses a single-frame interactive render
   io_render_test(test-writeffmpeg-interactive --writeffmpeg-interactive)
-  # test-writer-input-connect (#457): connecting the input sets a writer's Input Premult, unless the user set it (also
-  # in a loaded project)
+  # test-writer-input-connect (#457, #522): connecting the input sets a writer's Input Premult, unless the user set it
+  # (also in a loaded project), and keeps the Output Components
   io_render_test(test-writer-input-connect --writer-input-connect)
+  if(IO_TESTS_SANITIZERS AND NOT WIN32)
+    # test-writer-input-connect-ubsan-debug (#522): the same, in a DEBUG build (which set the Output Components from the
+    # input), with UBSan's checks of ofx_render_test_ubsan: an opt-in build, as the other DEBUG tests (*-tsan-debug),
+    # which CI's linux-sanitizers job runs
+    io_test_program(ofx_render_test_ubsan_debug OFX SOURCES ${_io_render_srcs} LIBS ${_io_render_libs} DEFINITIONS DEBUG
+                    SANITIZE ${_io_int_ubsan})
+    io_render_test(test-writer-input-connect-ubsan-debug --writer-input-connect PROGRAM ofx_render_test_ubsan_debug
+                   OUT "${B}/.render_out_debug.mov")
+  endif()
   # test-spec-statuses (#473, #474): the writers fail render and beginSequenceRender with kOfxStatFailed (the failure
   # that the OFX spec lists for them) and an error message; the test host brackets instanceChanged with
   # Begin/EndInstanceChanged

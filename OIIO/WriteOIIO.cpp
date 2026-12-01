@@ -1980,9 +1980,7 @@ WriteOIIOPlugin::endEncode(const EndSequenceRenderArguments& /*args*/)
             + oiioVersionString(openimageio_version()) + ", OpenEXR " + (exrVersion.empty() ? string("unknown") : exrVersion)
             + "): the EXR files were written with the zip compression." + (warning.empty() ? string() : '\n' + warning);
     }
-    if (!warning.empty()) {
-        setPersistentMessage(Message::eMessageWarning, "", warning);
-    }
+    setEndOfSequenceWarning(warning); // (not instead of the error of a failed frame, #527)
 }
 
 bool

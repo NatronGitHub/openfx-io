@@ -193,7 +193,8 @@ public:
     // endSequenceRender: the warning of the profile of "From OCIO Colour Space" (e.g. the fallback of a config
     // without interchange roles), or an empty string, from the cached profile of the current config, context and
     // colour space at the time of the last beginSequence() or frame (endSequenceRender has no time; none if no frame
-    // generated it). The writer shows it as a persistent warning at the end of
+    // generated it). Only if a frame embedded a generated profile since the last beginSequence() (#527: not for an
+    // EXR file or an alpha image). The writer shows it as a persistent warning at the end of
     // every sequence render: GenericWriterPlugin clears the persistent message after each frame, and Natron renders
     // the frames of an image sequence as concurrent one-frame sequence renders, so that each one must post it.
     std::string warning();
@@ -204,6 +205,8 @@ public:
 
 private:
     ICCProfileModeEnum getMode(double time) const;
+    // the generated profile, or the render fails with a persistent message that says why
+    ICCProfilePtr generatedProfile(double time);
     // the generated profile, or an entry without profile and *error
     ICCProfileEntry getGeneratedProfile(double time, std::string* error);
 #ifdef OFX_IO_ICC_GENERATOR
@@ -224,6 +227,9 @@ private:
     OFX::StringParam* _save;
     ICCProfileCache _cache;
     std::atomic<double> _lastTime { 0. }; // the time of the last beginSequence() or getProfile(), for warning()
+    // a frame embedded a generated profile (getProfile()) since the last beginSequence(), for warning(). Not reset by
+    // the end: Natron renders an image sequence as overlapping one-frame sequence renders, whose ends each post it.
+    std::atomic<bool> _embedded { false };
 };
 
 NAMESPACE_OFX_IO_EXIT

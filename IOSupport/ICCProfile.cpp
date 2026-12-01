@@ -804,8 +804,9 @@ ICCProfileParams::beginSequence(double time,
                                 bool rgb)
 {
     _lastTime = time;
+    _embedded = false;
     if (formatCanEmbed && rgb && (getMode(time) == eICCProfileModeFromOCIO)) {
-        (void)getProfile(time);
+        (void)generatedProfile(time);
     }
 }
 
@@ -826,7 +827,7 @@ ICCProfileParams::warning()
 {
 #ifdef OFX_IO_ICC_GENERATOR
     const double time = _lastTime.load();
-    if (!_ocio || (getMode(time) != eICCProfileModeFromOCIO)) {
+    if (!_ocio || !_embedded || (getMode(time) != eICCProfileModeFromOCIO)) {
         return string();
     }
     try {
@@ -919,6 +920,18 @@ ICCProfileParams::readProfileFile(double time)
 }
 
 ICCProfilePtr
+ICCProfileParams::generatedProfile(double time)
+{
+    string error;
+    ICCProfileEntry entry = getGeneratedProfile(time, &error);
+    if (!entry.profile) {
+        persistentErrorAndThrow(_effect, error);
+    }
+
+    return entry.profile;
+}
+
+ICCProfilePtr
 ICCProfileParams::getProfile(double time)
 {
     _lastTime = time;
@@ -926,13 +939,10 @@ ICCProfileParams::getProfile(double time)
     case eICCProfileModeNone:
         return ICCProfilePtr();
     case eICCProfileModeFromOCIO: {
-        string error;
-        ICCProfileEntry entry = getGeneratedProfile(time, &error);
-        if (!entry.profile) {
-            persistentErrorAndThrow(_effect, error);
-        }
+        ICCProfilePtr profile = generatedProfile(time);
+        _embedded = true;
 
-        return entry.profile;
+        return profile;
     }
     case eICCProfileModeFromFile:
         return readProfileFile(time);

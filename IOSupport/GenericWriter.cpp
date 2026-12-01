@@ -854,6 +854,16 @@ fileStamp(const string& filename)
 // 0.5, then never renders this plug-in at a scale other than 1). isIdentity and endSequenceRender fetch no image, and
 // accept any scale.
 
+namespace {
+// Whether a writer that fails with status posts a persistent error with it (#527): kOfxStatFailed ("plugin to post
+// message", ofxImageEffect.h; persistentErrorAndThrow()), or kOfxStatErrMemory (WritePNG posts "not enough memory")
+bool
+hasPersistentError(OfxStatus status)
+{
+    return (status == kOfxStatFailed) || (status == kOfxStatErrMemory);
+}
+} // namespace
+
 void
 GenericWriterPlugin::render(const RenderArguments& args)
 {
@@ -893,6 +903,12 @@ GenericWriterPlugin::render(const RenderArguments& args)
     };
     try {
         renderFile(args, filename);
+    } catch (const OFX::Exception::Suite& e) {
+        if (hasPersistentError(e.status())) {
+            _errorPending = true;
+        }
+        onFailure();
+        throw;
     } catch (...) {
         onFailure();
         throw;
@@ -1417,6 +1433,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
     }
 
     clearPersistentMessage();
+    _errorPending = false;
 } // GenericWriterPlugin::renderFile
 
 bool
@@ -1782,46 +1799,71 @@ private:
 void
 GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& args)
 {
-    if (!kSupportsRenderScale && ((args.renderScale.x != 1.) || (args.renderScale.y != 1.))) {
-        renderScaleError(*this, "Writers render", args.renderScale);
+    // #507: a beginSequenceRender that fails while the sequence render of a movie is active (one that overlaps it, or
+    // one at a render scale other than 1) may be followed by its own endSequenceRender (Natron sends it), which must
+    // not end the active render. OFX gives no id that matches an end with its begin, and the spec does not say
+    // whether a host ends a rejected begin (the \post of kOfxImageEffectActionBeginSequenceRender describes a
+    // successful one), so the end is matched by its arguments (see _activeArgs), whichever the host does.
+    const SequenceArgs sequenceArgs { args.renderScale.x, args.renderScale.y, args.isInteractive };
+    bool claimed = false; // this sequence render is the active one
+    try {
+        if (!kSupportsRenderScale && ((args.renderScale.x != 1.) || (args.renderScale.y != 1.))) {
+            renderScaleError(*this, "Writers render", args.renderScale);
+        }
+
+        string filename;
+        _fileParam->getValue(filename);
+        const string ext = extension(filename);
+        if (!checkExtension(ext)) {
+            persistentErrorAndThrow(*this, string("Unsupported file extension: ") + ext);
+        }
+
+        // A movie holds all the frames of one sequence render: one at a time on an instance, and an overlapping one
+        // must fail before it changes the state of the active one (_sequenceView...). Released by the
+        // endSequenceRender of the active one, or below if this beginSequenceRender fails. Not for image files: a host
+        // calls beginSequenceRender(t, t) and endSequenceRender around each frame of a writer that is not sequential,
+        // and may render frames concurrently (Natron does), so these sequence renders overlap.
+        const bool movie = !isImageFile(ext);
+        bool overlaps = false;
+        if (movie) {
+            IOAutoMutex lock(_sequenceArgsMutex);
+            overlaps = _sequenceRenderActive.exchange(true);
+            if (!overlaps) {
+                _activeArgs = sequenceArgs;
+                _identicalRejected = 0; // (a stale count, of a host that did not end a rejected begin, ends here)
+            }
+        }
+        if (overlaps) {
+            persistentErrorAndThrow(*this, "Another render is currently active");
+        }
+        claimed = movie;
+        ClearOnExit release(movie ? &_sequenceRenderActive : nullptr); // dismissed once beginEncode() succeeded
+
+        // #470: with "Overwrite" unchecked, a sequence render of an existing movie fails, before beginEncode(), which
+        // removes or truncates the file it opens (e.g. WriteFFmpeg's): the file is not changed. Unlike an image
+        // sequence, a movie can't be completed frame by frame, so the render fails rather than doing nothing.
+        if (movie && existsWithoutOverwrite(filename)) {
+            persistentErrorAndThrow(*this, string("The movie file \"") + filename + "\" exists and \"Overwrite\" is unchecked: nothing was rendered, and the file was not changed. Check \"Overwrite\" to replace it.");
+        }
+
+        OfxRectD rod;
+        double par;
+        getOutputRoD(args.frameRange.min, args.view, &rod, &par);
+
+        ////Since the generic writer doesn't support tiles and multi-resolution, the RoD is necesserarily the
+        ////output image size.
+        OfxRectI rodPixel;
+        Coords::toPixelEnclosing(rod, args.renderScale, par, &rodPixel);
+
+        beginEncode(filename, rodPixel, par, args);
+        release.dismiss();
+    } catch (const OFX::Exception::Suite& e) {
+        noteFailedBegin(claimed, sequenceArgs, e.status());
+        throw;
+    } catch (...) {
+        noteFailedBegin(claimed, sequenceArgs, kOfxStatErrUnknown);
+        throw;
     }
-
-    string filename;
-    _fileParam->getValue(filename);
-    const string ext = extension(filename);
-    if (!checkExtension(ext)) {
-        persistentErrorAndThrow(*this, string("Unsupported file extension: ") + ext);
-    }
-
-    // A movie holds all the frames of one sequence render: one at a time on an instance, and an overlapping one must
-    // fail before it changes the state of the active one (_sequenceView...). Released by any
-    // endSequenceRender, or below if this beginSequenceRender fails. Not for image files: a host calls
-    // beginSequenceRender(t, t) and endSequenceRender around each frame of a writer that is not sequential, and may
-    // render frames concurrently (Natron does), so these sequence renders overlap.
-    const bool movie = !isImageFile(ext);
-    if (movie && _sequenceRenderActive.exchange(true)) {
-        persistentErrorAndThrow(*this, "Another render is currently active");
-    }
-    ClearOnExit release(movie ? &_sequenceRenderActive : nullptr); // dismissed once beginEncode() succeeded
-
-    // #470: with "Overwrite" unchecked, a sequence render of an existing movie fails, before beginEncode(), which
-    // removes or truncates the file it opens (e.g. WriteFFmpeg's): the file is not changed. Unlike an image sequence, a
-    // movie can't be completed frame by frame, so the render fails rather than doing nothing.
-    if (movie && existsWithoutOverwrite(filename)) {
-        persistentErrorAndThrow(*this, string("The movie file \"") + filename + "\" exists and \"Overwrite\" is unchecked: nothing was rendered, and the file was not changed. Check \"Overwrite\" to replace it.");
-    }
-
-    OfxRectD rod;
-    double par;
-    getOutputRoD(args.frameRange.min, args.view, &rod, &par);
-
-    ////Since the generic writer doesn't support tiles and multi-resolution, the RoD is necesserarily the
-    ////output image size.
-    OfxRectI rodPixel;
-    Coords::toPixelEnclosing(rod, args.renderScale, par, &rodPixel);
-
-    beginEncode(filename, rodPixel, par, args);
-    release.dismiss();
     // only once a sequence render has started: a beginSequenceRender that beginEncode() rejects (e.g. an
     // interactive one, or one while another render is active) must not change the view of the active render
     _sequenceView = args.view;
@@ -1836,13 +1878,69 @@ GenericWriterPlugin::endSequenceRender(const EndSequenceRenderArguments& args)
     // unconditionally, not from the file name: the file may have changed since beginSequenceRender (e.g. from a movie
     // to an image file, which would leave the flag set). That is safe, because only a movie sets the flag, and the
     // writer of a movie (WriteFFmpeg) is sequential: no image-file sequence render runs alongside its movie render.
+    // The end of a rejected begin does not end the active movie render (#507, see _otherRejected and
+    // _identicalRejected).
+    {
+        const SequenceArgs sequenceArgs { args.renderScale.x, args.renderScale.y, args.isInteractive };
+        IOAutoMutex lock(_sequenceArgsMutex);
+        const bool active = _sequenceRenderActive;
+        if (active && (sequenceArgs == _activeArgs)) {
+            if (_identicalRejected > 0) {
+                --_identicalRejected;
+
+                return;
+            }
+        } else {
+            const auto it = std::find(_otherRejected.begin(), _otherRejected.end(), sequenceArgs);
+            if (it != _otherRejected.end()) {
+                _otherRejected.erase(it);
+                if (active) {
+                    return;
+                }
+                // (no render is active: endEncode() below ends nothing, as before)
+            }
+        }
+    }
     const ClearOnExit release(&_sequenceRenderActive);
 
     // Any render scale: this action fetches no image (as isIdentity, #194), and endEncode() frees the resources of the
-    // sequence render (e.g. WriteFFmpeg's open movie), which a failure here would keep until the next begin. ("It is
+    // sequence render (e.g. WriteFFmpeg's open movie, or those of a begin that failed in beginEncode()), which a
+    // failure here would keep until the next begin. (An end at another render scale than the active movie render's
+    // is not its end, above.) ("It is
     // there to allow an effect to free resources after a long sequence of frame renders", ofxImageEffect.h,
     // kOfxImageEffectActionEndSequenceRender.)
     endEncode(args);
+}
+
+void
+GenericWriterPlugin::noteFailedBegin(bool claimed,
+                                     const SequenceArgs& sequenceArgs,
+                                     OfxStatus status)
+{
+    if (hasPersistentError(status)) {
+        _errorPending = true;
+    }
+    if (claimed) {
+        return; // (ClearOnExit released the flag: no render is active, and its end calls endEncode(), as before, #289)
+    }
+    IOAutoMutex lock(_sequenceArgsMutex);
+    if (_sequenceRenderActive && (sequenceArgs == _activeArgs)) {
+        ++_identicalRejected; // its end, if any, can't be told from the active render's
+    } else {
+        if (_otherRejected.size() >= kMaxOtherRejected) {
+            _otherRejected.erase(_otherRejected.begin()); // (a host that does not end the rejected begins)
+        }
+        _otherRejected.push_back(sequenceArgs);
+    }
+}
+
+void
+GenericWriterPlugin::setEndOfSequenceWarning(const string& warning)
+{
+    // (the persistent message is replaced: a warning would hide the error, which says why a frame is missing)
+    if (!warning.empty() && !_errorPending) {
+        setPersistentMessage(Message::eMessageWarning, "", warning);
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2390,6 +2488,7 @@ GenericWriterPlugin::changedParam(const InstanceChangedArgs& args,
 #endif
     // must clear persistent message, or render() is not called by Nuke after an error
     clearPersistentMessage();
+    _errorPending = false;
     if (paramName == kParamFrameRange) {
         int choice;
         double first, last;
@@ -2492,6 +2591,7 @@ GenericWriterPlugin::changedClip(const InstanceChangedArgs& args,
 {
     // must clear persistent message, or render() is not called by Nuke after an error
     clearPersistentMessage();
+    _errorPending = false;
     MultiPlaneEffect::changedClip(args, clipName);
     if ((clipName == kOfxImageEffectSimpleSourceClipName) && _inputClip && (args.reason == eChangeUserEdit)) {
         PreMultiplicationEnum premult = _inputClip->getPreMultiplication();
@@ -2507,10 +2607,10 @@ GenericWriterPlugin::changedClip(const InstanceChangedArgs& args,
                     break;
                 }
             }
+            // (the asserts only: setting Output Components here would replace the saved value of a project whose
+            // input a host connects with a user edit, see #457, in DEBUG builds only, #522)
             assert(index != -1);
-            if (index != -1) {
-                _outputComponents->setValue(index);
-            }
+            (void)index;
         }
 #endif
         // #457: some hosts connect the input of a loaded project with a user edit (not a plug-in edit, as
