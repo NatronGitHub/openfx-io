@@ -402,8 +402,8 @@ if(TARGET io_tests_ofx)
   # test-writeffmpeg-interactive (#460): WriteFFmpeg writes a movie of several frames when the host sets
   # kOfxPropIsInteractive, and refuses a single-frame interactive render
   io_render_test(test-writeffmpeg-interactive --writeffmpeg-interactive)
-  # test-writer-input-connect (#457, #522): connecting the input sets a writer's Input Premult, unless the user set it
-  # (also in a loaded project), and keeps the Output Components
+  # test-writer-input-connect (#457, #522, #521): connecting the input sets a writer's Input Premult, unless the user
+  # set it (also in a loaded project), and keeps the Output Components, and WriteFFmpeg's saved FPS
   io_render_test(test-writer-input-connect --writer-input-connect)
   if(IO_TESTS_SANITIZERS AND NOT WIN32)
     # test-writer-input-connect-ubsan-debug (#522): the same, in a DEBUG build (which set the Output Components from the
@@ -726,9 +726,14 @@ if(TARGET io_tests_ofx)
     # instanceChanged (kOfxChangePluginEdited) sent from inside the plug-ins' setValue (#459): every plug-in in the
     # full host, once the instance is created (as Natron does on its main thread); SeNoise in the OFX 1.1 host, also
     # during CreateInstance (beyond the spec, ofxCore.h), where its conversion of its default center must not count as
-    # a user edit
+    # a user edit (every plug-in is run so in the full host, test-ofx14-full-setvalue-create)
     io_test(test-ofx14-full-setvalue DIR "${B}/.ofx14full-setvalue" ENV "${_io_ocio_env}" OFX14_SETVALUE_CHANGED=1
             COMMAND ${_p} --full "${B}/.ofx14full-setvalue")
+    # test-ofx14-full-setvalue-create (#531): every plug-in in the full host, also during CreateInstance (beyond the
+    # spec): the readers and writers crashed in GenericOCIO's constructor, whose setValue reached their changedParam()
+    # (in a default instance: the OCIO plug-ins' GenericOCIO sets no param there, see #549)
+    io_test(test-ofx14-full-setvalue-create DIR "${B}/.ofx14full-setvalue-create" ENV "${_io_ocio_env}"
+            OFX14_SETVALUE_CHANGED=2 COMMAND ${_p} --full "${B}/.ofx14full-setvalue-create")
     if(_io_t_seexpr)
       io_test(test-ofx14-11-setvalue DIR "${B}/.ofx14-11-setvalue" ENV "${_io_ocio_env}" OFX14_LEVEL=11
               OFX14_SETVALUE_CHANGED=2 COMMAND ${_p} --only net.sf.openfx.SeNoise "${B}/.ofx14-11-setvalue")

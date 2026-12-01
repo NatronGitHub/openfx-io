@@ -16,7 +16,8 @@
  *    GenericReader halves the image once per level (scalePixelData, buildMipMapLevel).
  *    Before the fix, level 2 or more dereferenced a null temporary buffer.
  *  - refreshFrameBounds() (#163) is only called when the part of the render window in the host's RoD is out of the
- *    frame bounds, not for a render window larger than an up-to-date RoD (e.g. a display window).
+ *    frame bounds, not for a render window larger than an up-to-date RoD (e.g. a display window); also for a RoD one
+ *    pixel larger than frame bounds at 1920 pixels, and near INT_MAX and INT_MIN (#532).
  *  - clipToFile() (#232) clears the part of the window out of the file, with any depth and row bytes; an Opaque file
  *    rewritten smaller between getFrameBounds() and decode() gets alpha = 1 only where decode() wrote the image
  *    (clipToFile()'s window, or the one reported with setDecodedWindow()), transparent black elsewhere.
@@ -1677,6 +1678,52 @@ testRefreshFrameBounds(OfxPlugin* pTiles, const std::string& still)
     check(ok(st) && r.plugin->refreshCalls == 0, "render window in the frame bounds: refreshFrameBounds() not called (%d calls)", r.plugin->refreshCalls);
 }
 
+// #532: the same near INT_MAX and INT_MIN. GenericReader shrinks the host's RoD by much less than a pixel before
+// converting it to pixels (see testRefreshFrameBoundsPar()). That shrink was 1e-6 relative, so more than a pixel above
+// about 1e6 (2147 pixels here): a RoD one pixel larger than the frame bounds (the file changed since the host got it)
+// was taken as up to date, and refreshFrameBounds() was not called. It is now at most 1e-2. And at a usual size (1920
+// pixels), where the shrink is still 1e-6 relative.
+void
+testRefreshFrameBoundsIntLimits(OfxPlugin* pTiles, const std::string& still)
+{
+    std::printf("==== refreshFrameBounds(): a RoD one pixel larger than the frame bounds, at 1920 pixels and near INT_MAX and INT_MIN (#532) ====\n");
+    struct Case {
+        const char* label;
+        OfxRectI frame; // the frame bounds
+        OfxRectI stale; // the host's RoD, one pixel larger on one side
+        OfxRectI window; // a render window in the stale RoD, across its larger side
+        OfxRectI inFrame; // a render window in the frame bounds
+    };
+    const Case cases[] = {
+        { "1920x1080, x2", { 0, 0, 1920, 1080 }, { 0, 0, 1921, 1080 }, { 1900, 1070, 1921, 1080 }, { 1900, 1070, 1920, 1080 } },
+        { "near INT_MAX, x2", { 2147483000, 2147483000, 2147483600, 2147483600 }, { 2147483000, 2147483000, 2147483601, 2147483600 },
+          { 2147483590, 2147483590, 2147483601, 2147483600 }, { 2147483590, 2147483590, 2147483600, 2147483600 } },
+        { "near INT_MAX, y2", { 2147483000, 2147483000, 2147483600, 2147483600 }, { 2147483000, 2147483000, 2147483600, 2147483601 },
+          { 2147483590, 2147483590, 2147483600, 2147483601 }, { 2147483590, 2147483590, 2147483600, 2147483600 } },
+        { "near INT_MIN, x1", { -2147483600, -2147483600, -2147483000, -2147483000 }, { -2147483601, -2147483600, -2147483000, -2147483000 },
+          { -2147483601, -2147483600, -2147483590, -2147483590 }, { -2147483600, -2147483600, -2147483590, -2147483590 } },
+        { "near INT_MIN, y1", { -2147483600, -2147483600, -2147483000, -2147483000 }, { -2147483600, -2147483601, -2147483000, -2147483000 },
+          { -2147483600, -2147483601, -2147483590, -2147483590 }, { -2147483600, -2147483600, -2147483590, -2147483590 } },
+    };
+    for (const Case& c : cases) {
+        gMipmapContent.bounds = c.frame;
+        gMipmapContent.value = [](int /*x*/, int /*y*/, int ch) -> float { return (float)ch; };
+        Reader r;
+        if (!r.create(pTiles, still)) {
+            ++gFailures;
+
+            continue;
+        }
+        r.plugin->refreshCalls = 0;
+        OfxStatus st = r.renderWithRoD(c.frame, c.inFrame, c.inFrame);
+        check(ok(st) && r.plugin->refreshCalls == 0, "%s: an up-to-date RoD: render = %d, refreshFrameBounds() not called (%d calls)",
+              c.label, st, r.plugin->refreshCalls);
+        st = r.renderWithRoD(c.stale, c.window, c.window);
+        check(ok(st) && r.plugin->refreshCalls == 1, "%s: the host's RoD is one pixel larger: render = %d, refreshFrameBounds() called once (%d calls)",
+              c.label, st, r.plugin->refreshCalls);
+    }
+}
+
 // #184: the render window rounded to the file's tiles (tile_width, tile_height), with Y inverted before rounding (the
 // tiles start at the top: isTileOrientationTopDown()), was computed in int, and frame bounds near INT_MIN overflowed
 // it (frameHeight - y1 is above INT_MAX). It is computed in double: the rounded window, in the frame bounds, is exact.
@@ -2271,6 +2318,7 @@ main(int argc, char** argv)
     testMipmap(pMipmap, still);
     testRefreshFrameBounds(pTiles, still);
     testRefreshFrameBoundsPar(pTiles, prefix);
+    testRefreshFrameBoundsIntLimits(pTiles, still);
     testTilesNearIntLimits(pTiles, still);
     testSequenceTimeIntLimits(pDefault, video);
     testClipToFileHelper();

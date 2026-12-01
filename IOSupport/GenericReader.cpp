@@ -261,7 +261,7 @@ GenericReaderPlugin::GenericReaderPlugin(OfxImageEffectHandle handle,
     , _missingFrameParam(NULL)
 #ifdef OFX_IO_USING_OCIO
     , _inputSpaceSet(NULL)
-    , _ocio(new GenericOCIO(this))
+    , _ocio() // (set at the end of the constructor, #531)
 #endif
     , _syncClip(NULL)
     , _outputClip(NULL)
@@ -348,6 +348,11 @@ GenericReaderPlugin::GenericReaderPlugin(OfxImageEffectHandle handle,
         ++i;
     }
     _outputComponentsTable[i] = ePixelComponentNone;
+#ifdef OFX_IO_USING_OCIO
+    // last, and assigned only once constructed: its constructor sets params, and a host may send instanceChanged for
+    // them during kOfxActionCreateInstance (#531), which changedParam() ignores while _ocio is NULL
+    _ocio.reset(new GenericOCIO(this));
+#endif
 }
 
 GenericReaderPlugin::~GenericReaderPlugin()
@@ -1891,12 +1896,18 @@ GenericReaderPlugin::render(const RenderArguments& args)
             // The RoD is bounds.x1 * par... (getRegionOfDefinition()): x * par / par is not always x (e.g. 1920 at a
             // PAR of 40/33 gives 1920.0000000000002), so shrink it by much less than a pixel before converting it,
             // so that an up-to-date RoD is never one pixel larger than the frame bounds (a stale one is at least one
-            // pixel larger)
+            // pixel larger). The rounding error is a few ulps (about 1e-16 relative): the shrink is 1e-6 relative
+            // (plus 1e-6 near 0), at most 1e-2, so that it stays much less than a pixel for coordinates up to INT_MAX
+            // (#532: 1e-6 relative was more than a pixel above about 1e6). Below 1e4 it is the formula used before
+            // #532; above, it is capped at 1e-2.
+            static constexpr double kRelativeShrink = 1e-6;
+            static constexpr double kMaxShrink = 1e-2; // (static: std::min takes it by reference, in a lambda)
+            const auto shrink = [](double x) { return std::min(kRelativeShrink * (1. + std::fabs(x)), kMaxShrink); };
             OfxRectD hostRoDCanonical = _outputClip->getRegionOfDefinition(args.time);
-            hostRoDCanonical.x1 += 1e-6 * (1. + std::fabs(hostRoDCanonical.x1));
-            hostRoDCanonical.y1 += 1e-6 * (1. + std::fabs(hostRoDCanonical.y1));
-            hostRoDCanonical.x2 -= 1e-6 * (1. + std::fabs(hostRoDCanonical.x2));
-            hostRoDCanonical.y2 -= 1e-6 * (1. + std::fabs(hostRoDCanonical.y2));
+            hostRoDCanonical.x1 += shrink(hostRoDCanonical.x1);
+            hostRoDCanonical.y1 += shrink(hostRoDCanonical.y1);
+            hostRoDCanonical.x2 -= shrink(hostRoDCanonical.x2);
+            hostRoDCanonical.y2 -= shrink(hostRoDCanonical.y2);
             Coords::toPixelEnclosing(hostRoDCanonical, args.renderScale, _outputClip->getPixelAspectRatio(), &hostRoD);
         }
         OfxRectI hostWindow;
@@ -2467,6 +2478,13 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
 {
     const double time = args.time;
 #ifdef OFX_IO_USING_OCIO
+    if (!_ocio) {
+        // #531: a host sent kOfxActionInstanceChanged for a setValue of the GenericOCIO constructor (see the end of
+        // the constructor), during kOfxActionCreateInstance, which is beyond the spec ("kOfxActionCreateInstance has
+        // been called on the instance handle", ofxCore.h): the factory's createInstance() restores the state from the
+        // params afterwards (restoreStateFromParams())
+        return;
+    }
     // (GenericOCIO may set keys on the colorspace params, e.g. from changedFilename())
     GenericOCIO::InstanceChanged ocioInstanceChanged(_ocio.get());
     bool colorspaceSetByUser = false;

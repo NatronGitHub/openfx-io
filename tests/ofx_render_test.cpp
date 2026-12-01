@@ -163,7 +163,9 @@
  *   test):
  *     - a 2-view EXR, with Parts "Split Views" and "Split Views,Layers" (multi-part: OpenImageIO's multi-part EXR
  *       writer ignores the oiio:ioproxy attribute) and "Single Part"; a JPEG 2000 file with the htj2k256 compression
- *       (OpenJPH, which writes the file by name; skipped without OpenJPH): each file must be read back, with its views
+ *       (OpenJPH, which writes the file by name; skipped without OpenJPH): each file must be read back, with its views,
+ *       and Output Components must be shown (issue #540: the Source clip has its Color plane), and hidden in a case
+ *       whose Source clip has no planes
  *     - an EXR file with the zstd compression (issue #171): if the file read back is not zstd (OpenImageIO < 3.2.1, or
  *       its OpenEXR < 3.5, writes zip), the render must end with a persistent warning that names zstd; else no warning;
  *       a zip render of the same instance then ends without a warning
@@ -3004,9 +3006,15 @@ public:
             setupClipImage(o, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
             pSetInt(PH(&o->props), kOfxImageClipPropConnected, 0, 0);
         }
-        PropSet outArgs;
-        p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(_inst), nullptr, PH(&outArgs));
+        (void)clipPreferences(); // (its status is not checked, as before)
         return 0;
+    }
+
+    // kOfxImageEffectActionGetClipPreferences, as a host calls it after a change of the clips
+    OfxStatus clipPreferences()
+    {
+        PropSet outArgs;
+        return _p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(_inst), nullptr, PH(&outArgs));
     }
 
     void setFps(double fps)
@@ -3742,10 +3750,13 @@ int testWriteOIIOFiles(const std::string& outFile)
         int parts;       // the index of the Parts option (-1: the default)
         int nViews;      // the views of the project
         std::vector<int> nChannels; // the channels of each subimage of the file
+        bool noPlanes = false; // the Source clip has no planes (#540): Output Components stays hidden
     };
     // Parts: 0 "Single Part", 1 "Split Views", 2 "Split Views,Layers" (the default); the views: "All" (the default)
     const Case cases[] = {
         { "EXR, 2 views, Split Views,Layers (multi-part)", "exr", nullptr, -1, 2, { 4, 4 } },
+        // a multi-planar host that gives no planes (#540): the hidden path still writes the file
+        { "EXR, 2 views, Split Views,Layers (multi-part), a Source clip without planes", "exr", nullptr, -1, 2, { 4, 4 }, true },
         { "EXR, 2 views, Split Views (multi-part)", "exr", nullptr, 1, 2, { 4, 4 } },
         { "EXR, 2 views, Single Part", "exr", nullptr, 0, 2, { 8 } }, // RGBA and right.RGBA
         // OpenImageIO's JPEG 2000 writer uses OpenJPH for a "htj2k..." compression (jpeg2000output.cpp:224-226)
@@ -3765,8 +3776,20 @@ int testWriteOIIOFiles(const std::string& outFile)
         const ViewCountGuard viewCount(c.nViews);
         WriterSession s;
         if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO") || (c.compression && !s.setChoice("compression", c.compression))) { ++failures; }
+        else if (c.noPlanes && ((s.source().props.props.erase(kFnOfxImageEffectPropComponentsPresent) != 1) || !ok(s.clipPreferences()))) { std::printf("  FAIL: the Source clip had no Color plane to remove (setupClipImage()), or getClipPreferences failed\n"); ++failures; }
         else if (s.renderAll(1)) { std::printf("  FAIL: the render: \"%s\"\n", persistentError().c_str()); ++failures; }
         else if (!readBackOIIO(file, W, H, c.nChannels, (c.nViews > 1) ? std::vector<std::string> { "main", "right" } : std::vector<std::string> {})) { ++failures; }
+        else {
+            // #540: the Source clip has its Color plane (setupClipImage()), as in Natron: the output plane is found,
+            // and Output Components is shown (these renders went through the hidden path); without planes, it is hidden
+            int secret = 1;
+            const auto it = s.context().params.find("outputComponents");
+            const bool hidden = (it == s.context().params.end()) || (pGetInt(PH(it->second.props), kOfxParamPropSecret, 0, &secret) != kOfxStatOK) || secret;
+            if (hidden != c.noPlanes) {
+                std::printf("  FAIL: Output Components is %s (expected %s)\n", hidden ? "hidden" : "shown", c.noPlanes ? "hidden" : "shown");
+                ++failures;
+            }
+        }
         std::remove(file.c_str());
     }
     if (!failures && skipped) std::printf("  PASS (%d case skipped)\n", skipped);
@@ -7438,12 +7461,12 @@ int testWriteFFmpegInteractive(const std::string& outFile)
 // #457: GenericWriter's Input Premult (WritePFM) follows the premultiplication of the input when it is connected (a user
 // edit of the Source clip), unless the user set it: some hosts connect the input of a loaded project with a user edit,
 // which overwrote the saved value. The saved inputPremultSet param tells that the user set it. The Output Components
-// are kept (#522: DEBUG builds set them from the input).
+// are kept (#522: DEBUG builds set them from the input). WriteFFmpeg keeps the FPS of a loaded project (#521).
 int testWriterInputConnect(const std::string& outFile)
 {
     const int W = 16, H = 8;
     const std::string file = outFile + ".i457.pfm";
-    std::printf("==== WritePFM: connecting the input sets Input Premult, unless the user set it, and keeps the Output Components (issues #457, #522) ====\n");
+    std::printf("==== WritePFM: connecting the input sets Input Premult, unless the user set it, and keeps the Output Components; WriteFFmpeg keeps its saved FPS (issues #457, #522, #521) ====\n");
     int failures = 0;
     const Expect expect { failures };
     // the user connects the Source clip, with premultiplication premult (Input Premult: 0 Opaque, 1 PreMultiplied,
@@ -7490,6 +7513,23 @@ int testWriterInputConnect(const std::string& outFile)
             expect(ok(st) && (comps == rgb), "Output Components RGB, then an RGBA input is connected: kept (" + std::to_string(comps)
                        + ", RGB is " + std::to_string(rgb) + ")");
         }
+    }
+    {
+        // #521: WriteFFmpeg, a loaded project with an FPS of 30: a 25 fps input connected with a user edit keeps it
+        // (WriteFFmpegPlugin::changedClip() does not call GenericWriterPlugin::changedClip(), whose
+        // setOutputFrameRate() sets the FPS)
+        const std::string mov = outFile + ".i521.mov";
+        WriterParams wp;
+        wp.doubles = { { "fps", 30. } };
+        WriterSession s;
+        if (s.create(mov, W, H, 1, wp)) {
+            ++failures;
+        } else {
+            const OfxStatus st = connect(s, kOfxImageOpaque);
+            const double fps = paramDouble(&s.context().params["fps"], 0);
+            expect(ok(st) && (fps == 30.), "WriteFFmpeg, a loaded project with an FPS of 30, a 25 fps input is connected: kept (" + std::to_string(fps) + ")");
+        }
+        std::remove(mov.c_str());
     }
     if (!failures) std::printf("  PASS\n");
     return failures;
@@ -7551,7 +7591,9 @@ int testWriteOIIOClipPreferencesAfterPlaneFound(const std::string& outFile, cons
         return ((it == outArgs.props.end()) || it->second.s.empty()) ? std::string() : it->second.s[0];
     };
     {
-        // the Source clip has no planes yet: the output plane is not found
+        // the Source clip has no planes yet (setupClipImage() gave it its Color plane, #540): the output plane is not
+        // found
+        src->props.props.erase(kFnOfxImageEffectPropComponentsPresent);
         PropSet outArgs;
         p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs));
         expect(isSecret("outputComponents"), "no plane: Output Components is hidden");
@@ -7577,8 +7619,7 @@ int testWriteOIIOClipPreferencesAfterPlaneFound(const std::string& outFile, cons
     }
     // the host gives the images that the clip preferences ask for (the Source clip's components if not set)
     const char* const inComps = (srcComps == kOfxImageComponentRGB) ? kOfxImageComponentRGB : kOfxImageComponentRGBA;
-    setupClipImage(src, W, H, inComps, kOfxBitDepthFloat, true);
-    pSetString(PH(&src->props), kFnOfxImageEffectPropComponentsPresent, 0, kFnOfxImagePlaneColour);
+    setupClipImage(src, W, H, inComps, kOfxBitDepthFloat, true); // (with its Color plane, #540)
     std::fill(reinterpret_cast<float*>(src->buffer.data()), reinterpret_cast<float*>(src->buffer.data()) + (size_t)W * H * componentCount(inComps), 0.5f);
     setupClipImage(dst, W, H, (dstComps == kOfxImageComponentRGB) ? kOfxImageComponentRGB : kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
     PropSet a = makeRenderInArgs(1., W, H);
