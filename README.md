@@ -83,7 +83,8 @@ packages to install and the commands to run on each platform. It builds with [CM
 [`ctest`](https://cmake.org/cmake/help/latest/manual/ctest.1.html): a Release C++17 build on every push to master,
 `RB-*` and tags, and on pull requests once they are ready for review (draft pull requests run no CI). Weekly (on
 Saturdays) and on demand, it also builds a Debug C++20 variant, with the same tests. The weekly run builds on Linux,
-Windows and macOS every week, since Ubuntu's updates, MSYS2 and MacPorts move.
+Windows and macOS every week, since Ubuntu's updates, MSYS2 and MacPorts move. Natron's testing bundles are built
+with Natron's prebuilt SDKs (see [Natron's testing bundles](#natrons-testing-bundles)).
 [Natron](https://github.com/NatronGitHub/Natron) 2.6 builds the plug-ins on [Rocky Linux](https://rockylinux.org) 9 (see [Linux runtime requirements](#linux-runtime-requirements)), on macOS 14 and later (arm64 and x86_64), and on
 MSYS2 UCRT64.
 
@@ -132,14 +133,17 @@ bundles](#natrons-testing-bundles)).
 
 #### The Linux testing bundles
 
-CI's Linux testing bundles (see [Natron's testing bundles](#natrons-testing-bundles)) follow the same rules, with
-Ubuntu's libraries. Each bundled library comes with its licence, in `IO.ofx.bundle/Contents/Resources/Licenses` (see
-[Natron's testing bundles](#natrons-testing-bundles)). The system libraries that they need today are provided by the
-Ubuntu (and Debian) packages
+CI's Linux testing bundles (see [Natron's testing bundles](#natrons-testing-bundles)) follow the same rules: the
+`rocky9` one with the libraries of Natron's Linux SDK and Rocky Linux 9 (and the symbol version limits above, which
+`linuxCheckBundle.sh` checks), and the `ubuntu_26` one with Ubuntu's libraries. Each bundled library comes with its
+licence, in `IO.ofx.bundle/Contents/Resources/Licenses` (see [Natron's testing bundles](#natrons-testing-bundles)).
+The `rocky9` bundle is checked in the container that builds it (`linuxCheckBundle.sh`, and `verify_plugin_loads` and
+hostDemo without `LD_LIBRARY_PATH`), not yet in a clean Rocky Linux 9 container. The system libraries that the
+`ubuntu_26` bundle needs today are provided by the Ubuntu (and Debian) packages
 `libc6 libstdc++6 libgcc-s1 libgomp1 libatomic1 libgl1 libdrm2 libselinux1 libudev1 libx11-6 libx11-xcb1 libxau6
 libxdmcp6 libxext6 libxfixes3 libxrender1 libxcb1 libxcb-dri3-0 libxcb-render0 libxcb-shm0`
 (`RUNTIME_PACKAGES` in [`check_testing_bundle.sh`](.github/workflows/check_testing_bundle.sh), also printed in the
-bundles' `README.txt`). CI checks each testing bundle in two ways:
+bundles' `README.txt`). CI checks the `ubuntu_26` bundle in two ways:
 
 1. strictly: every library that a file of the bundle needs (`DT_NEEDED`) and that the bundle doesn't carry must be one
    of the sonames that these packages provide (`RUNTIME_SONAMES`);
@@ -150,7 +154,7 @@ The other system libraries above (e.g. `libgbm`, `libglapi`, `libdrm_*`, `libEGL
 `libcrypt`, the GPU drivers and OpenCL ICDs, `libSM`, `libxkbcommon`, `libasound`) are never bundled either: when a
 bundled library first needs one, it must be added to `RUNTIME_SONAMES` and `RUNTIME_PACKAGES`, and here.
 
-The testing bundles also carry Ubuntu's [libva](https://github.com/intel/libva) (`libva.so.2`, `libva-drm.so.2`,
+The `ubuntu_26` bundle also carries Ubuntu's [libva](https://github.com/intel/libva) (`libva.so.2`, `libva-drm.so.2`,
 `libva-x11.so.2`) and `libvdpau`, because Ubuntu's libavutil.so.58 needs them (and libavcodec.so.60 needs
 `libva.so.2`). A bundled libva only finds the VA-API drivers of the distribution it was built on, but nothing uses
 them: the plug-ins don't use FFmpeg's hardware decoding, and neither does OpenImageIO.
@@ -250,16 +254,39 @@ on RB-2.6) tests Natron with the plug-ins of the assets of openfx-io's
 
 | Asset | Natron's job | Built by (CI job, artifact) |
 |-------|--------------|-----------------------------|
+| `openfx-io-build-rocky9-testing.zip` | Linux (once it has switched, see below) | `linux-natron` (a `rockylinux/rockylinux:9` container, Natron's Linux SDK), `openfx-io-build-rocky9-testing` |
 | `openfx-io-build-ubuntu_24-testing.zip` | Linux, `ubuntu-24.04` | no longer built (see below) |
-| `openfx-io-build-windows_ucrt64-testing.zip` | Windows, MSYS2 | `windows` (MSYS2 UCRT64), `openfx-io-build-windows_ucrt64-testing` |
+| `openfx-io-build-windows_ucrt64-testing.zip` | Windows, MSYS2 | `windows-natron` (MSYS2 UCRT64, Natron's package repository), `openfx-io-build-windows_ucrt64-testing` |
+
+These bundles are built like Natron's own packages ([#541](https://github.com/NatronGitHub/openfx-io/issues/541)): on
+a standard GitHub runner, with Natron's prebuilt SDK of the platform, and Natron's own scripts at the Natron commit
+`NATRON_CI_COMMIT` of [`ci.yml`](.github/workflows/ci.yml):
+- Linux: [Rocky Linux](https://rockylinux.org) 9 with
+  [GCC Toolset](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/developing_c_and_cpp_applications_in_rhel_9/assembly_additional-toolsets-for-development-rhel-9_developing-applications)
+  14 and Natron's Linux SDK (the newest `natron-sdk-linux-x86_64-<hash>.tar.zst` on Natron's
+  [`linux-sdk`](https://github.com/NatronGitHub/Natron/releases/tag/linux-sdk) release, found and downloaded by Natron's
+  [`sdk_release.sh`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/.github/workflows/sdk_release.sh) in the
+  `natron-sdks` job, unpacked into `/opt/Natron-sdk`, whose `natron-sdk-setup.sh` installs the image's packages):
+  FFmpeg 9, OpenImageIO, OpenColorIO, LibRaw, SeExpr 2.11. The job loads the build-tree `IO.ofx` (`io-load`,
+  `io-icons`, with the SDK's `LD_LIBRARY_PATH`), and loads and renders every plug-in of the self-contained bundle with
+  openfx's C++ hostDemo ([`tests/hostdemo/run.sh`](tests/hostdemo/run.sh)), without `LD_LIBRARY_PATH`.
+- Windows: [MSYS2](https://www.msys2.org) UCRT64 with Natron's package repository (`natron_package_repo-<version>.zip`
+  on Natron's [`windows-mingw-package-repo`](https://github.com/NatronGitHub/Natron/releases/tag/windows-mingw-package-repo)
+  release, at the version that Natron pins in `tools/MINGW-packages/windows_pacman_repo_version.txt`), downloaded and
+  installed by Natron's `install_natron_pacman_repo.sh`: Natron's OpenImageIO, GPL FFmpeg 9 and LibRaw, and
+  SeExpr 2.11.
+- macOS (arm64): macOS 15 targeting macOS 14.0, with Natron's macOS SDK (the newest
+  `natron-sdk-macos-arm64-<key>.tar.zst` on Natron's `macos-sdk` release, downloaded and unpacked into `/opt/local` by
+  Natron's `macos_sdk.sh`). Without one, the `macos-natron` job is skipped. Natron's CI uses no macOS bundle.
+
+They run on pushes to master, `RB-*` and tags, weekly and on demand, not for pull requests: the per-PR `linux`,
+`windows` and `macos` jobs use Ubuntu's, MSYS2's and MacPorts' packages.
 
 openfx-io's CI no longer produces the `ubuntu_24` asset: the plug-ins need OpenColorIO 2.5 and OpenImageIO 2.5.3,
-which Ubuntu 24.04 doesn't have. The Linux testing bundle will be built by a CI job in a
-[Rocky Linux](https://rockylinux.org) 9 container with Natron's prebuilt Linux SDK. Until then, Natron's Linux CI
-keeps downloading the last `ubuntu_24` asset (a stale build works, since the OFX ABI is stable), so it stays on the
-`natron_testing` release and must not be deleted until Natron's Linux CI has switched
-([NatronGitHub/Natron#2223](https://github.com/NatronGitHub/Natron/issues/2223)). The new job, and the coverage it
-must bring back, are tracked in [#541](https://github.com/NatronGitHub/openfx-io/issues/541).
+which Ubuntu 24.04 doesn't have. Natron's Linux CI keeps downloading the last `ubuntu_24` asset (a stale build works,
+since the OFX ABI is stable) until it switches to the `rocky9` one, so the `ubuntu_24` asset stays on the
+`natron_testing` release and must not be deleted until then
+([NatronGitHub/Natron#2223](https://github.com/NatronGitHub/Natron/issues/2223)).
 
 Natron unzips each asset into its `Plugins` directory: the zip holds `IO.ofx.bundle` (with its libraries) and a
 `README.txt` at its root.
@@ -271,23 +298,33 @@ Each testing bundle carries the licences of its libraries in `IO.ofx.bundle/Cont
   package, and in `common-licenses` the licences of `/usr/share/common-licenses` that these files refer to (GPL-2,
   LGPL-2.1, Apache-2.0...);
 - the [SeExpr](https://github.com/wdas/SeExpr) that CI builds: its licence files;
+- Rocky Linux's libraries (none today: the `rocky9` bundle's all come from Natron's SDK): the licence files of each
+  package (`rpm -qL`);
+- the libraries of Natron's Linux SDK, which has no licence file per library: in `natron-sdk`, Natron's component
+  licence texts (Natron's
+  [`tools/license/components`](https://github.com/NatronGitHub/Natron/tree/RB-2.6/tools/license/components)), which
+  are not every library's own notice (e.g. FFmpeg's, LibRaw's, x264's), and the SDK's `natron-sdk.txt`, which says
+  which SDK (hash, image, Natron commit) they come from;
 - Windows: the licence files (`share/licenses`) and the [`pacman -Qi`](https://man.archlinux.org/man/pacman.8)
-  information (`PACKAGE-INFO.txt`) of each [MSYS2](https://www.msys2.org/) package. Some MSYS2 packages (e.g. ffmpeg,
-  giflib) install no licence file: for those, when pacman reports SPDX ids (or legacy names that map to them), `spdx`
-  has the texts of these licences (from [SPDX's licence list](https://github.com/spdx/license-list-data)), but not the
-  projects' copyright notices.
+  information (`PACKAGE-INFO.txt`) of each [MSYS2](https://www.msys2.org/) or Natron package. Some packages (e.g.
+  MSYS2's ffmpeg and giflib, Natron's FFmpeg, LibRaw and SeExpr) install no licence file: for those, when pacman reports
+  SPDX ids (or legacy names that map to them), `spdx` has the texts of these licences (from
+  [SPDX's licence list](https://github.com/spdx/license-list-data)), but not the projects' copyright notices.
 
-The other artifacts (`openfx-io-build-ubuntu_26-testing` of the `linux` job, which needs Ubuntu 26.04, and the macOS
-bundle) are not used by Natron. CI uploads the bundles only for tags and manual runs, and the assets are updated by
-hand, from a run of the commit to test (e.g. master, after a merge that Natron's tests need):
+The other artifacts (`openfx-io-build-ubuntu_26-testing` of the `linux` job, which needs Ubuntu 26.04,
+`openfx-io-build-windows_ucrt64-msys2-testing` of the `windows` job, with MSYS2's libraries, and the macOS bundles) are
+not used by Natron. CI uploads the bundles only for tags and manual runs, and the assets are updated by hand, from a
+run of the commit to test (e.g. master, after a merge that Natron's tests need):
 
 ```sh
 gh workflow run ci.yml -R NatronGitHub/openfx-io --ref master   # then wait for the run: gh run watch
 run=$(gh run list -R NatronGitHub/openfx-io --workflow ci.yml --event workflow_dispatch --branch master --limit 1 --json databaseId --jq '.[0].databaseId')
-a=windows_ucrt64
-gh run download "$run" -R NatronGitHub/openfx-io -n "openfx-io-build-$a-testing" -D "$a"
-(cd "$a" && zip -qr "../openfx-io-build-$a-testing.zip" .)
-gh release upload natron_testing "openfx-io-build-$a-testing.zip" -R NatronGitHub/openfx-io --clobber
+# (rocky9: also before Natron's Linux CI uses it, NatronGitHub/Natron#2223)
+for a in rocky9 windows_ucrt64; do
+  gh run download "$run" -R NatronGitHub/openfx-io -n "openfx-io-build-$a-testing" -D "$a"
+  (cd "$a" && zip -qr "../openfx-io-build-$a-testing.zip" .)
+  gh release upload natron_testing "openfx-io-build-$a-testing.zip" -R NatronGitHub/openfx-io --clobber
+done
 ```
 
 [`tools/compare_bundles.sh`](tools/compare_bundles.sh) `BUNDLE_A BUNDLE_B` compares two bundles on Linux or macOS, e.g. the `IO.ofx.bundle`

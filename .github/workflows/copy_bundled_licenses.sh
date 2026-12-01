@@ -13,6 +13,13 @@
 #   reports ("spdx:..." entries, and the legacy names of LEGACY_SPDX) are copied once, from SPDX's licence list
 #   (SPDX_LICENSE_LIST), into <licence directory>/spdx/<id>.txt, and PACKAGE-INFO.txt ends with a
 #   "Licence texts (SPDX):" line that lists them (" none" for "custom" licences).
+# - rpm (Rocky Linux): <licence directory>/<package>/..., the package's licence files (rpm -qL), with their paths below
+#   /usr/share/licenses. A package without any fails.
+# - Natron's Linux SDK (a library below NATRON_SDK_HOME, e.g. /opt/Natron-sdk, that no package owns; the linux-natron
+#   job): the SDK has no licence file per library, so <licence directory>/natron-sdk has the licence texts of the
+#   components of Natron and its SDK (the directory NATRON_SDK_LICENCES: Natron's tools/license/components), and the
+#   SDK's natron-sdk.txt, which says which SDK (its hash, image and commit) the libraries come from. Its version is the
+#   SDK's hash.
 # - none (a library that CI builds, i.e. SeExpr, in <prefix>/lib): the only directory of
 #   <prefix>/share/licenses, into which the CI step that builds the library copies its licence files.
 # <licence directory>/LIBRARIES.txt lists each library, its package and the package's version ("-" for the libraries
@@ -27,9 +34,23 @@ fi
 json=$1
 bindir=$2
 licdir=$3
+# (without cmp, every library would be reported as not the one it was copied from)
+command -v cmp > /dev/null || { echo "error: cmp (diffutils) is not installed" >&2; exit 2; }
 # the licence texts of https://github.com/spdx/license-list-data, at a pinned release
 SPDX_LICENSE_LIST=v3.29.0
 COMMON_LICENSES=/usr/share/common-licenses
+# Natron's Linux SDK (see above): both or neither
+NATRON_SDK_HOME=${NATRON_SDK_HOME:-}
+NATRON_SDK_LICENCES=${NATRON_SDK_LICENCES:-}
+sdk_version=
+if [ -n "$NATRON_SDK_HOME$NATRON_SDK_LICENCES" ]; then
+  test -f "$NATRON_SDK_HOME/natron-sdk.txt" ||
+    { echo "error: NATRON_SDK_HOME ($NATRON_SDK_HOME) has no natron-sdk.txt" >&2; exit 1; }
+  test -n "$(find "$NATRON_SDK_LICENCES" -type f 2> /dev/null | head -1)" ||
+    { echo "error: NATRON_SDK_LICENCES ($NATRON_SDK_LICENCES) has no licence file" >&2; exit 1; }
+  sdk_version=$(sed -n 's/^hash //p' "$NATRON_SDK_HOME/natron-sdk.txt")
+  test -n "$sdk_version" || { echo "error: $NATRON_SDK_HOME/natron-sdk.txt has no hash line" >&2; exit 1; }
+fi
 
 libs=()
 for f in "$bindir"/*; do
@@ -85,12 +106,27 @@ dpkg_owner() {
   return 1
 }
 
+# rpm: prints "<package> <version>-<release>" of the package that owns $1. Returns 1 if no package owns it, 2 if
+# several do.
+rpm_owner() {
+  local out
+  out=$(rpm -qf --qf '%{NAME} %{VERSION}-%{RELEASE}\n' "$(readlink -f "$1")" 2> /dev/null) || return 1
+  if [ "$(wc -l <<< "$out")" -ne 1 ]; then
+    echo "error: several packages own $1: $out" >&2
+    return 2
+  fi
+  echo "$out"
+}
+
 # the SPDX ids of the licences in pacman -Qi's output $1, one per line. pacman separates the licences with two spaces:
 # "spdx:<expression>" ones, and legacy names, which LEGACY_SPDX maps (as the packages of NO_LICENCE_FILE_PACKAGES in
 # check_bundled_licenses.sh use them: gmp "LGPL3 GPL" is LGPL-3.0-or-later or GPL-2.0-or-later, lame "LGPL" is
-# LGPL-2.0-or-later, x265 and xvidcore "GPL" are GPL-2.0-or-later, opencore-amr "Apache" is Apache-2.0). "custom"
-# (libvorbis, libx264) has no SPDX text.
-declare -A LEGACY_SPDX=([Apache]=Apache-2.0 [LGPL3]=LGPL-3.0-or-later [LGPL]=LGPL-2.0-or-later [GPL]=GPL-2.0-or-later)
+# LGPL-2.0-or-later, x265 and xvidcore "GPL" are GPL-2.0-or-later, opencore-amr "Apache" is Apache-2.0; Natron's
+# natron_seexpr-git "Apache2" is Apache-2.0, and "GPL2" is GPL-2.0-only, the Arch meaning, although Natron's
+# natron_libraw-gpl2 means GPL-2.0-or-later by it: the GPL 2 text is the same). "custom" (libvorbis, libx264) has no
+# SPDX text.
+declare -A LEGACY_SPDX=([Apache]=Apache-2.0 [Apache2]=Apache-2.0 [LGPL3]=LGPL-3.0-or-later [LGPL]=LGPL-2.0-or-later
+  [GPL]=GPL-2.0-or-later [GPL2]=GPL-2.0-only)
 licence_ids() {
   local entry
   sed -n 's/^Licenses *: //p' <<< "$1" | awk -F'  ' '{for (i = 1; i <= NF; i++) print $i}' |
@@ -112,6 +148,13 @@ for i in "${!libs[@]}"; do
   qual=
   if command -v dpkg > /dev/null; then
     qual=$(dpkg_owner "$src") || rc=$?
+    test "$rc" != 2 || exit 1
+  fi
+  # rpm: "<package> <version>-<release>", for a library that neither dpkg nor pacman knows
+  owner=
+  if [ -z "$qual" ] && [ -z "${pacman_owner[$lib]:-}" ] && command -v rpm > /dev/null; then
+    rc=0
+    owner=$(rpm_owner "$src") || rc=$?
     test "$rc" != 2 || exit 1
   fi
   if [ -n "$qual" ]; then
@@ -153,6 +196,27 @@ for i in "${!libs[@]}"; do
         # read by check_bundled_licenses.sh
         echo "Licence texts (SPDX):${texts:- none}" >> "$licdir/$pkg/PACKAGE-INFO.txt"
       fi
+    fi
+  elif [ -n "$owner" ]; then
+    read -r pkg version <<< "$owner"
+    if [ ! -d "$licdir/$pkg" ]; then
+      files=$(rpm -qL "$pkg" | while IFS= read -r l; do test ! -f "$l" || echo "$l"; done)
+      test -n "$files" || { echo "error: the rpm package $pkg ($lib) has no licence file (rpm -qL)" >&2; exit 1; }
+      mkdir "$licdir/$pkg"
+      # keep their paths below /usr/share/licenses (e.g. <package>/COPYING)
+      while IFS= read -r l; do
+        case "$l" in /usr/share/licenses/*) rel=${l#/usr/share/licenses/} ;; *) rel=$(basename "$l") ;; esac
+        mkdir -p "$licdir/$pkg/$(dirname "$rel")"
+        cp "$l" "$licdir/$pkg/$rel"
+      done <<< "$files"
+    fi
+  elif [ -n "$NATRON_SDK_HOME" ] && [[ "$src" == "$NATRON_SDK_HOME"/* ]]; then
+    pkg=natron-sdk
+    version=$sdk_version
+    if [ ! -d "$licdir/$pkg" ]; then
+      mkdir "$licdir/$pkg"
+      cp -R "$NATRON_SDK_LICENCES/." "$licdir/$pkg/"
+      cp "$NATRON_SDK_HOME/natron-sdk.txt" "$licdir/$pkg/"
     fi
   else
     version=-

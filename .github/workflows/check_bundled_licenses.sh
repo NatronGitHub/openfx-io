@@ -13,10 +13,12 @@
 set -euo pipefail
 
 # The MSYS2 (UCRT64) packages that install no licence file in share/licenses, without their mingw-w64-ucrt-x86_64-
-# prefix (checked against MSYS2's ucrt64.files database). A new package without a licence file fails the check: add it
-# here only after checking that its licence is in PACKAGE-INFO.txt.
+# prefix (checked against MSYS2's ucrt64.files database), and those of Natron's package repository that the
+# windows-natron job installs (natron_*: Natron's tools/MINGW-packages PKGBUILDs install no licence file, except
+# OpenImageIO's). A new package without a licence file fails the check: add it here only after checking that its
+# licence is in PACKAGE-INFO.txt.
 NO_LICENCE_FILE_PACKAGES="ffmpeg giflib gmp gnutls nettle libidn2 lz4 lame opencore-amr p11-kit ptex rtmpdump snappy
-  libssh libtheora libvorbis libvpx libx264 x265 xvidcore"
+  libssh libtheora libvorbis libvpx libx264 x265 xvidcore natron_ffmpeg-gpl2 natron_libraw-gpl2 natron_seexpr-git"
 
 if [ $# -ne 2 ]; then
   echo "usage: $0 <binary directory of the bundle> <licence directory>" >&2
