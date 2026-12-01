@@ -61,7 +61,8 @@ to checkout a given tag.
   older one), with [LibRaw](https://www.libraw.org) for the RAW formats
 - [OpenEXR](https://openexr.com) and [Imath](https://github.com/AcademySoftwareFoundation/Imath)
 - [LittleCMS](https://www.littlecms.com) 2 (lcms2, optional): the ICC profiles that WriteOIIO and WritePNG generate
-  from the OCIO colour space (with OpenColorIO 2.2 or later)
+  from the OCIO colour space. They need OpenColorIO 2.2 or later: with an older one, the bundle is built without them
+  (also with `OFX_IO_REQUIRE_ALL`), and "From OCIO Colour Space" fails the render with a message
 - [FFmpeg](https://ffmpeg.org) 8.0.1 to 9 (the [n8.0 release](https://github.com/FFmpeg/FFmpeg/blob/n8.0/doc/APIchanges)'s
   libavcodec 62.11.100, libavformat 62.3.100, libavutil 60.8.100 and libswscale 9.1.100, or later), but not 8.0 itself,
   whose libswscale truncates in its range conversions ([fixed in
@@ -178,7 +179,7 @@ libraries are not found, unless `OFX_IO_REQUIRE_ALL` is ON. Options:
 
 | Option | Default | Description |
 |---|---|---|
-| `OFX_IO_WITH_<group>` | ON | Build the group if its libraries are found. Groups: `OCIO`, `EXR`, `FFMPEG`, `OIIO`, `LIBRAW` (RAW support in ReadOIIO), `PNG`, `SEEXPR`, `RUNSCRIPT`, `LCMS2` (the ICC profiles that WriteOIIO and WritePNG generate). |
+| `OFX_IO_WITH_<group>` | ON | Build the group if its libraries are found. Groups: `OCIO`, `EXR`, `FFMPEG`, `OIIO`, `LIBRAW` (RAW support in ReadOIIO), `PNG`, `SEEXPR`, `RUNSCRIPT`, `LCMS2` (the ICC profiles that WriteOIIO and WritePNG generate, with OpenColorIO 2.2 or later). |
 | `OFX_IO_REQUIRE_ALL` | OFF | Fail if a group that is not disabled can't be built (for packagers). |
 | `SEEXPR_HOME` | empty (CMake's search paths) | SeExpr 2.11 prefix (`include/SeExpression.h`, `lib/libSeExpr`). |
 | `FFMPEG_PKG_CONFIG_PATH` | empty (pkg-config's search path) | pkg-config directory of the FFmpeg to use, e.g. `/opt/local/libexec/ffmpeg8/lib/pkgconfig` for MacPorts' [`ffmpeg8`](https://ports.macports.org/port/ffmpeg8/) port, which MacPorts' OpenImageIO links. |

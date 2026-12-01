@@ -89,7 +89,7 @@ if(_io_t_ocio AND _io_t_oiio AND _io_t_ffmpeg)
     target_link_libraries(io_tests_ofx INTERFACE PkgConfig::LIBRAW)
   endif()
   # the ICC profile generator of WriteOIIO and WritePNG (IOSupport/ICCProfile.cpp), as in the bundle
-  if(OFX_IO_WITH_LCMS2 AND TARGET PkgConfig::LCMS2)
+  if(_io_icc_generator)
     target_compile_definitions(io_tests_ofx INTERFACE OFX_IO_USING_LCMS2)
     target_link_libraries(io_tests_ofx INTERFACE PkgConfig::LCMS2)
   endif()

@@ -32,7 +32,7 @@
 #                           see tests/README.md
 #   OFX_IO_WITH_<group>     build the group if its libraries are found (default ON): OCIO EXR FFMPEG OIIO LIBRAW
 #                           PNG SEEXPR RUNSCRIPT LCMS2 (LCMS2: the ICC profiles that WriteOIIO and WritePNG generate
-#                           from the OCIO colour space)
+#                           from the OCIO colour space, with OpenColorIO 2.2 or later)
 #   OFX_IO_REQUIRE_ALL      fail if a group that is not disabled can't be built (default OFF; for packagers)
 #   IO_HOSTDEMO_TESTS       build openfx's Python host (the ofxh module, OFX_PYTHON_BINDINGS: needs nanobind and
 #                           NumPy); ctest renders every plug-in of the installed bundle with its hostDemo command line,
@@ -214,8 +214,8 @@ if(OFX_IO_WITH_LIBRAW AND NOT CMAKE_DISABLE_FIND_PACKAGE_LibRaw AND PKG_CONFIG_F
 endif()
 
 # LittleCMS 2, for the ICC profiles that WriteOIIO and WritePNG generate from the OCIO colour space (#82):
-# PkgConfig::LCMS2. Optional: without it (or without OpenColorIO 2.2), "From OCIO Colour Space" fails the render with
-# a message, and "From File" still works.
+# PkgConfig::LCMS2. Optional: without it, "From OCIO Colour Space" fails the render with a message, and "From File"
+# still works. It is only used with OpenColorIO 2.2 or later (see IOSupport/ICCProfile.cpp below).
 if(OFX_IO_WITH_LCMS2 AND NOT CMAKE_DISABLE_FIND_PACKAGE_LCMS2 AND PKG_CONFIG_FOUND)
   pkg_check_modules(LCMS2 QUIET IMPORTED_TARGET lcms2)
 endif()
@@ -554,19 +554,22 @@ else()
 endif()
 
 # The ICC profiles of WriteOIIO and WritePNG (IOSupport/ICCProfile.h, #82), generated with LittleCMS 2 when the bundle
-# has OpenColorIO
+# has OpenColorIO 2.2 or later (Config::IdentifyInterchangeSpace(), the built-in configs). An older OpenColorIO is not
+# a missing library, even with OFX_IO_REQUIRE_ALL: the bundle is built without the generator ("From File" works, "From
+# OCIO Colour Space" fails the render with a message), and lcms2 is not needed.
+set(_io_icc_generator OFF)
+set(_io_unavailable "")
 if(_io_src_OIIO OR _io_src_PNG)
   target_sources(IO PRIVATE IOSupport/ICCProfile.cpp)
   if(OFX_IO_WITH_OCIO AND TARGET OpenColorIO::OpenColorIO)
-    # the generator also needs OpenColorIO 2.2 (Config::IdentifyInterchangeSpace(), the built-in configs;
-    # IOSupport/ICCProfile.h)
     set(_io_ocio_version "${OpenColorIO_VERSION}")
     if(NOT _io_ocio_version)
       set(_io_ocio_version "${OCIO_PC_VERSION}")
     endif()
-    if(_io_ocio_version AND _io_ocio_version VERSION_LESS 2.2)
-      _io_not_built(LCMS2 "LCMS2(the ICC profile generator needs OpenColorIO 2.2, found ${_io_ocio_version})")
+    if(OFX_IO_WITH_LCMS2 AND _io_ocio_version AND _io_ocio_version VERSION_LESS 2.2)
+      string(APPEND _io_unavailable " the ICC profile generator (needs OpenColorIO 2.2, found ${_io_ocio_version})")
     elseif(OFX_IO_WITH_LCMS2 AND TARGET PkgConfig::LCMS2)
+      set(_io_icc_generator ON)
       string(APPEND _io_groups " (ICC profiles with LittleCMS ${LCMS2_VERSION})")
       target_compile_definitions(IO PRIVATE OFX_IO_USING_LCMS2)
       target_link_libraries(IO PRIVATE PkgConfig::LCMS2)
@@ -597,6 +600,9 @@ if(_io_missing)
 endif()
 if(_io_disabled)
   message(STATUS "IO.ofx: disabled (OFX_IO_WITH_<group>=OFF):${_io_disabled}")
+endif()
+if(_io_unavailable)
+  message(STATUS "IO.ofx: not available with these library versions:${_io_unavailable}")
 endif()
 if(OFX_IO_REQUIRE_ALL AND _io_missing)
   message(FATAL_ERROR "IO.ofx: OFX_IO_REQUIRE_ALL is ON, but the libraries of these plug-in groups were not found:"

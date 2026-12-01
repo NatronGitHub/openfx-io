@@ -4450,8 +4450,8 @@ static int testICCProfileWriters(const std::string& outFile, const std::string& 
             ++failures;
         }
         s.setFilename(ocio);
-        if (s.renderAll(1)) { ++failures; continue; }
 #ifdef OFX_IO_ICC_GENERATOR
+        if (s.renderAll(1)) { ++failures; continue; }
         s.setString(kParamICCProfileSave, saved);
         s.instanceChanged(kOfxTypeParameter, kParamICCProfileSave);
         const std::vector<unsigned char> savedBytes = readFileBytes(saved);
@@ -4471,7 +4471,18 @@ static int testICCProfileWriters(const std::string& outFile, const std::string& 
         if (s.renderAll(1)) { ++failures; continue; }
         if (oiioICCProfile(file) != savedBytes) { std::printf("  FAIL: %s: From File: the embedded profile is not the file's\n", label.c_str()); ++failures; }
 #else
-        std::printf("  SKIP: %s: From OCIO Colour Space and From File: this build has no ICC profile generator\n", label.c_str());
+        // without the generator (OpenColorIO older than 2.2, or no lcms2), From OCIO Colour Space fails the render
+        // with its message (and the host ends the sequence render)
+        {
+            const OfxStatus st = s.begin(1);
+            const std::string error = persistentError();
+            (void)s.end(1);
+            if (ok(st) || (error.find("no ICC profile generator") == std::string::npos)) {
+                std::printf("  FAIL: %s: From OCIO Colour Space without the generator: status %d, error \"%s\"\n", label.c_str(), st, error.c_str());
+                ++failures;
+            }
+        }
+        std::printf("  SKIP: %s: From File (with the generated profile): this build has no ICC profile generator\n", label.c_str());
 #endif
         // None again: the same file as the first one (a TIFF file: the same image, and no profile)
         if (!s.setChoice(kParamICCProfileMode, "None")) { ++failures; continue; }
