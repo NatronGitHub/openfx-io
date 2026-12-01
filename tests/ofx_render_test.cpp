@@ -265,6 +265,11 @@
  *   ReadFFmpeg, the Start Timecode param (issue #206), with the option --readffmpeg-timecode (only this test): the ffmpeg
  *   CLI writes a MOV with a timecode and one without; the param must show the timecode of the file after each
  *   change of the file name (kOfxActionInstanceChanged), empty without one.
+ *   ReadFFmpeg, the File Info and Frame Info buttons (issue #520), with the option --readffmpeg-info (only this test):
+ *   the ffmpeg CLI writes an interlaced MPEG-2 MOV with a drop-frame timecode, and one without a timecode; each button
+ *   must send a message with the properties of the file (codec, pixel format, field order, frame count, Start
+ *   Timecode), or of the frame at the time (its file frame, its timecode computed in drop-frame, the GOP timecode side
+ *   data, the picture type, the interlaced flags and the decode flags).
  *   ReadFFmpeg, DestroyInstance closes the movie (issue #290), with the option --destroy-closes-file (only this test):
  *     - render a frame, destroy the instance: the movie is no longer open, before Unload; twice, with the movie
  *       rewritten at another size in between: the second instance (maybe at the address of the first one) reads it
@@ -6861,6 +6866,71 @@ int testReadFFmpegTimecode(const std::string& outFile)
     return failures;
 }
 
+// Issue #520: ReadFFmpeg's File Info and Frame Info buttons (kOfxActionInstanceChanged on a push button) send a message
+// with the properties of the file, and of the frame at the time. The ffmpeg CLI writes an interlaced MPEG-2 MOV at
+// 30000/1001 fps with a drop-frame timecode (the tmcd track, and the GOP header, which the decoder gives to the first
+// frame of the GOP as AV_FRAME_DATA_GOP_TIMECODE side data, libavcodec/mpeg12dec.c:2594-2607 in FFmpeg n9.0.2), and one
+// without a timecode. Frame 3 is 2 frames after 00:00:59;28: in drop-frame, 00:01:00;02 (frames 00 and 01 of each
+// minute but every tenth are skipped). The field order is the one ffprobe shows (tb, from the encoder).
+int testReadFFmpegInfo(const std::string& outFile)
+{
+    std::printf("==== ReadFFmpeg, the File Info and Frame Info buttons (issue #520) ====\n");
+    const std::string withTc = outFile + ".tc.mov";
+    const std::string withoutTc = outFile + ".notc.mov";
+    const ScopedRemove removeFiles({ withTc, withoutTc });
+    // (double quotes: also for cmd.exe, which std::system() uses on MS Windows)
+    const std::string gen = "ffmpeg -y -loglevel error -f lavfi -i \"testsrc2=s=64x48:r=30000/1001\" -frames:v 5 -c:v mpeg2video -q:v 2 -g 100 "
+                            "-vf setfield=tff -flags +ildct+ilme ";
+    for (const std::string& cmd : { gen + "-timecode \"00:00:59;28\" \"" + withTc + "\"", gen + "\"" + withoutTc + "\"" }) {
+        if (std::system(cmd.c_str()) != 0) { std::printf("  FAIL: %s\n", cmd.c_str()); return 1; }
+    }
+    OfxPlugin* p = findPlugin("fr.inria.openfx.ReadFFmpeg");
+    if (!p) { std::printf("  FAIL: ReadFFmpeg not found\n"); return 1; }
+    Effect ctx;
+    if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextReader) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+    int failures = 0;
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, 64, 48, 5, kOfxImageEffectContextReader);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); return 1; }
+    // Presses the button at time t: the message must contain every expected string
+    auto press = [&](const char* button, double t, std::initializer_list<const char*> expected) {
+        {
+            std::lock_guard<std::mutex> lock(gMessagesMutex);
+            gMessages.clear();
+        }
+        const OfxStatus st = instanceChanged(p, inst, button, kOfxChangeUserEdited, kOfxTypeParameter, t);
+        std::string got;
+        {
+            std::lock_guard<std::mutex> lock(gMessagesMutex);
+            got = gMessages;
+        }
+        for (const char* e : expected) {
+            if (!ok(st) || (got.find(e) == std::string::npos)) {
+                std::printf("  FAIL: %s at time %g: InstanceChanged = %d, expected \"%s\" in:\n%s\n", button, t, st, e, got.c_str());
+                ++failures;
+            }
+        }
+    };
+    setOverrideString(&ctx, kOfxImageEffectFileParamName, withTc);
+    if (!ok(instanceChanged(p, inst, kOfxImageEffectFileParamName))) { std::printf("  FAIL: InstanceChanged (file)\n"); ++failures; }
+    press("fileInfo", 1., { "(mpeg2video)", "pixel format yuv420p", "field order: tb", "Frames: 5, at 30000/1001", "Start Timecode: 00:00:59;28" });
+    press("frameInfo", 3., { "Displayed frame: 3 of the file", "Timecode: 00:01:00;02 (drop-frame)", "Picture type: P",
+                             "interlaced: yes, top field first", "Decode flags: none" });
+    press("frameInfo", 1., { "Displayed frame: 1 of the file", "Timecode: 00:00:59;28 (drop-frame)", "GOP timecode (side data): 00:00:59;28",
+                             "Picture type: I, keyframe: yes" });
+    setOverrideString(&ctx, kOfxImageEffectFileParamName, withoutTc);
+    if (!ok(instanceChanged(p, inst, kOfxImageEffectFileParamName))) { std::printf("  FAIL: InstanceChanged (file)\n"); ++failures; }
+    press("fileInfo", 1., { "Start Timecode: none" });
+    press("frameInfo", 2., { "Displayed frame: 2 of the file", "Timecode: none (no Start Timecode)" });
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    if (!failures) {
+        std::printf("  PASS\n");
+    }
+    return failures;
+}
+
 // Issue #291: the renders of the views of a stereo movie (one video stream per view) share the FFmpegFile of the
 // instance, and ReadFFmpeg is kOfxImageEffectRenderFullySafe. ReadFFmpeg selected the stream of the view, then decoded
 // it in a separate call: a concurrent render of the other view could select its own stream in between, and the render
@@ -8482,6 +8552,8 @@ main(int argc, char** argv)
             failures = testWriterStatusCodes(outFile) + testHostInstanceChangedBracketing();
         } else if (mode == "--readffmpeg-timecode") {
             failures = testReadFFmpegTimecode(outFile);
+        } else if (mode == "--readffmpeg-info") {
+            failures = testReadFFmpegInfo(outFile);
         } else if (mode == "--views-concurrent") {
             failures = testReadFFmpegViewsConcurrent(outFile) + testReadFFmpegViewsPixelFormat(outFile + ".pixfmt.mkv");
         } else {

@@ -176,11 +176,13 @@ find_program(IO_BASH NAMES bash)
 
 # ---- test-ffmpeg: the FFmpeg reader-core harness (FFmpegFile.cpp), on clips that the ffmpeg CLI generates
 if(_io_t_ffmpeg)
-  io_test_program(ffmpeg_read_test
+  # (the sources, includes and libraries of ffmpeg_read_test, and of ffmpeg_read_test_asan below)
+  set(_io_ffmpeg_read_test_args
     SOURCES ${T}/ffmpeg_read_test.cpp ${S}/FFmpeg/FFmpegFile.cpp ${S}/FFmpeg/PixelFormat.cpp ${T}/ofx_stubs.cpp
     INCLUDES ${FFMPEG_INCLUDE_DIRS} ${S}/FFmpeg ${S}/IOSupport ${S}/SupportExt ${S}/openfx/include
              ${S}/openfx/Support/include
     LIBS PkgConfig::FFMPEG)
+  io_test_program(ffmpeg_read_test ${_io_ffmpeg_read_test_args})
   if(IO_BASH)
     # (about 290 s on a recent Mac, 2026-11-23, of which about 15 s for the forward-request clips of #311; MS Windows
     # runners are much slower)
@@ -189,6 +191,16 @@ if(_io_t_ffmpeg)
             COMMAND "${IO_BASH}" "${T}/run_ffmpeg_read_test.sh")
     # test-ffmpeg-strict: its strict mode (FFMPEG_READ_TEST_STRICT, #198), with ffmpeg stubs (no clip, a few seconds)
     io_test(test-ffmpeg-strict COMMAND "${IO_BASH}" "${T}/ffmpeg_read_strict_test.sh")
+    # test-ffmpeg-leaks-asan (#519): the AddressSanitizer harness reads one clip with LeakSanitizer on, which the other
+    # ASan tests turn off (_io_asan_env). Linux only: Apple clang's AddressSanitizer has no LeakSanitizer ("detect_leaks
+    # is not supported on this platform"), and MinGW has no sanitizer runtime.
+    if(IO_TESTS_SANITIZERS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      io_test_program(ffmpeg_read_test_asan ${_io_ffmpeg_read_test_args} SANITIZE ${_io_asan})
+      # (detect_leaks=1 last: the last value of an option wins)
+      io_test(test-ffmpeg-leaks-asan ENV "FFMPEG_READ_TEST_BIN=$<TARGET_FILE:ffmpeg_read_test_asan>"
+              "ASAN_OPTIONS=$ENV{ASAN_OPTIONS}:detect_leaks=1"
+              COMMAND "${IO_BASH}" "${T}/run_ffmpeg_leak_test.sh")
+    endif()
   endif()
 endif()
 
@@ -280,6 +292,9 @@ if(TARGET io_tests_ofx)
   io_render_test(test-writeffmpeg-begin-failure --begin-failure)
   # test-readffmpeg-timecode (#206): the Start Timecode param shows the timecode of the file (written by the ffmpeg CLI)
   io_render_test(test-readffmpeg-timecode --readffmpeg-timecode OUT "${B}/.render_out.i206")
+  # test-readffmpeg-info (#520): the File Info and Frame Info buttons show the properties of the file and of the frame
+  # at the time (an interlaced MPEG-2 MOV with a drop-frame timecode, written by the ffmpeg CLI)
+  io_render_test(test-readffmpeg-info --readffmpeg-info OUT "${B}/.render_out.i520")
   # test-readffmpeg-destroy-closes-file (#290): DestroyInstance closes the movie file, before Unload
   io_render_test(test-readffmpeg-destroy-closes-file --destroy-closes-file OUT "${B}/.render_out.mov.i290.mov")
   # test-readffmpeg-views-concurrent (#291): concurrent renders of the views of a movie with one video stream per view
