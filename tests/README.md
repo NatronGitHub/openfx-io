@@ -85,6 +85,7 @@ test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd warning (#171); PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82)
+test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (OpenColorIO older than 2.2, or no lcms2), From OCIO Colour Space fails the render with its message
 test-writer-remove-partial-file # a failed or aborted render of an image file leaves no partial file (#251; the WritePNG part: not on MS Windows, needs libpng)
 test-swscale-exact # ReadFFmpeg/WriteFFmpeg Y'CbCr <-> RGB conversions give exact values (#207, #220, #316)
@@ -505,6 +506,16 @@ has a jpegxl plug-in (else a `SKIPPED:` line): the Quality param must be visible
 quality, 100, must be lossless (the same pixels as a 16-bit TIFF file of the same image); quality 50 must be lossy,
 and smaller with OpenImageIO 3.0.12, 3.1.7 or later, which map the quality to a JPEG XL distance as libjxl does
 (OpenImageIO [#4933](https://github.com/AcademySoftwareFoundation/OpenImageIO/pull/4933)).
+
+`test-writeoiio-clip-prefs` (issue #536) runs `ofx_render_test OUT --writeoiio-clip-prefs`, in a multi-planar host
+(dynamic choices), in the Writer and the General contexts. WriteOIIO hides Output Components while its output plane
+can not be found. Here Output Components is RGB, and the Source clip is RGBA: a first `getClipPreferences`, while the
+Source clip has no planes, must hide it; once the clip has its Color plane, a single `getClipPreferences` must show it,
+show the Process R, G and B checkboxes (A hidden), and ask for RGB on the Source and Output clips; in the Writer
+context, where the OFX spec does not let an effect remap them (issue #538), RGB or nothing. The render, with the images
+that the clip preferences ask for, must write a PNG file with 3 channels. Before the fix, WriteOIIO showed Output
+Components after GenericWriter had read it as hidden, so that call set none of these, and the file had the 4 channels
+of the input.
 
 `test-writer-remove-partial-file` (issue #251) runs `ofx_render_test OUT --writer-remove-partial-file`. With
 "Overwrite" unchecked, a render takes an existing file for a written frame and skips it, so a failed or aborted render
