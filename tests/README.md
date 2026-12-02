@@ -1595,7 +1595,11 @@ Frame counts and timestamps of the other clips:
   PNG pipe with two damaged frames, whose frame times show the previous frame (a request just before a
   keyframe of H.264 or HEVC sought twice: the index is on the DTS, and the frames are later by the decoder delay,
   [#490](https://github.com/NatronGitHub/openfx-io/issues/490); the same for 240 frames of H.264 with B-frames in AVI); an
-  H.264 stream cut at its 6th packet must count and give the 216 frames from its first keyframe, as the ffmpeg CLI;
+  H.264 stream cut at its 6th packet must count and give the 216 frames from its first keyframe, as the ffmpeg CLI, and
+  so must an HEVC stream cut at its 6th packet, whose first keyframe is an open-GOP CRA picture: the decoder does not
+  output the 3 RASL pictures after it, and the reader counted them, so that frame 1 failed
+  ([#492](https://github.com/NatronGitHub/openfx-io/issues/492)), and an H.264 stream with open GOPs cut at its 6th
+  packet (216 frames: the decoder does not output the 2 leading B-frames of its first I-frame; it counted 218);
   opening a 15 MB 1920x1080 H.264 elementary stream must read it once, plus what `avformat_find_stream_info()` reads (at
   most 7/4 of its size; the file was read twice). Field-coded H.264 (two packets per frame, and unpaired fields) is not
   tested: no encoder of the ffmpeg CLI writes it;
@@ -1671,7 +1675,19 @@ sequential decode by pts, `-f framemd5`); otherwise it prints a `NOTE: ` line th
 decoder; not a skip, so it neither counts nor fails strict mode), and still runs the other checks, which hold either way. Every frame must be the sequential one, in every
 order, with 1 and 8 decoder threads: a request whose seek lands on a keyframe whose frame the decoder does not output
 decodes from two keyframes before. Decoding every frame in reverse order must read at most 120 times the file (about
-85 measured; 54 before).
+85 measured; 54 before). The same clip with damage, in MP4 and remuxed to Matroska (issue
+[#516](https://github.com/NatronGitHub/openfx-io/issues/516)): after the damage, the decoder restarted at each keyframe
+before it could recover from the previous one (it outputs nothing until the recovery frame count), and every frame
+after the damage failed. It now goes on from the first recovery point after the damage, and the frames are used from
+the second keyframe after it, in every order, with 1 and 8 decoder threads. With the first (and only) IDR picture
+damaged, frames 1-72 must fail and frames 73-240 must be those of the clean file (the `ffmpeg` CLI outputs frames
+43-240). With packet 80 damaged (frame 81), the restart is at frame 97, a recovery point whose frame_num is 0: every
+frame must be that of a reference made from the clean file with frames 81-144 frozen on frame 80 (`freezeframes`, in
+FFV1), since the damaged frame and the frames up to the restart point show frame 80; from the first keyframe after the
+restart (frame 121) to frame 144, the decoder outputs wrong frames without any flag
+([#442](https://github.com/NatronGitHub/openfx-io/issues/442)), which is why the second keyframe is the restart point.
+This holds for intra refresh without B-frames: with B-frames, libx264's refresh spans the next keyframe, and the reader
+still restarts the decoder at each keyframe after the damage (every later frame fails, but none is wrong).
 VFR clips with timestamp gaps (24 fps Matroska, MP4 and MOV, as in screen recordings
 or phone videos with dropped frames) have gaps after a B-frame (24 frames, 2 frames
 apart after frame 12), after the first GOP (frames 8-12 missing), and at the end (a
