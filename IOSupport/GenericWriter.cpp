@@ -202,7 +202,7 @@ GenericWriterPlugin::GenericWriterPlugin(OfxImageEffectHandle handle,
     , _inputPremultSet(NULL)
 #ifdef OFX_IO_USING_OCIO
     , _outputSpaceSet(NULL)
-    , _ocio(new GenericOCIO(this))
+    , _ocio() // (set at the end of the constructor, #531)
 #endif
     , _extensions(extensions)
     , _supportsRGBA(supportsRGBA)
@@ -282,6 +282,11 @@ GenericWriterPlugin::GenericWriterPlugin(OfxImageEffectHandle handle,
     if (supportsRGBA) {
         _outputComponentsTable.push_back(ePixelComponentRGBA);
     }
+#ifdef OFX_IO_USING_OCIO
+    // last, and assigned only once constructed: its constructor sets params, and a host may send instanceChanged for
+    // them during kOfxActionCreateInstance (#531), which changedParam() ignores while _ocio is NULL
+    _ocio.reset(new GenericOCIO(this));
+#endif
 }
 
 GenericWriterPlugin::~GenericWriterPlugin()
@@ -2482,6 +2487,13 @@ GenericWriterPlugin::changedParam(const InstanceChangedArgs& args,
                                   const string& paramName)
 {
 #ifdef OFX_IO_USING_OCIO
+    if (!_ocio) {
+        // #531: a host sent kOfxActionInstanceChanged for a setValue of the GenericOCIO constructor (see the end of
+        // the constructor), during kOfxActionCreateInstance, which is beyond the spec ("kOfxActionCreateInstance has
+        // been called on the instance handle", ofxCore.h): the factory's createInstance() restores the state from the
+        // params afterwards (restoreStateFromParams())
+        return;
+    }
     // (GenericOCIO may set keys on the colorspace params, e.g. from outputFileChanged())
     GenericOCIO::InstanceChanged ocioInstanceChanged(_ocio.get());
     bool colorspaceSetByUser = false;
@@ -2685,7 +2697,12 @@ GenericWriterPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
             refreshRGBAParamsFromOutputComponents();
         }
 
-        // Set output pixel components to match what will be output if the choice is not All
+        // Set output pixel components to match what will be output if the choice is not All.
+        // A deviation from the spec in every context but General, kept for Natron, which creates writers in the Writer
+        // context and relies on it for Output Components (#538): "In all contexts, except for the general context,
+        // mandated input clips cannot have their component types remapped, nor can the output"
+        // (ofxClipPreferences.rst). A host that ignores the remap gives the input's components, which render()'s
+        // packing (the Process checkboxes) handles for a single plane.
         clipPreferences.setClipComponents(*_inputClip, comps);
         clipPreferences.setClipComponents(*_outputClip, comps);
         PreMultiplicationEnum premult = _inputClip->getPreMultiplication();

@@ -6638,6 +6638,11 @@ WriteFFmpegPlugin::changedParam(const InstanceChangedArgs& args,
     updatePersistentMessage();
 }
 
+// It does not call GenericWriterPlugin::changedClip() (since d5bd9598, 2017), so connecting the input runs none of it:
+// no clearPersistentMessage() (which the base needs for Nuke to render again after an error), no plane menus, no FPS
+// (setOutputFrameRate()), no Input Premult, no refresh from Output Components. A loaded project keeps its saved FPS
+// whatever the host does, and a new instance keeps the default until Reset FPS (#521; test-writer-input-connect).
+// Whether it should call the base is an open decision (#548).
 void
 WriteFFmpegPlugin::changedClip(const InstanceChangedArgs& /*args*/,
                                const string& clipName)

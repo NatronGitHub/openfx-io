@@ -20,8 +20,8 @@ the others, and `assert()` enabled), whatever the build type. Each ctest test is
 of runs shares a name prefix (`test-<name>`, plus a suffix for each further run: `test-ofx-entrypoints` and
 `test-ofx-actions` are `test-ofx`; `test-ocio-anim`, `test-ocio-anim-not-natron` and the `test-ocio-anim-fuzz-*`
 runs are `test-ocio-anim`; `test-ofx14`, `test-ofx14-11`, `test-ofx14-gl`, `test-ofx14-resolve`, `test-ofx14-full`,
-`test-ofx14-11-setvalue`, `test-ofx14-full-setvalue`, `test-ofx14-scale075` and `test-ofx14-scale05` are
-`test-ofx14`; `test-ofx14-scan` and `test-ofx14-scan-full` are `test-ofx14-scan`; `test-ofx14-rowbytes` and `test-ofx14-rowbytes-full` are `test-ofx14-rowbytes`;
+`test-ofx14-11-setvalue`, `test-ofx14-full-setvalue`, `test-ofx14-full-setvalue-create`, `test-ofx14-scale075`
+and `test-ofx14-scale05` are `test-ofx14`; `test-ofx14-scan` and `test-ofx14-scan-full` are `test-ofx14-scan`; `test-ofx14-rowbytes` and `test-ofx14-rowbytes-full` are `test-ofx14-rowbytes`;
 `test-runscript-win32` (MS Windows only), `test-runscript-output` and `test-runscript-render` (POSIX only) are
 `test-runscript`). A test is only added if the bundle has the plug-ins
 it links (e.g. `test-seexpr`, with the SeExpr of the build). The programs run in `build/tests`, where they write their
@@ -84,7 +84,7 @@ test-writeffmpeg-alpha-follow-ups # WriteFFmpeg: alpha-dropped warning, persiste
 test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while other threads wait (#288)
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
-test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd warning (#171); PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82)
+test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd warning (#171); PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
 test-writer-remove-partial-file # a failed or aborted render of an image file leaves no partial file (#251; the WritePNG part: not on MS Windows, needs libpng)
@@ -108,7 +108,7 @@ test-writer-overlapping-begin-end # WriteFFmpeg: the end of a rejected begin (or
 test-writer-image-overlapping-begins # two overlapping one-frame sequence renders of an image writer both succeed (#470)
 test-writer-file-change-during-render # WriteFFmpeg: a file change from .mov to .png during a render doesn't block the next one (#470)
 test-writeffmpeg-interactive # WriteFFmpeg writes a movie when the host sets kOfxPropIsInteractive for several frames (#460)
-test-writer-input-connect # connecting the input keeps the Input Premult that the user set (#457), and the Output Components (#522)
+test-writer-input-connect # connecting the input keeps the Input Premult that the user set (#457), the Output Components (#522), and WriteFFmpeg's saved FPS (#521)
 test-writer-input-connect-ubsan-debug # the same in a DEBUG build, with UBSan (#522; IO_TESTS_SANITIZERS)
 test-spec-statuses # the writers fail with kOfxStatFailed and a message; the test host brackets instanceChanged (#473, #474)
 test-writer-int-ranges # GenericWriter and WriteFFmpeg with host values out of the range of int, with UBSan (#184)
@@ -493,8 +493,11 @@ channels and views, without the limit. A failed render leaves no partial file (#
 OpenImageIO writes by name, although the plug-in gives it a proxy: a 2-view EXR (the test host has 2 views) with
 Parts "Split Views,Layers" and "Split Views" (multi-part; with a single layer, both write a part per view) and
 "Single Part" (8 channels), and a JPEG 2000 file with the htj2k256 compression (OpenJPH). Each file must be read back
-by OpenImageIO, with its parts, channels and views. Without OpenJPH, the JPEG 2000 case prints a `SKIP:` line, and the
-result is "PASS (1 case skipped)".
+by OpenImageIO, with its parts, channels and views, and Output Components must be shown (issue #540: in this
+multi-planar host, the Source clip has its Color plane, `kFnOfxImageEffectPropComponentsPresent`, as in Natron, so
+the output plane is found; these renders used to go through the hidden path). One more multi-part EXR case gives
+the Source clip no planes, as a multi-planar host may: Output Components stays hidden, and the file is still
+written. Without OpenJPH, the JPEG 2000 case prints a `SKIP:` line, and the result is "PASS (1 case skipped)".
 It then writes an EXR file with the zstd compression (issue #171). OpenImageIO < 3.2.1, or one built with OpenEXR
 < 3.5, writes zip instead without an error: if the file read back is not zstd, the render must end with a persistent
 warning that names zstd, and otherwise with no warning. The next render of the same instance, with the zip
@@ -703,7 +706,9 @@ WritePFM (GenericWriter) is connected with a user edit (`kOfxActionInstanceChang
 hosts do when they load a project. On a new instance, its premultiplication sets Input Premult, also for another
 input; once the user set Input Premult (a user edit of the param), connecting an input keeps it. An instance created
 with the saved values of a project in which the user set it (`inputPremultSet`) keeps it when the input is connected.
-Output Components set to RGB is kept when an RGBA input is connected (issue #522). `test-writer-input-connect-ubsan-debug` (with `IO_TESTS_SANITIZERS`) runs the same in
+Output Components set to RGB is kept when an RGBA input is connected (issue #522). A WriteFFmpeg instance created with
+the saved FPS of a project (30) keeps it when a 25 fps input is connected (issue #521: WriteFFmpeg's `changedClip()`
+does not call GenericWriter's, whose `setOutputFrameRate()` would set it). `test-writer-input-connect-ubsan-debug` (with `IO_TESTS_SANITIZERS`) runs the same in
 `ofx_render_test_ubsan_debug`, a DEBUG build with UBSan's checks of `ofx_render_test_ubsan`: on master, DEBUG builds
 set the Output Components from the input.
 
@@ -785,6 +790,10 @@ host of `ofx_test_host.h`, linked with `GenericReader.cpp` and its dependencies 
   (`x2 = 1920 * 40/33`) converts back to 1921 pixels with IEEE division (1920.0000000000002) and to 1920 in a host
   built with fast-math: renders of windows of both pixel RoDs must not call `refreshFrameBounds()`. The two pixel RoDs
   are given, not computed, so that the test is the same at `-Ofast`.
+* **A RoD one pixel larger than the frame bounds, at 1920 pixels and near INT_MAX and INT_MIN** (#532): on each side,
+  a render of a window in the host's RoD and across its larger side must call `refreshFrameBounds()` once, and a
+  render with an up-to-date RoD not at all. GenericReader's shrink of the host's RoD before its conversion to pixels
+  was 1e-6 relative, so more than a pixel above about 1e6; it is now at most 1e-2 (the same below 1e4).
 * **Time Offset frame mode** (#260): the user's time offset is kept when the file changes to a sequence with another
   first frame, with or without `originalFrameRange` (Natron sets it first); the starting time follows. In Starting
   Time mode, the starting time is kept.
@@ -1149,10 +1158,14 @@ host:
   project). `test-ofx14-11-setvalue` runs SeNoise in the OFX 1.1 host with `OFX14_SETVALUE_CHANGED=2`: also during
   `kOfxActionCreateInstance`, which is beyond the spec (`kOfxActionInstanceChanged` requires that
   `kOfxActionCreateInstance` "has been called on the instance handle", `ofxCore.h`), but which SeNoise handles: its
-  conversion of its default center to the project centre must not set its "center changed" flag. Only SeNoise: the
-  readers and writers (GenericReader, GenericWriter) crash with 2, because the `GenericOCIO` constructor sets params
-  while their members are initialized, and their `changedParam()` uses it before it is assigned. In every host, a new source (twice as
-  large) must re-centre SeNoise's center, with the flag still clear;
+  conversion of its default center to the project centre must not set its "center changed" flag. In every host, a new
+  source (twice as large) must re-centre SeNoise's center, with the flag still clear;
+* instanceChanged during `kOfxActionCreateInstance` for every plug-in (`test-ofx14-full-setvalue-create`, the full
+  host with `OFX14_SETVALUE_CHANGED=2`, [#531](https://github.com/NatronGitHub/openfx-io/issues/531)): the readers and
+  writers (GenericReader, GenericWriter) crashed, because the `GenericOCIO` constructor sets params and their
+  `changedParam()` used it before it was assigned; they now create it last in their constructor and ignore the action
+  until then. The OCIO plug-ins have the same pattern, which a default instance doesn't reach (their `GenericOCIO`
+  sets no param then, [#549](https://github.com/NatronGitHub/openfx-io/issues/549));
 * render scales 0.75 (not a power of two) and 0.5 (`OFX14_SCALE`: the render scale of the plug-ins that support
   multiple resolutions, except the writers, which render at scale 1 only, `test-writer-render-scale`): the readers
   read the writers' files at that scale, and every plug-in that supports multiple resolutions writes its whole render

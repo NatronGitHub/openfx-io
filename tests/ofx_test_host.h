@@ -159,9 +159,10 @@ bool gResetDisplayRangeOnSetRange = false;
 // (OfxEffectInstance::knobChanged() returns early before that; Natron delivers a change made on another thread later,
 // on its main thread, and sends none while it loads a project). 2: also during kOfxActionCreateInstance, beyond the
 // spec (kOfxActionInstanceChanged requires that "kOfxActionCreateInstance has been called on the instance handle",
-// ofxCore.h), as a robustness stress: SeNoise's constructor handles it; the readers and writers don't (the GenericOCIO
-// constructor sets params while GenericReader's or GenericWriter's members are initialized, and their changedParam()
-// uses that GenericOCIO before it is assigned). 0 (the default): never, as the other tests expect.
+// ofxCore.h), as a robustness stress: SeNoise's constructor handles it, and so do the readers and writers (#531: the
+// GenericOCIO constructor sets params, and their changedParam() used that GenericOCIO before it was assigned; it now
+// ignores the action until then). The OCIO plug-ins still have that pattern, which a default instance doesn't reach
+// (#549). 0 (the default): never, as the other tests expect.
 int gInstanceChangedOnSetValue = 0;
 double gProjectSize[2] = { 0., 0. };   // of the last setInstanceProps()
 double gProjectOffset[2] = { 0., 0. };
@@ -778,7 +779,10 @@ inline int bytesPerComponent(const char* depth) { return !std::strcmp(depth, kOf
 // The image of clip c (what clipGetImage returns): w x h pixels from (0, 0), with components comps and depth depth,
 // in a buffer of zeros, with the rows of gRowLayout (a padded row ends with 3 components of kRowPadByte); the clip's
 // props are set to the same format, its RoD to the image and its frame range to 1..1000. premultOpaque: Opaque, else
-// PreMultiplied.
+// PreMultiplied. In a multi-planar host (setMultiPlanarHost()), a connected input clip also gets its Color plane
+// (kFnOfxImageEffectPropComponentsPresent), as Natron gives an input clip the planes of its input (#540): without it,
+// a multi-planar writer can not find its output plane, and hides Output Components. A test of a clip without planes
+// erases it after this call.
 void setupClipImage(Clip* c, int w, int h, const char* comps, const char* depth, bool premultOpaque)
 {
     const bool padded = (gRowLayout == RowLayout::ePadded) || (gRowLayout == RowLayout::eTopDownPadded);
@@ -817,6 +821,11 @@ void setupClipImage(Clip* c, int w, int h, const char* comps, const char* depth,
     double fr[2] = { 1., 1000. }; pSetDoubleN(cp, kOfxImageEffectPropFrameRange, 2, fr);
     pSetString(cp, kOfxImageClipPropFieldOrder, 0, kOfxImageFieldNone);
     pSetInt(cp, kOfxImageClipPropContinuousSamples, 0, 0);
+    int multiPlanar = 0;
+    if (c->connected && (c->name != kOfxImageEffectOutputClipName)
+        && (pGetInt(PH(&gHostProps), kFnOfxImageEffectPropMultiPlanar, 0, &multiPlanar) == kOfxStatOK) && multiPlanar) {
+        pSetString(cp, kFnOfxImageEffectPropComponentsPresent, 0, kFnOfxImagePlaneColour);
+    }
 }
 
 // The bytes of row y (0: the bottom row) of the image of setupClipImage()
