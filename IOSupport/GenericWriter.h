@@ -53,6 +53,9 @@ namespace IO {
 #define kGenericWriterViewDefault -2 // Indicates that we want to render what the host request via the render action (the default)
 #define kGenericWriterViewAll -1 // the write will write all views when rendering view 0
 
+// The name of the Clip To RoD param, which a writer may describe further in its describeInContext() (#559)
+#define kParamClipToRoD "clipToRoD"
+
     /**
      * @brief A generic writer plugin, derive this to create a new writer for a specific file format.
      * This class propose to handle the common stuff among writers:

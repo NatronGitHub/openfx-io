@@ -24,6 +24,8 @@
  *
  *  - render scale 1/2: GenericReader decodes a full-resolution window into its buffer, then downscales it; decode()
  *    gets a render scale of 1 (ReadOIIO and ReadPFM assert it, #160)
+ *  - ReadOIIO, tiled MIP-mapped EXR and TIFF files at render scales 1/2, 1/4 and 1/8: the pixels of the file's MIP
+ *    level, where its pixels are exactly the boxes that GenericReader halves into one (#72)
  *  - render windows narrower than the image (a few columns, a few rows, a box, a pixel, at the edges), at scale 1
  *    (decode() writes in the output image, or in GenericReader's buffer if the image is premultiplied by
  *    GenericReader) and 1/2 (GenericReader's buffer): only the window is written, with the pixels of the whole
@@ -67,6 +69,7 @@
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
+#include "ofxsCoords.h"
 
 #include <OpenImageIO/imageio.h>
 #ifdef HAVE_PNG
@@ -1874,6 +1877,201 @@ testMultiPart(OfxPlugin* p,
 
 } // namespace
 
+// ReadOIIO, tiled MIP-mapped files (#72): at the render scale 1/2^L, ReadOIIO reads the file's MIP level L (or the
+// largest one below that it can), which GenericReader then halves, instead of GenericReader halving level 0 L times.
+// Each level of the files has its own pixels (level 0's plus 10 * level), so the output shows which level was read. A
+// level is read only if its pixels are exactly the boxes of 2^L pixels of level 0 that GenericReader halves into one:
+// the left and top edges of the data window (in OFX coordinates, y up) on multiples of 2^L, and its size 2^L times the
+// level's (no rounding). The RoD at each scale is the full-resolution file's, and the render at scale 1 is level 0.
+// Also narrow windows at scale 1/2 (partial tiles), and an UnPreMultiplied RGBA file (premultiplied after the level).
+void
+testMipLevels(OfxPlugin* p,
+              const std::string& dir)
+{
+    const std::string title = "ReadOIIO MIP levels";
+    if (!selected(title)) {
+        return;
+    }
+    std::printf("==== %s (#72) ====\n", title.c_str());
+    struct Case {
+        const char* name;
+        const char* ext;
+        int width, height; // the display window
+        int dataW, dataH; // the data window, at (0,0) (y down)
+        int nchannels; // 3: RGB, read Opaque; 4: RGBA, read UnPreMultiplied
+        int edgePixels; // ReadOIIO's Edge Pixels param (2: Repeat, no black border)
+        bool narrow; // also narrow windows at scale 1/2
+    };
+    const Case cases[] = {
+        // levels 1 to 3 exact
+        { "exr", ".exr", 64, 48, 64, 48, 3, 0, false },
+        { "tiff", ".tif", 64, 48, 64, 48, 3, 0, true },
+        { "exr-rgba", ".exr", 64, 48, 64, 48, 4, 0, false },
+        // a data window smaller than the display window, y from 8 to 48 (y up): levels 1 and 2, then level 2 halved
+        // (60 is not a multiple of 8)
+        { "exr-datawindow", ".exr", 64, 48, 60, 40, 3, 2, false },
+        // an odd width: no level (the levels were rounded), level 0 halved
+        { "exr-oddwidth", ".exr", 61, 44, 61, 44, 3, 0, false },
+        // 46 rows: level 1, then level 1 halved (46 is not a multiple of 4)
+        { "exr-height46", ".exr", 64, 46, 64, 46, 3, 0, false },
+    };
+    // the value of the level `level`, at its pixel (i, j) (j down from the top row), channel c (alpha: no offset)
+    const auto levelValue = [](int level, int i, int j, int c) { return floatValue(i, j, c) + ((c == 3) ? 0.f : 10.f * level); };
+    for (const Case& c : cases) {
+        const std::string path = dir + "/miplevels-" + c.name + c.ext;
+        // every level, down to 1 pixel wide or high, rounded down (OpenEXR's MIPMAP_LEVELS and ROUND_DOWN, which
+        // OpenImageIO writes for a "Plain Texture"; TIFF: reduced-image subfiles)
+        int nLevels = 1;
+        for (int w = c.dataW, h = c.dataH; (w > 1) && (h > 1); w /= 2, h /= 2) {
+            ++nLevels;
+        }
+        {
+            std::unique_ptr<OIIO::ImageOutput> out(OIIO::ImageOutput::create(path));
+            // (else, e.g. TIFF in some OpenImageIO versions: subimages marked as reduced images, as maketx writes them)
+            const bool mipmap = out && out->supports("mipmap");
+            bool written = out && (mipmap || out->supports("appendsubimage"));
+            std::printf("  %s: levels written as %s\n", c.name, mipmap ? "MIP levels" : "reduced-image subimages");
+            for (int level = 0; written && (level < nLevels); ++level) {
+                const int w = (std::max)(1, c.dataW >> level), h = (std::max)(1, c.dataH >> level);
+                OIIO::ImageSpec spec(w, h, c.nchannels, OIIO::TypeDesc::FLOAT);
+                spec.full_width = level ? w : c.width; // (OpenEXR has one display window, level 0's)
+                spec.full_height = level ? h : c.height;
+                spec.tile_width = 16;
+                spec.tile_height = 16;
+                spec.attribute("textureformat", "Plain Texture");
+                if (c.nchannels == 4) {
+                    spec.alpha_channel = 3;
+                }
+                if (level && !mipmap) {
+                    spec.attribute("tiff:SubFileType", 1); // FILETYPE_REDUCEDIMAGE
+                }
+                std::vector<float> pixels;
+                for (int j = 0; j < h; ++j) {
+                    for (int i = 0; i < w; ++i) {
+                        for (int k = 0; k < c.nchannels; ++k) {
+                            pixels.push_back(levelValue(level, i, j, k));
+                        }
+                    }
+                }
+                written = out->open(path, spec, level ? (mipmap ? OIIO::ImageOutput::AppendMIPLevel : OIIO::ImageOutput::AppendSubimage) : OIIO::ImageOutput::Create)
+                    && out->write_image(OIIO::TypeDesc::FLOAT, pixels.data());
+            }
+            written = written && out->close();
+            if (!written) {
+                check(false, "%s: write the MIP-mapped file: %s", c.name, out ? out->geterror().c_str() : OIIO::geterror().c_str());
+
+                continue;
+            }
+        }
+        // the frame bounds at full resolution (OFX, y up)
+        const OfxRectI frame = { 0, c.height - c.dataH, c.dataW, c.height };
+        for (int L = 0; L <= 3; ++L) {
+            const int pot = 1 << L;
+            // The expected image: the level m that is read, halved L - m times with a 2x2 box cut by the edges (as
+            // GenericReader's halving), then premultiplied (RGBA: the mean colour times the mean alpha)
+            int m = (std::min)(L, nLevels - 1);
+            while ((m > 0)
+                   && (((frame.x1 % (1 << m)) != 0) || ((frame.y2 % (1 << m)) != 0) || ((c.dataW % (1 << m)) != 0) || ((c.dataH % (1 << m)) != 0))) {
+                --m;
+            }
+            OfxRectI b = OFX::Coords::downscalePowerOfTwoSmallestEnclosing(frame, (unsigned int)m);
+            std::vector<double> v((size_t)(b.x2 - b.x1) * (b.y2 - b.y1) * 4);
+            for (int y = b.y1; y < b.y2; ++y) {
+                for (int x = b.x1; x < b.x2; ++x) {
+                    for (int k = 0; k < 4; ++k) {
+                        v[((size_t)(y - b.y1) * (b.x2 - b.x1) + (x - b.x1)) * 4 + k] = (k < c.nchannels) ? levelValue(m, x - b.x1, b.y2 - 1 - y, k) : 1.;
+                    }
+                }
+            }
+            for (int l = m; l < L; ++l) {
+                const OfxRectI nb = OFX::Coords::downscalePowerOfTwoSmallestEnclosing(b, 1);
+                std::vector<double> nv((size_t)(nb.x2 - nb.x1) * (nb.y2 - nb.y1) * 4);
+                for (int y = nb.y1; y < nb.y2; ++y) {
+                    for (int x = nb.x1; x < nb.x2; ++x) {
+                        for (int k = 0; k < 4; ++k) {
+                            double sum = 0.;
+                            int n = 0;
+                            for (int dy = 0; dy < 2; ++dy) {
+                                for (int dx = 0; dx < 2; ++dx) {
+                                    const int sx = 2 * x + dx, sy = 2 * y + dy;
+                                    if ((sx >= b.x1) && (sx < b.x2) && (sy >= b.y1) && (sy < b.y2)) {
+                                        sum += v[((size_t)(sy - b.y1) * (b.x2 - b.x1) + (sx - b.x1)) * 4 + k];
+                                        ++n;
+                                    }
+                                }
+                            }
+                            nv[((size_t)(y - nb.y1) * (nb.x2 - nb.x1) + (x - nb.x1)) * 4 + k] = sum / n;
+                        }
+                    }
+                }
+                b = nb;
+                v.swap(nv);
+            }
+            if (c.nchannels == 4) {
+                for (size_t i = 0; i < v.size(); i += 4) {
+                    v[i] *= v[i + 3];
+                    v[i + 1] *= v[i + 3];
+                    v[i + 2] *= v[i + 3];
+                }
+            }
+            // the whole RoD, and at scale 1/2 narrow windows: a box across tiles, the bottom rows, the last column
+            std::vector<std::pair<const char*, OfxRectI>> windows = { { "the RoD", OfxRectI() } };
+            if (c.narrow && (L == 1)) {
+                windows.push_back({ "a box", OfxRectI { 5, 7, 21, 19 } });
+                windows.push_back({ "the bottom rows", OfxRectI { b.x1, b.y1, b.x2, b.y1 + 3 } });
+                windows.push_back({ "the last column", OfxRectI { b.x2 - 1, b.y1, b.x2, b.y2 } });
+            }
+            for (auto& w : windows) {
+                Reader r;
+                if (!r.create(p, path, (c.nchannels == 4) ? 2 : 0)) { // (Opaque, or UnPreMultiplied)
+                    check(false, "%s: create", c.name);
+
+                    continue;
+                }
+                setOverrideInt(&r.ctx, "edgePixels", c.edgePixels);
+                const double scale = 1. / pot;
+                const OfxStatus st = r.getRoD(scale);
+                // the full-resolution frame bounds at the scale (enclosing)
+                const OfxRectI e = OFX::Coords::downscalePowerOfTwoSmallestEnclosing(frame, (unsigned int)L);
+                check(ok(st) && (r.rod.x1 == e.x1) && (r.rod.y1 == e.y1) && (r.rod.x2 == e.x2) && (r.rod.y2 == e.y2),
+                      "%s, scale 1/%d: RoD (%d,%d)-(%d,%d), expected (%d,%d)-(%d,%d)", c.name, pot, r.rod.x1, r.rod.y1, r.rod.x2,
+                      r.rod.y2, e.x1, e.y1, e.x2, e.y2);
+                if (!ok(st)) {
+                    continue;
+                }
+                const OfxRectI window = (w.first == windows[0].first) ? r.rod : w.second;
+                r.setImage(r.rod, scale, false);
+                const OfxStatus rst = r.render(window, scale, false);
+                check(ok(rst), "%s, scale 1/%d, %s: render = %d %s", c.name, pot, w.first, rst, gPersistentError.c_str());
+                if (!ok(rst)) {
+                    continue;
+                }
+                int bad = 0;
+                for (int y = r.rod.y1; y < r.rod.y2; ++y) {
+                    for (int x = r.rod.x1; x < r.rod.x2; ++x) {
+                        const float* px = r.pixel(x, y);
+                        const bool inside = (x >= window.x1) && (x < window.x2) && (y >= window.y1) && (y < window.y2);
+                        for (int k = 0; k < 4; ++k) {
+                            if (!inside) {
+                                if (!isUnwrittenBits(px + k) && (++bad <= 3)) {
+                                    std::printf("    (%d,%d) channel %d: %g, out of the window\n", x, y, k, px[k]);
+                                }
+                                continue;
+                            }
+                            const double expected = v[((size_t)(y - b.y1) * (b.x2 - b.x1) + (x - b.x1)) * 4 + k];
+                            if ((std::fabs(px[k] - expected) > 1e-4 * (std::max)(1., std::fabs(expected))) && (++bad <= 3)) {
+                                std::printf("    (%d,%d) channel %d: %g, expected %g\n", x, y, k, px[k], expected);
+                            }
+                        }
+                    }
+                }
+                check(bad == 0, "%s, scale 1/%d, %s: the pixels of level %d%s (%d wrong)", c.name, pot, w.first, m,
+                      (m < L) ? ", halved" : "", bad);
+            }
+        }
+    }
+}
+
 int
 main(int argc,
      char** argv)
@@ -1978,6 +2176,8 @@ main(int argc,
     testScales(oiio, dir, "datawindow", exr);
     testScales(oiio, dir, "datawindow-tiled", exrTiled);
     testScales(pfm, dir, "rgb", pfmRGB);
+    // tiled MIP-mapped files, at scales 1/2, 1/4 and 1/8 (#72)
+    testMipLevels(oiio, dir);
 #ifdef HAVE_PNG
     testScales(png, dir, "rgba", pngRGBA);
 #endif

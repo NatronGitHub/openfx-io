@@ -143,7 +143,6 @@ enum FormatTypeEnum {
 
 #define kParamOutputSpaceLabel "File Colorspace"
 
-#define kParamClipToRoD "clipToRoD"
 #define kParamClipToRoDLabel "Clip To RoD"
 #define kParamClipToRoDHint "When checked, the portion of the image written will be the region of definition of the image in input and not the format " \
                             "selected by the Output Format parameter.\n"                                                                                \

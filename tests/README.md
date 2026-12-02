@@ -90,7 +90,7 @@ test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd warning (#171); PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
-test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0); the Metadata param, typed and guessed attributes, refused and invalid lines (#81)
+test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the Metadata param, typed and guessed attributes, refused and invalid lines (#81)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
 test-writer-remove-partial-file # a failed or aborted render of an image file leaves no partial file (#251; the WritePNG part: not on MS Windows, needs libpng)
@@ -121,7 +121,7 @@ test-writer-int-ranges # GenericWriter and WriteFFmpeg with host values out of t
 test-readffmpeg-views-concurrent # ReadFFmpeg: concurrent renders of the views of a stereo movie get their own view (#291)
 test-readffmpeg-views-concurrent-tsan # the same with ThreadSanitizer
 test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs)
-test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile() hooks
+test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getMipmapLevel() hooks (#96, #163, #232, #72)
 test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457)
 test-ocio-filetransform # OCIOFileTransform's CCC Id param, with AddressSanitizer
 test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402)
@@ -140,7 +140,7 @@ test-exr      # ReadEXR: pixels, data/display windows, UINT, truncated file, con
 test-exr-tsan # test-exr, built with ThreadSanitizer
 test-exr-ubsan # test-exr, built with UndefinedBehaviorSanitizer
 test-exr-tsan-debug # test-exr and test-reader-hooks, DEBUG builds with ThreadSanitizer
-test-reader-window # ReadOIIO, ReadPFM, ReadPNG: narrow render windows, render scales (1/2, 1/4, 0.75, 1/3, 0.5 x 0.75, 1 x 0.5, 2), rewritten files, ReadOIIO windows at the limits of int (#466, #485), ReadOIIO display window params shown for the formats with a display window (#335) (ASan, UBSan, guard pages)
+test-reader-window # ReadOIIO, ReadPFM, ReadPNG: narrow render windows, render scales (1/2, 1/4, 0.75, 1/3, 0.5 x 0.75, 1 x 0.5, 2), rewritten files, ReadOIIO windows at the limits of int (#466, #485), ReadOIIO display window params shown for the formats with a display window (#335), ReadOIIO MIP levels at scales below 1 (#72) (ASan, UBSan, guard pages)
 test-oiio-layer-menu # ReadOIIO: the output-layer menu rebuilt by a file change while renders and isIdentity run on other threads (#298)
 test-oiio-layer-menu-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-png-corrupt # ReadPNG and WritePNG on libpng errors: corrupt PNG files fail cleanly, with kOfxStatFailed (#494) (ASan, UBSan, no leak)
@@ -529,6 +529,16 @@ the windows only for the formats that OpenImageIO writes with tiles, so the DPX 
 at (0,0). Without Clip To RoD, a TIFF file (no negative origin) of a project format at a negative offset,
 (-6,-10), must be the whole 48x32 image at (0,0), with the pixels of the same frame with the format at (0,0): both
 windows move to 0, and only Clip To RoD crops.
+Then ([#558](https://github.com/NatronGitHub/openfx-io/issues/558)) it writes the same frame with the project format
+at (0,0), at (-6,-10) and at (6,10), the source image and its RoD moved with it, with Clip To RoD in DPX, RLA and EXR
+(the RoD in the format and past its left and top edges): the windows of the file at the offset must be those of the
+file at (0,0) moved by the offset in the formats that hold negative origins (EXR, RLA), the same in DPX (which stores
+no display window origin), and the pixels the same. With Clip To RoD, WriteOIIO flipped the data window in a display
+window at y = 0, so in EXR (since Natron 2.5.0) and RLA it was the format's y1 rows off; in DPX it cropped the data
+window to x >= 0 and y >= 0 before moving it to the display window's origin, which dropped the columns and rows of the
+format left of and above (0,0), and at a positive offset it kept the format's x offset. Without Clip To RoD (EXR, Clip
+To RoD set to 0), where the data window is the display window, the windows are moved by the offset: that path is
+unchanged, and the case is a guard that passes on master too.
 Then it writes EXR and TIFF files, and an EXR texture, with the Metadata param: in EXR, `take = 3` must be an int,
 `gain = 1.5` a float, `shot = sh010` and `string takeName = 42` strings (not named `version`, OpenEXR's required int
 header attribute), and the `matrix`, `vector` and `rational` lines (`24000/1001` and `4 3`) those types with their
@@ -841,6 +851,12 @@ host of `ofx_test_host.h`, linked with `GenericReader.cpp` and its dependencies 
   the output image) and 1/2 (in GenericReader's buffer): alpha is 1 only where `decode()` wrote the image (the window
   that `clipToFile()` returned, or the one it reported with `setDecodedWindow()`), and the rest of the render window
   is transparent black.
+* **MIP levels** (`getMipmapLevel()`, [#72](https://github.com/NatronGitHub/openfx-io/issues/72)): the mipmap test
+  reader reports MIP levels 1 and 2, the frame bounds at that level, with their own pixels; frame bounds of 16x8 at
+  (0,0) and at (4,4), rendered at scales 1, 1/2, 1/4 and 1/8, the whole RoD and the bottom right pixel only: `decode()`
+  gets the render scale of the level (1/4 at scale 1/8), the RoD is the full-resolution frame bounds, and the output is
+  the level's pixels, halved once at scale 1/8 (the 2x2 box cut by the edges). Without tiles (`getFrameBounds()`
+  reports none), the hook is not called, and level 0 is halved.
 * **Frame bounds on the infinite flags** (#371): a test reader whose bounds touch `INT_MAX` or `INT_MIN`
   (`kOfxFlagInfiniteMax`/`kOfxFlagInfiniteMin`), rendered at scales 1/2 and 1/4: the render succeeds (GenericReader
   clamps the bounds one pixel inside the flags).
@@ -1322,7 +1338,7 @@ those on `PropertySet::_gPropLogging` and `PropertyDescription::_exists` fixed b
 PIZ and DWAA compression (`EXR_THREADS=n` sets OpenEXR's global thread count).
 It sets `OCIO=test.ocio`.
 
-### 1h. `test-reader-window` — render windows and scales of ReadOIIO, ReadPFM and ReadPNG (#160, #163, #194, #232, #234, #242, #466)
+### 1h. `test-reader-window` — render windows and scales of ReadOIIO, ReadPFM and ReadPNG (#160, #163, #194, #232, #234, #242, #466, #72)
 
 `reader_window_test.cpp` writes files in a scratch directory (`.reader_window`): float TIFF (grey, RGB, RGBA), scanline
 and tiled EXR with a data window smaller than the display window, and an EXR whose data window has a negative origin
@@ -1336,7 +1352,19 @@ scale 1: `decode()` into the output image (Opaque RGB files, PreMultiplied RGBA 
 buffer, which it then premultiplies (UnPreMultiplied files):
 
 * **render scale 1/2**: GenericReader decodes a full-resolution window into its buffer: decode() gets a render scale
-  of 1 (ReadOIIO and ReadPFM assert it, #160).
+  of 1 (ReadOIIO and ReadPFM assert it, #160), except for a MIP level (below).
+* **MIP levels** ([#72](https://github.com/NatronGitHub/openfx-io/issues/72)): tiled MIP-mapped files written with
+  OpenImageIO (EXR "Plain Texture" levels; TIFF MIP levels, or reduced-image subimages where OpenImageIO's TIFF writer
+  doesn't write MIP levels, as maketx writes them; the log says which), every level with its own pixels (level 0's
+  plus 10 times the level), rendered whole at scales 1, 1/2, 1/4 and 1/8: 64x48 RGB EXR and TIFF files, a 64x48 RGBA
+  EXR read UnPreMultiplied (premultiplied after the level), an EXR whose 60x40 data window is in a 64x48 display window
+  (read with Edge Pixels Repeat), a 61x44 EXR (odd width) and a 64x46 EXR. The RoD is the full-resolution one at each
+  scale, the render at scale 1 is level 0, and at scale 1/2^L the pixels are those of level L if its pixels are
+  exactly the boxes of 2^L pixels that GenericReader halves into one: the left and top edges of the data window (y up)
+  on multiples of 2^L, and its size 2^L times the level's. Else the level below is read and halved (the odd width:
+  level 0; 46 rows: level 1 at scale 1/4; the 60x40 data window: level 2 at scale 1/8). The TIFF file is also
+  rendered at scale 1/2 in narrow windows (a box across tiles, the bottom rows, the last column): only the window is
+  written. GenericReader halved level 0.
 * **the file's pixels** at scale 1, including alpha: the file's alpha for RGBA files, 1 for Opaque RGB files (also in
   the black border that ReadOIIO adds around a data window, which is in the RoD), 0 out of the data window otherwise.
 * **narrow render windows**: a few columns, a few rows, a box, a pixel, the edges, at scale 1 and 1/2, in an output

@@ -27,6 +27,7 @@
 #include <cerrno>
 #include <cfloat> // DBL_MAX
 #include <charconv> // std::from_chars()
+#include <climits> // INT_MAX
 #include <cstdint>
 #include <cstdio>
 #include <cstring> // std::memcpy()
@@ -1839,68 +1840,70 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         spec.attribute("PixelAspectRatio", pixelAspectRatio);
     }
 
-    // The data and display windows, for the formats that hold them (#81). They were set only for the formats that
-    // OpenImageIO writes with tiles, and a DPX or RLA file written with Clip To RoD (which GenericWriter shows when
-    // the format holds a display window, displayWindowSupportedByFormat()) had neither its origin nor its display
-    // window. A format that holds none keeps the origin 0 (OpenImageIO would set it to 0, OpenImageIO 3.1.17
-    // imageoutput.cpp:1148-1172, but the rows below are written from spec.y).
+    // The data and display windows, for the formats that hold them (#81: they were set only for the formats that
+    // OpenImageIO writes with tiles, and a DPX or RLA file written with Clip To RoD, which GenericWriter shows when
+    // the format holds a display window, displayWindowSupportedByFormat(), had neither its origin nor its display
+    // window). One rule for every output format (#558):
+    // 1. the display window is the output format with Clip To RoD, else the data window (the bounds); y is flipped in
+    //    the display window (as ReadOIIO's specWindows() reads it back): the file's y is display.y1 + display.y2 - y;
+    // 2. a format that holds no negative origin also stores no display window origin (OpenImageIO has no query for
+    //    the latter, but its writers that hold negative origins, OpenEXR and RLA, are those that store full_x and
+    //    full_y; DPX stores only the data window offset and the display window size, OpenImageIO 3.2.3
+    //    dpxoutput.cpp:352-355, and TIFF and IFF no display window): both windows move so that the display window is
+    //    at (0,0), which keeps the image at its place in the display window;
+    // 3. what is still at negative coordinates there is out of the display window, and is cropped.
+    // Without Clip To RoD, the data window is the display window, which 2. only moves; with Clip To RoD and an output
+    // format at (0,0), 3. only crops.
     if (data->output->supports("origin") || data->output->supports("displaywindow")) {
-        spec.x = bounds.x1;
-        spec.y = bounds.y1;
-        spec.full_x = bounds.x1;
-        spec.full_y = bounds.y1;
-
         bool clipToRoD = false;
         if (_clipToRoD && !_clipToRoD->getIsSecret()) {
             _clipToRoD->getValue(clipToRoD);
         }
+        OfxRectI display = bounds;
         if (clipToRoD) {
-            // The bounds were set to the input RoD.
-            // Set the display window to format using user prefs
-            OfxRectI format;
+            // The bounds were set to the input RoD; the display window is the format selected by the user
             double formatPar;
-            getSelectedOutputFormat(time, viewsToRender.empty() ? 0 : viewsToRender.begin()->first, &format, &formatPar);
-            spec.full_x = format.x1;
-            spec.full_y = format.y1;
-            spec.full_width = format.x2 - format.x1;
-            spec.full_height = format.y2 - format.y1;
-
-            // Invert y
-            spec.y = spec.full_y + spec.full_height - (spec.y + spec.height);
+            getSelectedOutputFormat(time, viewsToRender.empty() ? 0 : viewsToRender.begin()->first, &display, &formatPar);
         }
-        // A format that holds no negative origin (e.g. DPX, TIFF): OpenImageIO would set the origin to 0 (OpenImageIO
-        // 3.1.17 imageoutput.cpp:1160-1170), and the rows are written from spec.y.
-        if (!data->output->supports("negativeorigin") && ((spec.x < 0) || (spec.y < 0))) {
-            if (clipToRoD) {
-                // The display window is the format, at (0,0) (y down): crop the data window to x >= 0 and y >= 0 (the
-                // part at negative coordinates is out of the display window), so that the image keeps its position.
-                // The rows at the top are left out by the smaller height, and the columns at the left by data->cropX
-                // (see encodePart()). Moving both windows, as make_texture() does, would move the image in DPX, which
-                // stores no display window origin (OpenImageIO 3.1.17 dpxoutput.cpp:338-341).
-                const int cropX = (std::max)(0, -spec.x);
-                const int cropY = (std::max)(0, -spec.y);
+        // (in 64 bits: a window may end near INT_MAX, and the flip and the move sum two coordinates)
+        std::int64_t x = bounds.x1;
+        std::int64_t y = (std::int64_t)display.y1 + display.y2 - bounds.y2;
+        std::int64_t fullX = display.x1;
+        std::int64_t fullY = display.y1;
+        if (!data->output->supports("negativeorigin")) {
+            x -= fullX;
+            y -= fullY;
+            fullX = 0;
+            fullY = 0;
+            if ((x < 0) || (y < 0)) {
+                // Crop the data window to x >= 0 and y >= 0: the rows at the top are left out by the smaller height,
+                // and the columns at the left by data->cropX (see encodePart()).
+                const std::int64_t cropX = (std::max)((std::int64_t)0, -x);
+                const std::int64_t cropY = (std::max)((std::int64_t)0, -y);
                 if ((cropX >= spec.width) || (cropY >= spec.height)) {
                     // (see the hint of Clip To RoD; the alternative would be a black 1x1 image at (0,0))
                     persistentErrorAndThrow(*this, string(data->output->format_name()) + " cannot hold negative coordinates, and the image is all left of or above the format");
                 }
-                data->cropX = cropX;
-                spec.x += cropX;
-                spec.width -= cropX;
-                spec.y += cropY;
-                spec.height -= cropY;
-            } else {
-                // The data window is the display window, the output format at a negative offset (not flipped): move
-                // both windows to 0, which keeps every pixel.
-                if (spec.x < 0) {
-                    spec.full_x -= spec.x;
-                    spec.x = 0;
-                }
-                if (spec.y < 0) {
-                    spec.full_y -= spec.y;
-                    spec.y = 0;
-                }
+                data->cropX = (int)cropX;
+                x += cropX;
+                spec.width -= (int)cropX;
+                y += cropY;
+                spec.height -= (int)cropY;
             }
         }
+        const std::int64_t fullWidth = (std::int64_t)display.x2 - display.x1;
+        const std::int64_t fullHeight = (std::int64_t)display.y2 - display.y1;
+        for (std::int64_t v : { x, y, x + spec.width, y + spec.height, fullX, fullY, fullWidth, fullHeight }) {
+            if ((v < INT_MIN) || (v > INT_MAX)) {
+                persistentErrorAndThrow(*this, string(data->output->format_name()) + ": the data or display window is out of the range of int");
+            }
+        }
+        spec.x = (int)x;
+        spec.y = (int)y;
+        spec.full_x = (int)fullX;
+        spec.full_y = (int)fullY;
+        spec.full_width = (int)fullWidth;
+        spec.full_height = (int)fullHeight;
     }
     if (data->output->supports("tiles")) {
         int tileSize_i;
@@ -2513,7 +2516,7 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
                                                                     kSupportsAlpha,
                                                                     "scene_linear", "scene_linear", true);
     // GenericWriter's Clip To RoD, in the formats that hold no negative coordinates (#81, see beginEncodeParts())
-    if (ParamDescriptor* clipToRoD = desc.getParamDescriptor("clipToRoD")) {
+    if (ParamDescriptor* clipToRoD = desc.getParamDescriptor(kParamClipToRoD)) {
         clipToRoD->setHint(clipToRoD->getPropertySet().propGetString(kOfxParamPropHint)
                            + "\nIn a format that holds no negative coordinates (e.g. DPX), the part of the image left of or "
                              "above the format is not written, and a frame whose image is all there fails to render.");

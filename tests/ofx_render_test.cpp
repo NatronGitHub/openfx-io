@@ -4159,6 +4159,125 @@ int testWriteOIIONegativeFormatOffset(const std::string& outFile)
     return 0;
 }
 
+// #558: WriteOIIO, an output format (the project's) not at (0,0), at (-6,-10) and at (6,10), with Clip To RoD in DPX,
+// RLA and EXR: the file must be that of the same frame with the format at (0,0), moved by the offset in the formats
+// that hold negative origins (EXR, RLA), and the same in the others (DPX, which stores no display window origin). With
+// Clip To RoD, the data window was flipped in a display window at y = 0 (EXR and RLA: the data window was the format's
+// y1 rows off, since Natron 2.5.0 in EXR); in DPX it was cropped to x >= 0 and y >= 0 before it was moved, which dropped
+// the columns and rows of the format left of and above (0,0), and at a positive offset it kept the format's x offset.
+// Without Clip To RoD (EXR), the data window is the display window: unchanged by #558, a guard that passes on master.
+int testWriteOIIOFormatOffsetWindows(const std::string& outFile)
+{
+    const int W = 48, H = 32;
+    std::printf("==== WriteOIIO: the windows of a project format not at (0,0), in DPX, RLA and EXR (issue #558) ====\n");
+    struct Case {
+        const char* ext;
+        bool clipToRoD;
+        OfxRectI rod; // the input RoD, relative to the format (OFX coordinates: y up)
+    };
+    const Case cases[] = {
+        { "dpx", true, { 8, 4, 40, 28 } },
+        { "rla", true, { 8, 4, 40, 28 } },
+        { "exr", true, { 8, 4, 40, 28 } },
+        { "dpx", true, { -6, 4, 40, 36 } }, // (6 columns left of the format, 4 rows above it)
+        { "rla", true, { -6, 4, 40, 36 } },
+        { "exr", true, { -6, 4, 40, 36 } },
+        { "exr", false, { 0, 0, W, H } },
+    };
+    const OfxPointI offsets[] = { { -6, -10 }, { 6, 10 } }; // the project offsets
+    int failures = 0;
+    for (const OfxPointI& offset : offsets) {
+        const int OX = offset.x, OY = offset.y;
+        for (const Case& c : cases) {
+            std::unique_ptr<OIIO::ImageOutput> output(OIIO::ImageOutput::create(c.ext));
+            const bool negativeOrigin = output && output->supports("negativeorigin");
+            output.reset();
+            (void)OIIO::geterror();
+            char label[96];
+            std::snprintf(label, sizeof(label), "%s, %s, RoD (%d,%d)-(%d,%d), offset (%d,%d)", c.ext, c.clipToRoD ? "Clip To RoD" : "no Clip To RoD",
+                          c.rod.x1, c.rod.y1, c.rod.x2, c.rod.y2, OX, OY);
+            std::vector<float> images[2];
+            OIIO::ImageSpec specs[2];
+            bool written = true;
+            for (int k = 0; k < 2; ++k) {
+                const int ox = k ? OX : 0, oy = k ? OY : 0;
+                const std::string file = outFile + ".i558offset" + std::to_string(k) + "." + c.ext;
+                const ScopedRemove removeFile { file };
+                WriterSession s;
+                if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) {
+                    written = false;
+                    break;
+                }
+                s.setProject(OfxPointD { (double)W, (double)H }, OfxPointD { (double)ox, (double)oy }, 1.);
+                // (explicitly: the param defaults to true)
+                if (paramIsSecret(s, "clipToRoD")) {
+                    std::printf("  FAIL: %s: the Clip To RoD param is not visible\n", label);
+                    written = false;
+                    break;
+                }
+                s.setInt("clipToRoD", c.clipToRoD ? 1 : 0);
+                float* px = s.sourcePixels();
+                for (int y = 0; y < H; ++y) {
+                    for (int x = 0; x < W; ++x) {
+                        float* p = px + ((size_t)y * W + x) * 4;
+                        p[0] = (x + 0.5f) / W;
+                        p[1] = (y + 0.5f) / H;
+                        p[2] = 0.25f;
+                        p[3] = 1.f;
+                    }
+                }
+                // the source image is the format (the same pixels, at the offset), and its RoD is c.rod at the offset
+                const int b[4] = { ox, oy, ox + W, oy + H };
+                pSetIntN(PH(&s.source().image), kOfxImagePropBounds, 4, b);
+                pSetIntN(PH(&s.source().image), kOfxImagePropRegionOfDefinition, 4, b);
+                const OfxRectI rod = { c.rod.x1 + ox, c.rod.y1 + oy, c.rod.x2 + ox, c.rod.y2 + oy };
+                const double r[4] = { (double)rod.x1, (double)rod.y1, (double)rod.x2, (double)rod.y2 };
+                pSetDoubleN(PH(&s.source().props), kOfxImageEffectPropRegionOfDefinition, 4, r);
+                // (the render window is the output RoD: the input RoD with Clip To RoD, else the format)
+                const OfxRectI window = c.clipToRoD ? rod : OfxRectI { ox, oy, ox + W, oy + H };
+                const OfxStatus st = s.begin(1);
+                const OfxStatus rst = ok(st) ? s.render(1., window) : st;
+                const OfxStatus est = ok(st) ? s.end(1) : st;
+                if (!ok(rst) || !ok(est)) {
+                    std::printf("  FAIL: %s, format at (%d,%d): the render: \"%s\"\n", label, ox, oy, persistentError().c_str());
+                    written = false;
+                    break;
+                }
+                images[k] = readPixelsOIIO<float>(file, &specs[k]);
+                if (images[k].empty()) {
+                    written = false;
+                    break;
+                }
+                const OIIO::ImageSpec& spec = specs[k];
+                std::printf("  %s, format at (%d,%d): data window %dx%d at (%d,%d), display window %dx%d at (%d,%d)\n", label, ox, oy, spec.width,
+                            spec.height, spec.x, spec.y, spec.full_width, spec.full_height, spec.full_x, spec.full_y);
+            }
+            if (!written) {
+                ++failures;
+                continue;
+            }
+            // (in the file, y down from the display window's origin, which is the format's y1: both windows move by the
+            // offset)
+            const int dx = negativeOrigin ? OX : 0, dy = negativeOrigin ? OY : 0;
+            const OIIO::ImageSpec& a = specs[0];
+            const OIIO::ImageSpec& b = specs[1];
+            if ((b.x != a.x + dx) || (b.y != a.y + dy) || (b.width != a.width) || (b.height != a.height) || (b.full_x != a.full_x + dx)
+                || (b.full_y != a.full_y + dy) || (b.full_width != a.full_width) || (b.full_height != a.full_height)) {
+                std::printf("  FAIL: %s: expected the windows of the format at (0,0) moved by (%d,%d)\n", label, dx, dy);
+                ++failures;
+                continue;
+            }
+            if (images[0] != images[1]) {
+                std::printf("  FAIL: %s: the pixels differ from those of the format at (0,0)\n", label);
+                ++failures;
+            }
+        }
+    }
+    if (!failures)
+        std::printf("  PASS\n");
+    return failures;
+}
+
 // #81: WriteOIIO's Metadata param: each line "name = value" or "type name = value" is an attribute of the file, with
 // the given OpenImageIO type, or an int, float or string guessed from the value (as oiiotool --attrib); the standard
 // names reach the formats that hold them (ImageDescription and Artist in TIFF); the attributes are in a texture too
@@ -9007,7 +9126,8 @@ main(int argc, char** argv)
         } else if (mode == "--writeoiio-disk-full") {
             failures = testWriteOIIODiskFull(outFile);
         } else if (mode == "--writeoiio-windows-metadata") {
-            failures = testWriteOIIOClipToRoDWindows(outFile) + testWriteOIIONegativeFormatOffset(outFile) + testWriteOIIOMetadata(outFile);
+            failures = testWriteOIIOClipToRoDWindows(outFile) + testWriteOIIONegativeFormatOffset(outFile) + testWriteOIIOFormatOffsetWindows(outFile)
+                + testWriteOIIOMetadata(outFile);
         } else if (mode == "--writeoiio-files") {
             failures = testWriteOIIOFiles(outFile) + testWriteOIIOEXRZstd(outFile) + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
                 + testWriteOIIOTextures(outFile) + testWriteOIIOInteropColorSpace(outFile);
