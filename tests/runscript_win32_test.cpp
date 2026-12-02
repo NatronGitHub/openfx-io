@@ -11,8 +11,8 @@
  * ("flood"), or prints "\r"-only progress output ("cr"), to test abort and the line splitting (#111), or prints the
  * DACL of a directory ("acl"), or where NoDefaultCurrentDirectoryInExePath is in its environment block ("env").
  * PowerShell scripts, wsl, CR line endings and the private temporary directory (#126). The child's environment
- * block is sorted, and WSL's bash.exe (in the system directory) is skipped by "#!bash" and rejected by its full path
- * (#131).
+ * block is sorted, and WSL's bash.exe (in the system directory) is skipped by "#!bash" and rejected by its full path,
+ * also through an alias of the system directory, which a Unix-style name skips in the PATH too (#131).
  *
  * MS Windows only (RunScript uses RunScriptPosix.h elsewhere): it does not compile on other systems, where
  * tests/CMakeLists.txt does not build it (#309).
@@ -804,11 +804,35 @@ main()
                 const bool found = resolveProgram(L"bash", false, &path, &cleared(error));
                 CHECK(!found, ("#!bash does not find WSL's bash.exe in the system directory: " + (found ? wideToUtf8(path) : error)).c_str());
                 SetEnvironmentVariableW(L"PATH", oldPath.c_str());
-                vector<string> errLines;
-                unsigned long code = 0;
-                CHECK(runScript("#!" + wideToUtf8(wslBash) + "\n", args, &errLines, &code, &cleared(error)) == eRunFailed,
-                      ("#!<system directory>\\bash.exe is an error: " + error).c_str());
+                // also through an alias of the system directory ("System32\.")
+                for (const wstring& bash : { wslBash, sys + L"\\.\\bash.exe" }) {
+                    vector<string> errLines;
+                    unsigned long code = 0;
+                    CHECK(runScript("#!" + wideToUtf8(bash) + "\n", args, &errLines, &code, &cleared(error)) == eRunFailed,
+                          ("#!" + wideToUtf8(bash) + " is an error: " + error).c_str());
+                }
             }
+        }
+
+        // #131: an alias of the system directory in the PATH ("System32\.", a "..", a "\\?\" prefix, and its 8.3 name
+        // when it differs, which it does not on a standard install: C:\Windows\System32 is already 8.3) is skipped for
+        // a Unix-style name, as the system directory is: whoami.exe, which is only there, is not found (the
+        // directories were compared as paths, and the alias was searched)
+        {
+            vector<wstring> aliases = { sys + L"\\.", sys + L"\\..\\" + sys.substr(sys.find_last_of(L'\\') + 1), L"\\\\?\\" + sys };
+            wchar_t shortSys[MAX_PATH + 1];
+            const DWORD shortLength = GetShortPathNameW(sys.c_str(), shortSys, MAX_PATH + 1);
+            if ((shortLength > 0) && (shortLength <= MAX_PATH) && (lstrcmpiW(shortSys, sys.c_str()) != 0)) {
+                aliases.push_back(wstring(shortSys, shortLength));
+            }
+            for (const wstring& alias : aliases) {
+                SetEnvironmentVariableW(L"PATH", alias.c_str());
+                bool found = resolveProgram(L"whoami", false, &path, &cleared(error));
+                CHECK(found, ("a Windows name is found in " + wideToUtf8(alias) + ": " + error).c_str());
+                found = resolveProgram(L"whoami", true, &path, &cleared(error));
+                CHECK(!found, ("a Unix-style name skips " + wideToUtf8(alias) + ": " + (found ? wideToUtf8(path) : error)).c_str());
+            }
+            SetEnvironmentVariableW(L"PATH", oldPath.c_str());
         }
 
         // the script is in a private directory, removed afterwards

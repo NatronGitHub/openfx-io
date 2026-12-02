@@ -35,8 +35,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-// sddl.h (ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, in advapi32) needs windows.h
+// sddl.h (ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, in advapi32) and aclapi.h
+// (GetSecurityInfo, in advapi32) need windows.h
 #include <sddl.h>
+#include <aclapi.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "advapi32.lib")
 #endif
@@ -281,6 +283,67 @@ withoutTrailingBackslash(const wstring& dir)
     return d;
 }
 
+// The identity of a file or directory (its volume and file index), whatever the path that names it: "System32\.", a
+// ".." in the path, an 8.3 name or a "\\?\" prefix name the same directory (#131). False if it cannot be opened.
+struct FileId {
+    DWORD volume;
+    DWORD indexHigh;
+    DWORD indexLow;
+};
+
+static bool
+getFileId(const wstring& p,
+          FileId* id)
+{
+    // no access right is needed to get the file's information; FILE_FLAG_BACKUP_SEMANTICS: needed to open a directory
+    HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    // (its 64-bit file index is unique on NTFS, where the system directory is; ReFS would need FileIdInfo's 128-bit id)
+    BY_HANDLE_FILE_INFORMATION info = {};
+    const bool ok = GetFileInformationByHandle(h, &info) != 0;
+    CloseHandle(h);
+    if (ok) {
+        id->volume = info.dwVolumeSerialNumber;
+        id->indexHigh = info.nFileIndexHigh;
+        id->indexLow = info.nFileIndexLow;
+    }
+
+    return ok;
+}
+
+static bool
+operator==(const FileId& a,
+           const FileId& b)
+{
+    return (a.volume == b.volume) && (a.indexHigh == b.indexHigh) && (a.indexLow == b.indexLow);
+}
+
+// true if the directory dir is the system directory, whose identity is systemDirId (see getFileId()); if
+// hasSystemDirId is false, compared as paths, case-insensitive (systemDir is lowercase)
+static bool
+isSystemDirectory(const wstring& dir,
+                  bool hasSystemDirId,
+                  const FileId& systemDirId,
+                  const wstring& systemDir)
+{
+    if (!hasSystemDirId) {
+        wstring d = dir;
+        for (size_t i = 0; i < d.size(); ++i) {
+            if (d[i] == L'/') {
+                d[i] = L'\\';
+            }
+        }
+
+        return toLower(withoutTrailingBackslash(d)) == systemDir;
+    }
+    FileId id = {};
+
+    return getFileId(dir, &id) && (id == systemDirId);
+}
+
 // The Windows system programs that are always taken from the system directory, never from the PATH, and their
 // path in it, or NULL: "cmd" and "powershell" (as "#!cmd", or as a Unix-style name, "#!/usr/bin/env cmd", for
 // which the system directory is otherwise skipped, see resolveProgram()). They have no Unix counterpart that a
@@ -383,6 +446,10 @@ resolveProgram(const wstring& programName,
     // PATH (e.g. Git for Windows' or MSYS2's) is found (#131).
     const wstring lowerName = toLower(name);
     const bool skipSystemDir = fromUnixPath || (lowerName == L"bash") || (lowerName == L"bash.exe") || (lowerName == L"bash.com");
+    // the system directory is recognized by its identity, not its path, so that an alias of it in the PATH (e.g.
+    // "System32\.", an 8.3 name) is skipped too (#131)
+    FileId systemDirId = {};
+    const bool hasSystemDirId = skipSystemDir && !systemDirPath.empty() && getFileId(systemDirPath, &systemDirId);
     wstring path;
     DWORD n = GetEnvironmentVariableW(L"PATH", NULL, 0);
     if (n > 0) {
@@ -406,7 +473,7 @@ resolveProgram(const wstring& programName,
         dir = withoutTrailingBackslash(dir);
         // skip relative directories (relative to the current directory), and the system directory for Unix names and
         // bash
-        if (!isAbsolutePath(dir) || (skipSystemDir && toLower(dir) == systemDir)) {
+        if (!isAbsolutePath(dir) || (skipSystemDir && isSystemDirectory(dir, hasSystemDirId, systemDirId, systemDir))) {
             continue;
         }
         for (size_t i = 0; i < candidates.size(); ++i) {
@@ -837,7 +904,8 @@ isCmdExe(const wstring& program)
     return isProgram(program, L"cmd");
 }
 
-// true if the full path of a program is in the system directory (compared as paths, case-insensitive)
+// true if the full path of a program is in the system directory (compared by identity, see getFileId(), so that an
+// alias of the system directory is recognized too, #131; as paths, case-insensitive, if its identity is unknown)
 static bool
 isInSystemDirectory(const wstring& program)
 {
@@ -847,8 +915,12 @@ isInSystemDirectory(const wstring& program)
     if ((n == 0) || (n > MAX_PATH) || (sep == wstring::npos)) {
         return false;
     }
+    const wstring systemDirPath = withoutTrailingBackslash(wstring(sysdir, n));
+    FileId systemDirId = {};
+    const bool hasSystemDirId = getFileId(systemDirPath, &systemDirId);
 
-    return toLower(withoutTrailingBackslash(program.substr(0, sep))) == toLower(withoutTrailingBackslash(wstring(sysdir, n)));
+    // (with its backslash: "C:" alone would be the current directory of drive C)
+    return isSystemDirectory(program.substr(0, sep + 1), hasSystemDirId, systemDirId, toLower(systemDirPath));
 }
 
 // true if the lowercase option name n (without its dashes) is a prefix of the PowerShell parameter name p, at least
@@ -975,33 +1047,51 @@ scriptExtension(const wstring& interpreterPath)
     return L".txt";
 }
 
+// The information of class c (TokenUser, TokenOwner) of the process's token in *buf. The process's token, not a
+// thread's impersonation token, which CreateDirectoryW would use instead: the host does not impersonate. On failure,
+// returns false and sets *err.
+static bool
+processTokenInformation(TOKEN_INFORMATION_CLASS c,
+                        vector<char>* buf,
+                        DWORD* err)
+{
+    HANDLE token = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        *err = GetLastError();
+
+        return false;
+    }
+    DWORD size = 0;
+    GetTokenInformation(token, c, NULL, 0, &size); // fails with ERROR_INSUFFICIENT_BUFFER, and sets size
+    bool ok = false;
+    if (!size) {
+        *err = GetLastError();
+    } else {
+        buf->assign(size, 0);
+        ok = GetTokenInformation(token, c, &(*buf)[0], size, &size) != 0;
+        if (!ok) {
+            *err = GetLastError();
+        }
+    }
+    CloseHandle(token);
+
+    return ok;
+}
+
 // a security descriptor that gives full access to the current user and SYSTEM only (not inherited from the
 // parent directory, and inherited by what is created in the directory); free it with LocalFree(). On failure, returns
 // NULL and sets *err.
 static PSECURITY_DESCRIPTOR
 privateSecurityDescriptor(DWORD* err)
 {
-    HANDLE token = NULL;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
-        *err = GetLastError();
-
+    vector<char> buf;
+    if (!processTokenInformation(TokenUser, &buf, err)) {
         return NULL;
     }
-    DWORD size = 0;
-    GetTokenInformation(token, TokenUser, NULL, 0, &size);
-    *err = GetLastError(); // ERROR_INSUFFICIENT_BUFFER if size is set
-    vector<char> buf(size ? size : 1);
     wchar_t* sid = NULL;
-    if (size) {
-        if (!GetTokenInformation(token, TokenUser, &buf[0], size, &size)) {
-            *err = GetLastError();
-        } else if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(&buf[0])->User.Sid, &sid)) {
-            *err = GetLastError();
-            sid = NULL;
-        }
-    }
-    CloseHandle(token);
-    if (!sid) {
+    if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(&buf[0])->User.Sid, &sid)) {
+        *err = GetLastError();
+
         return NULL;
     }
     // P: protected (the parent's ACEs are not inherited); OICI: inherited by files and directories; FA: all access
@@ -1015,6 +1105,38 @@ privateSecurityDescriptor(DWORD* err)
     }
 
     return sd;
+}
+
+// true if the directory opened as h (with READ_CONTROL, and FILE_FLAG_OPEN_REPARSE_POINT: a junction put in its
+// place is checked itself, not its target) is owned by the default owner of the process's token, the owner that
+// CreateDirectoryW gives a directory whose security descriptor has none (privateSecurityDescriptor()), and has a
+// protected DACL: it is the directory that writeTempFile() created, not one that another user put in its place between
+// CreateDirectoryW and CreateFileW (#131). On failure to read them, returns false and sets *err (else 0).
+static bool
+isOwnPrivateDirectory(HANDLE h,
+                      DWORD* err)
+{
+    *err = 0;
+    PSID owner = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    const DWORD e = GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL, NULL, NULL, &sd);
+    if (e != ERROR_SUCCESS) {
+        *err = e;
+
+        return false;
+    }
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    vector<char> buf;
+    bool ok = false;
+    if (!GetSecurityDescriptorControl(sd, &control, &revision)) {
+        *err = GetLastError();
+    } else if ((control & SE_DACL_PROTECTED) && processTokenInformation(TokenOwner, &buf, err)) {
+        ok = owner && EqualSid(owner, reinterpret_cast<TOKEN_OWNER*>(&buf[0])->Owner);
+    } // (else an inherited DACL, not privateSecurityDescriptor()'s, or *err is set)
+    LocalFree(sd);
+
+    return ok;
 }
 
 // Create a new directory with a unique name in the temporary directory, which only the current user can access, and
@@ -1089,14 +1211,46 @@ writeTempFile(const wchar_t* extension,
 
         return false;
     }
-    // FILE_FLAG_BACKUP_SEMANTICS: needed to open a directory
-    *dirHandle = CreateFileW(dirPath->c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                             FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    // FILE_FLAG_BACKUP_SEMANTICS: needed to open a directory; READ_CONTROL: for isOwnPrivateDirectory();
+    // FILE_FLAG_OPEN_REPARSE_POINT: a junction that another user put in its place is opened itself (it is the other
+    // user's), not its target, which could be one of the user's own directories (#131)
+    *dirHandle = CreateFileW(dirPath->c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (*dirHandle == INVALID_HANDLE_VALUE) {
         *error = "cannot open " + wideToUtf8(*dirPath) + ": " + systemErrorMessage(GetLastError());
         RemoveDirectoryW(dirPath->c_str());
 
         return false;
+    }
+    // The directory may have been replaced before it was opened, if another user can delete it in the temporary
+    // directory (e.g. a shared TMP with Full Control): check its owner and DACL. Only on a file system with persistent
+    // ACLs (NTFS, ReFS): elsewhere (FAT, exFAT, some RAM disks), CreateDirectoryW ignores the security descriptor, so
+    // the directory was never private, and the check would reject every script; such a file system has no junctions
+    // either. This is what the code did before the check.
+    DWORD fsFlags = 0;
+    if (!GetVolumeInformationByHandleW(*dirHandle, NULL, 0, NULL, NULL, &fsFlags, NULL, 0)) {
+        *error = "cannot get the file system of " + wideToUtf8(*dirPath) + ": " + systemErrorMessage(GetLastError());
+        closeHandle(dirHandle);
+        RemoveDirectoryW(dirPath->c_str());
+
+        return false;
+    }
+    if (fsFlags & FILE_PERSISTENT_ACLS) {
+        DWORD ownerError = 0;
+        if (!isOwnPrivateDirectory(*dirHandle, &ownerError)) {
+            closeHandle(dirHandle);
+            if (ownerError) {
+                // the query failed: the directory is most likely ours
+                *error = "cannot check the owner of " + wideToUtf8(*dirPath) + ": " + systemErrorMessage(ownerError);
+                RemoveDirectoryW(dirPath->c_str());
+            } else {
+                // another owner, or an inherited DACL: not removed, it may not be ours
+                *error = "the temporary directory " + wideToUtf8(*dirPath) + " is not the private directory that was created"
+                         " (another owner, or an inherited DACL, e.g. on a network share): set TMP to a local NTFS directory";
+            }
+
+            return false;
+        }
     }
     *path = *dirPath + L"\\runscript" + extension;
     // the file inherits the private access rights of the directory
