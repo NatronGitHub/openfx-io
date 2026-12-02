@@ -37,23 +37,28 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
   `test-ffmpeg-leaks-asan` (it needs a compiler with
   `-fsanitize=address,thread,undefined`, and does nothing on MS Windows, where MinGW has no sanitizer runtime):
   `ctest --test-dir build -R '[-](a|t|ub)san([-]|$)'` (`[-]`: a value of `-R` can't start with `-`).
-  CI's `linux-sanitizers` job (Ubuntu 26.04, #399) builds with it and runs those that are reliable against Ubuntu's
-  libraries, which are not built with TSan: the ASan and UBSan tests, and `test-readffmpeg-views-concurrent-tsan`,
-  `test-writeffmpeg-codec-edit-during-begin-tsan`, `test-oiio-threads-tsan`, `test-oiio-layer-menu-tsan`,
-  `test-ocio-processor-cache-renders-tsan` and `test-reader-hooks-tsan-debug` (10 tests). It excludes (`ctest -E`)
-  `test-ocio-processor-cache-tsan`, `test-exr-tsan`, `test-exr-multiplanar-tsan` and `test-exr-tsan-debug`: TSan
-  reports races that OpenColorIO's file cache (the purges during renders) and OpenEXR order with synchronisation it
-  can't see ([#471](https://github.com/NatronGitHub/openfx-io/issues/471)).
-  `test-ocio-processor-cache-renders-tsan` is `ocio_processor_cache_test_tsan --no-purge-during-renders`: the same tests without the purges while 3 threads render, so that the
-  concurrent renders (e.g. the GetEnvVariable() race of OpenColorIO < 2.6) are checked in CI. The excluded tests stay
-  registered and run locally, e.g. on macOS, where TSan ignores uninstrumented libraries
-  (`ignore_noninstrumented_modules=1` by default on Darwin). The
-  ThreadSanitizer runs use [`tsan.supp`](tsan.supp) (`TSAN_OPTIONS=suppressions=...`): one
-  entry, `called_from_lib:libOpenImageIO_Util.so` (OpenImageIO's thread pool), with its stacks, its reason and what it
-  hides. TSan then ignores the interceptors (allocation, `memcpy`, mutexes) called directly from that library, also
-  their synchronisation, while the accesses of instrumented code, ours included, are still checked. The same entries
-  for OpenEXR and OpenColorIO gave "unlock of an unlocked mutex" reports (their mutexes are also unlocked from code
-  that TSan sees), so the tests that need them are excluded instead.
+  CI's `linux-sanitizers` job (Ubuntu 26.04, #399, every pull request) builds with it and runs those that are
+  reliable against Ubuntu's libraries, which are not built with TSan: the ASan and UBSan tests, and
+  `test-readffmpeg-views-concurrent-tsan`, `test-writeffmpeg-codec-edit-during-begin-tsan`, `test-oiio-threads-tsan`,
+  `test-oiio-layer-menu-tsan`, `test-ocio-processor-cache-renders-tsan` and `test-reader-hooks-tsan-debug`. It
+  excludes (`ctest -E`) `test-ocio-processor-cache-tsan`, `test-exr-tsan`, `test-exr-multiplanar-tsan` and
+  `test-exr-tsan-debug`: TSan reports races that OpenColorIO's file cache (the purges during renders) and OpenEXR
+  order with synchronisation it can't see. CI's `linux-tsan` job (weekly and manual runs only) runs all the
+  ThreadSanitizer tests (`-R '[-]tsan([-]|$)'`) against OpenEXR, OpenColorIO and OpenImageIO built with TSan
+  ([#471](https://github.com/NatronGitHub/openfx-io/issues/471)), at the versions of Ubuntu 26.04's packages
+  (OpenColorIO 2.5.1 keeps the GetEnvVariable() race of OpenColorIO < 2.6 that `test-ocio-processor-cache-tsan`
+  checks): [`.github/workflows/tsan_libs_build.sh`](../.github/workflows/tsan_libs_build.sh) builds them, and CI
+  caches them. `test-ocio-processor-cache-renders-tsan` is `ocio_processor_cache_test_tsan --no-purge-during-renders`:
+  the same tests without the purges while 3 threads render, so that the concurrent renders are checked on every pull
+  request. On macOS, TSan ignores uninstrumented libraries (`ignore_noninstrumented_modules=1` by default on Darwin),
+  so all the TSan tests run with MacPorts' libraries.
+* `IO_TESTS_TSAN_SUPPRESSIONS` (`tests/tsan.supp`): the ThreadSanitizer suppressions file of the TSan tests
+  (`TSAN_OPTIONS=suppressions=...`); empty: none, for libraries built with TSan (CI's `linux-tsan`). [`tsan.supp`](tsan.supp)
+  has one entry, `called_from_lib:libOpenImageIO_Util.so` (OpenImageIO's thread pool), with its stacks, its reason and
+  what it hides. TSan then ignores the interceptors (allocation, `memcpy`, mutexes) called directly from that library,
+  also their synchronisation, while the accesses of instrumented code, ours included, are still checked. The same
+  entries for OpenEXR and OpenColorIO gave "unlock of an unlocked mutex" reports (their mutexes are also unlocked from
+  code that TSan sees), so on Linux the tests that need them run only against TSan-built libraries.
 
 `ctest --output-on-failure` shows the output of the failing tests only: `tests/ctest_skips.sh build` lists what all
 tests of the last run skipped (e.g. the sections of `test-ffmpeg` whose encoder is missing; CI runs it after ctest,
@@ -908,7 +913,9 @@ It writes its own OCIO configs and CDL files in its directory, and sets `$OCIO` 
   thread replaced it, and GenericOCIO reset and reloaded its config without a lock (a crash on a null config).
   `test-ocio-processor-cache-tsan` reports these data races: it is the same test, built with
   [ThreadSanitizer](https://clang.llvm.org/docs/ThreadSanitizer.html) (ctest `test-ocio-processor-cache-tsan`, with
-  `IO_TESTS_SANITIZERS`; no CI job runs it).
+  `IO_TESTS_SANITIZERS`; CI's weekly `linux-tsan` job runs it against a TSan-built OpenColorIO, and
+  `linux-sanitizers` runs `test-ocio-processor-cache-renders-tsan`, without the purges during renders, on every pull
+  request).
 - A changed context or config: OCIODisplay and OCIOLookTransform render the colorspace `ctx`, a CDL file whose name
   has the context variable `S`; setting `S` with the context params, or OCIODisplay's OCIO config file param, must
   change the output. Before the fix, OCIODisplay kept its old processor, and OCIOLookTransform ignored the context
@@ -1303,8 +1310,9 @@ the in-process host of `ofx_test_host.h`, in the Reader context:
   adds tasks could leave a task that no thread runs, and the render waiting forever.
 
 `test-exr-tsan` builds and runs it with ThreadSanitizer (`-fsanitize=thread`,
-with the suppressions of [`tsan.supp`](tsan.supp)). OpenEXR itself is not instrumented, so the race on a shared
-`Imf::InputFile` is found by the image comparison, not by ThreadSanitizer.
+with the suppressions of `IO_TESTS_TSAN_SUPPRESSIONS`). With an OpenEXR that is not instrumented (Ubuntu's or MacPorts'
+packages), the race on a shared `Imf::InputFile` is found by the image comparison, not by ThreadSanitizer; CI's
+weekly `linux-tsan` job runs it against an OpenEXR built with TSan.
 `test-exr-tsan-debug` builds and runs this test and `test-reader-hooks` (which renders
 from two threads) with `-fsanitize=thread -DDEBUG`, also with `halt_on_error=1` and the same
 suppressions (and `abort_on_error=0`: a race exits with an error, without a crash report). `DEBUG` enables the OFX Support library's property validation and logging,
@@ -2060,7 +2068,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ofx_stubs.cpp`             | Minimal OFX Support stub (`getNumCPUs`) for the reader-core harness. |
 | `run_ffmpeg_read_test.sh`   | Generates known clips and runs the reader harness. |
 | `run_ffmpeg_leak_test.sh`   | Runs the AddressSanitizer reader harness on one clip with LeakSanitizer on (`test-ffmpeg-leaks-asan`, Linux, #519). |
-| `tsan.supp`                 | ThreadSanitizer suppressions of the `*-tsan` tests: races ordered by uninstrumented libraries, each with its reason and what it hides. |
+| `tsan.supp`                 | ThreadSanitizer suppressions of the `*-tsan` tests (`IO_TESTS_TSAN_SUPPRESSIONS`): races ordered by uninstrumented libraries, each with its reason and what it hides. |
 | `ffmpeg_read_strict_test.sh` | The strict mode of `run_ffmpeg_read_test.sh` (`FFMPEG_READ_TEST_STRICT`), with `ffmpeg` stubs (`test-ffmpeg-strict`). |
 | `run_oiio_roundtrip_test.sh`| OpenImageIO format roundtrip sanity check. |
 | `ffmpeg_syntax_check.sh`    | Compile check of the FFmpeg plug-ins against the FFmpeg found by pkg-config (e.g. a given FFmpeg version). |
