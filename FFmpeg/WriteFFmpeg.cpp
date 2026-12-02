@@ -517,6 +517,10 @@ codecReplacedMessage(const MissingCodecReplacement& replacement,
 #define kParamInfoBPP "infoBpp"
 #define kParamInfoBPPLabel "BPP", "Bits per pixel of the pixel format."
 
+#define kParamFPSDefault 24.
+// was the FPS set by the user (an edit of FPS, or Reset FPS)? Then connecting the input does not change it (#548)
+#define kParamFPSSet "fpsSet"
+
 #define kParamResetFPS "resetFps"
 #define kParamResetFPSLabel "Reset FPS"
 #define kParamResetFPSHint "Reset FPS from the input FPS."
@@ -2154,6 +2158,9 @@ private:
     int _frameStep;
     ChoiceParam* _format;
     DoubleParam* _fps;
+    BooleanParam* _fpsSet;
+    // the FPS was taken from an input in this session (not saved): a reconnection follows the new input (#548)
+    bool _fpsFromInput = false;
     ChoiceParam* _fieldOrder;
     ChoiceParam* _prefPixelCoding;
     ChoiceParam* _prefBitDepth;
@@ -2493,6 +2500,7 @@ WriteFFmpegPlugin::WriteFFmpegPlugin(OfxImageEffectHandle handle,
     , _frameStep(1)
     , _format(nullptr)
     , _fps(nullptr)
+    , _fpsSet(nullptr)
     , _fieldOrder(nullptr)
     , _prefPixelCoding(nullptr)
     , _prefBitDepth(nullptr)
@@ -2520,12 +2528,13 @@ WriteFFmpegPlugin::WriteFFmpegPlugin(OfxImageEffectHandle handle,
     , _codecOptions(nullptr)
     , _formatOptions(nullptr)
 {
-    // also on the instance: Resolve and Nuke ignore it on the descriptor; without throwing, as on the descriptor
-    getPropertySet().propSetInt(kOfxImageEffectInstancePropSequentialRender, 1, false);
+    // also on the instance: Resolve and Nuke ignore it on the descriptor (ignored if the host lacks it)
+    setSequentialRender(eSequentialRenderYes);
     _rodPixel.x1 = _rodPixel.y1 = 0;
     _rodPixel.x2 = _rodPixel.y2 = -1;
     _format = fetchChoiceParam(kParamFormat);
     _fps = fetchDoubleParam(kParamFPS);
+    _fpsSet = fetchBooleanParam(kParamFPSSet);
     _fieldOrder = fetchChoiceParam(kParamFieldOrder);
     _prefPixelCoding = fetchChoiceParam(kParamPrefPixelCoding);
     _prefBitDepth = fetchChoiceParam(kParamPrefBitDepth);
@@ -5869,7 +5878,8 @@ WriteFFmpegPlugin::encode(const string& filename,
                 return;
             }
             stringstream ss;
-            ss << "Frame " << frame << " was rendered after frame " << (_nextFrameToEncode - _frameStep)
+            ss << "Frame " << displayFrame(*_outputClip, frame) << " was rendered after frame "
+               << displayFrame(*_outputClip, double(_nextFrameToEncode - _frameStep))
                << ": the frames of a movie must be rendered in increasing order";
             persistentErrorAndThrow(*this, ss.str());
         }
@@ -6050,12 +6060,6 @@ WriteFFmpegPlugin::endEncode(const EndSequenceRenderArguments& /*args*/)
         // the warnings of beginEncode(), which GenericWriterPlugin::render() cleared after each frame
         setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
     }
-}
-
-void
-WriteFFmpegPlugin::setOutputFrameRate(double fps)
-{
-    _fps->setValue(fps);
 }
 
 void
@@ -6600,12 +6604,16 @@ WriteFFmpegPlugin::changedParam(const InstanceChangedArgs& args,
     } else if (paramName == kParamFormat) {
         updatePixelFormat(); // also reports a codec that the container does not support
     } else if ((paramName == kParamFPS) || (paramName == kParamBitrate)) {
+        if ((paramName == kParamFPS) && (args.reason == eChangeUserEdit)) {
+            _fpsSet->setValue(true); // (#548)
+        }
         updateBitrateToleranceRange();
     } else if (paramName == kParamStartTimecode) {
         // checked below
     } else if ((paramName == kParamResetFPS) && (args.reason == eChangeUserEdit)) {
         double fps = _inputClip->getFrameRate();
         _fps->setValue(fps);
+        _fpsSet->setValue(true); // (#548)
         updateBitrateToleranceRange();
     } else if ((paramName == kParamQuality) && (args.reason == eChangeUserEdit)) {
         int qMin, qMax;
@@ -6638,19 +6646,41 @@ WriteFFmpegPlugin::changedParam(const InstanceChangedArgs& args,
     updatePersistentMessage();
 }
 
-// It does not call GenericWriterPlugin::changedClip() (since d5bd9598, 2017), so connecting the input runs none of it:
-// no clearPersistentMessage() (which the base needs for Nuke to render again after an error), no plane menus, no FPS
-// (setOutputFrameRate()), no Input Premult, no refresh from Output Components. A loaded project keeps its saved FPS
-// whatever the host does, and a new instance keeps the default until Reset FPS (#521; test-writer-input-connect).
-// Whether it should call the base is an open decision (#548).
+// GenericWriterPlugin::changedClip() first (#548: it was skipped from d5bd9598, 2017): clearPersistentMessage(), which
+// Nuke needs to render again after an error, the plane menus, Input Premult (unless the user set it, #457), the FPS
+// (setOutputFrameRate()) and the refresh from Output Components. The base cleared the persistent message for any clip
+// (Natron 3 also sends the Output clip's changes), so the settings message is shown again.
 void
-WriteFFmpegPlugin::changedClip(const InstanceChangedArgs& /*args*/,
+WriteFFmpegPlugin::changedClip(const InstanceChangedArgs& args,
                                const string& clipName)
 {
+    GenericWriterPlugin::changedClip(args, clipName);
+    forgetShownSettingsMessage(); // (the base cleared the persistent message, see _shownSettingsMessage)
     if (clipName == kOfxImageEffectSimpleSourceClipName) {
-        forgetShownSettingsMessage(); // (a reconnection shows the message again, see _shownSettingsMessage)
-        updatePixelFormat(); // alphaEnabled() checks the source clip
+        updatePixelFormat(); // alphaEnabled() checks the source clip; it updates the persistent message
+    } else {
+        updatePersistentMessage();
     }
+}
+
+// #548: GenericWriterPlugin::changedClip() calls it when the user connects or disconnects the input (eChangeUserEdit):
+// a new instance follows the input's frame rate, also when it is reconnected to another input in the same session
+// (_fpsFromInput), until the user sets the FPS (fpsSet); a disconnection, or a host's frame rate of 0, changes nothing.
+// A loaded project keeps its saved FPS. Natron 2.6 restores the inputs of a loaded project with kOfxChangePluginEdited
+// (OfxEffectInstance::onInputsRestoredAfterProjectLoad()), which doesn't get here; another host may connect them with
+// a user edit (#457, #521). The FPS is then kept if the user set it (fpsSet, saved with the project), or if it is not
+// the default: a project saved before fpsSet, or one whose FPS came from its input, saved it (a host saves the values
+// that differ from the defaults). A project saved with the default FPS, from an input at another frame rate, can't be
+// told from a new instance there: it follows the input.
+void
+WriteFFmpegPlugin::setOutputFrameRate(double fps)
+{
+    if (!(fps > 0.) || !_inputClip->isConnected() || _fpsSet->getValue() ||
+        (!_fpsFromInput && (_fps->getValue() != kParamFPSDefault))) {
+        return;
+    }
+    _fps->setValue(fps);
+    _fpsFromInput = true;
 }
 
 // Returns the error of avio_close() (e.g. when the last data could not be written to a network
@@ -7020,7 +7050,7 @@ WriteFFmpegPluginFactory::describe(ImageEffectDescriptor& desc)
     desc.setPluginDescription(kPluginDescription);
 
     /// This plug-in only supports sequential render
-    desc.setSequentialRender(true);
+    desc.setSequentialRender(eSequentialRenderYes);
 }
 
 /** @brief The describe in context function, passed a plugin descriptor and a context */
@@ -7030,7 +7060,7 @@ WriteFFmpegPluginFactory::describeInContext(ImageEffectDescriptor& desc,
 {
     // make some pages and to things in
     PageParamDescriptor* page = GenericWriterDescribeInContextBegin(desc, context,
-                                                                    kSupportsRGBA, kSupportsRGB, kSupportsAlpha, kSupportsXY,
+                                                                    kSupportsRGBA, kSupportsRGB, kSupportsXY, kSupportsAlpha,
                                                                     "scene_linear", "rec709", false);
 
     /// If the host doesn't support sequential render, fail.
@@ -7121,7 +7151,7 @@ WriteFFmpegPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         param->setHint(kParamFPSHint);
         param->setRange(0., INT_MAX);
         param->setDisplayRange(0., 120.);
-        param->setDefault(24.); // should be set from the input FPS
+        param->setDefault(kParamFPSDefault); // set from the input FPS when it is connected (setOutputFrameRate())
         param->setAnimates(false);
         param->setLayoutHint(eLayoutHintNoNewLine, 1);
         if (page) {
@@ -7132,6 +7162,16 @@ WriteFFmpegPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         PushButtonParamDescriptor* param = desc.definePushButtonParam(kParamResetFPS);
         param->setLabel(kParamResetFPSLabel);
         param->setHint(kParamResetFPSHint);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        BooleanParamDescriptor* param = desc.defineBooleanParam(kParamFPSSet);
+        param->setEvaluateOnChange(false);
+        param->setAnimates(false);
+        param->setIsSecretAndDisabled(true);
+        param->setDefault(false);
         if (page) {
             page->addChild(*param);
         }

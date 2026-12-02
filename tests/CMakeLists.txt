@@ -402,9 +402,13 @@ if(TARGET io_tests_ofx)
   # beginSequenceRender fails with an error, and the movie is kept
   io_render_test(test-writer-no-overwrite --writer-no-overwrite)
   # test-writer-overlapping-begin-end (#507): WriteFFmpeg, the endSequenceRender of a rejected beginSequenceRender
-  # (overlapping, at render scale 0.5, interactive; ended at once, never, or after a new begin) does not end the
-  # active movie render
+  # (overlapping, at render scale 0.5, interactive, with another frame range; ended at once, never, or after a new
+  # begin; ends with and without the frame range, NatronGitHub/openfx#443) does not end the active movie render, and
+  # the active render's end always ends it
   io_render_test(test-writer-overlapping-begin-end --writer-overlapping-begin-end)
+  # test-display-time-offset (#237): the frames in ReadFFmpeg's and WriteFFmpeg's messages include the output clip's
+  # kOfxImageClipPropDisplayTimeOffset
+  io_render_test(test-display-time-offset --display-time-offset)
   # test-writer-image-overlapping-begins (#470): two overlapping one-frame sequence renders on one WritePFM instance
   # (as Natron renders image files) both succeed and write their files
   io_render_test(test-writer-image-overlapping-begins --writer-image-overlapping-begins OUT "${B}/.render_out")
@@ -414,8 +418,9 @@ if(TARGET io_tests_ofx)
   # test-writeffmpeg-interactive (#460): WriteFFmpeg writes a movie of several frames when the host sets
   # kOfxPropIsInteractive, and refuses a single-frame interactive render
   io_render_test(test-writeffmpeg-interactive --writeffmpeg-interactive)
-  # test-writer-input-connect (#457, #522, #521): connecting the input sets a writer's Input Premult, unless the user
-  # set it (also in a loaded project), and keeps the Output Components, and WriteFFmpeg's saved FPS
+  # test-writer-input-connect (#457, #522, #521, #548): connecting the input sets a writer's Input Premult, unless the
+  # user set it (also in a loaded project), and keeps the Output Components, and WriteFFmpeg's saved FPS; it clears
+  # WriteFFmpeg's error of an earlier render
   io_render_test(test-writer-input-connect --writer-input-connect)
   if(IO_TESTS_SANITIZERS AND NOT WIN32)
     # test-writer-input-connect-ubsan-debug (#522): the same, in a DEBUG build (which set the Output Components from the
@@ -746,6 +751,19 @@ if(TARGET io_tests_ofx)
     io_test(test-ofx14-resolve DIR "${B}/.ofx14-resolve" ENV "${_io_ocio_env}" OFX14_GL=1 OFX14_HOSTNAME=DaVinciResolve
             COMMAND ${_p} "${B}/.ofx14-resolve")
     io_test(test-ofx14-full DIR "${B}/.ofx14full" ENV "${_io_ocio_env}" COMMAND ${_p} --full "${B}/.ofx14full")
+    # the overlays (#201): in the full host with overlays and the DrawSuite (a stub that checks the draw context and
+    # counts the calls), each entry of each overlay (V1, and V2 where the plug-in has one) gets Draw without and with a
+    # draw context, the pen, key and focus actions: V2 draws with the DrawSuite only, V1 never with it; on macOS, also
+    # with an offscreen OpenGL context during the overlay actions, in the OFX 1.4-only host (V1 only) and the full
+    # host: V1 draws pixels, V2 none
+    io_test(test-ofx14-full-overlays DIR "${B}/.ofx14full-overlays" ENV "${_io_ocio_env}" OFX14_OVERLAYS=1
+            OFX14_DRAWSUITE=1 COMMAND ${_p} --full "${B}/.ofx14full-overlays")
+    if(APPLE)
+      io_test(test-ofx14-overlays-glctx DIR "${B}/.ofx14-overlays-glctx" ENV "${_io_ocio_env}" OFX14_GLCTX=1
+              COMMAND ${_p} "${B}/.ofx14-overlays-glctx")
+      io_test(test-ofx14-full-overlays-glctx DIR "${B}/.ofx14full-overlays-glctx" ENV "${_io_ocio_env}" OFX14_OVERLAYS=1
+              OFX14_DRAWSUITE=1 OFX14_GLCTX=1 COMMAND ${_p} --full "${B}/.ofx14full-overlays-glctx")
+    endif()
     # instanceChanged (kOfxChangePluginEdited) sent from inside the plug-ins' setValue (#459): every plug-in in the
     # full host, once the instance is created (as Natron does on its main thread); SeNoise in the OFX 1.1 host, also
     # during CreateInstance (beyond the spec, ofxCore.h), where its conversion of its default center must not count as

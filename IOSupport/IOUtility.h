@@ -334,6 +334,25 @@ renderScaleError(OFX::ImageEffect& effect,
 }
 
 /**
+ * @brief The frame number that the host shows the user for the time t of an effect whose output clip is outputClip, as
+ * text, for the messages only (#237): t plus the clip's kOfxImageClipPropDisplayTimeOffset ("Plugins should add this
+ * value to internal OFX frame numbers when displayed in a plugin user interface", ofxImageEffect.h), 0 if the host
+ * does not set it. With 15 significant digits, so that a large frame (e.g. a timecode offset of 1080000) prints as an
+ * integer, not 1.08e+06. The frame params (e.g. the first and last frames) are stored as they are, never converted.
+ **/
+inline std::string
+displayFrame(const OFX::Clip& outputClip,
+             double t)
+{
+    std::ostringstream ss;
+    ss.imbue(std::locale::classic());
+    ss.precision(15);
+    ss << (t + outputClip.getDisplayTimeOffset());
+
+    return ss.str();
+}
+
+/**
  * @brief Helper class to make fast buffers that are ensured to be deallocated in a RAII style
  **/
 class RamBuffer {

@@ -544,9 +544,9 @@ ReadOIIOPlugin::changedParam(const InstanceChangedArgs& args,
         if (st == kOfxStatOK) {
             ss << metadata(filename);
         } else if (filename.empty()) {
-            ss << "Impossible to read image info:\nCould not get filename at time " << args.time << '.';
+            ss << "Impossible to read image info:\nCould not get filename at frame " << displayFrame(*_outputClip, args.time) << '.';
         } else {
-            ss << "Impossible to read image info:\nCould not read file " << filename << " corresponding to time " << args.time << '.';
+            ss << "Impossible to read image info:\nCould not read file " << filename << " corresponding to frame " << displayFrame(*_outputClip, args.time) << '.';
         }
         sendMessage(Message::eMessageMessage, "", ss.str());
     } else if (_outputLayerString && (paramName == kParamChannelOutputLayer)) {

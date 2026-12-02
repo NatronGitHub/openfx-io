@@ -18,6 +18,8 @@
  * arguments): reading it fails, and setting it stores nothing. The host has no Natron,
  * Nuke, Vegas or other extension property, and no OpenGL render suite (unless OFX14_GL is set: it is optional in
  * OFX 1.4).
+ * The full host has overlays only with OFX14_OVERLAYS, and the OFX 1.5 DrawSuite (a stub that counts the calls) only
+ * with OFX14_DRAWSUITE (the overlay tests of ofx14_host_test, #201).
  * Param values are not animated: getValueAtTime() ignores the time, except for a string
  * param whose stringAtTime is set (e.g. a file param naming each frame of an image sequence), and a one-dimensional
  * double, integer, boolean or choice param whose numberAtTime is set.
@@ -29,6 +31,7 @@
 #define IO_TESTS_OFX_TEST_HOST_H
 
 #include "ofxCore.h"
+#include "ofxDrawSuite.h" // OfxDrawSuiteV1 (OFX14_DRAWSUITE)
 #include "ofxImageEffect.h"
 #include "ofxInteract.h"
 #include "ofxMemory.h"
@@ -267,6 +270,20 @@ bool variableDimension(const char* n)
 
 // gDefaultUnsetProps: is the unset property n of ps defaulted?
 bool defaulted(OfxPropertySetHandle h, const char* n) { return gDefaultUnsetProps && belongsTo(reinterpret_cast<const PropSet*>(h), n) && !variableDimension(n); }
+// gDefaultUnsetProps: the default of the unset int property n of ps, the spec's for the int param properties whose
+// default is not 0 (ofxParam.h: "Default - 1", e.g. kOfxParamPropEnabled, without which a plug-in sees every param
+// disabled, #201; kOfxParamPropDigits, "Default - 2"), else 0. (The double ones, e.g. kOfxParamPropIncrement, still
+// read 0.)
+int defaultInt(OfxPropertySetHandle h, const char* n)
+{
+    static const std::set<std::string> one = {
+        kOfxParamPropEnabled, kOfxParamPropEvaluateOnChange, kOfxParamPropAnimates, kOfxParamPropCanUndo,
+        kOfxParamPropPersistent, kOfxParamPropGroupOpen, kOfxParamPropStringFilePathExists
+    };
+    if (reinterpret_cast<const PropSet*>(h)->kind != PropSet::eParam) return 0;
+    if (!std::strcmp(n, kOfxParamPropDigits)) return 2;
+    return one.count(n) ? 1 : 0;
+}
 OfxStatus unknownProp(const char* n) { return (gOfx14Only && !isOfx14Name(n)) ? kOfxStatErrUnknown : kOfxStatOK; }
 #define CHECK_PROP_KNOWN(n) do { if (unknownProp(n) != kOfxStatOK) return kOfxStatErrUnknown; } while (0)
 
@@ -354,7 +371,7 @@ OfxStatus pGetString(OfxPropertySetHandle h, const char* n, int idx, const char*
 OfxStatus pGetDouble(OfxPropertySetHandle h, const char* n, int idx, double* v)
 { HostRead lock; CHECK_PROP_KNOWN(n); auto it = PS(h)->props.find(n); if (it == PS(h)->props.end() && idx == 0 && defaulted(h, n)) { *v = 0.; return kOfxStatOK; } if (it == PS(h)->props.end() || (int)it->second.d.size() <= idx) return kOfxStatErrUnknown; *v = it->second.d[idx]; return kOfxStatOK; }
 OfxStatus pGetInt(OfxPropertySetHandle h, const char* n, int idx, int* v)
-{ HostRead lock; CHECK_PROP_KNOWN(n); auto it = PS(h)->props.find(n); if (it == PS(h)->props.end() && idx == 0 && defaulted(h, n)) { *v = 0; return kOfxStatOK; } if (it == PS(h)->props.end() || (int)it->second.i.size() <= idx) return kOfxStatErrUnknown; *v = it->second.i[idx]; return kOfxStatOK; }
+{ HostRead lock; CHECK_PROP_KNOWN(n); auto it = PS(h)->props.find(n); if (it == PS(h)->props.end() && idx == 0 && defaulted(h, n)) { *v = defaultInt(h, n); return kOfxStatOK; } if (it == PS(h)->props.end() || (int)it->second.i.size() <= idx) return kOfxStatErrUnknown; *v = it->second.i[idx]; return kOfxStatOK; }
 OfxStatus pGetPointerN(OfxPropertySetHandle h, const char* n, int c, void** v) { HostRead lock; for (int k = 0; k < c; ++k) if (pGetPointer(h, n, k, &v[k]) != kOfxStatOK) return kOfxStatErrUnknown; return kOfxStatOK; }
 OfxStatus pGetStringN(OfxPropertySetHandle h, const char* n, int c, const char** v) { HostRead lock; for (int k = 0; k < c; ++k) if (pGetString(h, n, k, &v[k]) != kOfxStatOK) return kOfxStatErrUnknown; return kOfxStatOK; }
 OfxStatus pGetDoubleN(OfxPropertySetHandle h, const char* n, int c, double* v) { HostRead lock; for (int k = 0; k < c; ++k) if (pGetDouble(h, n, k, &v[k]) != kOfxStatOK) return kOfxStatErrUnknown; return kOfxStatOK; }
@@ -614,6 +631,50 @@ OfxStatus itRedraw(OfxInteractHandle) { return kOfxStatOK; }
 OfxStatus itGetPropSet(OfxInteractHandle h, OfxPropertySetHandle* ps) { if (!h || !ps) return kOfxStatErrBadHandle; *ps = reinterpret_cast<OfxPropertySetHandle>(h); return kOfxStatOK; }
 OfxInteractSuiteV1 gInteractSuite = { itSwap, itRedraw, itGetPropSet };
 
+// ------------------------------------------------------------------ draw suite (OFX 1.5, OFX14_DRAWSUITE)
+// A stub of OfxDrawSuiteV1 for the overlay tests (#201): it draws nothing, and counts the calls with the draw context
+// of the draw action in progress (gDrawContext, which the test sets during the draws it passes it to), and the other
+// ones: with another context, outside a draw action (kOfxStatFailed: "failure, e.g. if function is called outside
+// kOfxInteractActionDraw", ofxDrawSuite.h), or with an invalid value (kOfxStatErrValue). Not in the OFX 1.4-only host.
+// The overlay actions run on the test's thread only.
+bool gDrawSuite = false;                     // OFX14_DRAWSUITE (read by initHost())
+OfxDrawContextHandle gDrawContext = nullptr; // the context of the draw action in progress, if any
+int gDrawSuiteCalls = 0;                     // the valid calls
+int gDrawSuiteBadCalls = 0;                  // the others
+inline OfxStatus drawCall(OfxDrawContextHandle c, bool valid = true)
+{
+    if (!c || (c != gDrawContext)) { ++gDrawSuiteBadCalls; return kOfxStatFailed; }
+    if (!valid) { ++gDrawSuiteBadCalls; return kOfxStatErrValue; }
+    ++gDrawSuiteCalls;
+    return kOfxStatOK;
+}
+OfxStatus dsGetColour(OfxDrawContextHandle c, OfxStandardColour which, OfxRGBAColourF* colour)
+{
+    const OfxStatus st = drawCall(c, colour && (which >= kOfxStandardColourOverlayBackground) && (which <= kOfxStandardColourOverlayText));
+    if (st == kOfxStatOK) *colour = OfxRGBAColourF { 1.f, 1.f, 1.f, 1.f };
+    return st;
+}
+OfxStatus dsSetColour(OfxDrawContextHandle c, const OfxRGBAColourF* colour) { return drawCall(c, colour != nullptr); }
+OfxStatus dsSetLineWidth(OfxDrawContextHandle c, float) { return drawCall(c); }
+OfxStatus dsSetLineStipple(OfxDrawContextHandle c, OfxDrawLineStipplePattern p)
+{ return drawCall(c, (p >= kOfxDrawLineStipplePatternSolid) && (p <= kOfxDrawLineStipplePatternDotDash)); }
+OfxStatus dsDraw(OfxDrawContextHandle c, OfxDrawPrimitive p, const OfxPointD* points, int count)
+{
+    bool valid = points && (count > 0);
+    switch (p) {
+    case kOfxDrawPrimitiveLines: valid = valid && (count % 2 == 0); break;
+    case kOfxDrawPrimitiveLineStrip: valid = valid && (count >= 2); break;
+    case kOfxDrawPrimitiveLineLoop: valid = valid && (count >= 2); break;
+    case kOfxDrawPrimitiveRectangle: valid = valid && (count == 2); break;
+    case kOfxDrawPrimitivePolygon: valid = valid && (count >= 3); break;
+    case kOfxDrawPrimitiveEllipse: valid = valid && (count == 2); break;
+    default: valid = false; break;
+    }
+    return drawCall(c, valid);
+}
+OfxStatus dsDrawText(OfxDrawContextHandle c, const char* text, const OfxPointD* pos, int) { return drawCall(c, text && pos); }
+OfxDrawSuiteV1 gDrawSuiteV1 = { dsGetColour, dsSetColour, dsSetLineWidth, dsSetLineStipple, dsDraw, dsDrawText };
+
 // ------------------------------------------------------------------ FnOfx multi-plane suite v2
 OfxStatus fnClipGetImagePlaneV2(OfxImageClipHandle c, OfxTime t, int, const char*, const OfxRectD*, OfxPropertySetHandle* out)
 { return ieClipGetImage(c, t, nullptr, out); }
@@ -662,6 +723,7 @@ const void* fetchSuite(OfxPropertySetHandle, const char* name, int v)
     if (!std::strcmp(name, kOfxInteractSuite)) return v == 1 ? &gInteractSuite : nullptr;
     if (gOpenGLRender && !std::strcmp(name, kOfxOpenGLRenderSuite)) return v == 1 ? &gOpenGLSuite : nullptr;
     if (gOfx14Only) return nullptr; // no extension suite
+    if (gDrawSuite && !std::strcmp(name, kOfxDrawSuite)) return v == 1 ? &gDrawSuiteV1 : nullptr;
     if (!std::strcmp(name, kFnOfxImageEffectPlaneSuite)) return v == 2 ? (const void*)&gPlaneSuiteV2 : nullptr;
     return nullptr;
 }
@@ -674,6 +736,7 @@ void initHost()
     if (const char* e = std::getenv("OFX14_SCALE")) gRS = std::atof(e);
     gOpenGLRender = std::getenv("OFX14_GL") != nullptr;
     gKeepMessageSuiteV2 = std::getenv("OFX14_KEEPMSG2") != nullptr;
+    gDrawSuite = std::getenv("OFX14_DRAWSUITE") != nullptr;
     if (const char* e = std::getenv("OFX14_SETVALUE_CHANGED")) gInstanceChangedOnSetValue = std::atoi(e);
     {
         // from the headers of the upstream release tags (names-OFX_Release_*.txt diffs)
@@ -704,8 +767,9 @@ void initHost()
     pSetInt(h, kOfxImageEffectPropTemporalClipAccess, 0, 1);
     pSetInt(h, kOfxImageEffectPropSetableFrameRate, 0, 0);
     pSetInt(h, kOfxImageEffectPropSetableFielding, 0, 0);
-    // (the OFX 1.4-only host has overlays, so that the plug-ins register their overlay interacts)
-    pSetInt(h, kOfxImageEffectPropSupportsOverlays, 0, (gOfx14Only && !std::getenv("OFX14_NOOVERLAYS")) ? 1 : 0);
+    // (the OFX 1.4-only host has overlays, so that the plug-ins register their overlay interacts, unless
+    // OFX14_NOOVERLAYS; the full host only with OFX14_OVERLAYS)
+    pSetInt(h, kOfxImageEffectPropSupportsOverlays, 0, (gOfx14Only ? !std::getenv("OFX14_NOOVERLAYS") : (std::getenv("OFX14_OVERLAYS") != nullptr)) ? 1 : 0);
     pSetInt(h, kOfxPropAPIVersion, 0, 1); pSetInt(h, kOfxPropAPIVersion, 1, 4);
     pSetInt(h, kOfxPropVersion, 0, 1);
     pSetInt(h, kOfxParamHostPropSupportsStringAnimation, 0, 1);
@@ -774,7 +838,9 @@ void setOverrideInt(Effect* ctx, const char* name, int val)
 // The number of components of comps (RGBA, Alpha, else RGB), and the size of a component of depth (float, short,
 // else byte)
 inline int componentCount(const char* comps) { return !std::strcmp(comps, kOfxImageComponentRGBA) ? 4 : (!std::strcmp(comps, kOfxImageComponentAlpha) ? 1 : 3); }
-inline int bytesPerComponent(const char* depth) { return !std::strcmp(depth, kOfxBitDepthFloat) ? 4 : (!std::strcmp(depth, kOfxBitDepthShort) ? 2 : 1); }
+// (half float: 2 bytes; it was counted as 1, so the half float images of test-ofx14 (#494) had half their size, which
+// RunScript's copy overran: AddressSanitizer's container-overflow in test-ofx14-scan-asan)
+inline int bytesPerComponent(const char* depth) { return !std::strcmp(depth, kOfxBitDepthFloat) ? 4 : ((!std::strcmp(depth, kOfxBitDepthShort) || !std::strcmp(depth, kOfxBitDepthHalf)) ? 2 : 1); }
 
 // The image of clip c (what clipGetImage returns): w x h pixels from (0, 0), with components comps and depth depth,
 // in a buffer of zeros, with the rows of gRowLayout (a padded row ends with 3 components of kRowPadByte); the clip's

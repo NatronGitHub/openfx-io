@@ -1804,11 +1804,11 @@ void
 GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& args)
 {
     // #507: a beginSequenceRender that fails while the sequence render of a movie is active (one that overlaps it, or
-    // one at a render scale other than 1) may be followed by its own endSequenceRender (Natron sends it), which must
+    // one at a render scale other than 1) may be followed by its own endSequenceRender (Natron 2.6 sends none), which must
     // not end the active render. OFX gives no id that matches an end with its begin, and the spec does not say
     // whether a host ends a rejected begin (the \post of kOfxImageEffectActionBeginSequenceRender describes a
     // successful one), so the end is matched by its arguments (see _activeArgs), whichever the host does.
-    const SequenceArgs sequenceArgs { args.renderScale.x, args.renderScale.y, args.isInteractive };
+    const SequenceArgs sequenceArgs { args.renderScale.x, args.renderScale.y, args.isInteractive, args.frameRange, args.frameStep };
     bool claimed = false; // this sequence render is the active one
     try {
         if (!kSupportsRenderScale && ((args.renderScale.x != 1.) || (args.renderScale.y != 1.))) {
@@ -1834,7 +1834,6 @@ GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& arg
             overlaps = _sequenceRenderActive.exchange(true);
             if (!overlaps) {
                 _activeArgs = sequenceArgs;
-                _identicalRejected = 0; // (a stale count, of a host that did not end a rejected begin, ends here)
             }
         }
         if (overlaps) {
@@ -1882,22 +1881,16 @@ GenericWriterPlugin::endSequenceRender(const EndSequenceRenderArguments& args)
     // unconditionally, not from the file name: the file may have changed since beginSequenceRender (e.g. from a movie
     // to an image file, which would leave the flag set). That is safe, because only a movie sets the flag, and the
     // writer of a movie (WriteFFmpeg) is sequential: no image-file sequence render runs alongside its movie render.
-    // The end of a rejected begin does not end the active movie render (#507, see _otherRejected and
-    // _identicalRejected).
+    // The end of a rejected begin does not end the active movie render (#507, see _rejected).
     {
-        const SequenceArgs sequenceArgs { args.renderScale.x, args.renderScale.y, args.isInteractive };
+        const SequenceArgs sequenceArgs { args.renderScale.x, args.renderScale.y, args.isInteractive, args.frameRange, args.frameStep };
         IOAutoMutex lock(_sequenceArgsMutex);
         const bool active = _sequenceRenderActive;
-        if (active && (sequenceArgs == _activeArgs)) {
-            if (_identicalRejected > 0) {
-                --_identicalRejected;
-
-                return;
-            }
-        } else {
-            const auto it = std::find(_otherRejected.begin(), _otherRejected.end(), sequenceArgs);
-            if (it != _otherRejected.end()) {
-                _otherRejected.erase(it);
+        if (!active || !sequenceArgs.mayEnd(_activeArgs)) {
+            const auto it = std::find_if(_rejected.begin(), _rejected.end(),
+                                         [&sequenceArgs](const SequenceArgs& begin) { return sequenceArgs.mayEnd(begin); });
+            if (it != _rejected.end()) {
+                _rejected.erase(it);
                 if (active) {
                     return;
                 }
@@ -1928,14 +1921,10 @@ GenericWriterPlugin::noteFailedBegin(bool claimed,
         return; // (ClearOnExit released the flag: no render is active, and its end calls endEncode(), as before, #289)
     }
     IOAutoMutex lock(_sequenceArgsMutex);
-    if (_sequenceRenderActive && (sequenceArgs == _activeArgs)) {
-        ++_identicalRejected; // its end, if any, can't be told from the active render's
-    } else {
-        if (_otherRejected.size() >= kMaxOtherRejected) {
-            _otherRejected.erase(_otherRejected.begin()); // (a host that does not end the rejected begins)
-        }
-        _otherRejected.push_back(sequenceArgs);
+    if (_rejected.size() >= kMaxRejected) {
+        _rejected.erase(_rejected.begin()); // (a host that does not end the rejected begins)
     }
+    _rejected.push_back(sequenceArgs);
 }
 
 void

@@ -229,7 +229,7 @@ ReadFFmpegPlugin::ReadFFmpegPlugin(FFmpegFileManager& manager,
     , _timecode(NULL)
 {
     // also on the instance: Resolve and Nuke ignore it on the descriptor (see describe)
-    getPropertySet().propSetInt(kOfxImageEffectInstancePropSequentialRender, 2, false);
+    setSequentialRender(eSequentialRenderIfPossible);
     _firstTrackOnly = fetchBooleanParam(kParamFirstTrackOnly);
     assert(_firstTrackOnly);
     _colorMatrix = fetchChoiceParam(kParamColorMatrix);
@@ -383,7 +383,7 @@ ReadFFmpegPlugin::fileAtTime(double time,
 {
     if ((getFilenameAtTime(time, filename) != kOfxStatOK) || filename->empty()) {
         stringstream ss;
-        ss << "Cannot read the " << what << ": no file at time " << time << '.';
+        ss << "Cannot read the " << what << ": no file at frame " << displayFrame(*_outputClip, time) << '.';
         *error = ss.str();
         return nullptr;
     }
@@ -420,7 +420,7 @@ ReadFFmpegPlugin::frameInfo(double time)
         return error;
     }
     stringstream at;
-    at << " at time " << time;
+    at << " at frame " << displayFrame(*_outputClip, time);
     double sequenceTime;
     switch (getSequenceTime(time, &sequenceTime)) {
     case eGetSequenceTimeWithinSequence:
@@ -1129,7 +1129,7 @@ ReadFFmpegPluginFactory::describe(ImageEffectDescriptor& desc)
     desc.setRenderThreadSafety(eRenderFullySafe);
 
     // Thus effect prefers sequential render, but will still give correct results otherwise
-    desc.getPropertySet().propSetInt(kOfxImageEffectInstancePropSequentialRender, 2, false);
+    desc.setSequentialRender(eSequentialRenderIfPossible);
 }
 
 /** @brief The describe in context function, passed a plugin descriptor and a context */
