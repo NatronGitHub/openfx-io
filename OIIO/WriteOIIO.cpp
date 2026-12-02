@@ -22,11 +22,17 @@
  * Writes an image using the OpenImageIO library.
  */
 
+#include <algorithm> // std::replace()
 #include <atomic>
 #include <cerrno>
 #include <cfloat> // DBL_MAX
+#include <charconv> // std::from_chars()
+#include <cstdint>
 #include <cstdio>
+#include <cstring> // std::memcpy()
+#include <limits>
 #include <list>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -41,6 +47,7 @@ GCC_DIAG_OFF(unused-parameter)
 #include <OpenImageIO/filesystem.h>
 #include <OpenImageIO/imagebuf.h>
 #include <OpenImageIO/imagebufalgo.h>
+#include <OpenImageIO/strutil.h>
 GCC_DIAG_ON(unused-parameter)
 // clang-format on
 
@@ -70,7 +77,7 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginDescription "Write images using OpenImageIO."
 #define kPluginIdentifier "fr.inria.openfx.WriteOIIO"
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 3 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 4 // Increment this when you have fixed a bug or made it faster.
 #define kPluginEvaluation 91 // plugin quality from 0 (bad) to 100 (perfect) or -1 if not evaluated
 
 #define kSupportsRGBA true
@@ -307,6 +314,29 @@ enum EParamWrapMode {
     eParamWrapModeMirror
 };
 
+// #81: metadata attributes, given to OpenImageIO as attributes of the ImageSpec (as oiiotool --attrib does), so that
+// each writer stores those that its format can hold
+#define kParamOutputMetadata "metadata"
+#define kParamOutputMetadataLabel "Metadata"
+#define kParamOutputMetadataHint                                                                                       \
+    "Metadata attributes written to the file, for example:\n"                                                          \
+    "Artist = Jane Doe\n"                                                                                              \
+    "float[3] whitePoint = 0.31 0.33 1\n"                                                                              \
+    "One attribute per line, \"name = value\" or \"type name = value\"; a line that starts with # is a comment. "      \
+    "The type is an OpenImageIO type: int, float, double, string, matrix, vector, color, point, normal, rational "     \
+    "(also written a/b), box2i, or an array such as float[3]; a value has exactly the numbers of its type, written "   \
+    "in decimal and separated by blanks or commas. Without a type, the value is an int, a float or a string, from "    \
+    "how it reads (as with oiiotool --attrib; nan and inf are strings). Each format stores the attributes it can "     \
+    "hold (OpenEXR: most of them, e.g. numbers, strings, vectors, matrices, rationals; other formats: their "          \
+    "standard ones, e.g. ImageDescription, Artist, Copyright, Exif:*) and ignores the others. A name that the format " \
+    "itself defines (e.g. OpenEXR's version, chromaticities) must have that format's type, or it is dropped or "       \
+    "converted. The names that this plug-in writes from its other params (compression, CompressionQuality, "           \
+    "Orientation, PixelAspectRatio, ICCProfile, multiView, view, openexr:lineOrder, wrapmodes) and the names that "    \
+    "start with oiio: or maketx: (instructions to OpenImageIO) are refused. A line that can't be read fails the "      \
+    "render, with its line number."
+
+static string addMetadataAttributes(const string& text, ImageSpec* spec);
+
 #define kParamOutputChannels kNatronOfxParamOutputChannels
 #define kParamOutputChannelsChoice kParamOutputChannels "Choice"
 #define kParamOutputChannelsLabel "Layer(s)"
@@ -466,6 +496,7 @@ private:
     ChoiceParam* _compression;
     ChoiceParam* _textureformat;
     ChoiceParam* _wrapMode;
+    StringParam* _metadata;
     ChoiceParam* _tileSize;
     ChoiceParam* _outputLayers;
     ChoiceParam* _parts;
@@ -492,6 +523,7 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     , _compression(NULL)
     , _textureformat(NULL)
     , _wrapMode(NULL)
+    , _metadata(NULL)
     , _tileSize(NULL)
     , _outputLayers(NULL)
     , _parts(NULL)
@@ -515,6 +547,7 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     _lineOrder = fetchChoiceParam(kParamOutputLineOrder);
     _textureformat = fetchChoiceParam(kParamOutputTextureformat);
     _wrapMode = fetchChoiceParam(kParamOutputWrapMode);
+    _metadata = fetchStringParam(kParamOutputMetadata);
     _tileSize = fetchChoiceParam(kParamTileSize);
     if (gIsMultiplanarV2) {
         _outputLayers = fetchChoiceParam(kParamOutputChannels);
@@ -645,6 +678,19 @@ WriteOIIOPlugin::changedParam(const InstanceChangedArgs& args,
     }
 
     GenericWriterPlugin::changedParam(args, paramName);
+
+    if (paramName == kParamOutputMetadata) {
+        // show an error in the text at once, not only at the render, which may come after a long render of the
+        // inputs (#81). (After GenericWriterPlugin::changedParam(), which clears the persistent message at each
+        // param change, and thus this one once the text is valid.)
+        string metadata;
+        _metadata->getValue(metadata);
+        ImageSpec checked;
+        const string error = addMetadataAttributes(metadata, &checked);
+        if (!error.empty()) {
+            setPersistentMessage(Message::eMessageError, "", error);
+        }
+    }
 }
 
 // Output Components is hidden while the output plane can not be found (e.g. an input that is not connected yet). This
@@ -980,6 +1026,312 @@ canEmbedICCProfile(const ImageOutput& output)
     return (strcmp(format, "webp") == 0) && (openimageio_version() >= kOIIOVersionWebPICC);
 }
 
+// #81: the names that WriteOIIO writes from its other params, which a Metadata line can't set: the line would be
+// ignored, or win only when the param writes nothing (PixelAspectRatio is written only when it isn't 1), or, for
+// ICCProfile, multiView and view, be read as bytes or strings whatever its type. With the prefixes of OpenImageIO's
+// instructions to its writers: oiio: (e.g. oiio:UnassociatedAlpha changes the pixels that are written) and maketx:
+// (they change the texture). This is the plug-in's list, not a format's (#335). (CompressionQuality is the quality
+// that OpenImageIO reads when the compression has none: the Quality param's.)
+static const char* const kMetadataPluginNames[] = { "compression", "CompressionQuality", "Orientation",
+                                                    "PixelAspectRatio", "ICCProfile", "multiView", "view",
+                                                    "openexr:lineOrder", "wrapmodes" };
+static const char* const kMetadataRefusedPrefixes[] = { "oiio:", "maketx:", "ICCProfile:" };
+// the most numbers in a typed value (e.g. float[1024]): a header attribute, not image data, and the size of the
+// attribute that OpenImageIO allocates (a typo such as matrix[2000000000] would ask for 128 GB)
+#define kMetadataMaxValues 1024
+
+// Whether token reads as a decimal number: an optional sign, then a digit or a '.', and no x (so that nan, inf,
+// infinity, hex floats and +-5, which strtod() or std::from_chars() read, are not numbers). A textual test, not a
+// test of the value (no NaN detection).
+static bool
+looksLikeDecimalNumber(string_view token)
+{
+    size_t i = 0;
+    if ((i < token.size()) && ((token[i] == '+') || (token[i] == '-'))) {
+        ++i;
+    }
+
+    return (i < token.size()) && ((('0' <= token[i]) && (token[i] <= '9')) || (token[i] == '.'))
+        && (token.find_first_of("xX") == string_view::npos);
+}
+
+// Stores token, a number of type T, at out; false if it is not one, or out of the range of T.
+template <typename T>
+static bool
+parseMetadataInteger(string_view token,
+                     unsigned char* out)
+{
+    const char* first = token.data();
+    const char* const last = first + token.size();
+    if ((first != last) && (*first == '+')) {
+        ++first; // (std::from_chars() reads no '+')
+    }
+    T value;
+    const std::from_chars_result r = std::from_chars(first, last, value);
+    if ((r.ec != std::errc()) || (r.ptr != last)) {
+        return false;
+    }
+    std::memcpy(out, &value, sizeof(T));
+
+    return true;
+}
+
+// Whether token, a decimal number (see looksLikeDecimalNumber()) that strtod() reads whole, is below
+// 10^(max_exponent10 of T), from its text: the decimal exponent of its first nonzero digit plus the exponent after e
+// or E. A test of the text, not of the value (an overflow gives an infinity, which code compiled with
+// -ffinite-math-only may not see). It also refuses the values from 10^max_exponent10 to the largest one of T (e.g.
+// 1e38 to 3.4e38 for float), which no metadata needs.
+template <typename T>
+static bool
+isDecimalNumberInRange(string_view token)
+{
+    const size_t e = token.find_first_of("eE");
+    const string_view mantissa = token.substr(0, e);
+    long long exponent = 0; // of the first nonzero digit of the mantissa
+    bool nonzero = false;
+    long long position = 0; // of the current digit: 0 for the units, 1 for the tens, -1 for the tenths, ...
+    {
+        const size_t point = mantissa.find('.');
+        const size_t firstDigit = mantissa.find_first_of("0123456789");
+        const size_t intEnd = (point == string_view::npos) ? mantissa.size() : point;
+        if (firstDigit != string_view::npos) {
+            position = (firstDigit < intEnd) ? (long long)(intEnd - firstDigit) - 1 : -(long long)(firstDigit - intEnd);
+        }
+        for (size_t k = (firstDigit == string_view::npos) ? mantissa.size() : firstDigit; k < mantissa.size(); ++k) {
+            const char c = mantissa[k];
+            if (c == '.') {
+                continue;
+            }
+            if (c != '0') {
+                exponent = position;
+                nonzero = true;
+                break;
+            }
+            --position;
+        }
+    }
+    if (!nonzero) {
+        return true; // (0)
+    }
+    if (e != string_view::npos) {
+        const char* first = token.data() + e + 1;
+        const char* const last = token.data() + token.size();
+        if ((first != last) && (*first == '+')) {
+            ++first; // (std::from_chars() reads no '+')
+        }
+        int written = 0;
+        const std::from_chars_result r = std::from_chars(first, last, written);
+        if (r.ec == std::errc::result_out_of_range) {
+            return *first == '-'; // (a huge negative exponent gives 0)
+        }
+        if ((r.ec != std::errc()) || (r.ptr != last)) {
+            return false;
+        }
+        exponent += written;
+    }
+
+    return exponent < std::numeric_limits<T>::max_exponent10;
+}
+
+// Stores token, a number of type T (float or double), at out; false if it is not one, or out of the range of T.
+template <typename T>
+static bool
+parseMetadataFloat(string_view token,
+                   unsigned char* out)
+{
+    if (!Strutil::string_is_float(token) || !isDecimalNumberInRange<T>(token)) {
+        return false;
+    }
+    // (locale-independent; finite and in the range of T: see looksLikeDecimalNumber() and isDecimalNumberInRange())
+    const T value = static_cast<T>(Strutil::stod(token));
+    std::memcpy(out, &value, sizeof(T));
+
+    return true;
+}
+
+// Stores token, a number of the base type of type, at out; false if it is not one.
+static bool
+parseMetadataNumber(TypeDesc type,
+                    string_view token,
+                    unsigned char* out)
+{
+    if (!looksLikeDecimalNumber(token)) {
+        return false;
+    }
+    switch (type.basetype) {
+    case TypeDesc::INT16:
+        return parseMetadataInteger<short>(token, out);
+    case TypeDesc::UINT16:
+        return parseMetadataInteger<unsigned short>(token, out);
+    case TypeDesc::INT:
+        return parseMetadataInteger<int>(token, out);
+    case TypeDesc::UINT:
+        return parseMetadataInteger<unsigned int>(token, out);
+    case TypeDesc::INT64:
+        return parseMetadataInteger<int64_t>(token, out);
+    case TypeDesc::UINT64:
+        return parseMetadataInteger<uint64_t>(token, out);
+    case TypeDesc::FLOAT:
+        return parseMetadataFloat<float>(token, out);
+    case TypeDesc::DOUBLE:
+        return parseMetadataFloat<double>(token, out);
+    default:
+        return false;
+    }
+}
+
+// Adds the attribute name of the type typeName (an OpenImageIO type name) to spec, from value. Returns an empty
+// string, or why it can't. The value has exactly the numbers of the type, separated by blanks or commas; a rational
+// may also be a/b, as oiiotool --attrib reads it. A string is the whole value. The value is parsed here, not by
+// OpenImageIO, whose parser stops at the first character that is not a number and leaves the other values at 0
+// (OpenImageIO 2.5.3 paramlist.cpp:127-178).
+static string
+addTypedMetadataAttribute(string_view typeName,
+                          string_view name,
+                          string_view value,
+                          ImageSpec* spec)
+{
+    TypeDesc type;
+    const string unsupported = "unsupported type \"" + string(typeName) + "\" (int, float, double, string, or their arrays, vectors and matrices)";
+    if ((type.fromstring(typeName) != typeName.size()) || (type.arraylen < 0)) {
+        return unsupported;
+    }
+    if (type == TypeDesc::STRING) {
+        spec->attribute(name, value);
+
+        return string();
+    }
+    const bool number = (type.basetype == TypeDesc::INT16) || (type.basetype == TypeDesc::UINT16)
+        || (type.basetype == TypeDesc::INT) || (type.basetype == TypeDesc::UINT) || (type.basetype == TypeDesc::INT64)
+        || (type.basetype == TypeDesc::UINT64) || (type.basetype == TypeDesc::FLOAT) || (type.basetype == TypeDesc::DOUBLE);
+    if (!number) {
+        return unsupported; // (e.g. pointer, or an array of strings)
+    }
+    if (type.vecsemantics == TypeDesc::TIMECODE) {
+        // (a SMPTE time code is 2 packed ints, not the numbers of hh:mm:ss:ff)
+        return "the timecode type is not supported";
+    }
+    if (type.arraylen > kMetadataMaxValues) {
+        return "more than " + std::to_string(kMetadataMaxValues) + " values";
+    }
+    const size_t count = type.basevalues();
+    if (count > kMetadataMaxValues) {
+        return "more than " + std::to_string(kMetadataMaxValues) + " values";
+    }
+    vector<unsigned char> data(type.size());
+    string numbers(value);
+    if (type.vecsemantics == TypeDesc::RATIONAL) {
+        std::replace(numbers.begin(), numbers.end(), '/', ' ');
+    }
+    vector<string_view> tokens;
+    const string_view rest(numbers);
+    for (size_t first = rest.find_first_not_of(" \t,"); first != string_view::npos; first = rest.find_first_not_of(" \t,", first)) {
+        const size_t end = (std::min)(rest.find_first_of(" \t,", first), rest.size());
+        tokens.push_back(rest.substr(first, end - first));
+        first = end;
+    }
+    if (tokens.size() != count) {
+        return "a " + string(typeName) + " has " + std::to_string(count) + (count == 1 ? " value" : " values") + ", not "
+            + std::to_string(tokens.size());
+    }
+    const size_t valueBytes = type.basesize();
+    for (size_t i = 0; i < count; ++i) {
+        // (i < count: in data. Not &data[(i + 1) * valueBytes] for the end of the element, which is data[size()] for
+        // the last one, an out-of-bounds operator[] that libstdc++'s and libc++'s hardened modes abort on.)
+        unsigned char* const element = data.data() + i * valueBytes;
+        if (!parseMetadataNumber(type, tokens[i], element)) {
+            const string typeOfValue = TypeDesc((TypeDesc::BASETYPE)type.basetype).c_str();
+            const bool isFloat = (type.basetype == TypeDesc::FLOAT) || (type.basetype == TypeDesc::DOUBLE);
+            if (isFloat && looksLikeDecimalNumber(tokens[i]) && Strutil::string_is_float(tokens[i])) {
+                // (a decimal number that isDecimalNumberInRange() refused)
+                const int maxExponent10 = (type.basetype == TypeDesc::FLOAT) ? std::numeric_limits<float>::max_exponent10
+                                                                             : std::numeric_limits<double>::max_exponent10;
+                return "\"" + string(tokens[i]) + "\" is out of the range of " + typeOfValue + " (below 1e" + std::to_string(maxExponent10) + ")";
+            }
+            return "\"" + string(tokens[i]) + "\" is not a number of type " + typeOfValue;
+        }
+        // (readers divide by the denominator of a rational: OpenEXR's Rational converts to a double)
+        if ((type.vecsemantics == TypeDesc::RATIONAL) && (i % 2 == 1)
+            && std::all_of(element, element + valueBytes, [](unsigned char b) { return b == 0; })) {
+            return "a rational's denominator cannot be 0";
+        }
+    }
+    spec->attribute(name, type, data.data());
+
+    return string();
+}
+
+// #81: adds the attributes of text, the value of the Metadata param (see kParamOutputMetadataHint), to spec. Returns
+// an empty string, or the error of the first line that can't be read. Without a type, the value is an int, a float or
+// a string, as oiiotool --attrib guesses it (OpenImageIO 3.1.17 oiiotool.cpp:1480-1491), except that nan, inf and hex
+// floats are strings, and that an integer out of the range of int (e.g. 99999999999) is a float, not clamped.
+static string
+addMetadataAttributes(const string& text,
+                      ImageSpec* spec)
+{
+    std::map<string, int> lineOfName; // the line of each name, in lower case (find_attribute() ignores the case)
+    std::istringstream lines(text);
+    string rawLine;
+    for (int lineNumber = 1; std::getline(lines, rawLine); ++lineNumber) {
+        const string_view line = Strutil::strip(rawLine, " \t\r");
+        if (line.empty() || (line[0] == '#')) {
+            continue;
+        }
+        const string where = "Metadata line " + std::to_string(lineNumber) + " \"" + string(line) + "\": ";
+        const size_t equal = line.find('=');
+        if (equal == string_view::npos) {
+            return where + "expected \"name = value\" or \"type name = value\"";
+        }
+        string_view name = Strutil::strip(line.substr(0, equal), " \t");
+        const string_view value = Strutil::strip(line.substr(equal + 1), " \t");
+        string_view typeName;
+        const size_t blank = name.find_first_of(" \t");
+        if (blank != string_view::npos) {
+            typeName = name.substr(0, blank);
+            name = Strutil::strip(name.substr(blank), " \t");
+            if (name.find_first_of(" \t") != string_view::npos) {
+                return where + "a name cannot contain blanks";
+            }
+        }
+        if (name.empty()) {
+            return where + "no name";
+        }
+        for (const char* owned : kMetadataPluginNames) {
+            if (Strutil::iequals(name, owned)) {
+                return where + "\"" + string(name) + "\" is written by this plug-in from its params";
+            }
+        }
+        for (const char* prefix : kMetadataRefusedPrefixes) {
+            if (Strutil::istarts_with(name, prefix)) {
+                return where + "the names that start with \"" + prefix + "\" are instructions to OpenImageIO, not metadata";
+            }
+        }
+        const auto previous = lineOfName.emplace(Strutil::lower(name), lineNumber);
+        if (!previous.second) {
+            return where + "\"" + string(name) + "\" is already given on line " + std::to_string(previous.first->second);
+        }
+        if (!typeName.empty()) {
+            const string error = addTypedMetadataAttribute(typeName, name, value, spec);
+            if (!error.empty()) {
+                return where + error;
+            }
+        } else {
+            // (with the same number rule as a typed value: e.g. nan and inf are strings)
+            int i;
+            float f;
+            if (parseMetadataNumber(TypeDesc::INT, value, reinterpret_cast<unsigned char*>(&i))) {
+                spec->attribute(name, i);
+            } else if (parseMetadataNumber(TypeDesc::FLOAT, value, reinterpret_cast<unsigned char*>(&f))) {
+                spec->attribute(name, f);
+            } else {
+                spec->attribute(name, value);
+            }
+        }
+    }
+
+    return string();
+}
+
 // Whether OpenImageIO's writer of output is its OpenEXR writer. OpenImageIO has no supports() query for what this is
 // used for (#335): the "openexr:lineOrder" attribute, which only the OpenEXR writer reads, several views in one file
 // (only the OpenEXR writer writes the "multiView" attribute), the compression names of the OpenEXR writer, and its
@@ -1174,6 +1526,8 @@ struct WriteOIIOEncodePlanesData {
     bool makeTexture = false;
     ImageBufAlgo::MakeTextureMode textureMode = ImageBufAlgo::MakeTxTexture;
     string textureWrapModes = kWrapModeBlack "," kWrapModeBlack; // the "wrapmodes" attribute of a texture (make_texture()'s default)
+    // the columns at the left of the image that are not written, for a format that holds no negative origin (#81)
+    int cropX = 0;
 };
 
 void*
@@ -1289,6 +1643,15 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
 
     // Base spec with a stub nChannels
     ImageSpec spec(bounds.x2 - bounds.x1, bounds.y2 - bounds.y1, 4, oiioBitDepth);
+    {
+        // the Metadata param (#81; it can't give the names that the other params set below, kMetadataPluginNames)
+        string metadata;
+        _metadata->getValue(metadata);
+        const string error = addMetadataAttributes(metadata, &spec);
+        if (!error.empty()) {
+            persistentErrorAndThrow(*this, error);
+        }
+    }
     int quality = 100;
     if (!_quality->getIsSecret()) {
         _quality->getValue(quality);
@@ -1476,7 +1839,12 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         spec.attribute("PixelAspectRatio", pixelAspectRatio);
     }
 
-    if (data->output->supports("tiles")) {
+    // The data and display windows, for the formats that hold them (#81). They were set only for the formats that
+    // OpenImageIO writes with tiles, and a DPX or RLA file written with Clip To RoD (which GenericWriter shows when
+    // the format holds a display window, displayWindowSupportedByFormat()) had neither its origin nor its display
+    // window. A format that holds none keeps the origin 0 (OpenImageIO would set it to 0, OpenImageIO 3.1.17
+    // imageoutput.cpp:1148-1172, but the rows below are written from spec.y).
+    if (data->output->supports("origin") || data->output->supports("displaywindow")) {
         spec.x = bounds.x1;
         spec.y = bounds.y1;
         spec.full_x = bounds.x1;
@@ -1500,7 +1868,41 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             // Invert y
             spec.y = spec.full_y + spec.full_height - (spec.y + spec.height);
         }
-
+        // A format that holds no negative origin (e.g. DPX, TIFF): OpenImageIO would set the origin to 0 (OpenImageIO
+        // 3.1.17 imageoutput.cpp:1160-1170), and the rows are written from spec.y.
+        if (!data->output->supports("negativeorigin") && ((spec.x < 0) || (spec.y < 0))) {
+            if (clipToRoD) {
+                // The display window is the format, at (0,0) (y down): crop the data window to x >= 0 and y >= 0 (the
+                // part at negative coordinates is out of the display window), so that the image keeps its position.
+                // The rows at the top are left out by the smaller height, and the columns at the left by data->cropX
+                // (see encodePart()). Moving both windows, as make_texture() does, would move the image in DPX, which
+                // stores no display window origin (OpenImageIO 3.1.17 dpxoutput.cpp:338-341).
+                const int cropX = (std::max)(0, -spec.x);
+                const int cropY = (std::max)(0, -spec.y);
+                if ((cropX >= spec.width) || (cropY >= spec.height)) {
+                    // (see the hint of Clip To RoD; the alternative would be a black 1x1 image at (0,0))
+                    persistentErrorAndThrow(*this, string(data->output->format_name()) + " cannot hold negative coordinates, and the image is all left of or above the format");
+                }
+                data->cropX = cropX;
+                spec.x += cropX;
+                spec.width -= cropX;
+                spec.y += cropY;
+                spec.height -= cropY;
+            } else {
+                // The data window is the display window, the output format at a negative offset (not flipped): move
+                // both windows to 0, which keeps every pixel.
+                if (spec.x < 0) {
+                    spec.full_x -= spec.x;
+                    spec.x = 0;
+                }
+                if (spec.y < 0) {
+                    spec.full_y -= spec.y;
+                    spec.y = 0;
+                }
+            }
+        }
+    }
+    if (data->output->supports("tiles")) {
         int tileSize_i;
         _tileSize->getValue(tileSize_i);
         EParamTileSize tileSizeE = (EParamTileSize)tileSize_i;
@@ -1858,7 +2260,9 @@ WriteOIIOPlugin::encodePart(void* user_data,
     assert(user_data);
     WriteOIIOEncodePlanesData* data = (WriteOIIOEncodePlanesData*)user_data;
     const ImageSpec& spec = data->specs[planeIndex];
-    const char* firstRow = (const char*)pixelData + (ptrdiff_t)(spec.height - 1) * (ptrdiff_t)rowBytes; // invert y
+    // (invert y; the rows above spec.height and the columns left of data->cropX are not written, see beginEncodeParts())
+    const char* firstRow = (const char*)pixelData + (ptrdiff_t)(spec.height - 1) * (ptrdiff_t)rowBytes
+        + (ptrdiff_t)data->cropX * (ptrdiff_t)(sizeof(float) * pixelDataNComps);
     if (data->makeTexture) {
         assert(planeIndex == 0);
         ImageSpec srcSpec(spec.width, spec.height, spec.nchannels, TypeDesc::FLOAT);
@@ -2108,6 +2512,12 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
                                                                     kSupportsXY,
                                                                     kSupportsAlpha,
                                                                     "scene_linear", "scene_linear", true);
+    // GenericWriter's Clip To RoD, in the formats that hold no negative coordinates (#81, see beginEncodeParts())
+    if (ParamDescriptor* clipToRoD = desc.getParamDescriptor("clipToRoD")) {
+        clipToRoD->setHint(clipToRoD->getPropertySet().propGetString(kOfxParamPropHint)
+                           + "\nIn a format that holds no negative coordinates (e.g. DPX), the part of the image left of or "
+                             "above the format is not written, and a frame whose image is all there fails to render.");
+    }
     {
         ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamTileSize);
         param->setLabel(kParamTileSizeLabel);
@@ -2313,6 +2723,16 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         assert(param->getNOptions() == eParamWrapModeMirror);
         param->appendOption(kParamOutputWrapModeOptionMirror);
         param->setDefault(eParamWrapModeBlack);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        StringParamDescriptor* param = desc.defineStringParam(kParamOutputMetadata);
+        param->setLabel(kParamOutputMetadataLabel);
+        param->setHint(kParamOutputMetadataHint);
+        param->setStringType(eStringTypeMultiLine);
+        param->setAnimates(false);
         if (page) {
             page->addChild(*param);
         }

@@ -85,6 +85,7 @@ test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd warning (#171); PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
+test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0); the Metadata param, typed and guessed attributes, refused and invalid lines (#81)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
 test-writer-remove-partial-file # a failed or aborted render of an image file leaves no partial file (#251; the WritePNG part: not on MS Windows, needs libpng)
@@ -511,6 +512,32 @@ has a jpegxl plug-in (else a `SKIPPED:` line): the Quality param must be visible
 quality, 100, must be lossless (the same pixels as a 16-bit TIFF file of the same image); quality 50 must be lossy,
 and smaller with OpenImageIO 3.0.12, 3.1.7 or later, which map the quality to a JPEG XL distance as libjxl does
 (OpenImageIO [#4933](https://github.com/AcademySoftwareFoundation/OpenImageIO/pull/4933)).
+
+`test-writeoiio-windows-metadata` (issue #81) runs `ofx_render_test OUT --writeoiio-windows-metadata`. WriteOIIO writes a
+48x32 frame to DPX, RLA and EXR files, with Clip To RoD (shown for the formats that OpenImageIO writes with a display
+window, `ImageOutput::supports("displaywindow")`) and without it, for an input RoD in the format, (8,4)-(40,28), and
+one past its left and top edges, (-6,4)-(40,36). With Clip To RoD, the file read back must have the RoD as its data
+window (y down: 32x24 at (8,4), or 46x32 at (-6,-4)) and the format as its display window, 48x32 at (0,0), and the
+pixels of the frame written without it where the data window is in the format. A format without negative origins
+(DPX) has the RoD cropped to x >= 0 and y >= 0 (40x28 at (0,0)), so that the image keeps its position. WriteOIIO set
+the windows only for the formats that OpenImageIO writes with tiles, so the DPX and RLA files were a RoD-sized image
+at (0,0). Without Clip To RoD, a TIFF file (no negative origin) of a project format at a negative offset,
+(-6,-10), must be the whole 48x32 image at (0,0), with the pixels of the same frame with the format at (0,0): both
+windows move to 0, and only Clip To RoD crops.
+Then it writes EXR and TIFF files, and an EXR texture, with the Metadata param: in EXR, `take = 3` must be an int,
+`gain = 1.5` a float, `shot = sh010` and `string takeName = 42` strings (not named `version`, OpenEXR's required int
+header attribute), and the `matrix`, `vector` and `rational` lines (`24000/1001` and `4 3`) those types with their
+values, `float tiny = 1e-400` and `float u = 1e-99999999999` 0, and `double big = 123.5e305`, `float lz = 00012e36`
+and `double z = 0.0000123e310` those numbers, and `where = Inf` and `level = nan` strings; in TIFF, ImageDescription
+and Artist must be there; in the texture, Artist and shot. Each invalid line must show its error as soon as the
+param changes, and fail the render with the same error, which names the line: a line without `=`, an unsupported
+type (`pointer`, `float[]`, `string[2]`, `timecode`), an empty name, a name with blanks, a value that is not a
+decimal number of its type (`abc`, `nan`, `-inf`, `0x1p3`, `0x10`, `+-5`, `70000` for a uint16) or is out of the
+range of its type (`1e39` for a float, `1e400` and `1e99999999999` for a double), or has the wrong count of numbers,
+a rational whose denominator is 0, more than 1024 numbers (`matrix[2000000000]`), a name given twice
+(case-insensitive), a name that the plug-in writes from its params (Orientation, PixelAspectRatio,
+CompressionQuality, ICCProfile, multiView) and the `oiio:` and `maketx:` prefixes. A valid text then clears the
+error.
 
 `test-writeoiio-clip-prefs` (issue #536) runs `ofx_render_test OUT --writeoiio-clip-prefs`, in a multi-planar host
 (dynamic choices), in the Writer and the General contexts. WriteOIIO hides Output Components while its output plane

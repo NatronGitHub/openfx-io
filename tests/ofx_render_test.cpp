@@ -177,6 +177,15 @@
  *     - a PNG file in a Display P3 color space with a Color Interop ID (issue #82; skipped without OpenImageIO 3.1 or
  *       a libpng with cICP): the file has the cICP chunk of Display P3, not the sRGB chunk
  *
+ *   WriteOIIO's windows and metadata (issue #81), with the option --writeoiio-windows-metadata (only this
+ *   test):
+ *     - Clip To RoD in DPX, RLA and EXR: the data window is the input RoD and the display window the format (DPX and
+ *       RLA, which OpenImageIO writes without tiles, had no window), with the pixels of the frame without Clip To
+ *       RoD; a RoD past the format's left and top edges is cropped to x >= 0, y >= 0 in DPX (no negative origin)
+ *     - without Clip To RoD, a TIFF file of a format at a negative offset is the whole image at (0,0)
+ *     - the Metadata param: typed and guessed attributes in EXR, ImageDescription and Artist in TIFF, the attributes
+ *       of a texture; the invalid and refused lines show their error when the param changes and fail the render
+ *
  *   WriteOIIO, the clip preferences of the call that finds the output plane again (issue #536), with the option
  *   --writeoiio-clip-prefs (only this test; a multi-planar host), in the Writer and General contexts:
  *     - Output Components RGB, an RGBA Source clip without planes: getClipPreferences hides Output Components; once the
@@ -3095,6 +3104,16 @@ public:
         return _p->mainEntry(kOfxImageEffectActionRender, EH(_inst), PH(&a), nullptr);
     }
 
+    // the render at time t of the render window win (e.g. the output RoD, which is the input RoD of a writer with Clip
+    // To RoD, as Natron asks it)
+    OfxStatus render(double t, const OfxRectI& win)
+    {
+        PropSet a = makeRenderInArgs(t, _W, _H);
+        const int w[4] = { win.x1, win.y1, win.x2, win.y2 };
+        pSetIntN(PH(&a), kOfxImageEffectPropRenderWindow, 4, w);
+        return _p->mainEntry(kOfxImageEffectActionRender, EH(_inst), PH(&a), nullptr);
+    }
+
     // kOfxImageEffectActionGetRegionOfDefinition at time 1 and the given render scale; rod: if not null, the RoD
     OfxStatus regionOfDefinition(double renderScale, OfxRectD* rod = nullptr)
     {
@@ -3975,6 +3994,344 @@ int testWriteOIIOTextures(const std::string& outFile)
         if ((spec.tile_width <= 0) || !mipmapped || (wrapmodes != c.wrapmodes)) {
             std::printf("  FAIL: %s: expected a tiled, MIP-mapped texture with wrapmodes \"%s\"\n", label.c_str(), c.wrapmodes);
             ++failures;
+        }
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #81: WriteOIIO, Clip To RoD in the formats that hold a display window (ImageOutput::supports("displaywindow")): the
+// file has the input RoD as its data window and the format as its display window. In the formats that OpenImageIO
+// writes without tiles (DPX, RLA), WriteOIIO set the windows only for the tiled formats, and wrote the RoD as a
+// whole image at (0,0). A RoD that extends left of and above the format: a format that holds negative origins (RLA,
+// EXR) has the whole RoD; one that doesn't (DPX) has it cropped to x >= 0 and y >= 0, at the same position (shifting
+// the windows instead would move the image, since DPX stores no display window origin). The pixels of the data window
+// in the format must be those of the same frame written without Clip To RoD.
+int testWriteOIIOClipToRoDWindows(const std::string& outFile)
+{
+    const int W = 48, H = 32;
+    std::printf("==== WriteOIIO Clip To RoD: data and display windows in DPX, RLA and EXR (issue #81) ====\n");
+    struct Case {
+        const char* ext;
+        OfxRectI rod; // the input RoD (OFX coordinates: y up)
+    };
+    const Case cases[] = {
+        { "dpx", { 8, 4, 40, 28 } },
+        { "rla", { 8, 4, 40, 28 } },
+        { "exr", { 8, 4, 40, 28 } },
+        { "dpx", { -6, 4, 40, 36 } }, // (6 columns left of the format, 4 rows above it)
+        { "rla", { -6, 4, 40, 36 } },
+        { "exr", { -6, 4, 40, 36 } },
+    };
+    int failures = 0;
+    for (const Case& c : cases) {
+        const OfxRectI& rod = c.rod;
+        std::unique_ptr<OIIO::ImageOutput> output(OIIO::ImageOutput::create(c.ext));
+        const bool negativeOrigin = output && output->supports("negativeorigin");
+        output.reset();
+        (void)OIIO::geterror();
+        // the expected data window (y down), the RoD cropped to x >= 0 and y >= 0 without negative origins
+        int x1 = rod.x1, y1 = H - rod.y2;
+        const int x2 = rod.x2, y2 = H - rod.y1;
+        if (!negativeOrigin) {
+            x1 = (std::max)(0, x1);
+            y1 = (std::max)(0, y1);
+        }
+        char label[64];
+        std::snprintf(label, sizeof(label), "%s, RoD (%d,%d)-(%d,%d)", c.ext, rod.x1, rod.y1, rod.x2, rod.y2);
+        std::vector<float> images[2];
+        OIIO::ImageSpec specs[2];
+        bool written = true;
+        for (int clip = 0; clip < 2; ++clip) {
+            const std::string file = outFile + ".i81win" + std::to_string(clip) + "." + c.ext;
+            const ScopedRemove removeFile { file };
+            WriterSession s;
+            if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { written = false; break; }
+            if (paramIsSecret(s, "clipToRoD")) { std::printf("  FAIL: %s: the Clip To RoD param is not visible\n", label); written = false; break; }
+            s.setInt("clipToRoD", clip);
+            float* px = s.sourcePixels();
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    float* p = px + ((size_t)y * W + x) * 4;
+                    p[0] = (x + 0.5f) / W;
+                    p[1] = (y + 0.5f) / H;
+                    p[2] = 0.25f;
+                    p[3] = 1.f;
+                }
+            }
+            const double r[4] = { (double)rod.x1, (double)rod.y1, (double)rod.x2, (double)rod.y2 };
+            pSetDoubleN(PH(&s.source().props), kOfxImageEffectPropRegionOfDefinition, 4, r);
+            // (the render window is the output RoD: the input RoD with Clip To RoD, else the format)
+            const OfxRectI window = clip ? rod : OfxRectI { 0, 0, W, H };
+            const OfxStatus st = s.begin(1);
+            const OfxStatus rst = ok(st) ? s.render(1., window) : st;
+            const OfxStatus est = ok(st) ? s.end(1) : st;
+            if (!ok(rst) || !ok(est)) { std::printf("  FAIL: %s, Clip To RoD %d: the render: \"%s\"\n", label, clip, persistentError().c_str()); written = false; break; }
+            images[clip] = readPixelsOIIO<float>(file, &specs[clip]);
+            if (images[clip].empty()) { written = false; break; }
+        }
+        if (!written) { ++failures; continue; }
+        const OIIO::ImageSpec& full = specs[0];
+        const OIIO::ImageSpec& spec = specs[1];
+        std::printf("  %s: data window %dx%d at (%d,%d), display window %dx%d at (%d,%d)\n", label, spec.width, spec.height, spec.x, spec.y,
+                    spec.full_width, spec.full_height, spec.full_x, spec.full_y);
+        if ((spec.x != x1) || (spec.y != y1) || (spec.width != x2 - x1) || (spec.height != y2 - y1)
+            || (spec.full_x != 0) || (spec.full_y != 0) || (spec.full_width != W) || (spec.full_height != H)) {
+            std::printf("  FAIL: %s: expected the data window %dx%d at (%d,%d) and the display window %dx%d at (0,0)\n", label,
+                        x2 - x1, y2 - y1, x1, y1, W, H);
+            ++failures;
+            continue;
+        }
+        if ((full.x != 0) || (full.y != 0) || (full.width != W) || (full.height != H) || (full.nchannels != spec.nchannels)) {
+            std::printf("  FAIL: %s: without Clip To RoD, expected a %dx%d image at (0,0) with %d channels\n", label, W, H, spec.nchannels);
+            ++failures;
+            continue;
+        }
+        const int nc = spec.nchannels;
+        int differences = 0;
+        for (int j = 0; j < spec.height; ++j) {
+            for (int i = 0; i < spec.width; ++i) {
+                const int x = spec.x + i, y = spec.y + j; // (in the image without Clip To RoD)
+                if ((x < 0) || (y < 0) || (x >= W) || (y >= H)) continue; // (out of the format)
+                for (int k = 0; k < nc; ++k) {
+                    const float a = images[1][((size_t)j * spec.width + i) * nc + k];
+                    const float b = images[0][((size_t)y * W + x) * nc + k];
+                    differences += (a != b) ? 1 : 0;
+                }
+            }
+        }
+        if (differences) { std::printf("  FAIL: %s: %d values of the data window differ from the image without Clip To RoD\n", label, differences); ++failures; }
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #81: WriteOIIO without Clip To RoD, an output format at a negative offset (the project's here), in a format that
+// holds no negative origin (TIFF): both windows move to 0, and the file is the whole image, as with the format at
+// (0,0). (Only with Clip To RoD, where the display window is the format at (0,0), is the data window cropped.)
+int testWriteOIIONegativeFormatOffset(const std::string& outFile)
+{
+    const int W = 48, H = 32;
+    std::printf("==== WriteOIIO TIFF, a project format at a negative offset, without Clip To RoD (issue #81) ====\n");
+    std::vector<float> images[2];
+    OIIO::ImageSpec specs[2];
+    const OfxRectI formats[2] = { { 0, 0, W, H }, { -6, -10, W - 6, H - 10 } };
+    for (int k = 0; k < 2; ++k) {
+        const OfxRectI& f = formats[k];
+        const std::string file = outFile + ".i81offset" + std::to_string(k) + ".tif";
+        const ScopedRemove removeFile { file };
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) return 1;
+        s.setProject(OfxPointD { (double)W, (double)H }, OfxPointD { (double)f.x1, (double)f.y1 }, 1.);
+        float* px = s.sourcePixels();
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                float* p = px + ((size_t)y * W + x) * 4;
+                p[0] = (x + 0.5f) / W;
+                p[1] = (y + 0.5f) / H;
+                p[2] = 0.25f;
+                p[3] = 1.f;
+            }
+        }
+        // the source image and its RoD are the format (the same pixels, at the offset)
+        const int b[4] = { f.x1, f.y1, f.x2, f.y2 };
+        pSetIntN(PH(&s.source().image), kOfxImagePropBounds, 4, b);
+        pSetIntN(PH(&s.source().image), kOfxImagePropRegionOfDefinition, 4, b);
+        const double r[4] = { (double)f.x1, (double)f.y1, (double)f.x2, (double)f.y2 };
+        pSetDoubleN(PH(&s.source().props), kOfxImageEffectPropRegionOfDefinition, 4, r);
+        const OfxStatus st = s.begin(1);
+        const OfxStatus rst = ok(st) ? s.render(1., f) : st;
+        const OfxStatus est = ok(st) ? s.end(1) : st;
+        if (!ok(rst) || !ok(est)) { std::printf("  FAIL: format offset (%d,%d): the render: \"%s\"\n", f.x1, f.y1, persistentError().c_str()); return 1; }
+        images[k] = readPixelsOIIO<float>(file, &specs[k]);
+        if (images[k].empty()) return 1;
+        const OIIO::ImageSpec& spec = specs[k];
+        std::printf("  format offset (%d,%d): data window %dx%d at (%d,%d), display window %dx%d at (%d,%d)\n", f.x1, f.y1, spec.width,
+                    spec.height, spec.x, spec.y, spec.full_width, spec.full_height, spec.full_x, spec.full_y);
+        if ((spec.x != 0) || (spec.y != 0) || (spec.width != W) || (spec.height != H) || (spec.full_x != 0) || (spec.full_y != 0)
+            || (spec.full_width != W) || (spec.full_height != H)) {
+            std::printf("  FAIL: expected a %dx%d image at (0,0)\n", W, H);
+            return 1;
+        }
+    }
+    if (images[0] != images[1]) { std::printf("  FAIL: the pixels differ from those of the format at (0,0)\n"); return 1; }
+    std::printf("  PASS\n");
+    return 0;
+}
+
+// #81: WriteOIIO's Metadata param: each line "name = value" or "type name = value" is an attribute of the file, with
+// the given OpenImageIO type, or an int, float or string guessed from the value (as oiiotool --attrib); the standard
+// names reach the formats that hold them (ImageDescription and Artist in TIFF); the attributes are in a texture too
+// (Texture Format, whose file make_texture() writes). A line that can't be read, or that gives a name that the
+// plug-in writes from its params or an instruction to OpenImageIO (oiio:, maketx:), fails the render with its line
+// number, and its error is shown as soon as the param changes.
+int testWriteOIIOMetadata(const std::string& outFile)
+{
+    const int W = 16, H = 8;
+    std::printf("==== WriteOIIO Metadata: typed and guessed attributes in EXR and TIFF, invalid lines (issue #81) ====\n");
+    int failures = 0;
+    // (the explicit string is not named version: OpenEXR's required "version" header attribute is an int, and a
+    // string one is dropped when the file is read)
+    const char* metadata = "# a comment, and an empty line\n"
+                           "\n"
+                           "shot = sh010\n"
+                           "  take = 3  \r\n"
+                           "gain = 1.5\n"
+                           "string takeName = 42\n"
+                           "matrix cameraMatrix = 1 0 0 0, 0 2 0 0, 0 0 3 0, 0 0 0 1\n"
+                           "vector whiteLevel = 0.5, 1, 2\n"
+                           // (a rational as the last value: its denominator check indexed the value buffer one past
+                           // its end, which libstdc++'s assertions abort on, in CI)
+                           "rational frameRateRatio = 24000/1001\n"
+                           "rational pixelRatio = 4 3\n"
+                           "ImageDescription = a test image\n"
+                           "Artist = WriteOIIO\n"
+                           "where = Inf\n"
+                           "level = nan\n"
+                           "float tiny = 1e-400\n"
+                           "double big = 123.5e305\n"
+                           "float lz = 00012e36\n"
+                           "double z = 0.0000123e310\n"
+                           "float u = 1e-99999999999\n";
+    struct Case {
+        const char* ext;
+        bool texture; // Texture Format Plain Texture
+    };
+    for (const Case& c : { Case { "exr", false }, Case { "tif", false }, Case { "exr", true } }) {
+        const std::string file = outFile + ".i81meta." + c.ext;
+        const std::string label = std::string(c.ext) + (c.texture ? " texture" : "");
+        const ScopedRemove removeFile { file };
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+        s.setString("metadata", metadata);
+        if (c.texture && !s.setChoice("textureFormat", "Plain Texture")) { ++failures; continue; }
+        if (s.renderAll(1)) { std::printf("  FAIL: %s: the render: \"%s\"\n", label.c_str(), persistentError().c_str()); ++failures; continue; }
+        auto in = OIIO::ImageInput::open(file);
+        if (!in) { std::printf("  FAIL: %s: cannot read back %s: %s\n", label.c_str(), file.c_str(), OIIO::geterror().c_str()); ++failures; continue; }
+        const OIIO::ImageSpec spec = in->spec();
+        in->close();
+        const auto check = [&](const char* name, bool good, const std::string& got) {
+            std::printf("  %s: %s: %s\n", label.c_str(), name, got.c_str());
+            if (!good) { std::printf("  FAIL: %s: unexpected %s\n", label.c_str(), name); ++failures; }
+        };
+        const auto describe = [&](const char* name) {
+            const OIIO::ParamValue* p = spec.find_attribute(name);
+            return p ? (std::string(p->type().c_str()) + " " + spec.metadata_val(*p)) : std::string("(none)");
+        };
+        // (make_texture() adds its hash to the ImageDescription of a texture)
+        if (!c.texture) check("ImageDescription", spec.get_string_attribute("ImageDescription") == "a test image", describe("ImageDescription"));
+        check("Artist", spec.get_string_attribute("Artist") == "WriteOIIO", describe("Artist"));
+        if (std::string(c.ext) != "exr") continue; // (the other attributes have no TIFF tag)
+        check("shot", spec.get_string_attribute("shot") == "sh010", describe("shot"));
+        if (c.texture) continue; // (the texture: the attributes are there)
+        // (in the range of their type from their text: 1e-400 gives 0, 1.235e307 is below 1e308)
+        const OIIO::ParamValue* tiny = spec.find_attribute("tiny");
+        check("tiny", tiny && (tiny->type() == OIIO::TypeFloat) && (tiny->get_float() == 0.f), describe("tiny"));
+        const OIIO::ParamValue* big = spec.find_attribute("big");
+        check("big", big && (big->type() == OIIO::TypeDesc::DOUBLE) && (*static_cast<const double*>(big->data()) == 123.5e305), describe("big"));
+        // (the position of the first nonzero digit: 1.2e37 and 1.23e305 are in the range, 1e-99999999999 is 0)
+        const OIIO::ParamValue* lz = spec.find_attribute("lz");
+        check("lz", lz && (lz->type() == OIIO::TypeFloat) && (lz->get_float() == 12e36f), describe("lz"));
+        const OIIO::ParamValue* z = spec.find_attribute("z");
+        check("z", z && (z->type() == OIIO::TypeDesc::DOUBLE) && (*static_cast<const double*>(z->data()) == 0.0000123e310), describe("z"));
+        const OIIO::ParamValue* u = spec.find_attribute("u");
+        check("u", u && (u->type() == OIIO::TypeFloat) && (u->get_float() == 0.f), describe("u"));
+        // (not numbers, which a test of the value would need: strings)
+        for (const char* name : { "where", "level" }) {
+            const OIIO::ParamValue* p = spec.find_attribute(name);
+            check(name, p && (p->type() == OIIO::TypeString), describe(name));
+        }
+        const OIIO::ParamValue* take = spec.find_attribute("take");
+        check("take", take && (take->type() == OIIO::TypeInt) && (take->get_int() == 3), describe("take"));
+        const OIIO::ParamValue* gain = spec.find_attribute("gain");
+        check("gain", gain && (gain->type() == OIIO::TypeFloat) && (gain->get_float() == 1.5f), describe("gain"));
+        const OIIO::ParamValue* takeName = spec.find_attribute("takeName");
+        check("takeName", takeName && (takeName->type() == OIIO::TypeString) && (takeName->get_string() == "42"), describe("takeName"));
+        const OIIO::ParamValue* m = spec.find_attribute("cameraMatrix");
+        const float* mv = (m && (m->type() == OIIO::TypeMatrix44)) ? static_cast<const float*>(m->data()) : nullptr;
+        check("cameraMatrix", mv && (mv[0] == 1.f) && (mv[5] == 2.f) && (mv[10] == 3.f) && (mv[15] == 1.f) && (mv[1] == 0.f), describe("cameraMatrix"));
+        const OIIO::ParamValue* v = spec.find_attribute("whiteLevel");
+        const float* vv = (v && (v->type().basetype == OIIO::TypeDesc::FLOAT) && (v->type().aggregate == OIIO::TypeDesc::VEC3)) ? static_cast<const float*>(v->data()) : nullptr;
+        check("whiteLevel", vv && (vv[0] == 0.5f) && (vv[1] == 1.f) && (vv[2] == 2.f), describe("whiteLevel"));
+        for (const char* name : { "frameRateRatio", "pixelRatio" }) {
+            const OIIO::ParamValue* fr = spec.find_attribute(name);
+            const int* fv = (fr && (fr->type() == OIIO::TypeRational)) ? static_cast<const int*>(fr->data()) : nullptr;
+            const bool good = fv && ((std::string(name) == "frameRateRatio") ? ((fv[0] == 24000) && (fv[1] == 1001)) : ((fv[0] == 4) && (fv[1] == 3)));
+            check(name, good, describe(name));
+        }
+    }
+    // invalid lines: the error is shown when the param changes, and the render fails with it
+    struct Bad {
+        const char* text;
+        const char* error; // that the persistent error must contain
+    };
+    const Bad bads[] = {
+        { "shot = sh010\nno equal sign\n", "Metadata line 2" },
+        { "pointer p = 1\n", "unsupported type \"pointer\"" },
+        { "float[] a = 1\n", "unsupported type \"float[]\"" },
+        { "string[2] s = a, b\n", "unsupported type \"string[2]\"" },
+        { " = 1\n", "no name" },
+        { "float two words = 1\n", "a name cannot contain blanks" },
+        { "int take = abc\n", "\"abc\" is not a number of type int" },
+        { "float[3] v = 1\n", "a float[3] has 3 values, not 1" },
+        { "uint16 u = 70000\n", "\"70000\" is not a number of type uint16" },
+        { "rational r = 24000/1001/2\n", "a rational has 2 values, not 3" },
+        { "rational r = 1/0\n", "a rational's denominator cannot be 0" },
+        { "float g = nan\n", "\"nan\" is not a number of type float" },
+        { "double d = -inf\n", "\"-inf\" is not a number of type double" },
+        { "float f = 1e39\n", "\"1e39\" is out of the range of float (below 1e38)" },
+        { "double d = 1e400\n", "\"1e400\" is out of the range of double (below 1e308)" },
+        { "double e = 1e99999999999\n", "\"1e99999999999\" is out of the range of double (below 1e308)" },
+        { "float hf = 0x1p3\n", "\"0x1p3\" is not a number of type float" },
+        { "int h = 0x10\n", "\"0x10\" is not a number of type int" },
+        { "int p = +-5\n", "\"+-5\" is not a number of type int" },
+        { "timecode tc = 01:00:00:00\n", "the timecode type is not supported" },
+        { "float[100000000] a = 1\n", "more than 1024 values" },
+        { "matrix[2000000000] m = 1\n", "more than 1024 values" },
+        { "take = 1\n\nTake = 2\n", "Metadata line 3 \"Take = 2\": \"Take\" is already given on line 1" },
+        { "Orientation = 3\n", "\"Orientation\" is written by this plug-in" },
+        { "PixelAspectRatio = 2\n", "\"PixelAspectRatio\" is written by this plug-in" },
+        { "CompressionQuality = 50\n", "\"CompressionQuality\" is written by this plug-in" },
+        { "iccprofile = abc\n", "\"iccprofile\" is written by this plug-in" },
+        { "float[5] multiView = 1 2 3 4 5\n", "\"multiView\" is written by this plug-in" },
+        { "oiio:UnassociatedAlpha = 1\n", "\"oiio:\" are instructions to OpenImageIO" },
+        { "maketx:filtername = lanczos3\n", "\"maketx:\" are instructions to OpenImageIO" },
+    };
+    for (const Bad& b : bads) {
+        const std::string file = outFile + ".i81metabad.exr";
+        const ScopedRemove removeFile { file };
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+        std::string shown = b.text; // (on one line)
+        for (size_t i = shown.find('\n'); i != std::string::npos; i = shown.find('\n', i)) shown.replace(i, 1, "\\n");
+        msgClear(nullptr);
+        s.setString("metadata", b.text);
+        s.instanceChanged(kOfxTypeParameter, "metadata");
+        const std::string shownError = persistentError();
+        msgClear(nullptr);
+        const OfxStatus st = s.begin(1);
+        const OfxStatus rst = ok(st) ? s.render(1) : st;
+        if (ok(st)) (void)s.end(1);
+        const std::string error = persistentError();
+        std::printf("  \"%s\": render %d, error \"%s\"\n", shown.c_str(), rst, error.c_str());
+        if (ok(rst) || (error.find(b.error) == std::string::npos)) { std::printf("  FAIL: expected a failed render with an error that contains \"%s\"\n", b.error); ++failures; }
+        if (shownError != error) { std::printf("  FAIL: the change of the param showed \"%s\", not the error of the render\n", shownError.c_str()); ++failures; }
+    }
+    // a valid text after an invalid one: the change of the param clears the error that it showed
+    {
+        WriterSession s;
+        if (s.create(outFile + ".i81metaclear.exr", W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) {
+            ++failures;
+        } else {
+            msgClear(nullptr);
+            s.setString("metadata", "no equal sign\n");
+            s.instanceChanged(kOfxTypeParameter, "metadata");
+            const bool shown = !persistentError().empty();
+            s.setString("metadata", "shot = sh010\n");
+            s.instanceChanged(kOfxTypeParameter, "metadata");
+            const std::string after = persistentError();
+            std::printf("  invalid then valid text: error shown %s, then \"%s\"\n", shown ? "yes" : "no", after.c_str());
+            if (!shown || !after.empty()) { std::printf("  FAIL: expected the error to be shown, then cleared\n"); ++failures; }
         }
     }
     if (!failures) std::printf("  PASS\n");
@@ -8649,6 +9006,8 @@ main(int argc, char** argv)
             failures = testWriteFFmpegEncodeFailureDiskFull(outFile);
         } else if (mode == "--writeoiio-disk-full") {
             failures = testWriteOIIODiskFull(outFile);
+        } else if (mode == "--writeoiio-windows-metadata") {
+            failures = testWriteOIIOClipToRoDWindows(outFile) + testWriteOIIONegativeFormatOffset(outFile) + testWriteOIIOMetadata(outFile);
         } else if (mode == "--writeoiio-files") {
             failures = testWriteOIIOFiles(outFile) + testWriteOIIOEXRZstd(outFile) + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
                 + testWriteOIIOTextures(outFile) + testWriteOIIOInteropColorSpace(outFile);
