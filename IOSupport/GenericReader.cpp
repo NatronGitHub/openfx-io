@@ -1948,6 +1948,16 @@ GenericReaderPlugin::render(const RenderArguments& args)
         }
     }
 
+    // A tiled file that stores reduced resolutions (#72): read the MIP level the reader can, and halve only what is
+    // left. From here on, frameBounds and renderWindowFullRes are in the pixel coordinates of that level.
+    unsigned int fileLevel = 0;
+    if (kSupportsRenderScale && !resample && !readsProxy && (downscaleLevels > 0) && (tile_width > 0) && (tile_height > 0)) {
+        fileLevel = (std::min)(getMipmapLevel(filename, sequenceTime, args.renderView, frameBounds, (unsigned int)downscaleLevels), (unsigned int)downscaleLevels);
+        if (fileLevel > 0) {
+            frameBounds = Coords::downscalePowerOfTwoSmallestEnclosing(frameBounds, fileLevel);
+            downscaleLevels -= (int)fileLevel;
+        }
+    }
     if (resample) {
         renderWindowFullRes = unscaleSmallestEnclosing(renderWindow, args.renderScale);
     } else {
@@ -1961,10 +1971,10 @@ GenericReaderPlugin::render(const RenderArguments& args)
     // See below: we round the render window to the tile size
     renderWindowNotRounded = renderWindowFullRes;
 
-    // decode() and decodePlane() get a window in the pixel coordinates of the file, at full resolution (the
-    // scaling to the render scale, if any, is done below by scalePixelData() or resampleWindow()): their render scale
-    // is 1.
-    const OfxPointD fileScale = { 1., 1. };
+    // decode() and decodePlane() get a window in the pixel coordinates of the file, at full resolution or at the MIP
+    // level fileLevel (the scaling to the render scale, if any, is done below by scalePixelData() or
+    // resampleWindow()): their render scale is fileScale.
+    const OfxPointD fileScale = { 1. / (double)(1u << fileLevel), 1. / (double)(1u << fileLevel) };
 
     try {
         for (std::list<PlaneToRender>::iterator it = planes.begin(); it != planes.end(); ++it) {

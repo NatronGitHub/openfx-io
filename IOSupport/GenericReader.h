@@ -425,6 +425,30 @@ private:
                               double* /*fps*/) const { return false; }
 
     /**
+     * @brief The MIP level of the file that render() reads at the render scale 1/2^level (level > 0), for a tiled file
+     * that stores reduced resolutions, e.g. a MIP-mapped TIFF or OpenEXR file (#72). render() calls it only at a
+     * render scale that is the same power of two in x and y, when it doesn't read a proxy file, and when
+     * getFrameBounds() reported tiles (tile_width and tile_height > 0): the other files don't pay for it.
+     * frameBounds are those of getFrameBounds(), at full resolution.
+     *
+     * It returns the level m (0 <= m <= level) that decode() and decodePlane() can read. For m > 0, they get the
+     * render scale 1/2^m, and windows in the pixel coordinates of that level, whose frame bounds are
+     * Coords::downscalePowerOfTwoSmallestEnclosing(frameBounds, m), as when render() halves the full-resolution
+     * image m times. The reader returns m only if the file's level is exactly these frame bounds, each of its pixels
+     * the box [x 2^m, (x + 1) 2^m) x [y 2^m, (y + 1) 2^m) of the full-resolution pixels: no size was rounded, and
+     * the origin is on that grid. render() then halves the image level - m times. The pixels of a level are filtered
+     * by whatever made the file (e.g. maketx's filters), and may differ slightly from render()'s 2x2 box filter; the
+     * frame bounds, the RoD and the pixel aspect ratio don't depend on the level.
+     *
+     * The default returns 0: render() reads the full-resolution image, and halves it level times.
+     **/
+    virtual unsigned int getMipmapLevel(const std::string& /*filename*/,
+                                        OfxTime /*time*/,
+                                        int /*view*/,
+                                        const OfxRectI& /*frameBounds*/,
+                                        unsigned int /*level*/) { return 0; }
+
+    /**
      * @brief Override this function to actually decode the image contained in the file pointed to by filename.
      * If the file is a video-stream then you should decode the frame at the time given in parameters.
      * You must write the decoded image into dstImg. This function should convert the read pixels into the
@@ -434,7 +458,9 @@ private:
      * effect her/himself.
      *
      * renderWindow and bounds are in the pixel coordinates of the file (proxy or not), at full resolution:
-     * render() scales the image to the render scale itself, so renderScale is always (1,1). renderWindow may be any
+     * render() scales the image to the render scale itself, so renderScale is (1,1), or (1/2^m, 1/2^m), with
+     * renderWindow and bounds in the pixel coordinates of that level, for the MIP level m > 0 that
+     * getMipmapLevel() returned (#72). renderWindow may be any
      * part of bounds (e.g. a tile, a few columns or a few rows, or the RoD that the host got before the file changed):
      * decode() must only write in renderWindow, and fill the part of renderWindow that is not in the file with black.
      * The simplest way is to open the file, then call clipToFile() with the bounds of the image in it, and write the
