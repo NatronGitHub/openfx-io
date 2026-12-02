@@ -3,15 +3,23 @@ name: Continuous Integration
 # Per push/PR: exactly three full CMake builds + tests (macOS/MacPorts, Linux, Windows/MSYS2 UCRT64): Release, C++17
 # (Natron's Qt5 builds); and the sanitizer tests, on Linux (linux-sanitizers, in parallel with the others). Extra
 # variants (Debug builds with C++20, Natron's Qt6 builds, also with CMake, and their tests) only run weekly or on demand.
-# Every build, test and dependency build uses CMake (and ctest), openfx-io's only build system. Natron's Linux testing
-# bundle will be built by a job in a Rocky Linux 9 container with Natron's prebuilt Linux SDK (#541); until then, no
-# job builds it, and the last natron_testing asset openfx-io-build-ubuntu_24-testing.zip stays and must not be deleted
-# until Natron's Linux CI has switched (https://github.com/NatronGitHub/Natron/issues/2223; see "Natron's testing
-# bundles" in README.md).
+# Every build, test and dependency build uses CMake (and ctest), openfx-io's only build system.
+#
+# Natron's testing bundles (the natron_testing assets, see "Natron's testing bundles" in README.md) are built by the
+# natron_testing jobs (#541), each on a standard GitHub runner with Natron's prebuilt SDK of its platform, with Natron's
+# own scripts: linux-natron (a rockylinux/rockylinux:9 container with Natron's Linux SDK, found and downloaded by
+# sdk_release.sh in natron-sdks: openfx-io-build-rocky9-testing), windows-natron (MSYS2 UCRT64 with Natron's package
+# repository, installed by install_natron_pacman_repo.sh: openfx-io-build-windows_ucrt64-testing) and macos-natron
+# (macOS 15 targeting macOS 14.0, arm64, with Natron's macOS SDK, unpacked by macos_sdk.sh, skipped if Natron
+# publishes none: openfx-io-build-macos_arm64-testing). They run on pushes to master, RB-* and
+# tags, weekly and on demand, not for pull requests. The last openfx-io-build-ubuntu_24-testing.zip asset stays on
+# natron_testing and must not be deleted until Natron's Linux CI has switched to the Rocky Linux 9 one
+# (https://github.com/NatronGitHub/Natron/issues/2223).
 #
 # Weekly run (Saturdays): every job's upstream moves (linux: Ubuntu 26.04's updates and runner image; windows: MSYS2
-# UCRT64, a rolling distribution; macos: MacPorts, updated by "port selfupdate"), so they all run every week, even if
-# master didn't change, so that an upstream update that breaks the build is seen within a week.
+# UCRT64, a rolling distribution; macos: MacPorts, updated by "port selfupdate"; the natron_testing jobs: the
+# container's and MSYS2's packages, and the newest SDKs), so they all run every week, even if master didn't change, so
+# that an upstream update that breaks the build is seen within a week.
 #
 # Frugal CI (NatronGitHub runners are shared by all repos): one run per change. The macOS job (scarce runners)
 # only runs after the Linux and Windows jobs passed; merging requires only Linux and Windows. Pushes run CI only on
@@ -59,6 +67,12 @@ env:
   # The hostDemo tests (io-hostdemo, tests/hostdemo/*.sh) fail, instead of skipping, if the bundle is not installed
   # or lacks a plug-in, or if oiiotool is missing
   IO_HOSTDEMO_STRICT: 1
+  # The Natron commit (RB-2.6) whose scripts the natron_testing jobs use (natron-sdks, linux-natron, windows-natron,
+  # macos-natron): sdk_release.sh, which finds and downloads Natron's prebuilt SDKs, install_natron_pacman_repo.sh (and
+  # the package repository version it pins), macos_sdk.sh, the licence texts of tools/license/components and
+  # tools/tart/check-minos.sh. A sparse checkout of that one commit, not copies that drift. (The Linux SDK found on
+  # 2026-12-01, natron-sdk-linux-x86_64-d876563c84032c77, was built at this commit.)
+  NATRON_CI_COMMIT: 1c41314e576606271eeeb536e3c6517a18573791
 
   # SeExpr 2.11 is built (by seexpr211_build.sh) with the patches of Natron's SDKs, at this Natron commit, in this
   # order: those of the MacPorts seexpr211 port (tools/MacPorts/graphics/seexpr211/Portfile) on macOS, and the same ones
@@ -184,6 +198,20 @@ jobs:
           export OFX_ABI_RPATH_ALLOW="$PWD/SeExprBuild/lib"
           echo "OFX_ABI_RPATH_ALLOW=$OFX_ABI_RPATH_ALLOW"
           "$check" -v --no-needed Bundle
+      - name: DT_RPATH of an in-tree dependency (#273)
+        # An in-tree SeExpr or FFmpeg (here: SeExprBuild) gets its directory in a DT_RPATH, not a DT_RUNPATH, of the
+        # build-tree and installed IO.ofx (CMakeLists.txt, --disable-new-dtags), so that it also applies to that
+        # library's own dependencies, which have no rpath
+        run: |
+          n=0
+          while IFS= read -r f; do
+            n=$((n + 1))
+            dyn=$(readelf -d "$f")
+            grep -E 'R(UN)?PATH' <<< "$dyn" || true
+            grep -q '(RPATH).*SeExprBuild/lib' <<< "$dyn" || { echo "$f: no DT_RPATH with SeExprBuild/lib"; exit 1; }
+            if grep -q '(RUNPATH)' <<< "$dyn"; then echo "$f: has a DT_RUNPATH, which hides its DT_RPATH"; exit 1; fi
+          done < <(find build Bundle -path '*/Contents/Linux-x86-64/IO.ofx' -type f)
+          [ "$n" -ge 2 ] || { echo "found $n IO.ofx, expected the build-tree and installed ones"; exit 1; }
       - name: Build (debug, C++20, CMake)
         if: env.EXTRA_VARIANTS == 'true'
         run: |
@@ -533,8 +561,8 @@ jobs:
         run: bash tests/ctest_skips.sh build build-debug
       - name: Generate testing bundle
         run: |
-          # Self-contained bundle used for Natron's automated testing (the natron_testing asset
-          # openfx-io-build-windows_ucrt64-testing.zip, see "Natron's testing bundles" in README.md).
+          # A self-contained bundle with MSYS2's libraries (Natron's CI uses windows-natron's, built with Natron's
+          # package repository: see "Natron's testing bundles" in README.md).
           cp -r Bundle TestingBundle
           printf '%s\n' "Windows (MSYS2 UCRT64) testing build, not a release." \
             "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
@@ -568,8 +596,505 @@ jobs:
         if: env.UPLOAD_BUNDLES == 'true'
         uses: actions/upload-artifact@v4.3.1
         with:
+          # (not openfx-io-build-windows_ucrt64-testing, the artifact of windows-natron)
+          name: openfx-io-build-windows_ucrt64-msys2-testing
+          path: TestingBundle
+          # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it
+          retention-days: 90
+
+  # The natron_testing jobs (#541): the testing bundles of Natron's CI (see "Natron's testing bundles" in README.md),
+  # each built on a standard GitHub runner with Natron's prebuilt SDK of that platform, as Natron's own packages are.
+  # Not per pull request (which stays at three builds: linux, windows, macos): on pushes to master, RB-* and tags (so
+  # that a merge that breaks a bundle Natron uses is seen at once), weekly (the containers, runners and packages they
+  # install move) and on demand (the runs whose artifacts replace the natron_testing assets). The artifacts are
+  # uploaded for tags and manual runs only (UPLOAD_BUNDLES).
+  natron-sdks:
+    # Natron's Linux and macOS SDKs: the newest complete archive of each, found by Natron's sdk_release.sh
+    # (NATRON_CI_COMMIT), which linux-natron and macos-natron then use. (windows-natron uses the package repository
+    # version of NATRON_CI_COMMIT, which Natron's install_natron_pacman_repo.sh downloads.) A missing Linux SDK fails
+    # it. The macOS SDK is arm64 only for now: without it, macos-natron is skipped, with a notice.
+    name: Natron's SDKs (sdk_release.sh find)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      linux: ${{ steps.find.outputs.linux }}
+      macos: ${{ steps.find.outputs.macos }}
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Checkout Natron's sdk_release.sh
+        uses: actions/checkout@v4.1.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_CI_COMMIT }}
+          path: natron-ci
+          persist-credentials: false
+          sparse-checkout: .github/workflows/sdk_release.sh
+          sparse-checkout-cone-mode: false
+      - name: Find the SDKs
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # sdk_release.sh find reports any failure to read a release (an API or token error too) as no archive: fail
+          # loudly here first, so that an empty result below means a missing archive
+          gh release view linux-sdk -R NatronGitHub/Natron --json tagName > /dev/null
+          find_newest() { natron-ci/.github/workflows/sdk_release.sh -R NatronGitHub/Natron find "$@" | awk 'NR == 1 {print $2}'; }
+          # ("<upload date> <ID>" lines, newest first)
+          linux=$(find_newest linux-sdk natron-sdk-linux-x86_64-)
+          macos=$(find_newest macos-sdk natron-sdk-macos-arm64-)
+          { echo "linux=$linux"; echo "macos=$macos"; } | tee -a "$GITHUB_OUTPUT"
+          {
+            echo "### Natron's SDKs (NatronGitHub/Natron, sdk_release.sh at $NATRON_CI_COMMIT)"
+            echo "- Linux (linux-sdk): ${linux:-none}"
+            echo "- macOS (macos-sdk): ${macos:-none, macos-natron is skipped}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$macos" ]; then
+            echo "::notice::Natron's macos-sdk release has no natron-sdk-macos-arm64- archive: macos-natron is skipped"
+          fi
+          [ -n "$linux" ] || { echo "::error::no natron-sdk-linux-x86_64- archive on Natron's linux-sdk release"; exit 1; }
+
+  linux-natron:
+    # Natron's Linux testing bundle, the natron_testing asset openfx-io-build-rocky9-testing.zip: built in a plain
+    # Rocky Linux 9 container (Natron 2.6's Linux target, see "Linux runtime requirements" in README.md) with Natron's
+    # Linux SDK (SDK_HOME, /opt/Natron-sdk: FFmpeg 9, OpenImageIO, OpenColorIO, LibRaw, SeExpr 2.11, CMake...) and GCC
+    # Toolset 14, as Natron's Linux packages are. It covers what only the Ubuntu 24.04 job removed by #542 covered:
+    # FFmpeg 9 on Linux (the "linux" job has Ubuntu's 8.0.1), and a self-contained testing bundle, loaded
+    # (verify_plugin_loads) and rendered (hostDemo) without LD_LIBRARY_PATH. The other tests are the "linux" job's.
+    name: Linux testing bundle for Natron (Rocky Linux 9, Natron's Linux SDK)
+    needs: natron-sdks
+    runs-on: ubuntu-latest
+    container: rockylinux/rockylinux:9
+    timeout-minutes: 120
+    env:
+      SDK: ${{ needs.natron-sdks.outputs.linux }}
+      SDK_HOME: /opt/Natron-sdk
+      # The SDK's GPL FFmpeg and LibRaw, in their own prefixes, as Natron's GPL builds use them (FFMPEG_PATH and
+      # LIBRAW_PATH in Natron's tools/jenkins/common.sh)
+      FFMPEG_PATH: /opt/Natron-sdk/ffmpeg-gpl2
+      LIBRAW_PATH: /opt/Natron-sdk/libraw-gpl2
+      # (no OFX_ABI_*: linuxCheckBundle.sh's defaults are Rocky Linux 9's symbol version limits)
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Install the tools that fetch the sources and the SDK
+        run: |
+          # git: actions/checkout (submodules, sparse checkout), and a dependency of gh's rpm, which comes from GitHub's
+          # rpm repository alone (--repo); gh: sdk_release.sh
+          # (https://github.com/cli/cli/blob/trunk/docs/install_linux.md); zstd: the SDK archive; gawk, findutils:
+          # natron-sdk-setup.sh (awk, xargs)
+          dnf -y install git tar zstd gawk findutils 'dnf-command(config-manager)'
+          dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo
+          dnf -y install gh --repo gh-cli
+      - name: Checkout branch
+        uses: actions/checkout@v4.1.1
+        with:
+          submodules: recursive
+      - name: Checkout Natron's scripts
+        uses: actions/checkout@v4.1.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_CI_COMMIT }}
+          path: natron-ci
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/sdk_release.sh
+            tools/license/components
+          sparse-checkout-cone-mode: false
+      - name: Download and unpack Natron's Linux SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "SDK: $SDK"
+          natron-ci/.github/workflows/sdk_release.sh -R NatronGitHub/Natron download linux-sdk "$SDK.tar.zst" "$RUNNER_TEMP/sdk"
+          # SDK_HOME, at its own path (its pkg-config files and programs have it built in), with natron-sdk-env.sh,
+          # natron-sdk.txt, natron-sdk-rpms.txt and natron-sdk-setup.sh at its root
+          tar -C / --zstd -xf "$RUNNER_TEMP/sdk/$SDK.tar.zst"
+          rm -rf "$RUNNER_TEMP/sdk"
+          df -h / "$RUNNER_TEMP"
+          cat "$SDK_HOME/natron-sdk.txt"
+          test "$(sed -n 's/^hash //p' "$SDK_HOME/natron-sdk.txt")" = "${SDK#natron-sdk-linux-x86_64-}"
+      - name: Install the SDK's system packages (natron-sdk-setup.sh)
+        run: |
+          # The SDK's own setup script: EPEL, CRB, and the packages of the SDK image (natron-sdk-rpms.txt), at their
+          # versions if dnf still has them, else the current ones. They include GCC Toolset 14 and the -devel packages
+          # that the SDK's libraries need (libglvnd-devel, mesa-libGL-devel...), and what the steps below run: binutils
+          # (readelf), rpm, python3, gdb (tests/hostdemo/hang.sh), and google-droid-sans-fonts (DroidSans, one of
+          # OIIOText's default fonts). The SDK has CMake, Ninja, pkg-config and patchelf.
+          for p in gcc-toolset-14-gcc-c++ binutils python3 gdb google-droid-sans-fonts libX11 libxcb; do
+            grep -q "^$p " "$SDK_HOME/natron-sdk-rpms.txt" || { echo "::error::$p is not in natron-sdk-rpms.txt"; exit 1; }
+          done
+          "$SDK_HOME/natron-sdk-setup.sh"
+          # GCC Toolset 14's sanitizer libraries, which the SDK image doesn't have: some tests are always built with
+          # UBSan, ASan or ThreadSanitizer (tests/CMakeLists.txt, e.g. test-sequence-parsing's -fsanitize=undefined)
+          dnf -y install gcc-toolset-14-libasan-devel gcc-toolset-14-libtsan-devel gcc-toolset-14-libubsan-devel
+          df -h / "$RUNNER_TEMP"
+          scl enable gcc-toolset-14 -- g++ --version
+      - name: Build (release, C++17, CMake)
+        shell: scl enable gcc-toolset-14 -- bash -eo pipefail {0}
+        run: |
+          # the environment of the SDK image: PATH (GCC Toolset 14, the SDK's tools), PKG_CONFIG_PATH,
+          # LD_LIBRARY_PATH...
+          . "$SDK_HOME/natron-sdk-env.sh"
+          "$FFMPEG_PATH/bin/ffmpeg" -version | sed -n 1p | tee "$RUNNER_TEMP/ffmpeg-version.txt"
+          grep -q -E '^ffmpeg version n?9\.' "$RUNNER_TEMP/ffmpeg-version.txt" || { echo "::error::the SDK's FFmpeg is not FFmpeg 9"; exit 1; }
+          # The prefixes of Natron's GPL builds (tools/jenkins/build-plugins.sh). BUILD_EXAMPLE_HOSTS: openfx's C++
+          # hostDemo (not built by default: openfx is EXCLUDE_FROM_ALL), and io_verify_plugin_loads, for the checks
+          # below. The tests are built too (with FFmpeg 9), but only the load checks of ctest run here.
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME="$SDK_HOME" \
+            -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PATH/lib/pkgconfig" -DCMAKE_PREFIX_PATH="$LIBRAW_PATH;$FFMPEG_PATH;$SDK_HOME" \
+            -DCMAKE_INSTALL_PREFIX="$PWD" -DPLUGIN_INSTALLDIR=Bundle -DBUILD_EXAMPLE_HOSTS=ON
+          cmake --build build -j4
+          cmake --build build -j4 --target hostDemo
+          # installs Bundle/IO.ofx.bundle
+          cmake --install build
+      - name: Load the build-tree IO.ofx (ctest io-load, io-icons)
+        shell: scl enable gcc-toolset-14 -- bash -eo pipefail {0}
+        run: |
+          # The DT_RPATH of an in-tree FFmpeg (#273, checked by the "linux" job with its in-tree SeExpr) doesn't apply:
+          # the SDK's FFmpeg is outside the source and build trees. Its directories don't get into the rpath either:
+          # natron-sdk-env.sh's LIBRARY_PATH makes GCC pass them to the linker, so CMake counts them as implicit link
+          # directories, which INSTALL_RPATH_USE_LINK_PATH leaves out. IO.ofx only has add_ofx_plugin's
+          # $ORIGIN/../../Libraries (run 46756363017). So the build-tree and installed IO.ofx find the SDK's libraries
+          # (and FFmpeg's libraries, which have no rpath, find theirs) through the SDK's LD_LIBRARY_PATH only, as
+          # Natron's SDK builds do; io-load-installed, which unsets it, isn't run. Checked here: no rpath entry of
+          # the build machine (e.g. /opt/Natron-sdk), only $ORIGIN ones. The testing bundle below needs no
+          # LD_LIBRARY_PATH.
+          n=0
+          while IFS= read -r f; do
+            n=$((n + 1))
+            dyn=$(readelf -d "$f")
+            tags=$(grep -E 'R(UN)?PATH' <<< "$dyn" || true)
+            echo "$f: ${tags:-no rpath}"
+            # the entries of each "Library r(un)path: [a:b]" line
+            entries=$(sed -n 's/.*Library r[a-z]*path: \[\(.*\)\]$/\1/p' <<< "$tags" | tr ':' '\n')
+            # shellcheck disable=SC2016
+            if grep -v '^\$ORIGIN' <<< "$entries" | grep .; then
+              echo "$f: the rpath entries above are not \$ORIGIN ones"; exit 1
+            fi
+          done < <(find build Bundle -path '*/Contents/Linux-x86-64/IO.ofx' -type f)
+          [ "$n" -ge 2 ] || { echo "found $n IO.ofx, expected the build-tree and installed ones"; exit 1; }
+          . "$SDK_HOME/natron-sdk-env.sh"
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons)$'
+      - name: Generate testing bundle
+        run: |
+          . "$SDK_HOME/natron-sdk-env.sh"
+          cp -r Bundle TestingBundle
+          printf '%s\n' "Rocky Linux 9 testing build ($(cat "$RUNNER_TEMP/ffmpeg-version.txt"), Natron's Linux SDK $SDK), not a release." \
+            "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            "It carries the libraries of Natron's Linux SDK (FFmpeg, OpenImageIO, OpenColorIO, LibRaw, SeExpr...) that" \
+            "IO.ofx needs (and of Rocky Linux 9, if the SDK lacks one), but no system libraries: glibc, libstdc++, libgcc_s, libgomp, libatomic," \
+            "libGL (GLVND), libdrm, libselinux, libudev and the desktop libraries (libX11, libxcb...) come from the" \
+            "system, and those of Rocky Linux 9 (glibc 2.34, GCC 11) or later are needed." \
+            "The licences of the bundled libraries are in IO.ofx.bundle/Contents/Resources/Licenses: the licence files" \
+            "of any Rocky Linux package, and for the SDK's libraries (natron-sdk), which have no licence file of" \
+            "their own in the SDK, Natron's component licence texts (not every library's own notice) and the SDK's" \
+            "natron-sdk.txt (LIBRARIES.txt: the package of each library)." \
+            > TestingBundle/README.txt
+          BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64
+          # Its libraries and their licences, checked (see the script). ldd resolves them with the SDK's
+          # LD_LIBRARY_PATH, and find_and_copy_deps.py looks them up in the same order. Today they all come from the
+          # SDK (run 46769269532: 79 libraries, one package, natron-sdk); /usr/lib64 is only a fallback, for a Rocky
+          # Linux library that a future SDK library needs and the SDK doesn't carry (its licence: the rpm branch of
+          # copy_bundled_licenses.sh, which no CI run has needed yet)
+          NATRON_SDK_HOME="$SDK_HOME" NATRON_SDK_LICENCES="$PWD/natron-ci/tools/license/components" \
+            bash .github/workflows/make_linux_testing_bundle.sh ${BINARY_PATH} "$SDK_HOME/lib" "$FFMPEG_PATH/lib" \
+            "$LIBRAW_PATH/lib" /usr/lib64
+          for l in avformat avcodec avutil swscale raw_r OpenImageIO OpenColorIO SeExpr; do
+            ls ${BINARY_PATH}/lib${l}.so* > /dev/null || { echo "lib${l} is not in the bundle"; exit 1; }
+          done
+          ls ${BINARY_PATH}
+      - name: Check the testing bundle (verify_plugin_loads, hostDemo)
+        run: |
+          # oiiotool (for the EXR window files of tests/hostdemo/run.sh) is the SDK's: it runs with the SDK's
+          # environment, the rest without it
+          printf '#!/bin/sh\n. %s/natron-sdk-env.sh\nexec %s/bin/oiiotool "$@"\n' "$SDK_HOME" "$SDK_HOME" > "$RUNNER_TEMP/oiiotool"
+          chmod +x "$RUNNER_TEMP/oiiotool"
+          export OIIOTOOL="$RUNNER_TEMP/oiiotool" PYTHON=/usr/bin/python3 OCIO="$GITHUB_WORKSPACE/tests/test.ocio"
+          # Without LD_LIBRARY_PATH: the bundle must find its libraries by itself (IO.ofx's DT_RPATH $ORIGIN). ldd shows
+          # where each library comes from: FFmpeg and LibRaw must be the bundle's, and none may come from the SDK.
+          unset LD_LIBRARY_PATH
+          BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64
+          ldd ${BINARY_PATH}/IO.ofx | tee "$RUNNER_TEMP/ldd.txt"
+          if grep 'not found' "$RUNNER_TEMP/ldd.txt"; then exit 1; fi
+          if grep -F "$SDK_HOME/" "$RUNNER_TEMP/ldd.txt"; then echo "these libraries are the SDK's, not the bundle's"; exit 1; fi
+          if grep -E 'lib(av|sw|raw)' "$RUNNER_TEMP/ldd.txt" | grep -v -F 'IO.ofx.bundle/Contents/Linux-x86-64/'; then
+            echo "these libraries are not the bundle's"; exit 1
+          fi
+          hd=$(find build -type f -name hostDemo -perm -u+x | head -1)
+          vp=$(find build -type f -name io_verify_plugin_loads -perm -u+x | head -1)
+          test -n "$hd" && test -n "$vp"
+          # Load check (io_verify_plugin_loads: RTLD_NOW, so that missing symbols make loading fail)
+          "$vp" ${BINARY_PATH}/IO.ofx
+          # hostDemo renders every plug-in of the testing bundle (tests/hostdemo/run.sh, as io-hostdemo), including
+          # Read/WriteFFmpeg (FFmpeg 9)
+          bash tests/hostdemo/run.sh "$hd" TestingBundle/IO.ofx.bundle "$vp" "$PWD/hostdemo-testing"
+      - name: Upload the hostDemo test outputs
+        if: failure()
+        uses: actions/upload-artifact@v4.3.1
+        with:
+          name: openfx-io-hostdemo-rocky9-testing
+          path: hostdemo-testing/out
+          if-no-files-found: ignore
+      - name: Upload testing artifacts
+        if: env.UPLOAD_BUNDLES == 'true'
+        uses: actions/upload-artifact@v4.3.1
+        with:
+          # the name of the natron_testing asset (with .zip)
+          name: openfx-io-build-rocky9-testing
+          path: TestingBundle
+          # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it (Natron's
+          # testing assets are made from these bundles)
+          retention-days: 90
+
+  windows-natron:
+    # Natron's Windows testing bundle, the natron_testing asset openfx-io-build-windows_ucrt64-testing.zip: MSYS2
+    # UCRT64 with Natron's package repository (natron_package_repo-<version>.zip, the prebuilt UCRT64 packages of
+    # Natron's tools/MINGW-packages, at the version that NATRON_CI_COMMIT pins in windows_pacman_repo_version.txt),
+    # downloaded and installed by Natron's install_natron_pacman_repo.sh, as Natron's build_installer.yml does, and the
+    # openfx-io dependencies of Natron's natron-build-deps-common: Natron's
+    # OpenImageIO, GPL FFmpeg 9 and LibRaw, and SeExpr 2.11, with MSYS2's OpenColorIO and OpenEXR. The tests are the
+    # "windows" job's (MSYS2's own packages); this one checks the bundle.
+    name: Windows testing bundle for Natron (MSYS2 UCRT64, Natron's package repository)
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4.1.1
+        with:
+          submodules: recursive
+      - name: Checkout Natron's scripts
+        uses: actions/checkout@v4.1.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_CI_COMMIT }}
+          path: natron-ci
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/install_natron_pacman_repo.sh
+            tools/MINGW-packages/natron_repo_common.sh
+            tools/MINGW-packages/windows_pacman_repo_version.txt
+          sparse-checkout-cone-mode: false
+      - name: Install MSYS2 UCRT64 packages
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          cache: true
+          # (unzip, wget: install_natron_pacman_repo.sh; python: find_and_copy_deps.py; diffutils: cmp, in
+          # copy_bundled_licenses.sh)
+          install: >-
+            unzip diffutils
+          pacboy: >-
+            cc:p pkgconf:p python:p cmake:p ninja:p wget:p
+      - name: Install Natron's package repository and the plug-ins' libraries
+        run: |
+          echo "package repository: natron_package_repo-$(cat natron-ci/tools/MINGW-packages/windows_pacman_repo_version.txt)"
+          # Natron's script downloads that zip from Natron's windows-mingw-package-repo release (after a try on this
+          # repository's release, for forks that publish their own: here a 404, harmless), unzips it, adds it to
+          # pacman.conf as [natron], and installs the Natron packages that replace MSYS2's
+          # (natron_repo_install_overrides). NATRON_REPO_NO_LOCAL_BUILD: fail if it isn't published, instead of building
+          # it for hours.
+          repo="$(cygpath -u "$RUNNER_TEMP")/natron_pacman_repo"
+          NATRON_REPO_NO_LOCAL_BUILD=1 bash natron-ci/.github/workflows/install_natron_pacman_repo.sh natron-ci "$repo"
+          test -f "$repo/natron.db.tar.gz"
+          # the openfx-io dependencies of natron-build-deps-common (Natron's tools/MINGW-packages), GPL ones
+          pkgs=$(printf "${MINGW_PACKAGE_PREFIX}-%s " natron_openimageio natron_ffmpeg-gpl2 natron_libraw-gpl2 \
+            natron_seexpr-git opencolorio openexr imath fmt lcms2 libpng expat)
+          # shellcheck disable=SC2086 # one package per word
+          pacman -S --needed --noconfirm $pkgs
+          # (pacman --noconfirm skips a target whose dependencies can't be resolved, and exits 0)
+          # shellcheck disable=SC2086
+          pacman -Q $pkgs
+      - name: Build (release, C++17, CMake)
+        run: |
+          # Natron's GPL FFmpeg and LibRaw, in their own prefixes, as Natron's GPL builds (tools/jenkins/common.sh and
+          # build-plugins.sh). cmake.exe is a native program: pass Windows paths
+          ffmpeg=$MINGW_PREFIX/ffmpeg-gpl2 libraw=$MINGW_PREFIX/libraw-gpl2
+          export PKG_CONFIG_PATH="$libraw/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          "$ffmpeg/bin/ffmpeg" -version | sed -n 1p | tee ffmpeg-version.txt
+          grep -q -E '^ffmpeg version n?9\.' ffmpeg-version.txt || { echo "::error::Natron's FFmpeg is not FFmpeg 9"; exit 1; }
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON \
+            -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$(cygpath -m "$ffmpeg/lib/pkgconfig")" \
+            -DCMAKE_PREFIX_PATH="$(cygpath -m "$libraw");$(cygpath -m "$ffmpeg");$(cygpath -m "$MINGW_PREFIX")" \
+            -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD")" -DPLUGIN_INSTALLDIR=Bundle
+          cmake --build build -j4
+          # installs Bundle/IO.ofx.bundle
+          cmake --install build
+      - name: Load the build-tree IO.ofx (ctest io-load, io-icons)
+        run: |
+          # the DLLs of Natron's FFmpeg and LibRaw are in their prefixes' bin directories
+          export PATH="$MINGW_PREFIX/ffmpeg-gpl2/bin:$MINGW_PREFIX/libraw-gpl2/bin:$PATH"
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons)$'
+      - name: Generate testing bundle
+        run: |
+          export PATH="$MINGW_PREFIX/ffmpeg-gpl2/bin:$MINGW_PREFIX/libraw-gpl2/bin:$PATH"
+          cp -r Bundle TestingBundle
+          printf '%s\n' "Windows (MSYS2 UCRT64) testing build ($(cat ffmpeg-version.txt), Natron's package repository $(cat natron-ci/tools/MINGW-packages/windows_pacman_repo_version.txt)), not a release." \
+            "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            "The licences of the bundled DLLs are in IO.ofx.bundle/Contents/Resources/Licenses: the licence files and" \
+            "the pacman information (PACKAGE-INFO.txt) of each MSYS2 or Natron package, and in spdx, the licence texts" \
+            "of the packages that have no licence file (LIBRARIES.txt: the package of each DLL)." \
+            > TestingBundle/README.txt
+          BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Win64
+          python3 .github/workflows/find_and_copy_deps.py --manifest=IO.manifest --json=bundle-deps.json \
+            ${BINARY_PATH}/IO.ofx ${BINARY_PATH} "$MINGW_PREFIX/ffmpeg-gpl2/bin" "$MINGW_PREFIX/libraw-gpl2/bin" "$MINGW_PREFIX/bin"
+          for l in avformat avcodec avutil swscale; do
+            ls ${BINARY_PATH}/${l}-*.dll > /dev/null || { echo "${l} is not in the bundle"; exit 1; }
+          done
+          # The licences of the bundled DLLs (their packages' share/licenses files and pacman -Qi, and SPDX's texts for
+          # the packages that have no licence file), in Contents/Resources/Licenses
+          bash .github/workflows/copy_bundled_licenses.sh bundle-deps.json ${BINARY_PATH} \
+            TestingBundle/IO.ofx.bundle/Contents/Resources/Licenses
+          # Use the newest installed Windows SDK's mt.exe (the SDK version on the runner changes over time).
+          MT_EXE=$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin/"10.*/x64/mt.exe | sort -V | tail -1)
+          "${MT_EXE}" -manifest IO.manifest -outputresource:"${BINARY_PATH}/IO.ofx;2"
+          # Load check, with only the bundle and System32 on PATH, so that a DLL missing from the bundle makes it fail
+          # (the checker itself is linked statically, so it needs no MSYS2 DLL).
+          g++ -static -o verify_plugin_loads tests/verify_plugin_loads.cpp openfx/HostSupport/src/ofxhBinary.cpp openfx/HostSupport/src/ofxhUtilities.cpp -I openfx/HostSupport/include/ -I openfx/include/
+          if ! ( cd ${BINARY_PATH} && PATH=".:/c/Windows/System32" ../../../../verify_plugin_loads ./IO.ofx ); then
+            # Diagnostics: load each bundled DLL on its own to find unresolved imports (ERROR_PROC_NOT_FOUND etc.)
+            g++ -static -o load_each_dll .github/workflows/load_each_dll.cpp
+            ( cd ${BINARY_PATH} && PATH=".:/c/Windows/System32" ../../../../load_each_dll *.dll ./IO.ofx )
+            exit 1
+          fi
+          # Every bundled DLL comes with its licence (#272)
+          bash .github/workflows/check_bundled_licenses.sh ${BINARY_PATH} \
+            TestingBundle/IO.ofx.bundle/Contents/Resources/Licenses
+      - name: Upload testing artifacts
+        if: env.UPLOAD_BUNDLES == 'true'
+        uses: actions/upload-artifact@v4.3.1
+        with:
+          # the name of the natron_testing asset that Natron's CI downloads (with .zip)
           name: openfx-io-build-windows_ucrt64-testing
           path: TestingBundle
           # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it (Natron's
           # testing assets are made from these bundles)
+          retention-days: 90
+
+  macos-natron:
+    # The macOS testing bundle (openfx-io-build-macos_arm64-testing; Natron's CI doesn't use one today): macOS 15,
+    # targeting macOS 14.0 (Natron 2.6's macOS target), with Natron's macOS SDK (MacPorts with Natron's ports, in
+    # /opt/local: FFmpeg 9, OpenImageIO, OpenColorIO, LibRaw, SeExpr 2.11...), downloaded and unpacked by Natron's
+    # macos_sdk.sh as Natron's macos_dmg.yml does (download, restore, select-xcode: the Xcode of that SDK,
+    # hide-homebrew). arm64 only: the x86_64 SDK isn't published yet. Skipped while Natron's macos-sdk release has no
+    # arm64 archive (natron-sdks). macOS runners are scarce: only once linux-natron passed.
+    name: macOS testing bundle for Natron (macOS 15 for macOS 14, Natron's macOS SDK)
+    needs: [natron-sdks, linux-natron]
+    if: ${{ !cancelled() && needs.linux-natron.result == 'success' && needs.natron-sdks.outputs.macos != '' }}
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      SDK: ${{ needs.natron-sdks.outputs.macos }}
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4.1.1
+        with:
+          submodules: recursive
+      - name: Checkout Natron's scripts
+        uses: actions/checkout@v4.1.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_CI_COMMIT }}
+          path: natron-ci
+          persist-credentials: false
+          # macos_sdk.sh and its sdk_release.sh; restore installs MacPorts (for its macports user) with
+          # tools/tart/provision.sh, which sources tools/jenkins/macos-release.sh; check-minos.sh is used below
+          sparse-checkout: |
+            .github/workflows/macos_sdk.sh
+            .github/workflows/sdk_release.sh
+            tools/tart/provision.sh
+            tools/tart/check-minos.sh
+            tools/jenkins/macos-release.sh
+          sparse-checkout-cone-mode: false
+      - name: Download and unpack Natron's macOS SDK (macos_sdk.sh)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # the repository of the macos-sdk release (macos_sdk.sh calls sdk_release.sh without -R)
+          GH_REPO: NatronGitHub/Natron
+        run: |
+          echo "SDK: $SDK"
+          tool=natron-ci/.github/workflows/macos_sdk.sh
+          # the asset $SDK.tar.zst of the macos-sdk release (its parts joined), as $RUNNER_TEMP/sdk/natron-sdk.tar.zst
+          "$tool" download "$SDK" release "$RUNNER_TEMP/sdk"
+          # /opt/local (and /opt/osmesa, /opt/llvm...) at their own paths, with Homebrew's zstd
+          "$tool" restore "$RUNNER_TEMP/sdk/natron-sdk.tar.zst"
+          "$tool" select-xcode
+          # /usr/local and /opt/homebrew moved away: only the SDK's tools and libraries
+          "$tool" hide-homebrew
+      - name: Build (release, C++17, CMake)
+        run: |
+          export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+          ffmpeg -version | sed -n 1p | tee "$RUNNER_TEMP/ffmpeg-version.txt"
+          grep -q -E '^ffmpeg version n?9\.' "$RUNNER_TEMP/ffmpeg-version.txt" || { echo "::error::the SDK's FFmpeg is not FFmpeg 9"; exit 1; }
+          # The SDK's CMake and libraries (SeExpr 2.11 is Natron's seexpr211 port, in /opt/local), the system (Xcode)
+          # clang; OFX_DEPLOY_BUNDLES: osxDeploy.sh at install, as for release builds. BUILD_EXAMPLE_HOSTS: openfx's
+          # C++ hostDemo and io_verify_plugin_loads, for the checks below.
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOFX_IO_REQUIRE_ALL=ON -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DOFX_CXX_STANDARD=17 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" -DSEEXPR_HOME=/opt/local -DOFX_DEPLOY_BUNDLES=ON \
+            -DCMAKE_INSTALL_PREFIX="$PWD" -DPLUGIN_INSTALLDIR=Bundle -DBUILD_EXAMPLE_HOSTS=ON
+          cmake --build build -j3
+          cmake --build build -j3 --target hostDemo
+          # installs Bundle/IO.ofx.bundle
+          cmake --install build
+          otool -L Bundle/IO.ofx.bundle/Contents/MacOS/IO.ofx | grep -v /System/Library
+      - name: Load the build-tree and installed IO.ofx (ctest io-load, io-icons, io-load-installed)
+        run: |
+          export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons|load-installed)$'
+      - name: Check the testing bundle (self-contained, macOS 14.0, verify_plugin_loads, hostDemo)
+        run: |
+          export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+          # The bundle is self-contained (osxDeploy.sh copies its libraries into Contents/Libraries): it may only
+          # reference @rpath/@loader_path libraries and system libraries, and load without any DYLD_* path
+          shopt -s nullglob
+          if otool -L Bundle/IO.ofx.bundle/Contents/MacOS/IO.ofx Bundle/IO.ofx.bundle/Contents/Libraries/* | grep -E '^[[:space:]]+/(opt|usr/local)/'; then
+            echo "error: the bundle references the libraries above outside of the bundle"; exit 1
+          fi
+          # nor an LC_RPATH outside of it (@rpath libraries would then load from the SDK, which is on this runner)
+          if otool -l Bundle/IO.ofx.bundle/Contents/MacOS/IO.ofx Bundle/IO.ofx.bundle/Contents/Libraries/* | grep -A2 LC_RPATH |
+            grep -E ' path /(opt|usr/local)/'; then
+            echo "error: the bundle has the LC_RPATH entries above, outside of the bundle"; exit 1
+          fi
+          # every Mach-O file of the bundle runs on macOS 14.0 (Natron's check-minos.sh)
+          natron-ci/tools/tart/check-minos.sh -t "$MACOSX_DEPLOYMENT_TARGET" Bundle/IO.ofx.bundle
+          unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
+          # io_verify_plugin_loads: RTLD_NOW, so that missing symbols make loading fail
+          build/io_verify_plugin_loads Bundle/IO.ofx.bundle/Contents/MacOS/IO.ofx
+          hd=$(find build -type f -name hostDemo -perm -u+x | head -1)
+          test -n "$hd"
+          # hostDemo renders every plug-in of the bundle (tests/hostdemo/run.sh, as io-hostdemo), with the SDK's
+          # oiiotool; compare.py runs with the system's Python
+          OCIO="$PWD/tests/test.ocio" PYTHON=/usr/bin/python3 bash tests/hostdemo/run.sh "$hd" Bundle/IO.ofx.bundle \
+            build/io_verify_plugin_loads "$PWD/hostdemo-testing"
+          mkdir TestingBundle
+          cp -R Bundle/IO.ofx.bundle TestingBundle/
+          printf '%s\n' "macOS arm64 testing build for macOS 14.0 or later ($(cat "$RUNNER_TEMP/ffmpeg-version.txt"), Natron's macOS SDK $SDK), not a release." \
+            "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            > TestingBundle/README.txt
+      - name: Upload the hostDemo test outputs
+        if: failure()
+        uses: actions/upload-artifact@v4.3.1
+        with:
+          name: openfx-io-hostdemo-macos_arm64-testing
+          path: hostdemo-testing/out
+          if-no-files-found: ignore
+      - name: Upload testing artifacts
+        if: env.UPLOAD_BUNDLES == 'true'
+        uses: actions/upload-artifact@v4.3.1
+        with:
+          name: openfx-io-build-macos_arm64-testing
+          path: TestingBundle
+          # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it
           retention-days: 90
