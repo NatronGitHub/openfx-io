@@ -120,6 +120,8 @@ test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back
 test-ocio-filetransform # OCIOFileTransform's CCC Id param, with AddressSanitizer
 test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402)
 test-ocio-processor-cache-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
+test-ocio-v2 # OCIO 2 features (tests/v2.ocio): OCIODisplay's View menu follows the viewing rules, a view transform renders, named transforms in OCIOColorSpace's menus; the Display menu follows a new config (#354)
+test-ocio-v2-cascading # the same program, in a host with cascading menus: the named transforms' entries are family/name (#354)
 test-ocio-anim # GenericOCIO's animated colorspaces, in a Natron-like host (menus, keys, Swap, undo)
 test-runscript # RunScript: stderr line splitting (all systems); on MS Windows, quoting, program/batch/shebang launch, abort, a sorted environment block and WSL's bash.exe skipped or rejected (#131); on POSIX, an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), InstanceChanged and getRegionsOfInterest at scales 0.75 and 0.5 succeed (#194), and a script that can only be written in part (RLIMIT_FSIZE of 64 bytes) fails the render instead of running
 test-oiio-threads # OIIO's thread pool is stopped by the last OIIO instance's destruction and the last OIIO plug-in's unload
@@ -884,8 +886,32 @@ It writes its own OCIO configs and CDL files in its directory, and sets `$OCIO` 
   (also used by the readers and writers) didn't clear the processor caches of its config and instance. Then the
   main thread purges the caches while 3 threads render: every row must have the new slope (and
   `test-ocio-processor-cache-tsan` must report no data race).
-- An OCIO 2 view (#354): the display `none` of the test configs has the shared view `Film`, whose view transform
-  scales by 4; OCIODisplay must render it (coverage, it passes before this change too).
+
+### 1d4. `test-ocio-v2` — the OpenColorIO 2 features of the OCIO plug-ins (#354)
+
+`ocio_v2_test.cpp` drives OCIODisplay and OCIOColorSpace in a Natron-like host (`kNatronOfxHostIsNatron`: the
+instances build their menus from their config, and a param that the plug-in sets is reported to it), with
+`OCIO=v2.ocio`, a small [OpenColorIO 2](https://opencolorio.readthedocs.io/en/latest/guides/authoring/overview.html)
+config with [viewing rules](https://opencolorio.readthedocs.io/en/latest/guides/authoring/rules.html#viewing-rules),
+shared views and named transforms, whose transforms are scales.
+- Viewing rules (functional): OCIODisplay's View menu has the views that the rules allow for the Input Colorspace
+  (by its name or its encoding; a role is its colorspace), and the views without a rule. A user edit of the input
+  colorspace that makes the view unavailable gives it the colorspace's default view, as a change of display does;
+  another change keeps it (the View string param is then shown), and it still renders.
+- A shared view with a view transform renders (functional).
+- Named transforms (functional): OCIOColorSpace's menus list them after the colorspaces, and it applies them as
+  OCIO's ColorSpaceTransform does (forward as the input, inverted as the output; the other side is then ignored);
+  OCIODisplay's input menu has none. Regression: a named transform typed in the string param stays (v2.ocio has no
+  `default` role, for which `canonicalizeColorSpace()` took any name that is not a colorspace).
+- The View menu's entries are those of its last rebuild: with an animated Input Colorspace, choosing an entry at
+  another time sets the view that the entry shows. With no view for the colorspace (the display `studio`), the menu
+  is empty and the View string param is shown; with an Input Colorspace that the config lacks, the instance is
+  created and the menu has all the views.
+- Regression: after a change of the OCIO config file param, OCIODisplay's Display and View menus are those of the new
+  config (`test.ocio`, the program's argument), and a display that the new config lacks gets its default display;
+  before, the Display menu kept the displays of the old config. With no valid config, the string params are shown.
+- `test-ocio-v2-cascading` runs the named-transform menu check in a host with cascading menus
+  (`kNatronOfxParamPropChoiceCascading`): an entry is `family/name`.
 
 ### 1e. `test-ocio-anim` — GenericOCIO's animated colorspaces (#128)
 

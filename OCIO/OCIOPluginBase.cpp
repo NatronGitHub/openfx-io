@@ -102,8 +102,7 @@ void
 OCIOPluginBase::checkRenderWindow(const OfxRectI& renderWindow,
                                   const OfxRectI& bounds)
 {
-    if ((renderWindow.x1 < bounds.x1) || (renderWindow.x1 >= bounds.x2) || (renderWindow.y1 < bounds.y1) || (renderWindow.y1 >= bounds.y2)
-        || (renderWindow.x2 <= bounds.x1) || (renderWindow.x2 > bounds.x2) || (renderWindow.y2 <= bounds.y1) || (renderWindow.y2 > bounds.y2)) {
+    if (!renderWindowInBounds(renderWindow, bounds)) {
         persistentErrorAndThrow(*this, "The render window is not in the image.");
     }
 }

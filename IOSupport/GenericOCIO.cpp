@@ -224,7 +224,12 @@ canonicalizeColorSpace(OCIO::ConstConfigRcPtr config,
     const int colortimingcs = config->getIndexForColorSpace(OCIO::ROLE_COLOR_TIMING);
     const int texturepaintcs = config->getIndexForColorSpace(OCIO::ROLE_TEXTURE_PAINT);
     const int mattepaintcs = config->getIndexForColorSpace(OCIO::ROLE_MATTE_PAINT);
-    int inputSpaceIndex = config->getIndexForColorSpace(csname.c_str());
+    const int inputSpaceIndex = config->getIndexForColorSpace(csname.c_str());
+    if (inputSpaceIndex < 0) {
+        // not an active colorspace (e.g. a named transform, #354): a role that the config doesn't have has the index -1
+        // too, and is not its canonical name
+        return csname;
+    }
     if (inputSpaceIndex == scenelinearcs) {
         return OCIO::ROLE_SCENE_LINEAR;
     } else if (inputSpaceIndex == defaultcs) {
@@ -264,11 +269,13 @@ numKeys(ChoiceParam* p)
 
 #endif // ifdef OFX_IO_USING_OCIO
 
-GenericOCIO::GenericOCIO(ImageEffect* parent)
+GenericOCIO::GenericOCIO(ImageEffect* parent,
+                         OCIOColorspaceMenu menu)
     : _parent(parent)
     , _created(false)
     , _instanceChangedDepth(0)
 #ifdef OFX_IO_USING_OCIO
+    , _menu(menu)
     , _settingColorspaces(false)
     , _ocioConfigFileName()
     , _ocioConfigFile(NULL)
@@ -345,20 +352,43 @@ GenericOCIO::GenericOCIO(ImageEffect* parent)
         }
     }
 #endif
+#ifndef OFX_IO_USING_OCIO
+    (void)menu;
+#endif
     _created = true;
 }
 
 #ifdef OFX_IO_USING_OCIO
 #ifdef OFX_OCIO_CHOICE
 
+// The entries of a colorspace menu (see OCIOColorspaceMenu): the active colorspaces of config, in the config's order,
+// then, with withNamedTransforms, its active named transforms (#354). The colorspaces come first, so that they keep the
+// indices that they had before the named transforms were added (Nuke and Resolve restore a menu by its index).
+struct OCIOMenuEntries {
+    OCIO::ConstConfigRcPtr config;
+    OCIOColorspaceMenu menu;
+
+    int numNamedTransforms() const
+    {
+        return ((menu == OCIOColorspaceMenu::withNamedTransforms) && config) ? config->getNumNamedTransforms() : 0;
+    }
+};
+
+OCIOMenuEntries
+GenericOCIO::menuEntries() const
+{
+    return OCIOMenuEntries { mainConfig(), _menu };
+}
+
 // ChoiceParamType may be ChoiceParamDescriptor or ChoiceParam
 template <typename ChoiceParamType>
 static void
-buildChoiceMenu(OCIO::ConstConfigRcPtr config,
+buildChoiceMenu(const OCIOMenuEntries& entries,
                 ChoiceParamType* choice,
                 bool cascading,
                 const string& name = "")
 {
+    const OCIO::ConstConfigRcPtr& config = entries.config;
     // DBG(std::printf("%p->resetOptions\n", (void*)choice));
     choice->resetOptions();
     assert(choice->getNOptions() == 0);
@@ -459,6 +489,21 @@ buildChoiceMenu(OCIO::ConstConfigRcPtr config,
         choice->appendOption(csname, msg);
         assert(choice->getNOptions() == i + 1);
     }
+    const int numColorSpaces = config->getNumColorSpaces();
+    for (int i = 0; i < entries.numNamedTransforms(); ++i) {
+        string ntname = config->getNamedTransformNameByIndex(i);
+        if (!name.empty() && (ntname == name)) {
+            def = numColorSpaces + i;
+        }
+        const OCIO::ConstNamedTransformRcPtr nt = config->getNamedTransform(ntname.c_str());
+        string msg = nt ? whitespacify(trim(nt->getDescription())) : string();
+        msg += msg.empty() ? "(named transform)" : " (named transform)";
+        if (cascading && nt && *nt->getFamily()) {
+            ntname = string(nt->getFamily()) + "/" + ntname;
+        }
+        assert(choice->getNOptions() == numColorSpaces + i);
+        choice->appendOption(ntname, msg);
+    }
     if (def != -1) {
         choice->setDefault(def);
     }
@@ -509,7 +554,7 @@ GenericOCIO::loadConfig()
             // Nuke (at least up to 8.0v3) does not
             for (int i = 0; i < 2; ++i) {
                 if (_sides[i].choice) {
-                    buildChoiceMenu(mainConfig(), _sides[i].choice, _sides[i].choice->getIsCascading());
+                    buildChoiceMenu(menuEntries(), _sides[i].choice, _sides[i].choice->getIsCascading());
                 }
             }
             _choiceFileName = _ocioConfigFileName;
@@ -724,24 +769,34 @@ hasExpressionKeys(ChoiceParam* choice)
     return hasExpressionKeysT<int>(choice, getImageEffectHostDescription()->supportsChoiceAnimation);
 }
 
-// the index of a colorspace in the choice menu (built from the config), or -1
+// the index of a colorspace (or a named transform) in the choice menu (built from the config, see OCIOMenuEntries), or -1
 int
-colorspaceIndex(const OCIO::ConstConfigRcPtr& config,
+colorspaceIndex(const OCIOMenuEntries& menu,
                 const string& name)
 {
-    return config->getIndexForColorSpace(name.c_str());
+    const int index = menu.config->getIndexForColorSpace(name.c_str());
+    if ((index >= 0) || (menu.numNamedTransforms() == 0)) {
+        return index;
+    }
+    const int ntIndex = menu.config->getIndexForNamedTransform(name.c_str());
+
+    return (ntIndex >= 0) ? menu.config->getNumColorSpaces() + ntIndex : -1;
 }
 
-// the colorspace of a menu entry, or "" if there is none
+// the colorspace (or named transform) of a menu entry, or "" if there is none
 string
-colorspaceOfIndex(const OCIO::ConstConfigRcPtr& config,
+colorspaceOfIndex(const OCIOMenuEntries& menu,
                   int index)
 {
-    if ((index < 0) || (index >= config->getNumColorSpaces())) {
-        return string();
+    const int numColorSpaces = menu.config->getNumColorSpaces();
+    if ((0 <= index) && (index < numColorSpaces)) {
+        return canonicalizeColorSpace(menu.config, menu.config->getColorSpaceNameByIndex(index));
+    }
+    if ((numColorSpaces <= index) && (index < numColorSpaces + menu.numNamedTransforms())) {
+        return menu.config->getNamedTransformNameByIndex(index - numColorSpaces);
     }
 
-    return canonicalizeColorSpace(config, config->getColorSpaceNameByIndex(index));
+    return string();
 }
 
 // The colorspaces of a param, at the time of a change: its keys, if it has any, and its value at that time
@@ -796,18 +851,18 @@ getStringAnimation(StringParam* str,
 
 // the colorspaces of the choice's keys and value (those of the menu entries; a key without a menu entry is skipped)
 ColorspaceAnimation
-getChoiceAnimation(const OCIO::ConstConfigRcPtr& config,
+getChoiceAnimation(const OCIOMenuEntries& menu,
                    ChoiceParam* choice,
                    double time)
 {
     ColorspaceAnimation a;
     int index;
     choice->getValueAtTime(time, index);
-    a.value = colorspaceOfIndex(config, index);
+    a.value = colorspaceOfIndex(menu, index);
     const std::vector<double> times = getKeyTimes(choice);
     for (size_t i = 0; i < times.size(); ++i) {
         choice->getValueAtTime(times[i], index);
-        const string v = colorspaceOfIndex(config, index);
+        const string v = colorspaceOfIndex(menu, index);
         if (!v.empty()) {
             a.keys.push_back(std::make_pair(times[i], v));
         }
@@ -819,7 +874,7 @@ getChoiceAnimation(const OCIO::ConstConfigRcPtr& config,
 // true if two colorspaces are the same, or (if byMenu) have the same menu entry (e.g. the role "scene_linear" and its
 // colorspace "linear": the menu entries have canonical names)
 bool
-sameColorspace(const OCIO::ConstConfigRcPtr& config,
+sameColorspace(const OCIOMenuEntries& menu,
                const string& a,
                const string& b,
                bool byMenu)
@@ -830,9 +885,9 @@ sameColorspace(const OCIO::ConstConfigRcPtr& config,
     if (!byMenu) {
         return false;
     }
-    const int index = colorspaceIndex(config, a);
+    const int index = colorspaceIndex(menu, a);
 
-    return (index >= 0) && (index == colorspaceIndex(config, b));
+    return (index >= 0) && (index == colorspaceIndex(menu, b));
 }
 
 // The key time of an element of getKeyTimes() or getStringKeys()
@@ -909,7 +964,7 @@ namespace {
 // is the first or the last key and its neighbour has another string (the curve's derivatives are compared too), which
 // undo sets back to the same string; without it, such a key is recorded as added, and undo removes it.
 void
-applyStringKeys(const OCIO::ConstConfigRcPtr& config,
+applyStringKeys(const OCIOMenuEntries& menu,
                 StringParam* str,
                 const ColorspaceAnimation& target,
                 StringKeys options)
@@ -924,7 +979,7 @@ applyStringKeys(const OCIO::ConstConfigRcPtr& config,
         }
         string value;
         str->getValue(value);
-        if (!sameColorspace(config, value, target.value, fromMenu)) {
+        if (!sameColorspace(menu, value, target.value, fromMenu)) {
             str->setValue(target.value);
         }
 
@@ -972,7 +1027,7 @@ applyStringKeys(const OCIO::ConstConfigRcPtr& config,
     if (deleteOthers) {
         for (size_t i = old.keys.size(); i > 0; --i) {
             const double t = old.keys[i - 1].first;
-            if (oldUsed[i - 1] || (fromMenu && !nearAny(times, t) && (colorspaceIndex(config, old.keys[i - 1].second) < 0))) {
+            if (oldUsed[i - 1] || (fromMenu && !nearAny(times, t) && (colorspaceIndex(menu, old.keys[i - 1].second) < 0))) {
                 continue;
             }
             str->deleteKeyAtTime(t);
@@ -1006,7 +1061,7 @@ applyStringKeys(const OCIO::ConstConfigRcPtr& config,
     }
     for (std::map<double, string>::const_iterator it = keys.begin(); it != keys.end(); ++it) {
         std::map<double, string>::const_iterator itOld = before.find(it->first);
-        const bool same = (itOld != before.end()) && sameColorspace(config, itOld->second, it->second, fromMenu);
+        const bool same = (itOld != before.end()) && sameColorspace(menu, itOld->second, it->second, fromMenu);
         if (same && (it->first < firstChange)) {
             continue;
         }
@@ -1018,7 +1073,7 @@ applyStringKeys(const OCIO::ConstConfigRcPtr& config,
 // or its value if it has none. A colorspace that has no menu entry is
 // skipped: colorspaceCheck() then shows the string param instead of the menu.
 void
-setChoiceAnimation(const OCIO::ConstConfigRcPtr& config,
+setChoiceAnimation(const OCIOMenuEntries& menu,
                    ChoiceParam* choice,
                    const ColorspaceAnimation& a,
                    bool animates)
@@ -1028,7 +1083,7 @@ setChoiceAnimation(const OCIO::ConstConfigRcPtr& config,
         // first)
         std::vector<double> times;
         for (size_t i = 0; i < a.keys.size(); ++i) {
-            if (colorspaceIndex(config, a.keys[i].second) >= 0) {
+            if (colorspaceIndex(menu, a.keys[i].second) >= 0) {
                 times.push_back(a.keys[i].first);
             }
         }
@@ -1040,7 +1095,7 @@ setChoiceAnimation(const OCIO::ConstConfigRcPtr& config,
             });
             for (size_t i = 0; i < a.keys.size(); ++i) {
                 const double t = a.keys[i].first;
-                const int index = colorspaceIndex(config, a.keys[i].second);
+                const int index = colorspaceIndex(menu, a.keys[i].second);
                 if (index < 0) {
                     continue;
                 }
@@ -1060,7 +1115,7 @@ setChoiceAnimation(const OCIO::ConstConfigRcPtr& config,
     if (numKeys(choice) > 0) {
         choice->deleteAllKeys();
     }
-    const int index = colorspaceIndex(config, a.value);
+    const int index = colorspaceIndex(menu, a.value);
     if (index < 0) {
         return;
     }
@@ -1241,7 +1296,7 @@ GenericOCIO::syncChoicesFromStrings()
         Side& side = _sides[i];
         if (side.str && choiceMirrorsString(side)) {
             // (without keys, the value at any time is the param's value)
-            setChoiceAnimation(mainConfig(), side.choice, getStringAnimation(side.str, 0.), true);
+            setChoiceAnimation(menuEntries(), side.choice, getStringAnimation(side.str, 0.), true);
         }
     }
     _choiceAnimSynced = true;
@@ -1285,11 +1340,11 @@ GenericOCIO::colorspaceCheck(Side& side,
     }
     string name;
     str->getValueAtTime(time, name);
-    const int index = colorspaceIndex(mainConfig(), name);
+    const int index = colorspaceIndex(menuEntries(), name);
     const bool inInstanceChanged = (_instanceChangedDepth > 0);
     if (inInstanceChanged && _choiceAnimSynced && choiceMirrorsString(side)) {
         SettingColorspaces setting(this);
-        setChoiceAnimation(mainConfig(), choice, getStringAnimation(str, time), true);
+        setChoiceAnimation(menuEntries(), choice, getStringAnimation(str, time), true);
     } else if (index >= 0) {
         int indexOld;
         choice->getValueAtTime(time, indexOld);
@@ -1447,7 +1502,7 @@ GenericOCIO::apply(double time,
         return;
     }
     // are we in the image bounds
-    if ((renderWindow.x1 < bounds.x1) || (renderWindow.x1 >= bounds.x2) || (renderWindow.y1 < bounds.y1) || (renderWindow.y1 >= bounds.y2) || (renderWindow.x2 <= bounds.x1) || (renderWindow.x2 > bounds.x2) || (renderWindow.y2 <= bounds.y1) || (renderWindow.y2 > bounds.y2)) {
+    if (!renderWindowInBounds(renderWindow, bounds)) {
         persistentErrorAndThrow(*_parent, "OCIO: render window outside of image bounds");
     }
     if ((pixelComponents != ePixelComponentRGBA) && (pixelComponents != ePixelComponentRGB)) {
@@ -1483,7 +1538,7 @@ setColorspaceAtTime(StringParam* str,
     if (numKeys(str) > 0) {
         ColorspaceAnimation a;
         a.keys.push_back(std::make_pair(time, colorspace));
-        applyStringKeys(OCIO::ConstConfigRcPtr(), str, a, StringKeys::none);
+        applyStringKeys(OCIOMenuEntries { OCIO::ConstConfigRcPtr(), OCIOColorspaceMenu::colorspaces }, str, a, StringKeys::none); // (no menu: without fromMenu)
     } else {
         str->setValue(colorspace);
     }
@@ -1519,7 +1574,7 @@ GenericOCIO::changedChoice(Side& side,
     ChoiceParam* choice = side.choice;
     int index;
     choice->getValueAtTime(time, index);
-    const string colorspace = colorspaceOfIndex(mainConfig(), index);
+    const string colorspace = colorspaceOfIndex(menuEntries(), index);
     if (colorspace.empty() || !_choiceIsOk) {
         return;
     }
@@ -1529,12 +1584,12 @@ GenericOCIO::changedChoice(Side& side,
         // the string param's value is that of its expression: setting it would only add keys under the expression
         // (colorspaceCheck() then gives the menu the expression's value at that time)
     } else if (mirror && !_choiceAnimSynced) {
-        const ColorspaceAnimation a = getChoiceAnimation(mainConfig(), choice, time);
+        const ColorspaceAnimation a = getChoiceAnimation(menuEntries(), choice, time);
         ColorspaceAnimation target;
         if (a.keys.empty()) {
             string old;
             str->getValueAtTime(time, old);
-            if ((index != side.initialIndex) && (colorspaceIndex(mainConfig(), old) != index)) {
+            if ((index != side.initialIndex) && (colorspaceIndex(menuEntries(), old) != index)) {
                 if (numKeys(str) > 0) {
                     target.keys.push_back(std::make_pair(time, colorspace));
                 } else {
@@ -1546,7 +1601,7 @@ GenericOCIO::changedChoice(Side& side,
         }
         for (size_t i = 0; i < a.keys.size(); ++i) {
             const double t = a.keys[i].first;
-            if (colorspaceIndex(mainConfig(), a.keys[i].second) == side.initialIndex) {
+            if (colorspaceIndex(menuEntries(), a.keys[i].second) == side.initialIndex) {
                 // the colorspace that the menu should have shown at that time
                 target.keys.push_back(std::make_pair(t, stringAtKeyTime(str, t)));
             } else {
@@ -1556,16 +1611,16 @@ GenericOCIO::changedChoice(Side& side,
         if (target.keys.empty() && (numKeys(str) > 0)) {
             // (nothing changed)
         } else {
-            applyStringKeys(mainConfig(), str, target, StringKeys::fromMenu);
+            applyStringKeys(menuEntries(), str, target, StringKeys::fromMenu);
         }
     } else if (mirror) {
-        applyStringKeys(mainConfig(), str, getChoiceAnimation(mainConfig(), choice, time), StringKeys::deleteOthers | StringKeys::fromMenu);
+        applyStringKeys(menuEntries(), str, getChoiceAnimation(menuEntries(), choice, time), StringKeys::deleteOthers | StringKeys::fromMenu);
     } else {
         string old;
         str->getValueAtTime(time, old);
         // (the colorspaces are compared by menu entry, to avoid an infinite loop on bad hosts, for examples those
         // which don't set args.reason correctly)
-        if (colorspaceIndex(mainConfig(), old) != index) {
+        if (colorspaceIndex(menuEntries(), old) != index) {
             setColorspaceAtTime(str, time, colorspace);
         }
     }
@@ -1610,7 +1665,7 @@ GenericOCIO::fixColorspaceAtTime(Side& side,
         }
     }
     const OCIO::ConstConfigRcPtr config = mainConfig();
-    if (!has(what, FixColorspace::fallback) || !config || (config->getIndexForColorSpace(colorspace.c_str()) >= 0)) {
+    if (!has(what, FixColorspace::fallback) || !config || (colorspaceIndex(menuEntries(), colorspace) >= 0)) {
         return;
     }
     if (has(what, FixColorspace::warn)) {
@@ -1818,6 +1873,19 @@ GenericOCIO::changedParam(const InstanceChangedArgs& args,
                     msg += csdesc;
                     msg += '\n';
                 } else {
+                    msg += '\n';
+                }
+            }
+            if (config->getNumNamedTransforms() > 0) {
+                msg += "\nAvailable named transforms in this OCIO Configuration";
+                msg += (_menu == OCIOColorspaceMenu::withNamedTransforms) ? " (also in the colorspace menus):\n" : ":\n";
+                for (int i = 0; i < config->getNumNamedTransforms(); ++i) {
+                    const char* ntname = config->getNamedTransformNameByIndex(i);
+                    const OCIO::ConstNamedTransformRcPtr nt = config->getNamedTransform(ntname);
+                    const string ntdesc = nt ? whitespacify(trim(nt->getDescription())) : string();
+                    msg += "- ";
+                    msg += ntname;
+                    msg += ntdesc.empty() ? string() : (": " + ntdesc);
                     msg += '\n';
                 }
             }
@@ -2035,8 +2103,8 @@ GenericOCIO::swapColorspaces(double time)
     ColorspaceAnimation inputChoice;
     ColorspaceAnimation outputChoice;
     if (hasChoice && !mirror) {
-        inputChoice = getChoiceAnimation(mainConfig(), _sides[0].choice, time);
-        outputChoice = getChoiceAnimation(mainConfig(), _sides[1].choice, time);
+        inputChoice = getChoiceAnimation(menuEntries(), _sides[0].choice, time);
+        outputChoice = getChoiceAnimation(menuEntries(), _sides[1].choice, time);
         // the menus may have keys, and not the strings (which have the colorspace of the last edit of a menu): the
         // strings get the colorspace of the menu at the given time
         if (input.keys.empty() && !inputChoice.keys.empty()) {
@@ -2081,8 +2149,8 @@ GenericOCIO::swapColorspaces(double time)
                 return !containsTime(swapTimes, t) && nearAny(swapTimes, t);
             });
         }
-        applyStringKeys(mainConfig(), _inputSpace, output, StringKeys::exactTimes);
-        applyStringKeys(mainConfig(), _outputSpace, input, StringKeys::exactTimes);
+        applyStringKeys(menuEntries(), _inputSpace, output, StringKeys::exactTimes);
+        applyStringKeys(menuEntries(), _outputSpace, input, StringKeys::exactTimes);
     }
 #ifdef OFX_OCIO_CHOICE
     if (mirror) {
@@ -2097,8 +2165,8 @@ GenericOCIO::swapColorspaces(double time)
         if (outputChoice.keys.empty()) {
             outputChoice.value = output.value;
         }
-        setChoiceAnimation(mainConfig(), _sides[0].choice, outputChoice, choiceAnimates);
-        setChoiceAnimation(mainConfig(), _sides[1].choice, inputChoice, choiceAnimates);
+        setChoiceAnimation(menuEntries(), _sides[0].choice, outputChoice, choiceAnimates);
+        setChoiceAnimation(menuEntries(), _sides[1].choice, inputChoice, choiceAnimates);
     }
 #endif
     // update the state of the choice menus at that time
@@ -2164,12 +2232,30 @@ GenericOCIO::purgeCaches()
 #endif
 }
 
+#ifdef OFX_IO_USING_OCIO
+// the hint of a colorspace param (base): with named transforms, how ColorSpaceTransform applies them (OpenColorIO
+// 2.5.1 src/OpenColorIO/transforms/ColorSpaceTransform.cpp:203-206)
+static string
+colorspaceHint(const char* base,
+               OCIOColorspaceMenu menu)
+{
+    string hint = base;
+    if (menu == OCIOColorspaceMenu::withNamedTransforms) {
+        hint += " A named transform (listed after the colorspaces) is applied forward as the input and inverted as the "
+                "output. When only one side is a named transform, the colorspace on the other side is ignored.";
+    }
+
+    return hint;
+}
+#endif
+
 void
 GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
                                     ContextEnum /*context*/,
                                     PageParamDescriptor* page,
                                     const char* inputSpaceNameDefault,
-                                    const char* inputSpaceLabel)
+                                    const char* inputSpaceLabel,
+                                    OCIOColorspaceMenu menu)
 {
 #ifdef OFX_IO_USING_OCIO
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
@@ -2220,7 +2306,7 @@ GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
     ///////////Input Color-space
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamInputSpace);
-        param->setLabelAndHint(inputSpaceLabel, kOCIOParamInputSpaceHint);
+        param->setLabelAndHint(inputSpaceLabel, colorspaceHint(kOCIOParamInputSpaceHint, menu));
         param->setAnimates(true);
         if (config) {
             param->setDefault(inputSpaceName);
@@ -2235,10 +2321,10 @@ GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
 #ifdef OFX_OCIO_CHOICE
     {
         ChoiceParamDescriptor* param = desc.defineChoiceParam(kOCIOParamInputSpaceChoice);
-        param->setLabelAndHint(inputSpaceLabel, kOCIOParamInputSpaceHint);
+        param->setLabelAndHint(inputSpaceLabel, colorspaceHint(kOCIOParamInputSpaceHint, menu));
         param->setCascading(getImageEffectHostDescription()->supportsCascadingChoices);
         if (config) {
-            buildChoiceMenu(config, param, getImageEffectHostDescription()->supportsCascadingChoices, inputSpaceName);
+            buildChoiceMenu(OCIOMenuEntries { config, menu }, param, getImageEffectHostDescription()->supportsCascadingChoices, inputSpaceName);
         } else {
             // param->setEnabled(false); // done in the plugin constructor
             // param->setIsSecret(true); // done in the plugin constructor
@@ -2251,6 +2337,8 @@ GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
         }
     }
 #endif
+#else
+    (void)menu;
 #endif // ifdef OFX_IO_USING_OCIO
 } // GenericOCIO::describeInContextInput
 
@@ -2259,7 +2347,8 @@ GenericOCIO::describeInContextOutput(ImageEffectDescriptor& desc,
                                      ContextEnum /*context*/,
                                      PageParamDescriptor* page,
                                      const char* outputSpaceNameDefault,
-                                     const char* outputSpaceLabel)
+                                     const char* outputSpaceLabel,
+                                     OCIOColorspaceMenu menu)
 {
 #ifdef OFX_IO_USING_OCIO
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
@@ -2283,7 +2372,7 @@ GenericOCIO::describeInContextOutput(ImageEffectDescriptor& desc,
     ///////////Output Color-space
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamOutputSpace);
-        param->setLabelAndHint(outputSpaceLabel, kOCIOParamOutputSpaceHint);
+        param->setLabelAndHint(outputSpaceLabel, colorspaceHint(kOCIOParamOutputSpaceHint, menu));
         param->setAnimates(true);
         if (config) {
             param->setDefault(outputSpaceName);
@@ -2298,10 +2387,10 @@ GenericOCIO::describeInContextOutput(ImageEffectDescriptor& desc,
 #ifdef OFX_OCIO_CHOICE
     {
         ChoiceParamDescriptor* param = desc.defineChoiceParam(kOCIOParamOutputSpaceChoice);
-        param->setLabelAndHint(outputSpaceLabel, kOCIOParamOutputSpaceHint);
+        param->setLabelAndHint(outputSpaceLabel, colorspaceHint(kOCIOParamOutputSpaceHint, menu));
         param->setCascading(getImageEffectHostDescription()->supportsCascadingChoices);
         if (config) {
-            buildChoiceMenu(config, param, getImageEffectHostDescription()->supportsCascadingChoices, outputSpaceName);
+            buildChoiceMenu(OCIOMenuEntries { config, menu }, param, getImageEffectHostDescription()->supportsCascadingChoices, outputSpaceName);
         } else {
             // param->setEnabled(false); // done in the plugin constructor
             // param->setIsSecret(true); // done in the plugin constructor
@@ -2314,6 +2403,8 @@ GenericOCIO::describeInContextOutput(ImageEffectDescriptor& desc,
         }
     }
 #endif
+#else
+    (void)menu;
 #endif // ifdef OFX_IO_USING_OCIO
 } // GenericOCIO::describeInContextOutput
 

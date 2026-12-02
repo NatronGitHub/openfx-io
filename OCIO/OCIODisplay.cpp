@@ -56,7 +56,7 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginDescription "Uses the OpenColorIO library to apply a colorspace conversion to an image sequence, so that it can be accurately represented on a specific display device."
 #define kPluginIdentifier "fr.inria.openfx.OCIODisplay"
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 2 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 3 // Increment this when you have fixed a bug or made it faster.
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -71,7 +71,7 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kParamView "view"
 #define kParamViewChoice "viewIndex"
 #define kParamViewLabel "View Transform"
-#define kParamViewHint "Specifies the display transform to apply to the scene or image."
+#define kParamViewHint "Specifies the display transform to apply to the scene or image. In Natron, the menu has the views that the viewing rules of the OCIO config allow for the input colorspace."
 
 #define kParamGain "gain"
 #define kParamGainLabel "Gain"
@@ -105,6 +105,35 @@ namespace OCIO = OCIO_NAMESPACE;
 
 static bool gHostIsNatron = false;
 
+// the index of the display in the config's displays (and in the Display menu), or -1
+static int
+displayIndexOf(const OCIO::ConstConfigRcPtr& config,
+               const string& display)
+{
+    for (int i = 0; i < config->getNumDisplays(); ++i) {
+        if (display == config->getDisplay(i)) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+// true if the view is one of the active views of the display, whatever the viewing rules
+static bool
+hasView(const OCIO::ConstConfigRcPtr& config,
+        const string& display,
+        const string& view)
+{
+    for (int i = 0; i < config->getNumViews(display.c_str()); ++i) {
+        if (view == config->getView(display.c_str(), i)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // ChoiceParamType may be ChoiceParamDescriptor or ChoiceParam
 template <typename ChoiceParamType>
 static void
@@ -112,6 +141,8 @@ buildDisplayMenu(OCIO::ConstConfigRcPtr config,
                  ChoiceParamType* choice)
 {
     if (!config) {
+        choice->resetOptions();
+
         return;
     }
     string defaultDisplay = config->getDefaultDisplay();
@@ -122,7 +153,7 @@ buildDisplayMenu(OCIO::ConstConfigRcPtr config,
         string display = config->getDisplay(i);
         displaysVec[i] = display;
         if (display == defaultDisplay) {
-            defIndex = (int)i;
+            defIndex = static_cast<int>(i);
         }
     }
     choice->resetOptions(displaysVec);
@@ -132,19 +163,53 @@ buildDisplayMenu(OCIO::ConstConfigRcPtr config,
     }
 }
 
+// The views of the display for an image in the colorspace: the active views that the config's viewing rules allow
+// for it (OCIO 2's viewing_rules: those of the colorspace, of its encoding, and the views without a rule; all of them
+// if the config has no rules), and its default view (#354). They filter only the View menu: the view param may
+// still be any view of the display, and is rendered. If the colorspace is not one of the config (e.g. an invalid
+// Input Colorspace, or an empty one), all the active views of the display: Config::getNumViews(display, colorspace)
+// throws for an unknown colorspace, and it compares the rules with the name it is given, not with a role or an alias
+// (OpenColorIO 2.5.1 src/OpenColorIO/Config.cpp:845-907, 3502-3517). If no view passes the rules, the list is empty,
+// and OCIO's default view is then the display's first view (Config.cpp:3456-3459, 3519-3552): the View string param
+// is shown instead of the menu.
+struct DisplayViews {
+    std::vector<string> views;
+    string defaultView;
+};
+
+static DisplayViews
+displayViews(const OCIO::ConstConfigRcPtr& config,
+             const string& display,
+             const string& colorspace)
+{
+    DisplayViews dv;
+    const OCIO::ConstColorSpaceRcPtr cs = colorspace.empty() ? OCIO::ConstColorSpaceRcPtr() : config->getColorSpace(colorspace.c_str());
+    if (cs) {
+        const char* csname = cs->getName(); // (the colorspace of a role or an alias)
+        const int n = config->getNumViews(display.c_str(), csname);
+        for (int i = 0; i < n; ++i) {
+            dv.views.push_back(config->getView(display.c_str(), csname, i));
+        }
+        dv.defaultView = config->getDefaultView(display.c_str(), csname);
+    } else {
+        const int n = config->getNumViews(display.c_str());
+        for (int i = 0; i < n; ++i) {
+            dv.views.push_back(config->getView(display.c_str(), i));
+        }
+        dv.defaultView = config->getDefaultView(display.c_str());
+    }
+
+    return dv;
+}
+
 // ChoiceParamType may be ChoiceParamDescriptor or ChoiceParam
 template <typename ChoiceParamType>
 static void
-buildViewMenu(OCIO::ConstConfigRcPtr config,
-              ChoiceParamType* choice,
-              const char* display)
+buildViewMenu(ChoiceParamType* choice,
+              const std::vector<string>& views)
 {
     choice->resetOptions();
-    if (!config) {
-        return;
-    }
-    for (int i = 0; i < config->getNumViews(display); ++i) {
-        string view = config->getView(display, i);
+    for (const string& view : views) {
         choice->appendOption(view);
     }
 }
@@ -199,6 +264,12 @@ private:
 
     void displayCheck(double time);
     void viewCheck(double time, bool setDefaultIfInvalid = false);
+    // the views of the display param for the input colorspace, at time (the config must be valid)
+    DisplayViews viewsAtTime(const OCIO::ConstConfigRcPtr& config, double time) const;
+    // rebuild the View menu (Natron only) from the display and the input colorspace at time, then viewCheck()
+    void refreshViewMenu(double time, bool setDefaultIfInvalid);
+    // show the Display and View string params instead of their menus (no valid config)
+    void showStringParams();
 
     void apply(double time, const OfxRectI& renderWindow, const OfxPointD& renderScale, float* pixelData, const OfxRectI& bounds, PixelComponentEnum pixelComponents, int pixelComponentCount, int rowBytes);
 
@@ -278,6 +349,9 @@ private:
     StringParam* _view;
     ChoiceParam* _displayChoice;
     ChoiceParam* _viewChoice;
+    // the entries of the View menu and the default view, from its last refreshViewMenu() (main thread only): the
+    // menu's indices are mapped through them, whatever the input colorspace at the time of the edit
+    DisplayViews _viewMenu;
     DoubleParam* _gain;
     DoubleParam* _gamma;
     ChoiceParam* _channel;
@@ -349,12 +423,9 @@ OCIODisplayPlugin::OCIODisplayPlugin(OfxImageEffectHandle handle)
         AutoSetAndRestoreThreadLocale locale;
         OCIO::ConstConfigRcPtr config = _ocio->getConfig();
         buildDisplayMenu(config, _displayChoice);
-        string display;
-        _display->getValue(display);
-        buildViewMenu(config, _viewChoice, display.c_str());
     }
     displayCheck(0.);
-    viewCheck(0.);
+    refreshViewMenu(0., false);
 }
 
 OCIODisplayPlugin::~OCIODisplayPlugin()
@@ -375,12 +446,7 @@ OCIODisplayPlugin::displayCheck(double time)
     }
     string displayName;
     _display->getValueAtTime(time, displayName);
-    int displayIndex = -1;
-    for (int i = 0; i < config->getNumDisplays(); ++i) {
-        if (displayName == config->getDisplay(i)) {
-            displayIndex = i;
-        }
-    }
+    const int displayIndex = displayIndexOf(config, displayName);
     if (displayIndex >= 0) {
         int displayIndexOld;
         _displayChoice->getValueAtTime(time, displayIndexOld);
@@ -397,7 +463,7 @@ OCIODisplayPlugin::displayCheck(double time)
     }
 }
 
-// sets the correct choice menu item from the view string value
+// sets the correct choice menu item from the view string value (the menu's entries are _viewMenu)
 void
 OCIODisplayPlugin::viewCheck(double time,
                              bool setDefaultIfInvalid)
@@ -405,23 +471,12 @@ OCIODisplayPlugin::viewCheck(double time,
     if (!_viewChoice) {
         return;
     }
-    AutoSetAndRestoreThreadLocale locale;
-    OCIO::ConstConfigRcPtr config = _ocio->getConfig();
-    if (!config) {
-        return;
-    }
-    string displayName;
-    _display->getValueAtTime(time, displayName);
     string viewName;
     _view->getValueAtTime(time, viewName);
-    int numViews = config->getNumViews(displayName.c_str());
-    int viewIndex = -1;
-    for (int i = 0; i < numViews; ++i) {
-        if (viewName == config->getView(displayName.c_str(), i)) {
-            viewIndex = i;
-        }
-    }
-    if (viewIndex >= 0) {
+    const std::vector<string>& views = _viewMenu.views;
+    const auto it = std::find(views.begin(), views.end(), viewName);
+    if (it != views.end()) {
+        const int viewIndex = static_cast<int>(it - views.begin());
         int viewIndexOld;
         _viewChoice->getValueAtTime(time, viewIndexOld);
         // avoid an infinite loop on bad hosts (for examples those which don't set args.reason correctly)
@@ -430,14 +485,61 @@ OCIODisplayPlugin::viewCheck(double time,
         }
         _view->setIsSecretAndDisabled(true);
         _viewChoice->setIsSecretAndDisabled(false);
+    } else if (setDefaultIfInvalid && !_viewMenu.defaultView.empty() && (_viewMenu.defaultView != viewName)) {
+        // the view name is not valid: the default view (a host that reports the change calls viewCheck() again)
+        _view->setValue(_viewMenu.defaultView);
+        viewCheck(time, false);
     } else {
-        // the view name is not valid
-        if (setDefaultIfInvalid) {
-            _view->setValue(config->getDefaultView(displayName.c_str()));
-        } else {
-            _view->setIsSecretAndDisabled(false);
-            _viewChoice->setIsSecretAndDisabled(true);
-        }
+        // the view name is not valid (or the default view is not in the menu, see displayViews())
+        _view->setIsSecretAndDisabled(false);
+        _viewChoice->setIsSecretAndDisabled(true);
+    }
+}
+
+DisplayViews
+OCIODisplayPlugin::viewsAtTime(const OCIO::ConstConfigRcPtr& config,
+                               double time) const
+{
+    string display;
+    _display->getValueAtTime(time, display);
+    string inputSpace;
+    _ocio->getInputColorspaceAtTime(time, inputSpace);
+
+    return displayViews(config, display, inputSpace);
+}
+
+// (The menu has the views for the input colorspace at the time of the last change of the input colorspace, the
+// display or the config: it is not rebuilt when the time changes, even if the input colorspace is animated. Its
+// indices always map to its own entries.)
+void
+OCIODisplayPlugin::refreshViewMenu(double time,
+                                   bool setDefaultIfInvalid)
+{
+    if (!_viewChoice) {
+        return;
+    }
+    AutoSetAndRestoreThreadLocale locale;
+    const OCIO::ConstConfigRcPtr config = _ocio->getConfig();
+    _viewMenu = config ? viewsAtTime(config, time) : DisplayViews();
+    buildViewMenu(_viewChoice, _viewMenu.views);
+    if (!config) {
+        showStringParams();
+
+        return;
+    }
+    viewCheck(time, setDefaultIfInvalid);
+}
+
+void
+OCIODisplayPlugin::showStringParams()
+{
+    if (_displayChoice) {
+        _display->setIsSecretAndDisabled(false);
+        _displayChoice->setIsSecretAndDisabled(true);
+    }
+    if (_viewChoice) {
+        _view->setIsSecretAndDisabled(false);
+        _viewChoice->setIsSecretAndDisabled(true);
     }
 }
 
@@ -909,19 +1011,39 @@ OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
     AutoSetAndRestoreThreadLocale locale;
     OCIO::ConstConfigRcPtr config = _ocio->getConfig();
 
-    if (!config) {
-        return _ocio->changedParam(args, paramName);
+    if (!config || (paramName == kOCIOParamConfigFile)) {
+        _ocio->changedParam(args, paramName);
+        if ((paramName == kOCIOParamConfigFile) && (args.reason != eChangeTime) && _displayChoice) {
+            // the menus of the new config (GenericOCIO only rebuilds the colorspace menus); as GenericOCIO does for
+            // the colorspaces, a display that is not in the new config gets its default display, and then a view
+            // that is not a view of the display the default view (a view that the viewing rules only leave out of
+            // the menu is kept, as after any change that is not a user edit)
+            const OCIO::ConstConfigRcPtr newConfig = _ocio->getConfig();
+            buildDisplayMenu(newConfig, _displayChoice);
+            if (!newConfig) {
+                refreshViewMenu(args.time, false); // (shows the string params)
+
+                return;
+            }
+            string display;
+            _display->getValueAtTime(args.time, display);
+            if (displayIndexOf(newConfig, display) < 0) {
+                display = newConfig->getDefaultDisplay();
+                _display->setValue(display);
+            }
+            string view;
+            _view->getValueAtTime(args.time, view);
+            displayCheck(args.time);
+            refreshViewMenu(args.time, !hasView(newConfig, display, view));
+        }
+
+        return;
     }
     // the other parameters assume there is a valid config
     if (paramName == kParamDisplay) {
         assert(_display);
         displayCheck(args.time);
-        if (_viewChoice) {
-            string display;
-            _display->getValue(display);
-            buildViewMenu(config, _viewChoice, display.c_str());
-            viewCheck(args.time, true);
-        }
+        refreshViewMenu(args.time, true);
     } else if ((paramName == kParamDisplayChoice) && (args.reason == eChangeUserEdit)) {
         assert(_display);
         int displayIndex;
@@ -939,14 +1061,15 @@ OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
         viewCheck(args.time);
     } else if ((paramName == kParamViewChoice) && (args.reason == eChangeUserEdit)) {
         assert(_view);
-        string display;
-        _display->getValue(display);
         int viewIndex;
         _viewChoice->getValueAtTime(args.time, viewIndex);
         string viewOld;
         _view->getValueAtTime(args.time, viewOld);
-        assert(0 <= viewIndex && viewIndex < config->getNumViews(display.c_str()));
-        string view = config->getView(display.c_str(), viewIndex);
+        // (the entries of the menu, see refreshViewMenu())
+        if ((viewIndex < 0) || (viewIndex >= static_cast<int>(_viewMenu.views.size()))) {
+            return;
+        }
+        const string view = _viewMenu.views[viewIndex];
         // avoid an infinite loop on bad hosts (for examples those which don't set args.reason correctly)
         if (view != viewOld) {
             _view->setValue(view);
@@ -956,7 +1079,12 @@ OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
         setSupportsOpenGLAndTileInfoAtTime(args.time);
 #endif
     } else {
-        return _ocio->changedParam(args, paramName);
+        _ocio->changedParam(args, paramName);
+        if ((paramName == kOCIOParamInputSpace) || (paramName == kOCIOParamInputSpaceChoice)) {
+            // the viewing rules of the new input colorspace: after a user edit, an invalid view gets the default
+            // view of the colorspace, as after a change of display
+            refreshViewMenu(args.time, _ocio->isUserInputColorspaceEdit(args, paramName));
+        }
     }
 } // OCIODisplayPlugin::changedParam
 
@@ -1052,6 +1180,7 @@ OCIODisplayPluginFactory::describeInContext(ImageEffectDescriptor& desc,
             // param->setEnabled(false); // done in constructor
         }
         param->setAnimates(false);
+        param->setIsPersistent(false); // (the display string param is saved: the menu shows it, see displayCheck())
         if (page) {
             page->addChild(*param);
         }
@@ -1075,11 +1204,18 @@ OCIODisplayPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         param->setLabel(kParamViewLabel);
         param->setHint(kParamViewHint);
         if (config) {
-            buildViewMenu(config, param, config->getDefaultDisplay());
+            // (all the views of the default display: the instance's menu has those of its input colorspace)
+            buildViewMenu(param, displayViews(config, config->getDefaultDisplay(), string()).views);
         } else {
             // param->setEnabled(false); // done in constructor
         }
-        param->setAnimates(true);
+        // The view string param is saved and rendered, and the menu shows it (viewCheck()): the menu is not saved,
+        // and its entries depend on the input colorspace (#354). Its keys never changed the view string param (an
+        // edit of the menu sets its value), so it doesn't animate. (Natron still restores the value of a param saved
+        // before it was made non-persistent, Engine/Node.cpp loadKnob(), before kOfxActionCreateInstance, whose
+        // viewCheck() then sets the menu from the string.)
+        param->setAnimates(false);
+        param->setIsPersistent(false);
         if (page) {
             page->addChild(*param);
         }

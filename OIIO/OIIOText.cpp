@@ -326,7 +326,7 @@ OIIOTextPlugin::render(const RenderArguments& args)
 
     // are we in the image bounds
     OfxRectI dstBounds = dstImg->getBounds();
-    if ((args.renderWindow.x1 < dstBounds.x1) || (args.renderWindow.x1 >= dstBounds.x2) || (args.renderWindow.y1 < dstBounds.y1) || (args.renderWindow.y1 >= dstBounds.y2) || (args.renderWindow.x2 <= dstBounds.x1) || (args.renderWindow.x2 > dstBounds.x2) || (args.renderWindow.y2 <= dstBounds.y1) || (args.renderWindow.y2 > dstBounds.y2)) {
+    if (!OFX::IO::renderWindowInBounds(args.renderWindow, dstBounds)) {
         OFX::IO::persistentErrorAndThrow(*this, "OIIOText: the render window is not in the output image.");
     }
 

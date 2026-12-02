@@ -490,6 +490,16 @@ if(TARGET io_tests_ofx)
                     "${B}/.ocio_processor_cache_renders_tsan")
   endif()
 
+  # test-ocio-v2: the OpenColorIO 2 features of OCIODisplay and OCIOColorSpace (#354) with the OCIO 2 config v2.ocio:
+  # viewing rules, a shared view with a view transform, named transforms in the colorspace menus (-cascading: their
+  # entries in a host with cascading menus)
+  set(_io_ocio_v2_srcs ${_io_ocio_cdl_srcs})
+  list(REMOVE_ITEM _io_ocio_v2_srcs ${S}/OCIO/OCIOCDLTransform.cpp)
+  io_test_program(ocio_v2_test OFX SOURCES ${T}/ocio_v2_test.cpp ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp
+                  ${_io_ocio_v2_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
+  io_test(test-ocio-v2 ENV "OCIO=${T}/v2.ocio" COMMAND ocio_v2_test "${T}/test.ocio")
+  io_test(test-ocio-v2-cascading ENV "OCIO=${T}/v2.ocio" COMMAND ocio_v2_test "${T}/test.ocio" --cascading)
+
   # test-ocio-anim: the animated colorspaces of GenericOCIO, in a host that animates strings and choices like Natron,
   # and short fuzz runs of each plug-in, with fixed seeds
   set(_io_ocio_anim_srcs ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIOPluginBase.cpp ${_io_gl_srcs} ${_io_plugin_srcs})

@@ -30,8 +30,6 @@
  *    new slope. Before the fix, none of them handled the action, and GenericOCIO::purgeCaches() (the readers and
  *    writers) cleared OCIO's file caches but not the processor caches of its config and its instance. Then the main
  *    thread purges the caches while 3 threads render (ctest test-ocio-processor-cache-tsan checks the data races).
- * 5. An OCIO 2 view (#354): the display "none" of the configs has the shared view Film, whose view transform scales by
- *    4. OCIODisplay must render it. (Its View menu is only built in Natron, which this host is not.)
  *
  * The test writes its OCIO configs and CDL files in <dir> and sets $OCIO to the first config.
  * The plug-ins are linked directly and driven through the OFX actions by the in-process host of ofx_test_host.h.
@@ -80,8 +78,7 @@ writeFile(const std::string& path,
 }
 
 // xN is N times the reference x1 (x2: kX2 times); "ctx" is the file scale${S}.cc, S = 2 by default (a context
-// variable); "lut" is the file purge.cc; the look "double" multiplies by 2; the shared view Film of the display
-// "none" is the view transform "film" (x4, an OCIO 2 view, #354) to the display colorspace "disp"
+// variable); "lut" is the file purge.cc; the look "double" multiplies by 2
 std::string
 configText(int kX2)
 {
@@ -95,15 +92,8 @@ configText(int kX2)
            "displays:\n"
            "  none:\n"
            "    - !<View> {name: Raw, colorspace: x1}\n"
-           "    - !<Views> [Film]\n"
            "active_displays: [none]\n"
-           "active_views: [Raw, Film]\n"
-           "shared_views:\n"
-           "  - !<View> {name: Film, view_transform: film, display_colorspace: disp}\n"
-           "view_transforms:\n"
-           "  - !<ViewTransform> {name: film, from_scene_reference: !<MatrixTransform> {matrix: [4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 1]}}\n"
-           "display_colorspaces:\n"
-           "  - !<ColorSpace> {name: disp, family: display, bitdepth: 32f, isdata: false}\n"
+           "active_views: [Raw]\n"
            "looks:\n"
            "  - !<Look> {name: double, process_space: x1, transform: !<MatrixTransform> {matrix: [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1]}}\n"
            "colorspaces:\n"
@@ -698,19 +688,6 @@ main(int argc,
             } else {
                 std::printf("  (%s: no purge during renders: --no-purge-during-renders)\n", name.c_str());
             }
-        }
-    }
-
-    std::printf("==== 5. an OCIO 2 shared view with a view transform (#354) ====\n");
-    {
-        Instance in;
-        if (in.load("fr.inria.openfx.OCIODisplay")) {
-            setString(in.ctx, "display", "none");
-            setString(in.ctx, "view", "Film");
-            setString(in.ctx, "ocioInputSpace", "x1");
-            check(in.create(), "OCIODisplay: create instance");
-            const float v = in.render1();
-            check(v == 1.f, "OCIODisplay, view Film (the view transform film): 0.25 * 4 = 1 (got " + str(v) + ")");
         }
     }
 
