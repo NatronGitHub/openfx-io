@@ -51,7 +51,7 @@
 #endif
 #endif // defined(_WIN32) || defined(__WIN32__) || defined(WIN32)
 
-#include "IOUtility.h" // validRenderScale()
+#include "IOUtility.h" // validRenderScale(), renderWindowInBounds(), persistentErrorAndThrow()
 #include "ofxsCoords.h"
 #include "ofxsCopier.h"
 #include "ofxsFilter.h"
@@ -3712,6 +3712,11 @@ SeExprPlugin::setupAndProcess(SeExprProcessorBase& processor,
         return;
     }
     checkBadRenderScaleOrField(dst, args);
+    // the processor writes the render window into dst without checking it (#545): a window out of the image wrote out
+    // of its buffer
+    if (!OFX::IO::renderWindowInBounds(args.renderWindow, dst->getBounds())) {
+        OFX::IO::persistentErrorAndThrow(*this, "SeExpr: the render window is not in the output image.");
+    }
 
     string rExpr, gExpr, bExpr, aExpr;
     string rgbScript, alphaScript;
