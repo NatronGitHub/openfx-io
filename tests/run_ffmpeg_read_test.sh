@@ -91,7 +91,8 @@
 #   * A ProRes run of 100 frames with damaged slices, which the decoder conceals: they fail as a run of damaged
 #     packets, and a random order must not decode the run again for each request (issue #434).
 #   * H.264 with intra refresh in MP4 (recovery points instead of IDR frames): every frame after seeks, and a bound on
-#     the bytes read in reverse order (issue #442). Edit-list pre-rolls (MP4, and a MOV stream copy): seeks into the
+#     the bytes read in reverse order (issue #442); with damage, without and with B-frames (issues #516, #543), the
+#     frames from the second keyframe after the restart. Edit-list pre-rolls (MP4, and a MOV stream copy): seeks into the
 #     first GOP do not decode from the start of the file.
 #   * Truncated ProRes, MJPEG and v210 in MOV (faststart), and MJPEG and H.264 with B-frames (also with AAC) in
 #     Matroska (#189): the missing frames fail with an error, sequentially and after a seek.
@@ -1900,21 +1901,38 @@ else
     #   must be that of a reference made from the clean file with frames 81-144 frozen on frame 80 (FFV1): the damaged
     #   frame and the frames up to the restart point show frame 80 (a gap); from frame 121, the first keyframe after
     #   the restart, they would be wrong.
-    if ! ffmpeg -y -loglevel error -i "$tmp/intra_refresh.mp4" -c copy "$tmp/intra_refresh.mkv" ||
+    # With B-frames (intra_refresh_bf, issue #543): libx264's recovery frame count is in reference frames (20), and the
+    # keyframes are about 26 frames apart (frames 25, 51, 77, 102, 128, ...), so that the decoder outputs its first
+    # frame after a restart only after the next keyframe packet. The reader restarted the decoder at each keyframe, and
+    # every frame after the damage failed. The frames are now used from the second keyframe after the restart:
+    # - first IDR picture damaged: the restart is at frame 25; frames 1-76 must fail, and frames 77-240 must be those of
+    #   the clean file (the ffmpeg CLI outputs frames 54-240, all of them those of the clean file);
+    # - packet 60 damaged: the restart is at frame 77, the restart point at frame 128; every frame must be that of a
+    #   reference made from the clean file with frames 60-61 frozen on frame 59 and frames 63-127 on frame 62 (FFV1).
+    if ! ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=320x240:r=24 -frames:v 240 -c:v libx264 -intra-refresh 1 -g 24 -bf 2 \
+        -pix_fmt yuv420p "$tmp/intra_refresh_bf.mp4" ||
+        ! ffmpeg -y -loglevel error -i "$tmp/intra_refresh.mp4" -c copy "$tmp/intra_refresh.mkv" ||
+        ! ffmpeg -y -loglevel error -i "$tmp/intra_refresh_bf.mp4" -c copy "$tmp/intra_refresh_bf.mkv" ||
         ! ffmpeg -y -loglevel error -i "$tmp/intra_refresh.mp4" -vf "split[a][b];[a][b]freezeframes=first=80:last=143:replace=79" -c:v ffv1 \
-            "$tmp/intra_refresh_frozen80.mkv"; then
-        echo "FAIL: could not generate intra_refresh.mkv or intra_refresh_frozen80.mkv"
+            "$tmp/intra_refresh_frozen80.mkv" ||
+        ! ffmpeg -y -loglevel error -i "$tmp/intra_refresh_bf.mp4" \
+            -vf "split=3[a][b][c];[a][b]freezeframes=first=59:last=60:replace=58[d];[d][c]freezeframes=first=62:last=126:replace=61" \
+            -c:v ffv1 "$tmp/intra_refresh_bf_frozen60.mkv"; then
+        echo "FAIL: could not generate the intra refresh clips with damage and their references"
         rc=1
     else
-        for damage in "0 $(seq -s, 73 240) $(seq -s, 1 72) -" "80 $(seq -s, 1 240) - intra_refresh_frozen80.mkv"; do
-            read -r packet refs fails ref <<<"$damage"
+        for damage in "intra_refresh 0 $(seq -s, 73 240) $(seq -s, 1 72) -" \
+            "intra_refresh 80 $(seq -s, 1 240) - intra_refresh_frozen80.mkv" \
+            "intra_refresh_bf 0 $(seq -s, 77 240) $(seq -s, 1 76) -" \
+            "intra_refresh_bf 60 $(seq -s, 1 240) - intra_refresh_bf_frozen60.mkv"; do
+            read -r source packet refs fails ref <<<"$damage"
             failArgs=()
             [ "$fails" = "-" ] || failArgs=(--fail "$fails")
             for ext in mp4 mkv; do
-                damaged="intra_refresh_damaged$packet.$ext"
+                damaged="${source}_damaged$packet.$ext"
                 reference="$ref"
-                [ "$reference" = "-" ] && reference="intra_refresh.$ext"
-                if ! ffmpeg -y -loglevel error -i "$tmp/intra_refresh.$ext" -c copy -bsf:v "noise=amount='if(eq(n,$packet),1,0)'" \
+                [ "$reference" = "-" ] && reference="$source.$ext"
+                if ! ffmpeg -y -loglevel error -i "$tmp/$source.$ext" -c copy -bsf:v "noise=amount='if(eq(n,$packet),1,0)'" \
                     "$tmp/$damaged"; then
                     echo "FAIL: could not generate $damaged"
                     rc=1
@@ -2213,11 +2231,21 @@ check_truncated_intra ramp_truncated_h264_aac.mkv "Matroska (H.264 with B-frames
 
 # Finding the end of the movie must not read the whole file: a 60 s Matroska with a start time (with
 # cues), and FLV files truncated by 7, 377 and 12345 bytes (their last tag is not valid: the duration is
-# used, and the tags are not walked back to the start of the file).
+# used, and the tags are not walked back to the start of the file). The end is read through the index (issue #342):
+# a 3.5 MB Matroska with a start time, whose cues the demuxer reads at the first seek (802 kB read at open measured;
+# 3.7 MB when the index was looked at before that seek), and a 60 s MP4 and AVI, whose index has every sample (113 kB
+# and 144 kB measured on master, 0.2 MB with the last-sample check of AVI).
 if have_encoder libx264; then
     if ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=320x240:r=24 -t 60 -c:v libx264 -preset ultrafast -g 48 -output_ts_offset 10 "$tmp/long_offset.mkv" &&
-        ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=320x240:r=24 -t 60 -c:v libx264 -preset ultrafast -g 48 -bf 2 "$tmp/long.flv"; then
+        ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=320x240:r=24 -t 60 -c:v libx264 -preset ultrafast -g 48 -bf 2 "$tmp/long.flv" &&
+        ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=640x360:r=24 -t 20 -c:v libx264 -preset ultrafast -crf 26 -g 48 -bf 2 \
+            -output_ts_offset 10 "$tmp/mid_offset.mkv" &&
+        ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=320x240:r=24 -t 60 -c:v libx264 -preset ultrafast -g 48 -bf 2 "$tmp/long.mp4" &&
+        ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=320x240:r=24 -t 60 -c:v mpeg4 -q:v 3 -g 48 "$tmp/long.avi"; then
         check_open long_offset.mkv "Matroska (H.264, 24 fps, 60 s, start time 10 s): bytes read at open" 1440 2000000
+        check_open mid_offset.mkv "Matroska (H.264 with B-frames, 24 fps, 20 s, 3.5 MB, start time 10 s): bytes read at open" 480 1200000
+        check_open long.mp4 "MP4 (H.264 with B-frames, 24 fps, 60 s): bytes read at open" 1440 400000
+        check_open long.avi "AVI (MPEG-4, 24 fps, 60 s): bytes read at open" 1440 400000
         check_open long.flv "FLV (H.264 with B-frames, 24 fps, 60 s): bytes read at open, index after the open" 1440 2000000 --max-indexed-frame 720
         size=$(wc -c < "$tmp/long.flv")
         for cut in 7 377 12345; do
@@ -2231,7 +2259,7 @@ if have_encoder libx264; then
         rc=1
     fi
 else
-    echo "== Matroska and FLV (H.264, 24 fps, 60 s): bytes read at open =="
+    echo "== Matroska, FLV, MP4 and AVI (H.264, 24 fps, 60 s), and a 3.5 MB Matroska with a start time: bytes read at open =="
     skip "no libx264 encoder in the ffmpeg CLI"
 fi
 # A high bit rate FLV (about 400 kB per frame, more than in the first windows read at the end) without the
