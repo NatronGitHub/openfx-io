@@ -3008,6 +3008,8 @@ public:
         if (!_src) { std::printf("  FAIL: no Source clip\n"); return 1; }
         _src->connected = true;
         setupClipImage(_src, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+        // (a clip instance property that every host sets, which GenericWriter's changedClip() reads, #548)
+        pSetDouble(PH(&_src->props), kOfxImageEffectPropFrameRate, 0, 24.);
         std::fill(reinterpret_cast<float*>(_src->buffer.data()), reinterpret_cast<float*>(_src->buffer.data()) + (size_t)W * H * 4, 0.5f);
         if (_ctx.clips.count(kOfxImageEffectOutputClipName)) {
             Clip* o = _ctx.clips[kOfxImageEffectOutputClipName];
@@ -3074,6 +3076,9 @@ public:
 
     // kOfxPropIsInteractive in the next begin() and end() (default 0)
     void setInteractive(bool interactive) { _interactive = interactive; }
+
+    // the next end()s without kOfxImageEffectPropFrameRange and kOfxImageEffectPropFrameStep (default: with them)
+    void setEndWithoutFrameRange(bool without) { _endWithoutFrameRange = without; }
 
     OfxStatus begin(int nFrames, double renderScale = 1.) { return sequenceAction(kOfxImageEffectActionBeginSequenceRender, 1., nFrames, 1., renderScale); }
     OfxStatus end(int nFrames, double renderScale = 1.) { return sequenceAction(kOfxImageEffectActionEndSequenceRender, 1., nFrames, 1., renderScale); }
@@ -3166,9 +3171,11 @@ private:
     {
         PropSet a;
         OfxPropertySetHandle ap = PH(&a);
-        double fr[2] = { first, last };
-        pSetDoubleN(ap, kOfxImageEffectPropFrameRange, 2, fr);
-        pSetDouble(ap, kOfxImageEffectPropFrameStep, 0, step);
+        if (!_endWithoutFrameRange || std::strcmp(action, kOfxImageEffectActionEndSequenceRender)) {
+            double fr[2] = { first, last };
+            pSetDoubleN(ap, kOfxImageEffectPropFrameRange, 2, fr);
+            pSetDouble(ap, kOfxImageEffectPropFrameStep, 0, step);
+        }
         pSetInt(ap, kOfxPropIsInteractive, 0, _interactive ? 1 : 0);
         double rs[2] = { renderScale, renderScale };
         pSetDoubleN(ap, kOfxImageEffectPropRenderScale, 2, rs);
@@ -3186,10 +3193,11 @@ private:
     int _H = 0;
     bool _created = false;
     bool _interactive = false;
+    bool _endWithoutFrameRange = false;
 };
 
 // #289: render a movie, then on the same instance a beginSequenceRender that fails in the settings of the video
-// stream (setFailure(true)), then endSequenceRender, which Natron calls after a failed beginSequenceRender: it used to
+// stream (setFailure(true)), then endSequenceRender, which Natron 2.5 called after a failed beginSequenceRender: it used to
 // write the trailer of a file whose header was never written (av_write_trailer() with a NULL AVIOContext), which
 // crashed. Then a render with setFailure(false) must work again (not "Another render is currently active").
 int testWriteFFmpegBeginFailure(const std::string& outFile, int W, int H, const WriterParams& wp,
@@ -7576,7 +7584,8 @@ int testWriterNoOverwrite(const std::string& outFile)
         OfxStatus st = s.begin(N);
         const OfxStatus overlapping = s.begin(N);
         const std::string error = persistentError();
-        s.end(N); // (its end, as Natron sends it after a failed begin: it does not end the active one, #507)
+        // (no end for it: Natron 2.6 ends only the begins that succeeded, and an end with the active render's
+        // arguments ends the active render, #507)
         expect(!ok(overlapping) && (error.find("Another render") != std::string::npos),
                "a sequence render that begins while one is active fails (" + std::to_string(overlapping) + ", \"" + error + "\")");
         msgClear(nullptr);
@@ -7622,17 +7631,25 @@ int testWriterNoOverwrite(const std::string& outFile)
 }
 
 // #507: a sequence render of a movie that begins while another one is active fails, and its endSequenceRender, if
-// the host sends it (Natron does; the OFX spec does not say), must not end the active render: it used to close the
-// movie, whose next frames then failed. GenericWriter tells the ends apart by their arguments (render scale,
-// interactive), and by the rejected begins it saw. The hosts:
-//   - "end": the rejected begin's end comes at once (Natron), with the same arguments (scale 1: counted), or at
-//     render scale 0.5 (writers render at scale 1 only);
-//   - "no end": no end for the rejected begin, at scale 0.5 or interactive (other arguments): the active render's own
-//     end must still end it (a counted end would leave the movie without its trailer, and the instance locked);
+// the host sends it (the OFX spec does not say; Natron 2.6 ends only the begins that succeeded), must not end the
+// active render: it used to close the movie, whose next frames then failed. GenericWriter tells the ends apart by
+// their arguments (render scale, interactive, and the frame range and step, which the Support library passes to
+// endSequenceRender since NatronGitHub/openfx#443), and by the rejected begins it saw. An end that may be the active
+// render's ends it, even if a rejected begin had the same arguments, so that the active movie always gets its trailer
+// (maintainer decision, 2026-12-02). The hosts:
+//   - "no end" (Natron 2.6): no end for the rejected begin, with the active render's arguments, at scale 0.5,
+//     interactive, or with another frame range: the active render's own end must end it (an end taken for the
+//     rejected begin's would leave the movie without its trailer, and the instance locked);
+//   - "end": the rejected begin's end comes at once, at render scale 0.5 (writers render at scale 1 only), or with
+//     another frame range (frames 1 to 2): it does nothing;
+//   - "end that ends the active render": the rejected begin's end has the active render's arguments (scale 1, frames 1
+//     to 3, or a host whose ends have no frame range and step, as before openfx#443): it ends the active render,
+//     whose next frames then fail; the instance is not locked;
 //   - "reverse": a begin at scale 0.5 is rejected while nothing is active, and its end comes after a new begin;
 //   - "another end": a begin at scale 0.5 is rejected and ended, then the active render is ended at scale 0.5 (a
 //     host whose end has other arguments than its begin, as test-writer-render-scale's): that end is its end.
-// The active render must write all its frames, and the next render of the instance must work.
+// The active render must write all its frames (unless the rejected begin's end ended it), and the next render of the
+// instance must work.
 int testWriterOverlappingBeginEnd(const std::string& outFile)
 {
     const int W = 64, H = 48, N = 3;
@@ -7647,31 +7664,41 @@ int testWriterOverlappingBeginEnd(const std::string& outFile)
         bool end;         // the host sends the end of the rejected begin
         bool reverse;     // rejected before the active render begins, ended after
         double endScale = 1.; // the render scale of the active render's end
+        int rejectedLast = N; // the last frame of the rejected begin (its first one is 1)
+        bool endsWithoutFrameRange = false; // no frame range and step in the ends
+        bool endsActive = false; // the rejected begin's end has the active render's arguments: it ends that render
     };
     const Case cases[] = {
-        { "overlapping, scale 1, then its end", 1., false, true, false },
+        { "overlapping, scale 1, no end", 1., false, false, false },
+        { "overlapping, scale 1, then its end, which ends the active render", 1., false, true, false, 1., N, false, true },
         { "overlapping, scale 0.5, then its end", 0.5, false, true, false },
         { "overlapping, scale 0.5, no end", 0.5, false, false, false },
         { "overlapping, interactive, no end", 1., true, false, false },
         { "scale 0.5 while nothing is active, its end after a new begin", 0.5, false, true, true },
         { "overlapping, scale 0.5, then its end, and the active render's end at scale 0.5", 0.5, false, true, false, 0.5 },
+        { "overlapping, frames 1 to 2, then its end", 1., false, true, false, 1., 2 },
+        { "overlapping, frames 1 to 2, no end", 1., false, false, false, 1., 2 },
+        { "overlapping, frames 1 to 2, no end, ends without frame range", 1., false, false, false, 1., 2, true },
+        { "overlapping, scale 1, then its end, ends without frame range, which ends the active render", 1., false, true, false, 1., N, true, true },
+        { "overlapping, frames 1 to 2, then its end, ends without frame range, which ends the active render", 1., false, true, false, 1., 2, true, true },
     };
     for (const Case& c : cases) {
         std::remove(file.c_str());
         WriterSession s;
         if (s.create(file, W, H, N, WriterParams())) return failures + 1;
+        s.setEndWithoutFrameRange(c.endsWithoutFrameRange);
         msgClear(nullptr);
         OfxStatus st = kOfxStatOK, rejected = kOfxStatOK, rejectedEnd = kOfxStatOK;
         std::string error;
         auto reject = [&]() {
             s.setInteractive(c.interactive);
-            rejected = s.begin(N, c.scale);
+            rejected = s.begin(c.rejectedLast, c.scale);
             error = persistentError();
             s.setInteractive(false);
         };
         auto endRejected = [&]() {
             s.setInteractive(c.interactive);
-            rejectedEnd = s.end(N, c.scale);
+            rejectedEnd = s.end(c.rejectedLast, c.scale);
             s.setInteractive(false);
         };
         if (c.reverse) {
@@ -7685,12 +7712,16 @@ int testWriterOverlappingBeginEnd(const std::string& outFile)
         }
         expect(ok(st) && !ok(rejected), std::string(c.name) + ": the begin is rejected (" + std::to_string(rejected) + ", \"" + error + "\")");
         msgClear(nullptr);
-        int failed = ok(rejectedEnd) ? 0 : 1;
-        for (int t = 1; t <= N; ++t) failed += ok(s.render(t)) ? 0 : 1;
-        failed += ok(s.end(N, c.endScale)) ? 0 : 1;
         int nFrames = 0, nIFrames = 0;
-        expect(!failed && !probeVideoFrames(file, &nFrames, &nIFrames) && (nFrames == N),
-               std::string(c.name) + ": the active render writes the movie: " + std::to_string(nFrames) + " frames (error: \"" + persistentError() + "\")");
+        if (c.endsActive) {
+            expect(ok(rejectedEnd), std::string(c.name) + ": that end succeeds (" + std::to_string(rejectedEnd) + ")");
+        } else {
+            int failed = ok(rejectedEnd) ? 0 : 1;
+            for (int t = 1; t <= N; ++t) failed += ok(s.render(t)) ? 0 : 1;
+            failed += ok(s.end(N, c.endScale)) ? 0 : 1;
+            expect(!failed && !probeVideoFrames(file, &nFrames, &nIFrames) && (nFrames == N),
+                   std::string(c.name) + ": the active render writes the movie: " + std::to_string(nFrames) + " frames (error: \"" + persistentError() + "\")");
+        }
         std::remove(file.c_str());
         msgClear(nullptr);
         const int failedAgain = s.renderAll(N);
@@ -7698,6 +7729,74 @@ int testWriterOverlappingBeginEnd(const std::string& outFile)
                std::string(c.name) + ": the next render writes the movie: " + std::to_string(nFrames) + " frames");
     }
     std::remove(file.c_str());
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #237: the frame numbers in the messages of the readers and writers are the ones the host shows the user, the time
+// plus the output clip's kOfxImageClipPropDisplayTimeOffset ("Plugins should add this value to internal OFX frame
+// numbers when displayed in a plugin user interface", ofxImageEffect.h). With an offset of 1000:
+//   - GenericReader: ReadFFmpeg's Frame Info button at time 3, with no file, says "no file at frame 1003";
+//   - GenericWriter: WriteFFmpeg renders frame 1 after frames 1 to 3 of a movie, whose error names frames 1001 and
+//     1003.
+// With an offset of 1000000 (e.g. a timecode-based start frame), the frames are printed as integers ("1000001", not
+// "1e+06"). Without the property (a host that doesn't set it), the frames are the times.
+int testDisplayTimeOffset(const std::string& outFile)
+{
+    const int W = 64, H = 48, N = 3;
+    std::printf("==== ReadFFmpeg and WriteFFmpeg: the frames in the messages include the display time offset (issue #237) ====\n");
+    int failures = 0;
+    const Expect expect { failures };
+    for (const double offset : { 1000., 1000000., 0. }) {
+        const bool withOffset = (offset != 0.);
+        const std::string tag = withOffset ? "offset " + std::to_string((int)offset) + ": " : "no offset: ";
+        auto frame = [offset](double t) { return std::to_string((int)(t + offset)); };
+        {
+            OfxPlugin* p = findPlugin("fr.inria.openfx.ReadFFmpeg");
+            if (!p) { std::printf("  FAIL: ReadFFmpeg not found\n"); return failures + 1; }
+            Effect ctx;
+            if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextReader) != 0) { std::printf("  FAIL: load/describe\n"); return failures + 1; }
+            Effect inst;
+            inst.delegate = &ctx;
+            setInstanceProps(inst, W, H, N, kOfxImageEffectContextReader);
+            if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); return failures + 1; }
+            Clip* out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
+            expect(out != nullptr, "ReadFFmpeg has an Output clip");
+            if (out && withOffset) pSetDouble(PH(&out->props), kOfxImageClipPropDisplayTimeOffset, 0, offset);
+            {
+                std::lock_guard<std::mutex> lock(gMessagesMutex);
+                gMessages.clear();
+            }
+            const OfxStatus st = instanceChanged(p, inst, "frameInfo", kOfxChangeUserEdited, kOfxTypeParameter, 3.);
+            std::string got;
+            {
+                std::lock_guard<std::mutex> lock(gMessagesMutex);
+                got = gMessages;
+            }
+            const std::string want = "no file at frame " + frame(3.) + ".";
+            expect(ok(st) && (got.find(want) != std::string::npos), tag + "ReadFFmpeg's Frame Info at time 3 with no file says \"" + want + "\" (" + got + ")");
+            p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+            p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        }
+        {
+            const std::string file = outFile + ".i237.mov";
+            const ScopedRemove removeFile({ file });
+            WriterSession s;
+            if (s.create(file, W, H, N, WriterParams())) return failures + 1;
+            Clip* out = s.context().clips.count(kOfxImageEffectOutputClipName) ? s.context().clips[kOfxImageEffectOutputClipName] : nullptr;
+            expect(out != nullptr, "WriteFFmpeg has an Output clip");
+            if (out && withOffset) pSetDouble(PH(&out->props), kOfxImageClipPropDisplayTimeOffset, 0, offset);
+            msgClear(nullptr);
+            int failed = ok(s.begin(N)) ? 0 : 1;
+            for (int t = 1; t <= N; ++t) failed += ok(s.render(t)) ? 0 : 1;
+            expect(!failed, tag + "WriteFFmpeg renders frames 1 to 3 (error: \"" + persistentError() + "\")");
+            const OfxStatus st = s.render(1.);
+            const std::string error = persistentError();
+            const std::string want = "Frame " + frame(1.) + " was rendered after frame " + frame(3.);
+            expect(!ok(st) && (error.find(want) != std::string::npos), tag + "WriteFFmpeg's error for frame 1 after frame 3 says \"" + want + "\" (" + error + ")");
+            s.end(N);
+        }
+    }
     if (!failures) std::printf("  PASS\n");
     return failures;
 }
@@ -7818,12 +7917,14 @@ int testWriteFFmpegInteractive(const std::string& outFile)
 // #457: GenericWriter's Input Premult (WritePFM) follows the premultiplication of the input when it is connected (a user
 // edit of the Source clip), unless the user set it: some hosts connect the input of a loaded project with a user edit,
 // which overwrote the saved value. The saved inputPremultSet param tells that the user set it. The Output Components
-// are kept (#522: DEBUG builds set them from the input). WriteFFmpeg keeps the FPS of a loaded project (#521).
+// are kept (#522: DEBUG builds set them from the input). WriteFFmpeg keeps the FPS of a loaded project (#521), and
+// connecting its input clears the error of an earlier render (#548: WriteFFmpegPlugin::changedClip() did not call
+// GenericWriterPlugin::changedClip(), whose clearPersistentMessage() Nuke needs to render again after an error).
 int testWriterInputConnect(const std::string& outFile)
 {
     const int W = 16, H = 8;
     const std::string file = outFile + ".i457.pfm";
-    std::printf("==== WritePFM: connecting the input sets Input Premult, unless the user set it, and keeps the Output Components; WriteFFmpeg keeps its saved FPS (issues #457, #522, #521) ====\n");
+    std::printf("==== WritePFM: connecting the input sets Input Premult, unless the user set it, and keeps the Output Components; WriteFFmpeg follows the input's FPS in a new instance, keeps a saved FPS, and clears an earlier error (issues #457, #522, #521, #548) ====\n");
     int failures = 0;
     const Expect expect { failures };
     // the user connects the Source clip, with premultiplication premult (Input Premult: 0 Opaque, 1 PreMultiplied,
@@ -7873,8 +7974,8 @@ int testWriterInputConnect(const std::string& outFile)
     }
     {
         // #521: WriteFFmpeg, a loaded project with an FPS of 30: a 25 fps input connected with a user edit keeps it
-        // (WriteFFmpegPlugin::changedClip() does not call GenericWriterPlugin::changedClip(), whose
-        // setOutputFrameRate() sets the FPS)
+        // (WriteFFmpeg's setOutputFrameRate(), which GenericWriterPlugin::changedClip() calls, keeps an FPS other than
+        // the default: #548)
         const std::string mov = outFile + ".i521.mov";
         WriterParams wp;
         wp.doubles = { { "fps", 30. } };
@@ -7885,6 +7986,98 @@ int testWriterInputConnect(const std::string& outFile)
             const OfxStatus st = connect(s, kOfxImageOpaque);
             const double fps = paramDouble(&s.context().params["fps"], 0);
             expect(ok(st) && (fps == 30.), "WriteFFmpeg, a loaded project with an FPS of 30, a 25 fps input is connected: kept (" + std::to_string(fps) + ")");
+        }
+        std::remove(mov.c_str());
+    }
+    {
+        // #548: WriteFFmpeg, a render that failed (a single-frame interactive render, #460) leaves its error; connecting
+        // the input clears it, and sets Input Premult, as for the other writers (WriteFFmpeg's own updatePixelFormat()
+        // also refreshed the message before)
+        const std::string mov = outFile + ".i548.mov";
+        WriterSession s;
+        if (s.create(mov, W, H, 1, WriterParams())) {
+            ++failures;
+        } else {
+            msgClear(nullptr);
+            s.setInteractive(true);
+            const OfxStatus begin = s.begin(1., 1., 1.);
+            s.end(1., 1., 1.);
+            s.setInteractive(false);
+            const std::string before = persistentError();
+            const OfxStatus st = connect(s, kOfxImageOpaque);
+            const std::string after = persistentError();
+            expect(!ok(begin) && !before.empty(), "WriteFFmpeg, a single-frame interactive render fails with an error (\"" + before + "\")");
+            expect(ok(st) && after.empty(), "WriteFFmpeg, then the input is connected: the error is cleared (\"" + after + "\")");
+            // and, as for the other writers, the input sets Input Premult in a new instance (#457)
+            const OfxStatus st2 = connect(s, kOfxImageUnPreMultiplied);
+            expect(ok(st2) && (premult(s) == 2), "WriteFFmpeg, a new instance, an unpremultiplied input is connected: it sets Input Premult (" + std::to_string(premult(s)) + ")");
+        }
+        std::remove(mov.c_str());
+    }
+    {
+        // #548: WriteFFmpeg's FPS on connect (a 25 fps input): a new instance follows the input, also a reconnection to
+        // another input in the same session, but not a disconnection; an FPS that the user set (also to the default,
+        // 24), or that a project saved with fpsSet, is kept
+        const std::string mov = outFile + ".i548fps.mov";
+        auto fps = [](WriterSession& s) { return paramDouble(&s.context().params["fps"], 0); };
+        {
+            WriterSession s;
+            if (s.create(mov, W, H, 1, WriterParams())) {
+                ++failures;
+            } else {
+                const OfxStatus st = connect(s, kOfxImageOpaque);
+                expect(ok(st) && (fps(s) == 25.), "WriteFFmpeg, a new instance, a 25 fps input is connected: it follows (" + std::to_string(fps(s)) + ")");
+                // reconnected to a 30 fps input in the same session: it follows again
+                pSetDouble(PH(&s.source().props), kOfxImageEffectPropFrameRate, 0, 30.);
+                const OfxStatus st30 = s.instanceChanged(kOfxTypeClip, kOfxImageEffectSimpleSourceClipName);
+                expect(ok(st30) && (fps(s) == 30.), "WriteFFmpeg, then a 30 fps input is connected: it follows (" + std::to_string(fps(s)) + ")");
+                // disconnected (a host may give a frame rate of 0 then): the FPS is kept
+                pSetInt(PH(&s.source().props), kOfxImageClipPropConnected, 0, 0);
+                pSetDouble(PH(&s.source().props), kOfxImageEffectPropFrameRate, 0, 0.);
+                const OfxStatus stOff = s.instanceChanged(kOfxTypeClip, kOfxImageEffectSimpleSourceClipName);
+                expect(ok(stOff) && (fps(s) == 30.), "WriteFFmpeg, then the input is disconnected: kept (" + std::to_string(fps(s)) + ")");
+            }
+        }
+        {
+            WriterSession s;
+            if (s.create(mov, W, H, 1, WriterParams())) {
+                ++failures;
+            } else {
+                s.setFps(24.);
+                s.instanceChanged(kOfxTypeParameter, "fps"); // (a user edit)
+                const OfxStatus st = connect(s, kOfxImageOpaque);
+                expect(ok(st) && (fps(s) == 24.), "WriteFFmpeg, the user set the FPS to 24, a 25 fps input is connected: kept (" + std::to_string(fps(s)) + ")");
+            }
+        }
+        {
+            WriterParams wp;
+            wp.ints = { { "fpsSet", 1 } };
+            WriterSession s;
+            if (s.create(mov, W, H, 1, wp)) {
+                ++failures;
+            } else {
+                const OfxStatus st = connect(s, kOfxImageOpaque);
+                expect(ok(st) && (fps(s) == 24.), "WriteFFmpeg, a loaded project with an FPS of 24 set by the user, a 25 fps input is connected: kept (" + std::to_string(fps(s)) + ")");
+            }
+        }
+        std::remove(mov.c_str());
+    }
+    {
+        // #548: the base's changedClip() clears the persistent message for any clip: a changedClip on the Output clip
+        // (Natron 3 sends them) must keep WriteFFmpeg's settings error (an invalid Start Timecode), which its
+        // _shownSettingsMessage used to hide until the text changed
+        const std::string mov = outFile + ".i548msg.mov";
+        WriterSession s;
+        if (s.create(mov, W, H, 1, WriterParams())) {
+            ++failures;
+        } else {
+            s.setString("startTimecode", "99:99:99:99");
+            s.instanceChanged(kOfxTypeParameter, "startTimecode");
+            const std::string before = persistentError();
+            const OfxStatus st = s.instanceChanged(kOfxTypeClip, kOfxImageEffectOutputClipName);
+            const std::string after = persistentError();
+            expect(!before.empty(), "WriteFFmpeg, an invalid Start Timecode: an error (\"" + before + "\")");
+            expect(ok(st) && (after == before), "WriteFFmpeg, then a changedClip on the Output clip: the error is still shown (\"" + after + "\")");
         }
         std::remove(mov.c_str());
     }
@@ -9045,6 +9238,8 @@ main(int argc, char** argv)
             failures = testWriterNoOverwrite(outFile);
         } else if (mode == "--writer-overlapping-begin-end") {
             failures = testWriterOverlappingBeginEnd(outFile);
+        } else if (mode == "--display-time-offset") {
+            failures = testDisplayTimeOffset(outFile);
         } else if (mode == "--writer-image-overlapping-begins") {
             failures = testWriterImageOverlappingBegins(outFile);
         } else if (mode == "--writer-file-change-during-render") {

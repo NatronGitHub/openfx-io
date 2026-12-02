@@ -338,39 +338,45 @@ namespace IO {
         // whether a sequence render of a movie is active (between beginSequenceRender and endSequenceRender): an
         // overlapping one fails (#470)
         std::atomic<bool> _sequenceRenderActive { false };
-        // The arguments of a beginSequenceRender that endSequenceRender gets too (the Support library's
-        // EndSequenceRenderArguments has no frame range or step, NatronGitHub/openfx#443), which tell the end of the active movie render from the end of a rejected begin
-        // (#507). Not the view: kFnOfxImageEffectPropView is a Nuke extension, 0 when a host does not set it.
+        // The arguments of a beginSequenceRender that endSequenceRender gets too, which tell the end of the active movie
+        // render from the end of a rejected begin (#507). Not the view: kFnOfxImageEffectPropView is a Nuke extension,
+        // 0 when a host does not set it.
         struct SequenceArgs {
             double renderScaleX;
             double renderScaleY;
             bool isInteractive;
-            bool operator==(const SequenceArgs& o) const
+            OfxRangeD frameRange; // (0 to 0 in an end without it)
+            double frameStep;     // 0 in an end without the frame range and step (OFX::EndSequenceRenderArguments)
+            // Whether this end may be the end of the begin b: the same render scale and interactive flag, and the
+            // same frame range and step, unless the host left them out of the end (frameStep 0, not a valid step:
+            // the Support library reads them since NatronGitHub/openfx#443, and a host may omit them). (The values
+            // are copied from the host's properties, never computed: == is exact.)
+            bool mayEnd(const SequenceArgs& b) const
             {
-                // (values copied from the host's properties, never computed: == is exact)
-                return (renderScaleX == o.renderScaleX) && (renderScaleY == o.renderScaleY) && (isInteractive == o.isInteractive);
+                return (renderScaleX == b.renderScaleX) && (renderScaleY == b.renderScaleY) && (isInteractive == b.isInteractive) &&
+                       ((frameStep == 0.) ||
+                        ((frameRange.min == b.frameRange.min) && (frameRange.max == b.frameRange.max) && (frameStep == b.frameStep)));
             }
         };
-        // #507: the ends of the begins that failed without claiming a movie render (rejected), which may come (Natron
-        // sends them) or not, and must not end the active render:
-        //   - _otherRejected: the arguments of each one rejected while no render with the same arguments was active
-        //     (in any state, not reset when a begin claims, at most kMaxOtherRejected, the oldest dropped). An end
-        //     with those arguments removes one and does nothing. Any other end with other arguments than the active
-        //     render's is still its end (e.g. a host that ends at another render scale).
-        //   - _identicalRejected: the ones rejected while the active render had the same arguments, whose ends can't
-        //     be told from its own: that many matching ends do nothing (reset when a begin claims). With a host that
-        //     sends no end for such a begin, the active render's end does nothing: that movie gets no trailer, and
-        //     the instance refuses movie renders until it is recreated (no begin can claim again, so the reset never
-        //     comes). Natron sends the end.
-        // _sequenceArgsMutex guards _activeArgs and both; it is never held across a call to the host or to
+        // #507: the begins that failed without claiming a movie render (rejected). The spec does not say whether a
+        // host ends them (the \post of kOfxImageEffectActionBeginSequenceRender describes a successful begin), and
+        // Natron 2.6 does not (it calls endSequenceRender only after a begin that succeeded); a host that does must
+        // not end the active render with that end. An end that may be the end of the active render (mayEnd()) ends
+        // it, even if a rejected begin had the same arguments, so that the active movie always gets its trailer
+        // (maintainer decision, 2026-12-02): a host that ends a rejected begin with the active render's arguments
+        // then ends the active render early. Any other end that may be the end of a rejected begin removes it and
+        // does nothing; an end that may be neither's is the active render's end (e.g. a host that ends at another
+        // render scale). _rejected holds the arguments of the rejected begins, at most kMaxRejected (the oldest
+        // dropped, for a host that never ends them), not reset when a begin claims: a stale entry may take a later
+        // end whose arguments differ from its begin's (as Natron 2.5.0's).
+        // _sequenceArgsMutex guards _activeArgs and _rejected; it is never held across a call to the host or to
         // beginEncode()/endEncode(), and no other lock is taken while it is held.
-        static constexpr std::size_t kMaxOtherRejected = 16;
+        static constexpr std::size_t kMaxRejected = 16;
         IOMutex _sequenceArgsMutex;
-        // after a failed beginSequenceRender: _errorPending, _identicalRejected or _otherRejected (#507)
+        // after a failed beginSequenceRender: _errorPending, _rejected (#507)
         void noteFailedBegin(bool claimed, const SequenceArgs& sequenceArgs, OfxStatus status);
         SequenceArgs _activeArgs {};
-        int _identicalRejected = 0;
-        std::vector<SequenceArgs> _otherRejected;
+        std::vector<SequenceArgs> _rejected;
         // whether a render or the beginSequenceRender failed with a persistent error since GenericWriter last
         // cleared the persistent message (renderFile(), changedParam(), changedClip()): setEndOfSequenceWarning()
         // then keeps that error (#527). A failure with kOfxStatFailed (persistentErrorAndThrow()) or

@@ -52,6 +52,13 @@
  * output image (or the same file, for a writer) as the packed one, and leave the padding of the rows untouched.
  * `ctest -R test-ofx14-rowbytes` runs it with AddressSanitizer and UBSan's pointer-overflow check.
  *
+ * The overlays (#201): each entry of a plug-in's overlay interact (V1, and V2 in a host with the DrawSuite) gets
+ * Describe, and on the instance CreateInstance, Draw (without and with a draw context), the pen, key and focus actions,
+ * and DestroyInstance (see testOverlay()). OFX14_OVERLAYS=1 gives overlays to the full host (the OFX 1.4-only host
+ * has them unless OFX14_NOOVERLAYS), OFX14_DRAWSUITE=1 the DrawSuite (a stub that checks the draw context and counts
+ * the calls, full host only), and OFX14_GLCTX=1 an offscreen OpenGL context during the overlay actions (macOS only),
+ * in which a V1 draw must draw pixels (the V1 draws are only tested there).
+ *
  * Usage: ofx14_host_test [--full] [--scan] [--only <plug-in identifier>] <work directory>
  *   --full: the same tests in the full host (the default mode of ofx_test_host.h), for comparison. In that mode, a
  *           plug-in that registers an OverlayInteractV2 (DrawSuite) must also register an OverlayInteractV1.
@@ -68,7 +75,21 @@
  */
 #include "ofx_test_host.h"
 
+#include "ofxKeySyms.h"
+
 #include <IlmThreadPool.h>
+
+#if defined(__APPLE__)
+// OFX14_GLCTX: an offscreen OpenGL context for the overlay draws (#201). OpenGL is deprecated on macOS, where it is
+// still the only API of the V1 overlays: as in openfx's Support/tests/functional/DrawContextOpenGLTest.cpp
+#define IO_OFX14_GL_CONTEXT 1
+#ifndef GL_SILENCE_DEPRECATION
+#define GL_SILENCE_DEPRECATION
+#endif
+#include <OpenGL/OpenGL.h>
+#include <OpenGL/gl.h>
+#include <OpenGL/glext.h>
+#endif
 
 #include <algorithm>
 #include <climits>
@@ -313,15 +334,123 @@ errorMessages(std::string* what)
     return err;
 }
 
-// The overlay interact: Describe it, and if inst is not NULL, create an instance for it and destroy it.
+#ifdef IO_OFX14_GL_CONTEXT
+// OFX14_GLCTX (#201): an offscreen OpenGL context, current during the overlay actions: software CGL (deterministic)
+// and a kW x kH RGBA framebuffer object, with a projection where canonical coordinates are pixels (the overlays draw
+// in canonical coordinates, "The GL_PROJECTION matrix will be set up so that it maps openGL coordinates to canonical
+// image coordinates", ofxInteracts.rst), as openfx's Support/tests/functional/DrawContextOpenGLTest.cpp does.
+CGLContextObj gGLContext = nullptr;
+
+bool
+initGLContext()
+{
+    CGLPixelFormatAttribute attribs[] = {
+        kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_Legacy,
+        kCGLPFARendererID, (CGLPixelFormatAttribute)kCGLRendererGenericFloatID,
+        kCGLPFAColorSize, (CGLPixelFormatAttribute)24,
+        kCGLPFAAlphaSize, (CGLPixelFormatAttribute)8,
+        (CGLPixelFormatAttribute)0
+    };
+    CGLPixelFormatObj pix = nullptr;
+    GLint npix = 0;
+    if ((CGLChoosePixelFormat(attribs, &pix, &npix) != kCGLNoError) || !pix) return false;
+    const CGLError err = CGLCreateContext(pix, nullptr, &gGLContext);
+    CGLDestroyPixelFormat(pix);
+    if ((err != kCGLNoError) || !gGLContext || (CGLSetCurrentContext(gGLContext) != kCGLNoError)) return false;
+    GLuint fbo = 0, rb = 0;
+    glGenFramebuffersEXT(1, &fbo);
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo);
+    glGenRenderbuffersEXT(1, &rb);
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, rb);
+    glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_RGBA8, kW, kH);
+    glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_RENDERBUFFER_EXT, rb);
+    if (glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) != GL_FRAMEBUFFER_COMPLETE_EXT) return false;
+    glViewport(0, 0, kW, kH);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, kW, 0, kH, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    CGLSetCurrentContext(nullptr); // (current only during the overlay actions)
+    return true;
+}
+
+// Makes the context current (or none) for its lifetime
+class GLContextScope {
+public:
+    explicit GLContextScope(bool current) { CGLSetCurrentContext(current ? gGLContext : nullptr); }
+    ~GLContextScope() { CGLSetCurrentContext(nullptr); }
+    GLContextScope(const GLContextScope&) = delete;
+    GLContextScope& operator=(const GLContextScope&) = delete;
+};
+
+void
+clearGL()
+{
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
+
+// the pixels of the framebuffer that are not transparent black
+int
+drawnPixels()
+{
+    glFinish();
+    std::vector<unsigned char> px((size_t)kW * kH * 4);
+    glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    int n = 0;
+    for (size_t i = 0; i < px.size(); i += 4) {
+        if (px[i] || px[i + 1] || px[i + 2] || px[i + 3]) ++n;
+    }
+    return n;
+}
+#endif // IO_OFX14_GL_CONTEXT
+
+bool gGLCtx = false; // OFX14_GLCTX, and the context was created
+
+// the inArgs of an interact action at time 1 (kOfxInteractActionDraw, the pen, key and focus actions: ofxInteract.h)
+PropSet
+interactArgs(Effect* inst)
+{
+    PropSet a;
+    OfxPropertySetHandle h = PH(&a);
+    pSetPointer(h, kOfxPropEffectInstance, 0, inst);
+    pSetDouble(h, kOfxPropTime, 0, 1.);
+    const double rs[2] = { gRS, gRS };
+    pSetDoubleN(h, kOfxImageEffectPropRenderScale, 2, rs);
+    const double ps[2] = { 1., 1. };
+    pSetDoubleN(h, kOfxInteractPropPixelScale, 2, ps);
+    const double bg[3] = { 0., 0., 0. };
+    pSetDoubleN(h, kOfxInteractPropBackgroundColour, 3, bg);
+    return a;
+}
+
+// The overlay interact entries of a plug-in (V1, and V2 if it has one): Describe each, and if inst is not NULL,
+// create an instance of each, run the interact actions on it (#201), and destroy it. The actions: Draw without and
+// with a draw context (kOfxInteractPropDrawContext, which the DrawSuite stub checks: OFX14_DRAWSUITE), pen
+// down/motion/up at the project centre, key down/repeat/up, gain and lose focus. Each must succeed (or reply default),
+// without an error message. The draws ("If this is called via kOfxImageEffectPluginPropOverlayInteractV2, drawing MUST
+// use DrawSuite. If this is called via kOfxImageEffectPluginPropOverlayInteractV1, drawing SHOULD use OpenGL",
+// ofxInteract.h, kOfxInteractActionDraw):
+//   - V1 (with the OpenGL context of OFX14_GLCTX only: a V1 host has one): pixels are drawn, and no DrawSuite call is
+//     made, even with a draw context;
+//   - V2: DrawSuite calls with the draw context, and nothing without one; no OpenGL, even with a current context.
+// The params that show the overlays are set first, and they and the params that the pen actions set are restored
+// afterwards (in the host, without an instanceChanged), so that the
+// tests after this one see the values they set.
+void paramChanged(OfxPlugin* p, Effect& inst, const std::string& name, double t);
+
 void
 testOverlay(OfxPluginEntryPoint* entry,
+            bool v2,
+            OfxPlugin* p,
             Effect* inst)
 {
+    const char* version = v2 ? "V2" : "V1";
     PropSet ip(PropSet::eInteract);
     OfxStatus st = entry(kOfxActionDescribe, &ip, nullptr, nullptr);
     if (!ok(st)) {
-        fail("overlay Describe = %d", st);
+        fail("overlay %s Describe = %d", version, st);
         return;
     }
     if (!inst) {
@@ -338,12 +467,128 @@ testOverlay(OfxPluginEntryPoint* entry,
     pSetInt(h, kOfxInteractPropHasAlpha, 0, 0);
     st = entry(kOfxActionCreateInstance, &ii, nullptr, nullptr);
     if (!ok(st)) {
-        fail("overlay CreateInstance = %d", st);
+        fail("overlay %s CreateInstance = %d", version, st);
         return;
     }
+    Effect* ctx = inst->src();
+    // A param handle is the address of its ParamRec in ctx->params (prmGetHandle()): the values are restored in place,
+    // param by param. (Assigning the whole map may move the values to other nodes, so that the plug-in's handles name
+    // other params: libstdc++'s std::map copy assignment reuses the nodes in another order, and a later
+    // getValueAtTime() of OIIOText's text param read a param of another type.)
+    const std::map<std::string, ParamRec> saved = ctx->params;
+    std::map<std::string, const ParamRec*> handles;
+    for (const auto& kv : ctx->params) handles[kv.first] = &kv.second;
+    // the params that show the overlays that draw nothing by default: SeExpr's and SeExprSimple's rectangle (Region of
+    // Definition: Size, a user edit, which shows the rectangle's params), SeNoise's transform and ramp (their groups
+    // open, in a host other than Natron)
+    bool rodChanged = false;
+    if (ctx->params.count("rod")) {
+        const auto& opts = ctx->params["rod"].props->props[kOfxParamPropChoiceOption].s;
+        const auto size = std::find(opts.begin(), opts.end(), std::string("Size"));
+        if (size != opts.end()) {
+            setOverrideInt(ctx, "rod", int(size - opts.begin()));
+            paramChanged(p, *inst, "rod", 1.);
+            rodChanged = true;
+        }
+    }
+    for (const char* open : { "transformInteractOpen", "rampInteractOpen" }) {
+        if (ctx->params.count(open)) setOverrideInt(ctx, open, 1);
+    }
+    std::string errors;
+    errorMessages(&errors); // (forget the earlier messages)
+    errors.clear();
+    // runs the action with inArgs a: true if it succeeded
+    auto action = [&](const char* name, PropSet& a) {
+        const OfxStatus ast = entry(name, &ii, PH(&a), nullptr);
+        if (!ok(ast)) fail("overlay %s %s = %d", version, name, ast);
+        if (errorMessages(&errors)) fail("overlay %s %s: error message %s", version, name, errors.c_str());
+        return ok(ast);
+    };
+    int drawContextObject = 0; // (only its address: the draw context handle)
+    const OfxDrawContextHandle drawContext = reinterpret_cast<OfxDrawContextHandle>(&drawContextObject);
+    for (const bool withDrawContext : { false, true }) {
+        if (withDrawContext && (!gDrawSuite || gOfx14Only)) continue; // (a host without the DrawSuite passes none)
+        // A V1 draw needs a current OpenGL context ("If this is called via kOfxImageEffectPluginPropOverlayInteractV1,
+        // drawing SHOULD use OpenGL", and a V1 host has one): without OFX14_GLCTX, it isn't tested (SupportExt's
+        // PointsInteract::drawPoints() calls glGetDoublev() without checking for one, and crashes:
+        // NatronGitHub/openfx-supportext#325)
+        if (!v2 && !gGLCtx) {
+            static bool skipShown = false;
+            if (!skipShown) {
+                std::printf("SKIP: overlay V1 Draw: no current OpenGL context (OFX14_GLCTX, macOS only; NatronGitHub/openfx-supportext#325)\n");
+                skipShown = true;
+            }
+            continue;
+        }
+        PropSet a = interactArgs(inst);
+        if (withDrawContext) pSetPointer(PH(&a), kOfxInteractPropDrawContext, 0, drawContext);
+        gDrawContext = withDrawContext ? drawContext : nullptr;
+        gDrawSuiteCalls = gDrawSuiteBadCalls = 0;
+        int pixels = 0;
+        bool drawn = false;
+#ifdef IO_OFX14_GL_CONTEXT
+        {
+            const GLContextScope current(gGLCtx);
+            if (gGLCtx) clearGL();
+            drawn = action(kOfxInteractActionDraw, a);
+            if (gGLCtx) pixels = drawnPixels();
+        }
+#else
+        drawn = action(kOfxInteractActionDraw, a);
+#endif
+        gDrawContext = nullptr;
+        const char* with = withDrawContext ? "with a draw context" : "without a draw context";
+        std::printf("  overlay %s Draw %s%s: %d DrawSuite calls, %d OpenGL pixels\n", version, with,
+                    gGLCtx ? " and an OpenGL context" : "", gDrawSuiteCalls, pixels);
+        if (gDrawSuiteBadCalls) fail("overlay %s Draw %s: %d DrawSuite calls with a wrong context or value", version, with, gDrawSuiteBadCalls);
+        if (!drawn) continue;
+        if (v2) {
+            if (withDrawContext && !gDrawSuiteCalls) fail("overlay V2 Draw with a draw context: no DrawSuite call");
+            if (!withDrawContext && gDrawSuiteCalls) fail("overlay V2 Draw without a draw context: DrawSuite calls");
+            if (pixels) fail("overlay V2 Draw %s: it drew %d pixels with OpenGL", with, pixels);
+        } else {
+            if (gDrawSuiteCalls) fail("overlay V1 Draw %s: %d DrawSuite calls", with, gDrawSuiteCalls);
+            if (!pixels) fail("overlay V1 Draw %s and an OpenGL context: no pixel drawn", with);
+        }
+    }
+    {
+        // the pens and keys (with the OpenGL context, as a host would: the plug-in may draw or redraw)
+#ifdef IO_OFX14_GL_CONTEXT
+        const GLContextScope current(gGLCtx);
+#endif
+        const double centre[2] = { kW / 2., kH / 2. };
+        const double moved[2] = { kW / 2. + 2., kH / 2. + 1. };
+        const int viewport[2] = { kW / 2, kH / 2 };
+        for (const char* pen : { kOfxInteractActionPenDown, kOfxInteractActionPenMotion, kOfxInteractActionPenUp }) {
+            PropSet a = interactArgs(inst);
+            const bool down = !std::strcmp(pen, kOfxInteractActionPenDown), up = !std::strcmp(pen, kOfxInteractActionPenUp);
+            pSetDoubleN(PH(&a), kOfxInteractPropPenPosition, 2, down ? centre : moved);
+            pSetIntN(PH(&a), kOfxInteractPropPenViewportPosition, 2, viewport);
+            pSetDouble(PH(&a), kOfxInteractPropPenPressure, 0, up ? 0. : 1.);
+            action(pen, a);
+        }
+        for (const char* key : { kOfxInteractActionKeyDown, kOfxInteractActionKeyRepeat, kOfxInteractActionKeyUp }) {
+            PropSet a = interactArgs(inst);
+            pSetInt(PH(&a), kOfxPropKeySym, 0, kOfxKey_a);
+            pSetString(PH(&a), kOfxPropKeyString, 0, "a");
+            action(key, a);
+        }
+        for (const char* focus : { kOfxInteractActionGainFocus, kOfxInteractActionLoseFocus }) {
+            PropSet a = interactArgs(inst);
+            action(focus, a);
+        }
+    }
+    for (const auto& kv : saved) {
+        ctx->params[kv.first] = kv.second;
+    }
+    for (const auto& kv : handles) {
+        auto it = ctx->params.find(kv.first);
+        if ((it == ctx->params.end()) || (&it->second != kv.second)) fail("overlay %s: the param %s moved", version, kv.first.c_str());
+    }
+    if (rodChanged) paramChanged(p, *inst, "rod", 1.); // (hides the rectangle's params again)
     st = entry(kOfxActionDestroyInstance, &ii, nullptr, nullptr);
     if (!ok(st)) {
-        fail("overlay DestroyInstance = %d", st);
+        fail("overlay %s DestroyInstance = %d", version, st);
     }
 }
 
@@ -601,6 +846,7 @@ testPlugin(OfxPlugin* p,
     }
     // overlays: an OverlayInteractV2 (OFX 1.5 DrawSuite) needs an OverlayInteractV1 (OpenGL) too
     OfxPluginEntryPoint* overlay = nullptr;
+    OfxPluginEntryPoint* overlayV2 = nullptr;
     {
         auto v1 = desc.props.props.find(kOfxImageEffectPluginPropOverlayInteractV1);
         auto v2 = desc.props.props.find("OfxImageEffectPluginPropOverlayInteractV2");
@@ -610,7 +856,11 @@ testPlugin(OfxPlugin* p,
         if (hasV1) {
             overlay = reinterpret_cast<OfxPluginEntryPoint*>(v1->second.p[0]);
             std::printf("  overlay: OverlayInteractV1%s\n", hasV2 ? " and V2" : "");
-            testOverlay(overlay, nullptr);
+            testOverlay(overlay, false, p, nullptr);
+        }
+        if (hasV2) {
+            overlayV2 = reinterpret_cast<OfxPluginEntryPoint*>(v2->second.p[0]);
+            testOverlay(overlayV2, true, p, nullptr);
         }
     }
     std::string context;
@@ -757,7 +1007,10 @@ testPlugin(OfxPlugin* p,
         }
     }
     if (overlay) {
-        testOverlay(overlay, &inst);
+        testOverlay(overlay, false, p, &inst);
+    }
+    if (overlayV2) {
+        testOverlay(overlayV2, true, p, &inst);
     }
     if (s.kind == eWriter) {
         paramChanged(p, inst, kOfxImageEffectFileParamName, 1.);
@@ -1129,9 +1382,21 @@ main(int argc,
     gHonourNormalisedDefaults = true; // as Natron and Nuke do (kOfxParamPropDefaultCoordinateSystem)
     gVariant = readVariant();
     initHost();
+    if (std::getenv("OFX14_GLCTX")) {
+#ifdef IO_OFX14_GL_CONTEXT
+        gGLCtx = initGLContext();
+        if (!gGLCtx) {
+            std::printf("FAIL: OFX14_GLCTX: no offscreen OpenGL context\n");
+            return 1;
+        }
+#else
+        std::printf("FAIL: OFX14_GLCTX: no offscreen OpenGL context on this platform (macOS only)\n");
+        return 1;
+#endif
+    }
     gReqScale = gRS;
     const Variant& v = gVariant;
-    std::printf("variant: level %d, nosuite=%s, depths=%s, comps=%s, tiles=%d, multires=%d, scale=%g, overlays=%d, opengl=%d, seqstatus=%s, hostname=%s, rowbytes=%d\n", gOfxLevel, v.noSuite ? v.noSuite : "-", v.depths ? v.depths : "all", v.comps ? v.comps : "default", !v.noTiles, !v.noMultiRes, gRS, !v.noOverlays, (int)gOpenGLRender, v.seqStatus ? v.seqStatus : "1", v.hostName ? v.hostName : "-", (int)v.rowLayouts);
+    std::printf("variant: level %d, nosuite=%s, depths=%s, comps=%s, tiles=%d, multires=%d, scale=%g, overlays=%d, opengl=%d, seqstatus=%s, hostname=%s, rowbytes=%d, drawsuite=%d, glctx=%d\n", gOfxLevel, v.noSuite ? v.noSuite : "-", v.depths ? v.depths : "all", v.comps ? v.comps : "default", !v.noTiles, !v.noMultiRes, gRS, gOfx14Only ? !v.noOverlays : (std::getenv("OFX14_OVERLAYS") != nullptr), (int)gOpenGLRender, v.seqStatus ? v.seqStatus : "1", v.hostName ? v.hostName : "-", (int)v.rowLayouts, (int)gDrawSuite, (int)gGLCtx);
 
     // an identity 1D LUT for OCIOFileTransform (which has no default file)
     {

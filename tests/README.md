@@ -20,8 +20,9 @@ the others, and `assert()` enabled), whatever the build type. Each ctest test is
 of runs shares a name prefix (`test-<name>`, plus a suffix for each further run: `test-ofx-entrypoints` and
 `test-ofx-actions` are `test-ofx`; `test-ocio-anim`, `test-ocio-anim-not-natron` and the `test-ocio-anim-fuzz-*`
 runs are `test-ocio-anim`; `test-ofx14`, `test-ofx14-11`, `test-ofx14-gl`, `test-ofx14-resolve`, `test-ofx14-full`,
-`test-ofx14-11-setvalue`, `test-ofx14-full-setvalue`, `test-ofx14-full-setvalue-create`, `test-ofx14-scale075`
-and `test-ofx14-scale05` are `test-ofx14`; `test-ofx14-scan` and `test-ofx14-scan-full` are `test-ofx14-scan`; `test-ofx14-rowbytes` and `test-ofx14-rowbytes-full` are `test-ofx14-rowbytes`;
+`test-ofx14-11-setvalue`, `test-ofx14-full-setvalue`, `test-ofx14-full-setvalue-create`, `test-ofx14-full-overlays`,
+`test-ofx14-overlays-glctx` and `test-ofx14-full-overlays-glctx` (both macOS only), `test-ofx14-scale075` and
+`test-ofx14-scale05` are `test-ofx14`; `test-ofx14-scan` and `test-ofx14-scan-full` are `test-ofx14-scan`; `test-ofx14-rowbytes` and `test-ofx14-rowbytes-full` are `test-ofx14-rowbytes`;
 `test-runscript-win32` (MS Windows only), `test-runscript-output` and `test-runscript-render` (POSIX only) are
 `test-runscript`). A test is only added if the bundle has the plug-ins
 it links (e.g. `test-seexpr`, with the SeExpr of the build). The programs run in `build/tests`, where they write their
@@ -111,10 +112,11 @@ test-pfm-read-errors # ReadPFM's RoD fails on a header with an invalid size (#29
 test-writer-render-scale # a writer at render scales 0.5 and 0.75 fails with an error message (#438, #194); its end succeeds
 test-writer-no-overwrite # WriteFFmpeg, Overwrite unchecked: a new movie is written; an existing one fails the render and is kept (#470)
 test-writer-overlapping-begin-end # WriteFFmpeg: the end of a rejected begin (or none) doesn't end the active movie render (#507)
+test-display-time-offset # ReadFFmpeg and WriteFFmpeg: the frames in their messages include the display time offset (#237)
 test-writer-image-overlapping-begins # two overlapping one-frame sequence renders of an image writer both succeed (#470)
 test-writer-file-change-during-render # WriteFFmpeg: a file change from .mov to .png during a render doesn't block the next one (#470)
 test-writeffmpeg-interactive # WriteFFmpeg writes a movie when the host sets kOfxPropIsInteractive for several frames (#460)
-test-writer-input-connect # connecting the input keeps the Input Premult that the user set (#457), the Output Components (#522), and WriteFFmpeg's saved FPS (#521)
+test-writer-input-connect # connecting the input keeps the Input Premult that the user set (#457) and the Output Components (#522); WriteFFmpeg follows the input's FPS in a new instance, keeps a saved FPS (#521), and clears an earlier error (#548)
 test-writer-input-connect-ubsan-debug # the same in a DEBUG build, with UBSan (#522; IO_TESTS_SANITIZERS)
 test-spec-statuses # the writers fail with kOfxStatFailed and a message; the test host brackets instanceChanged (#473, #474)
 test-writer-int-ranges # GenericWriter and WriteFFmpeg with host values out of the range of int, with UBSan (#184)
@@ -386,7 +388,7 @@ encode, or fail with "Cannot encode frame". It is a test of its own, so that an 
 `test-writeffmpeg-begin-failure` (issue #289) runs `ofx_render_test OUT --begin-failure`: WriteFFmpeg renders a
 movie, then on the same instance a beginSequenceRender fails (an interlaced source clip; DNxHD 36 in 720p, which only
 exists in 1080p; the Codec Options `nitris_compat=2`, which FFmpeg's encoder rejects in `avcodec_open2()`), then the
-host calls endSequenceRender, as Natron does. It used to write the trailer of a file whose header was never written
+host calls endSequenceRender, as Natron 2.5 did (Natron 2.6 ends only the begins that succeeded). It used to write the trailer of a file whose header was never written
 (with a NULL `AVIOContext`), and crash. The next render of the instance must work.
 
 `test-writeffmpeg-dnxhd-profiles` (issue #305) runs `ofx_render_test OUT --dnxhd-profiles`: WriteFFmpeg encodes one
@@ -701,20 +703,37 @@ succeed, and update RunScript's params (they used to fail with no message, #194:
 `test-writer-no-overwrite` (issue #470) runs `ofx_render_test OUT --writer-no-overwrite`: WriteFFmpeg with
 "Overwrite" unchecked renders 3 frames to a new movie, which must have 3 frames (on master, `beginEncode()` created
 the file, which `renderFile()` took for an existing one: every frame was skipped and the render failed). A second
-`beginSequenceRender` during that render must fail with "Another render is currently active", and after its
-`endSequenceRender` (#507) the first render must still write its 3 frames. A second instance renders another image to the same movie: its `beginSequenceRender` must
+`beginSequenceRender` during that render must fail with "Another render is currently active", and the first render
+must still write its 3 frames (the host does not end the rejected begin, as Natron 2.6, #507). A second instance renders another image to the same movie: its `beginSequenceRender` must
 fail, with an error that says that the movie exists and "Overwrite" is unchecked, and the movie must be unchanged
 byte for byte. With "Overwrite" checked, the movie is written again.
 
 `test-writer-overlapping-begin-end` (issue #507) runs `ofx_render_test OUT --writer-overlapping-begin-end`: on a
-WriteFFmpeg instance, a sequence render of 3 frames begins, and a second `beginSequenceRender` is rejected. Five host
-orders: its `endSequenceRender` follows at once (as Natron sends it), at render scale 1 or 0.5; no end at all, for
-a begin at scale 0.5 or an interactive one; a begin at scale 0.5 rejected while nothing is active, whose end comes
-after the active render began; and a rejected begin at scale 0.5 and its end, then the active render's end at scale
-0.5 (an end with other arguments than its begin, which is still its end). The active render must then write its 3
-frames and end, and the next render of the instance must write the movie again. On master, the rejected begin's end
-closed the movie: the frames failed. GenericWriter tells the ends apart by their arguments (render scale,
-interactive) and by the rejected begins it saw.
+WriteFFmpeg instance, a sequence render of 3 frames begins, and a second `beginSequenceRender` is rejected. The OFX
+spec doesn't say whether a host ends a rejected begin, and Natron 2.6 doesn't. The host orders: no end for the
+rejected begin (as Natron 2.6), for one with the active render's arguments, at scale 0.5, an interactive one, or one
+of frames 1 to 2; its `endSequenceRender` at once, at render scale 0.5 or for a begin of frames 1 to 2, which must do
+nothing; a begin at scale 0.5 rejected while nothing is active, whose end comes after the active render began; a
+rejected begin at scale 0.5 and its end, then the active render's end at scale 0.5 (an end with other arguments than
+its begin, which is still its end); and a host whose ends have no frame range and step. The active render must then
+write its 3 frames and end, and the next render of the instance must write the movie again. An end with the active
+render's arguments (scale 1, frames 1 to 3, or no frame range in the ends) ends the active render, even right after a
+rejected begin with the same arguments, so that the active movie always gets its trailer (maintainer decision,
+2026-12-02): there, the instance must still render the next movie. On master, the rejected begin's end closed the
+movie (the frames failed), and before this change a rejected begin with the active render's arguments that the host
+never ended took the active render's end (the movie had no trailer, and the instance refused later movie renders).
+GenericWriter tells the ends apart by their arguments (render scale, interactive, and the frame range and step, which
+the Support library passes to `endSequenceRender` since
+[NatronGitHub/openfx#443](https://github.com/NatronGitHub/openfx/issues/443)) and by the rejected begins it saw.
+
+`test-display-time-offset` (issue #237) runs `ofx_render_test OUT --display-time-offset`: the frame numbers in the
+messages of the readers and writers are those the host shows the user, the time plus the output clip's
+`kOfxImageClipPropDisplayTimeOffset` ("Plugins should add this value to internal OFX frame numbers when displayed in
+a plugin user interface", ofxImageEffect.h). With an offset of 1000, ReadFFmpeg's Frame Info button at time 3, with
+no file, must say "no file at frame 1003", and WriteFFmpeg, given frame 1 after frames 1 to 3 of a movie, must fail
+with "Frame 1001 was rendered after frame 1003"; with an offset of 1000000, the frames must print as integers
+("Frame 1000001", not "1e+06"); without the property, the frames are the times. On master, the messages showed the
+times.
 
 `test-writer-image-overlapping-begins` (issue #470) runs `ofx_render_test OUT --writer-image-overlapping-begins`:
 the guard against overlapping sequence renders is for movies only. A host renders each frame of an image writer as
@@ -738,9 +757,16 @@ WritePFM (GenericWriter) is connected with a user edit (`kOfxActionInstanceChang
 hosts do when they load a project. On a new instance, its premultiplication sets Input Premult, also for another
 input; once the user set Input Premult (a user edit of the param), connecting an input keeps it. An instance created
 with the saved values of a project in which the user set it (`inputPremultSet`) keeps it when the input is connected.
-Output Components set to RGB is kept when an RGBA input is connected (issue #522). A WriteFFmpeg instance created with
-the saved FPS of a project (30) keeps it when a 25 fps input is connected (issue #521: WriteFFmpeg's `changedClip()`
-does not call GenericWriter's, whose `setOutputFrameRate()` would set it). `test-writer-input-connect-ubsan-debug` (with `IO_TESTS_SANITIZERS`) runs the same in
+Output Components set to RGB is kept when an RGBA input is connected (issue #522). WriteFFmpeg (issue #548: its
+`changedClip()` did not call GenericWriter's): a new instance follows the frame rate of a 25 fps input, then of a
+30 fps input it is reconnected to, and keeps 30 when the input is disconnected (frame rate 0); an instance
+created with the saved FPS of a project (30, issue #521), one whose FPS the user set to 24 (the default), and one
+created with a saved `fpsSet` keep their FPS (WriteFFmpeg's `setOutputFrameRate()` changes only a default FPS that the
+user did not set). After a WriteFFmpeg render that fails with an error (a single-frame interactive render),
+connecting the input must clear the error, and connecting an unpremultiplied input must set Input Premult; on master,
+Input Premult and the FPS stayed at their defaults (WriteFFmpeg's own settings check happened to clear the message).
+A `changedClip` on the Output clip (Natron 3 sends them) must keep WriteFFmpeg's settings error (an invalid Start
+Timecode): the base clears the message, and WriteFFmpeg shows it again. `test-writer-input-connect-ubsan-debug` (with `IO_TESTS_SANITIZERS`) runs the same in
 `ofx_render_test_ubsan_debug`, a DEBUG build with UBSan's checks of `ofx_render_test_ubsan`: on master, DEBUG builds
 set the Output Components from the input.
 
@@ -1171,8 +1197,8 @@ host that resets the display range when the range is set, as OFX 1.5.1 asks (`of
 "Setting this will also reset ::kOfxParamPropDisplayMin"; `gResetDisplayRangeOnSetRange` in `ofx_test_host.h`): every
 param must keep its display range there, i.e. the plug-in sets the range before the display range.
 
-`test-ofx14` runs it in five hosts, twice more with instanceChanged from setValue, and twice more in the OFX 1.4-only
-host:
+`test-ofx14` runs it in five hosts, twice more with instanceChanged from setValue, once more in the full host with
+overlays (and, on macOS, twice with an OpenGL context), and twice more in the OFX 1.4-only host:
 
 * OFX 1.4 only;
 * OFX 1.1 (`OFX14_LEVEL=11`): also without the properties of OFX 1.2 to 1.4 (e.g.
@@ -1203,6 +1229,31 @@ host:
   (`param=value,...`, set in the main instance of each plug-in that has the param; the run fails if none has it), a
   colorspace menu index that doesn't match the colorspace string (as when a project with a non-default colorspace is
   loaded: the menus are not saved), so `GenericOCIO` sets the menu during `kOfxActionCreateInstance`;
+* the overlays ([#201](https://github.com/NatronGitHub/openfx-io/issues/201)): in every host, each entry of a
+  plug-in's overlay interact (V1, and V2 in a host with the DrawSuite) is described, and on the instance it gets
+  Draw (V2 without a draw context, and with one where the host has the DrawSuite; V1 with an OpenGL context, see
+  below), pen down, motion and up at the project centre, key down, repeat and up, gain and lose focus, then
+  DestroyInstance; each action must succeed, without an error message. The overlays that draw nothing by default are
+  shown first (SeExpr's and SeExprSimple's Region of Definition set to Size, SeNoise's transform and ramp groups
+  open), and their params and those that the pens set are restored afterwards. `test-ofx14-full-overlays` runs the
+  full host with overlays (`OFX14_OVERLAYS=1`) and the OFX 1.5 DrawSuite (`OFX14_DRAWSUITE=1`: a stub in
+  `ofx_test_host.h` that draws nothing, checks that each call has the draw context of the draw in progress and valid
+  values, and counts the calls). "If this is called via kOfxImageEffectPluginPropOverlayInteractV2, drawing MUST use
+  DrawSuite. If this is called via kOfxImageEffectPluginPropOverlayInteractV1, drawing SHOULD use OpenGL"
+  (`ofxInteract.h`, `kOfxInteractActionDraw`): a V2 draw must make DrawSuite calls with a draw context and none
+  without, and a V1 draw none, even with a draw context (HostSupport passes one to every overlay). On macOS,
+  `test-ofx14-overlays-glctx` (the OFX 1.4-only host) and `test-ofx14-full-overlays-glctx` also make an offscreen OpenGL
+  context current during the overlay actions (`OFX14_GLCTX=1`: software CGL and a framebuffer object, as openfx's
+  `DrawContextOpenGLTest.cpp`), with canonical coordinates in pixels: a V1 draw must draw pixels, and a V2 draw none.
+  Without that context, the V1 draws are not tested: a V1 host has a current OpenGL context, and SupportExt's
+  `PointsInteract::drawPoints()` (OIIOText's overlay) crashes in `glGetDoublev()` without one
+  ([NatronGitHub/openfx-supportext#325](https://github.com/NatronGitHub/openfx-supportext/issues/325)): the other runs
+  print one `SKIP` line for them.
+  The host's unset int param properties have the spec's defaults (`gDefaultUnsetProps`): an unset
+  `kOfxParamPropEnabled` is 1, as are `kOfxParamPropEvaluateOnChange`, `kOfxParamPropAnimates`,
+  `kOfxParamPropCanUndo`, `kOfxParamPropPersistant`, `kOfxParamPropGroupOpen` and
+  `kOfxParamPropStringFilePathExists` ("Default - 1", `ofxParam.h`), and `kOfxParamPropDigits` is 2; with 0, OIIOText's
+  overlay saw its Position param disabled, and drew nothing (the double properties still read 0);
 * render scales 0.75 (not a power of two) and 0.5 (`OFX14_SCALE`: the render scale of the plug-ins that support
   multiple resolutions, except the writers, which render at scale 1 only, `test-writer-render-scale`): the readers
   read the writers' files at that scale, and every plug-in that supports multiple resolutions writes its whole render
