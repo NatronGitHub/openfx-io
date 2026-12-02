@@ -296,6 +296,7 @@ private:
         bool _awaitRestartFrame; // position taint: the next decoded frame is the frame of the restart keyframe
         int64_t _nonKeyFrames; // the other frames decoded without an error
         bool _restartSingleThread; // the decoder must be opened again with 1 thread, before decoding further
+        bool _fieldPackets; // the packets are fields, e.g. H.264 PAFF (set at open, see FFmpegFile::flushDecoder())
         int64_t _restartPts; // the PTS of the keyframe where the decoder restarted, until it decodes (AV_NOPTS_VALUE if none)
         bool _verifyNextPacket; // the next packet sent is a restart keyframe, to verify (see verifyRestart())
         std::vector<int64_t> _candidatePts; // the PTS of the packets sent since the restart keyframe, until it is verified
@@ -500,6 +501,7 @@ private:
             , _awaitRestartFrame(false)
             , _nonKeyFrames(0)
             , _restartSingleThread(false)
+            , _fieldPackets(false)
             , _restartPts(AV_NOPTS_VALUE)
             , _verifyNextPacket(false)
             , _candidatePts()
@@ -1284,6 +1286,13 @@ private:
     template <class Pred>
     bool anyOfNextStreamPackets(const Stream& stream, int maxStreamPackets, Pred pred);
     bool timestampsMayShift(const Stream& stream);
+    // What the first packets of a stream tell about its fields (see FFmpegFile.cpp)
+    struct FieldScan
+    {
+        bool fields = false; // a packet is a field
+        bool atFrameTimes = false; // the packets are fields, a frame time apart
+    };
+    FieldScan scanFieldPackets(const Stream& stream);
     bool packetsInPresentationOrder(const Stream& stream);
     // The next packet for demuxAndDecode(), with *atEnd set if the demuxer was at the end of the file when it was read
     // (av_read_frame()'s result; see FFmpegFile.cpp)

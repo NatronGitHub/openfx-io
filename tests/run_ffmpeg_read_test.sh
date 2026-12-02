@@ -2511,6 +2511,133 @@ check_color color_override_bt2020.mp4 "Y'CbCr matrix: SD H.264 tagged bt2020nc, 
 check_color color_override_601.mp4 "Y'CbCr matrix: 720p H.264 tagged bt709, read as Rec. 601 (param), Auto range" libx264 1280 720 8 $CY $CB $CR 601 tv \
     -colorspace bt709 -color_range tv -- --matrix 1
 
+# Field-coded H.264 (PAFF: each frame coded as two field pictures, one packet each), which no encoder of the ffmpeg CLI
+# writes: paff_ramp.h264 (I and P fields), paff_ramp_b.h264 (I, P and B fields) and paff_iref.h264, which
+# make_paff_ramp.sh makes with the H.264 reference encoder (JM) in IO_TEST_PAFF_DIR (ctest: paff-assets in the tests
+# build directory; see tests/README.md, "Field-coded H.264 test files"). The checks hold on any build of JM: they
+# compare the reader with the frames that the ffmpeg CLI decodes, and count frames, which the encoder's configuration
+# sets. Each check reads a clip made from one of them by the ffmpeg CLI in every order, with 1 and 8 decoder threads.
+# check_paff ASSET NAME DESCRIPTION FRAMES FPS CHECK [HARNESS_ARGS...] [-- FFMPEG_OUTPUT_ARGS...]: NAME is made from the
+# ASSET (paff_ramp, paff_ramp_b or paff_iref; read at PAFF_INPUT_RATE fps, default 25, with generated timestamps) with
+# FFMPEG_OUTPUT_ARGS (none: the asset itself), and the reader must give FRAMES frames at FPS. CHECK "reference": every
+# frame must be the one that the ffmpeg CLI decodes (--reference, against a lossless copy at FPS; sequential, reverse
+# and random orders); "orders": for a clip whose frame times are not the decoded frames (e.g. with a gap), every frame
+# must be the sequential one in the reverse and random orders, each in a newly opened file (--max-reverse-bytes and
+# --max-random-bytes, with a bound that is never reached, unless PAFF_READS_PER_REQUEST=N bounds each order to N reads of
+# the clip per request), and after the out-of-order requests.
+check_paff() {
+    local asset="$1" name="$2" desc="$3" frames="$4" fps="$5" mode="$6" threads
+    shift 6
+    local harnessArgs=() ffmpegArgs=()
+    while [ $# -gt 0 ] && [ "$1" != "--" ]; do
+        harnessArgs+=("$1")
+        shift
+    done
+    if [ $# -gt 0 ]; then
+        shift
+        ffmpegArgs=("$@")
+    fi
+    echo "== $desc =="
+    if ! have_encoder ffv1; then
+        skip "no ffv1 encoder in the ffmpeg CLI"
+        return
+    fi
+    local assetFile="${IO_TEST_PAFF_DIR:-}/$asset.h264"
+    if [ -z "${IO_TEST_PAFF_DIR:-}" ] || [ ! -s "$assetFile" ]; then
+        skip "no $asset.h264 in IO_TEST_PAFF_DIR='${IO_TEST_PAFF_DIR:-}' (made by tests/make_paff_ramp.sh, which needs a C compiler and the network)"
+        return
+    fi
+    local clip="$assetFile"
+    if [ ${#ffmpegArgs[@]} -gt 0 ]; then
+        clip="$tmp/$name"
+        if ! ffmpeg -y -loglevel quiet -fflags +genpts -r "${PAFF_INPUT_RATE:-25}" -i "$assetFile" "${ffmpegArgs[@]}" "$clip"; then
+            echo "FAIL: could not generate $name"
+            rc=1
+            return
+        fi
+    fi
+    local bound=1000000000
+    if [ -n "${PAFF_READS_PER_REQUEST:-}" ]; then
+        bound=$(($(wc -c <"$clip") * frames * PAFF_READS_PER_REQUEST))
+    fi
+    local checkArgs=(--max-reverse-bytes "$bound" --max-random-bytes "$bound")
+    if [ "$mode" = reference ]; then
+        # (at FPS: e.g. the frames of a Matroska copy are 80 ms apart, and the copy would keep a 25 fps frame rate)
+        if ! ffmpeg -y -loglevel quiet -threads 1 -i "$clip" -c:v ffv1 -r "$fps" "$tmp/clean_$name.mkv"; then
+            echo "FAIL: could not decode $name with the ffmpeg CLI"
+            rc=1
+            return
+        fi
+        checkArgs=(--reference "$tmp/clean_$name.mkv" --reference-frames "$(seq -s, 1 "$frames")")
+    fi
+    for threads in 1 8; do
+        # shellcheck disable=SC2086
+        if ! FFMPEG_READ_TEST_THREADS=$threads "$bin" "$clip" --frames "$frames" --fps "$fps" "${checkArgs[@]}" \
+            ${harnessArgs[@]+"${harnessArgs[@]}"} ${FFMPEG_READ_TEST_ARGS:-} >"$tmp/$name.out" 2>&1; then
+            # (the end of the output if it has no failure line, e.g. a library that could not be loaded)
+            grep '^FAIL\|REFERENCE\|MISMATCH' "$tmp/$name.out" | head -5 || { echo "FAIL"; tail -3 "$tmp/$name.out"; }
+            echo "(with $threads decoder threads)"
+            rc=1
+            continue
+        fi
+        # (the info and result lines of the harness, as the other checks show them)
+        grep -a '^ *[0-9]*x[0-9]* \|^Result\|decode: read' "$tmp/$name.out" | sed "s/^/($threads threads) /"
+        echo "PASS"
+    done
+}
+# The elementary streams (controls: they passed before #498 and #336). The one with B fields can't be stream-copied to a
+# container with timestamps by the ffmpeg CLI (the muxer refuses the DTS it generates: "Error muxing a packet").
+check_paff paff_ramp paff_ramp.h264 "Field-coded H.264 elementary stream (PAFF test file): 40 frames, every order" 40 25 reference
+check_paff paff_ramp_b paff_ramp_b.h264 "Field-coded H.264 elementary stream with B fields: 40 frames, every order" 40 25 reference
+# Issue #498: without its 6th packet, the bottom field of frame 2 (0-based), whose top field is then unmatched and
+# followed by a field of the same parity. The decoder does not output it: 39 frames. With 8 decoder threads, the frames
+# after each seek were one or two frames off (75 reference errors): the H.264 decoder with frame threads decodes such a
+# stream differently after avcodec_flush_buffers() than newly opened (upstream report drafted in openfx-io #579), and
+# the reader now opens it again at each seek in a field-coded stream (FFmpegFile::flushDecoder()).
+check_paff paff_ramp paff_drop5.h264 "Field-coded H.264 elementary stream without one field (#498): 39 frames, every order" 39 25 reference \
+    -- -c copy -bsf:v "noise=drop=eq(n\,5)" -f h264
+# Issue #336: the stream copied to Matroska, MP4 or MPEG-TS with -r 25 gives each field packet its own timestamp, one
+# frame time (40 ms) apart: the decoder outputs 40 frames, 80 ms apart, as ffprobe -count_frames counts them, and the
+# reader must give these 40 frames at 12.5 fps (it gave 80 frame times, each frame twice; in MP4, whose last packet,
+# a second field, is half a frame after its frame, 41 frames).
+check_paff paff_ramp paff_ramp.mkv "Field-coded H.264 in Matroska, a timestamp per field (#336): 40 frames at 12.5 fps" 40 12.5 reference \
+    -- -c copy
+check_paff paff_ramp paff_ramp.mp4 "Field-coded H.264 in MP4, a timestamp per field (#336): 40 frames at 12.5 fps" 40 12.5 reference \
+    -- -c copy
+check_paff paff_ramp paff_ramp.ts "Field-coded H.264 in MPEG-TS, a timestamp per field (#336): 40 frames at 12.5 fps" 40 12.5 reference \
+    -- -c copy
+# Field timestamps 20 ms apart (-r 50, the field rate, as in a 50i capture): the containers then give a frame rate of 50,
+# whose frames are the fields, and the reader must give the 40 decoded frames at 25 fps (it gave 80 at 50 fps; in MP4,
+# whose last packet, a second field, is half a frame after its frame, the halved rate gave 41 frames)
+PAFF_INPUT_RATE=50 check_paff paff_ramp paff_rate50.mkv "Field-coded H.264 in Matroska at the field rate: 40 frames at 25 fps" 40 25 reference \
+    -- -c copy
+PAFF_INPUT_RATE=50 check_paff paff_ramp paff_rate50.mp4 "Field-coded H.264 in MP4 at the field rate: 40 frames at 25 fps" 40 25 reference \
+    -- -c copy
+# The same, cut to its first 40 fields (-frames:v 40), whose last packets then last a frame each, as those of FATE's
+# CVFI1_Sony_D.jsv: the movie ends half a frame after its last frame (Matroska counted 21 frames for 20), and in MP4,
+# shorter than 1 s, the average frame rate (#518) counts that last frame-long packet (24.39 fps instead of 25)
+PAFF_INPUT_RATE=50 check_paff paff_ramp paff_rate50_short.mkv "Field-coded H.264 in Matroska at the field rate, cut: 20 frames at 25 fps" 20 25 \
+    reference -- -c copy -frames:v 40
+PAFF_INPUT_RATE=50 check_paff paff_ramp paff_rate50_short.mp4 "Field-coded H.264 in MP4 at the field rate, cut: 20 frames at 25 fps" 20 25 \
+    reference -- -c copy -frames:v 40
+# Restart points after a seek (#336): in a field-coded stream, an I frame that is not a keyframe (not an IDR picture,
+# nor a recovery point whose recovery_frame_cnt is 0) is not one, since its second field may reference the fields
+# before it. paff_iref.h264 (120 frames, a single IDR picture, 2 reference frames) has such I frames every 15 frames,
+# which the H.264 decoder takes for random access points: copied to MPEG-TS, whose index can't be trusted, requests in
+# a newly opened file or out of order gave the frames decoded from these I frames (120 to 206 reference errors). Its
+# cost is bounded: in reverse and in a random order, each request reads the clip about twice (40 MB at 1 thread, 29 MB
+# at 8, for a 160 kB clip), and the bound (3 reads per request) fails if a change makes the retries read it more often.
+check_paff paff_iref paff_iref.ts "Field-coded H.264 in MPEG-TS, I frames that are not keyframes (#336): 120 frames, every order" \
+    120 12.5 reference -- -c copy
+PAFF_READS_PER_REQUEST=3 check_paff paff_iref paff_iref_orders.ts \
+    "Field-coded H.264 in MPEG-TS, I frames that are not keyframes: bytes read in reverse and random orders" 120 12.5 orders \
+    -- -c copy
+# The Matroska copy without the 6th packet (#336, #498): the 39 decoded frames on 40 frame times, frame 3 (1-based, as
+# the harness counts: the missing field's time) showing frame 2 (--gaps 3), and with 8 threads every order must give the
+# sequential frames (13 mismatches before the decoder was opened again at each seek).
+check_paff paff_ramp paff_drop5.mkv "Field-coded H.264 in Matroska without one field (#336, #498): 40 frame times, every order" 40 12.5 orders \
+    --gaps 3 -- -c copy -bsf:v "noise=drop=eq(n\,5)"
+
 # The default colorspace of ProRes (FFmpegFile::getColorspace(), which only the info line of the harness shows, #341):
 # a file tagged with a transfer characteristic gets the colorspace of its tag (it got Gamma 1.8 for 4444 and Gamma 2.2
 # for 4:2:2 whatever the tag); an untagged one keeps QuickTime's convention.
@@ -2534,11 +2661,13 @@ check_colorspace() {
     fi
     check_info "$name" colorspace "$expected"
 }
-# check_info NAME KEY EXPECTED: the KEY=value of the info line of the harness (--open-only) must be EXPECTED
+# check_info NAME KEY EXPECTED: the KEY=value of the info line of the harness (--open-only) must be EXPECTED. Carriage
+# returns are removed: a harness run on a terminal (e.g. under lldb, whose pty turns each newline into CR LF) ends the
+# line with one, which was kept in the last value (issue #571).
 check_info() {
     local name="$1" key="$2" expected="$3" got
     # shellcheck disable=SC2086
-    got="$("$bin" "$tmp/$name" --open-only ${FFMPEG_READ_TEST_ARGS:-} 2>/dev/null | sed -n "s/.* $key=\([^ ]*\).*/\1/p")"
+    got="$("$bin" "$tmp/$name" --open-only ${FFMPEG_READ_TEST_ARGS:-} 2>/dev/null | tr -d '\r' | sed -n "s/.* $key=\([^ ]*\).*/\1/p")"
     if [ "$got" = "$expected" ]; then
         echo "PASS"
     else
@@ -2574,6 +2703,23 @@ check_timecode timecode_df.mov "Timecode: MOV, drop-frame at 29.97 fps" "00:59:5
 check_timecode timecode.mkv "Timecode: Matroska (TIMECODE tag)" 10:20:30:12 25 -timecode 10:20:30:12
 check_timecode timecode.mxf "Timecode: MXF" 01:02:03:04 25 -timecode 01:02:03:04
 check_timecode notimecode.mov "Timecode: MOV without a timecode" - 24
+# Issue #571: the info line read through a harness whose lines end with CR LF, as on a terminal (lldb runs the program on
+# a pty): the value must not keep the carriage return.
+echo "== Timecode: MOV, harness output with CR LF line ends (#571) =="
+if [ -f "$tmp/timecode.mov" ]; then
+    crlfBin="$tmp/harness_crlf.sh"
+    cat > "$crlfBin" <<CRLF
+#!/bin/sh
+"$bin" "\$@" | awk '{ printf "%s\\r\\n", \$0 }'
+CRLF
+    chmod +x "$crlfBin"
+    realBin="$bin"
+    bin="$crlfBin"
+    check_info timecode.mov timecode 01:00:00:00
+    bin="$realBin"
+else
+    skip "no timecode.mov (no mpeg2video encoder in the ffmpeg CLI)"
+fi
 
 # Bit depth (issue #213): 3 frames of a horizontal gray ramp, one code value per column (876x64, BITS-bit luma
 # (64 + X) * 2^(BITS - 10) in video range, neutral chroma; 8 bits: 16 + X / 4), in PIXFMT. The reader must report BITS

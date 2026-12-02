@@ -229,6 +229,25 @@ jobs:
           cmake --build build-debug -j4
           # installs build-debug-install/Bundle/IO.ofx.bundle, for io-load-installed (#309)
           cmake --install build-debug
+      - name: Cache the field-coded H.264 test files
+        uses: actions/cache@v4
+        with:
+          path: paff-assets
+          # (tests/make_paff_ramp.sh holds the JM commit)
+          # (the weekly and dispatched runs make them again, with this week's toolchain: G38)
+          key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('-{0}', github.run_id) || '' }}
+      - name: Field-coded H.264 test files (tests/make_paff_ramp.sh)
+        # (if it fails, e.g. vcgit.hhi.fraunhofer.de is down, the other tests still run, and test-ffmpeg fails on the
+        # skips of its PAFF checks; PAFF_CHECKSUMS=report: the tests check the decoded frames, and the script checks
+        # what they rely on)
+        continue-on-error: true
+        # test-ffmpeg's PAFF checks read them from paff-assets in the tests build directory (IO_TEST_PAFF_DIR); the
+        # script downloads and builds the H.264 reference encoder (JM) and encodes them, about a minute
+        run: |
+          [ -s paff-assets/paff_iref.h264 ] || PAFF_CHECKSUMS=report bash tests/make_paff_ramp.sh paff-assets
+          for b in build build-debug; do
+            if [ -d "$b/tests" ]; then rm -rf "$b/tests/paff-assets"; cp -R paff-assets "$b/tests/paff-assets"; fi
+          done
       - name: Tests
         # the tests of tests/ (tests/CMakeLists.txt), io-load, io-icons, and io-hostdemo (on the installed bundle), run
         # by ctest
@@ -557,6 +576,26 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ffbin"
           ln -sf "/opt/local/bin/ffmpeg${FFMPEG_BIN_SUFFIX}" "$RUNNER_TEMP/ffbin/ffmpeg"
           ln -sf "/opt/local/bin/ffprobe${FFMPEG_BIN_SUFFIX}" "$RUNNER_TEMP/ffbin/ffprobe"
+      - name: Cache the field-coded H.264 test files
+        uses: actions/cache@v4
+        with:
+          path: paff-assets
+          # (tests/make_paff_ramp.sh holds the JM commit)
+          # (the weekly and dispatched runs make them again, with this week's toolchain: G38)
+          key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('-{0}', github.run_id) || '' }}
+      - name: Field-coded H.264 test files (tests/make_paff_ramp.sh)
+        # (if it fails, e.g. vcgit.hhi.fraunhofer.de is down, the other tests still run, and test-ffmpeg fails on the
+        # skips of its PAFF checks; PAFF_CHECKSUMS=report: the tests check the decoded frames, and the script checks
+        # what they rely on)
+        continue-on-error: true
+        # test-ffmpeg's PAFF checks read them from paff-assets in the tests build directory (IO_TEST_PAFF_DIR); the
+        # script downloads and builds the H.264 reference encoder (JM) and encodes them, about a minute
+        run: |
+          export PATH="$RUNNER_TEMP/ffbin":/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+          [ -s paff-assets/paff_iref.h264 ] || PAFF_CHECKSUMS=report bash tests/make_paff_ramp.sh paff-assets
+          for b in build build-debug; do
+            if [ -d "$b/tests" ]; then rm -rf "$b/tests/paff-assets"; cp -R paff-assets "$b/tests/paff-assets"; fi
+          done
       - name: Tests
         run: |
           export PATH="$RUNNER_TEMP/ffbin":/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -662,6 +701,26 @@ jobs:
           cmake -S . -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOFX_CXX_STANDARD=20 -DOFX_IO_REQUIRE_ALL=ON \
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$ffpc"
           cmake --build build-debug -j4
+      - name: Cache the field-coded H.264 test files
+        uses: actions/cache@v4
+        with:
+          path: paff-assets
+          # (tests/make_paff_ramp.sh holds the JM commit)
+          # (the weekly and dispatched runs make them again, with this week's toolchain: G38)
+          key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('-{0}', github.run_id) || '' }}
+      - name: Field-coded H.264 test files (tests/make_paff_ramp.sh)
+        # (if it fails, e.g. vcgit.hhi.fraunhofer.de is down, the other tests still run, and test-ffmpeg fails on the
+        # skips of its PAFF checks; PAFF_CHECKSUMS=report: the tests check the decoded frames, and the script checks
+        # what they rely on)
+        continue-on-error: true
+        # test-ffmpeg's PAFF checks read them from paff-assets in the tests build directory (IO_TEST_PAFF_DIR); the
+        # script downloads and builds the H.264 reference encoder (JM) and encodes them, about a minute (with MSYS2's
+        # cc and ffmpeg)
+        run: |
+          [ -s paff-assets/paff_iref.h264 ] || PAFF_CHECKSUMS=report bash tests/make_paff_ramp.sh paff-assets
+          for b in build build-debug; do
+            if [ -d "$b/tests" ]; then rm -rf "$b/tests/paff-assets"; cp -R paff-assets "$b/tests/paff-assets"; fi
+          done
       - name: Tests
         # the tests of tests/ (tests/CMakeLists.txt; test-ffmpeg and test-oiio are bash scripts, which call MSYS2's
         # ffmpeg and oiiotool), io-load, io-icons, and io-hostdemo (on the installed bundle; a bash script), run by
