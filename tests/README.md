@@ -1576,7 +1576,9 @@ and MOV with B-frames and no edit list (fragmented MP4 with H.264 and HEVC,
 `-use_editlist 0`) start at the B-frame delay and must keep their last frames, as must MOV/MP4
 stream copies from a non-keyframe and VFR MP4 with a one-frame gap (fewer samples than frame
 times); opening a 60 s Matroska with a start time, and a 60 s FLV, also truncated by 7, 377 and
-12345 bytes, must read at most 2 MB (`--max-open-bytes`, `FFmpegFile::getBytesReadAtOpen()`), and
+12345 bytes, must read at most 2 MB (`--max-open-bytes`, `FFmpegFile::getBytesReadAtOpen()`), a 3.5 MB Matroska with
+a start time (cues read at the first seek) at most 1.2 MB, and a 60 s MP4 and a 60 s AVI (indexes of every sample) at
+most 400 kB each ([#342](https://github.com/NatronGitHub/openfx-io/issues/342)), and
 the index of the FLV must not reach its end after the open (`--max-indexed-frame`: an index entry
 near the end, added while reading the last packets, made the seeks decode from near the start); a high
 bit rate FLV without the duration metadata (400 kB per frame), with and without a start time, must
@@ -1737,8 +1739,13 @@ frame must be that of a reference made from the clean file with frames 81-144 fr
 FFV1), since the damaged frame and the frames up to the restart point show frame 80; from the first keyframe after the
 restart (frame 121) to frame 144, the decoder outputs wrong frames without any flag
 ([#442](https://github.com/NatronGitHub/openfx-io/issues/442)), which is why the second keyframe is the restart point.
-This holds for intra refresh without B-frames: with B-frames, libx264's refresh spans the next keyframe, and the reader
-still restarts the decoder at each keyframe after the damage (every later frame fails, but none is wrong).
+With B-frames (`-bf 2`, issue [#543](https://github.com/NatronGitHub/openfx-io/issues/543)), libx264's recovery frame
+count is in reference frames, the refresh spans the next keyframe, and the decoder outputs its first frame after the
+restart only after the next keyframe packet: the reader restarted the decoder at each keyframe, and every frame after
+the damage failed. The frames are now used from the second keyframe after the restart (MP4 and Matroska, 1 and 8
+decoder threads, every order): with the first IDR picture damaged, frames 1-76 must fail and frames 77-240 must be
+those of the clean file; with packet 60 damaged (restart at frame 77, restart point at frame 128), every frame must be
+that of a reference made from the clean file with frames 60-61 frozen on frame 59 and frames 63-127 on frame 62.
 VFR clips with timestamp gaps (24 fps Matroska, MP4 and MOV, as in screen recordings
 or phone videos with dropped frames) have gaps after a B-frame (24 frames, 2 frames
 apart after frame 12), after the first GOP (frames 8-12 missing), and at the end (a

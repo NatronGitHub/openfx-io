@@ -300,6 +300,7 @@ private:
         bool _verifyNextPacket; // the next packet sent is a restart keyframe, to verify (see verifyRestart())
         std::vector<int64_t> _candidatePts; // the PTS of the packets sent since the restart keyframe, until it is verified
         int _restartKeyPackets; // the other packets with the keyframe flag sent since the restart keyframe, until it is verified
+        int _restartPackets; // the other packets with a PTS sent since the restart keyframe, until it is verified
         // After a restart whose frame the decoder held back, the restart point is that many keyframes after the restart
         // (see settleRestart()), as the two keyframes back of earlierRestartTs()
         static constexpr int kRestartKeyframes = 2;
@@ -503,6 +504,7 @@ private:
             , _verifyNextPacket(false)
             , _candidatePts()
             , _restartKeyPackets(0)
+            , _restartPackets(0)
             , _recoveryKeysLeft(0)
             , _heldBackRestartPts(AV_NOPTS_VALUE)
             , _restartAfterRecovery(false)
@@ -850,8 +852,12 @@ private:
                 _verifyNextPacket = false;
                 _restartPts = pts;
                 _restartKeyPackets = 0;
-            } else if (key && (_restartPts != int64_t(AV_NOPTS_VALUE))) {
-                ++_restartKeyPackets;
+                _restartPackets = 0;
+            } else if (_restartPts != int64_t(AV_NOPTS_VALUE)) {
+                ++_restartPackets;
+                if (key) {
+                    ++_restartKeyPackets;
+                }
             }
             if (_tainted) {
                 if (_restartPts != int64_t(AV_NOPTS_VALUE)) {

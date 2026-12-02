@@ -1702,11 +1702,58 @@ TimestampDurationEnd(const AVFormatContext* context,
     return context->duration + frameDuration;
 }
 
+// Whether the index of the stream has an entry for every sample (e.g. MOV/MP4, AVI, read in full at open), which tells
+// it from an index of keyframes only (e.g. the Matroska cues) or of the packets read so far: as many entries as the
+// stream has frames (AVStream::nb_frames, which counts the samples that an edit list does not display, as the index
+// does). The flags do not tell: in a MOV without a sync-sample table, every entry is a keyframe (libavformat/mov.c:4947
+// in FFmpeg n9.0.2).
+static bool
+IndexHoldsEverySample(AVStream* st)
+{
+    return (st->nb_frames > 0) && (avformat_index_get_entries_count(st) >= st->nb_frames);
+}
+
+// The index entry of the stream from which probeEnd() reads the last packets, if it is in the last maxBytes of a file of
+// size bytes (nullptr otherwise). In an index of every sample (IndexHoldsEverySample()), the entry has_b_frames + 4
+// entries before the last, to read the packets of the frames displayed last; it may be any sample, and the demuxer is
+// then seeked to it with AVSEEK_FLAG_ANY, which reads only the last samples, whatever the GOP. Otherwise, the last
+// keyframe entry (e.g. the last Matroska cue).
+static const AVIndexEntry*
+EndProbeIndexEntry(AVStream* st,
+                   int reorderDelay,
+                   int64_t size,
+                   int64_t maxBytes)
+{
+    const int entries = avformat_index_get_entries_count(st);
+    if (entries < 1) {
+        return nullptr;
+    }
+    int entry = entries - 1;
+    if (IndexHoldsEverySample(st)) {
+        entry = (std::max)(0, entry - ((std::max)(0, reorderDelay) + 4));
+    } else {
+        while (entry > 0) {
+            const AVIndexEntry* e = avformat_index_get_entry(st, entry);
+            if (e && (e->flags & AVINDEX_KEYFRAME)) {
+                break;
+            }
+            --entry;
+        }
+    }
+    const AVIndexEntry* indexEntry = avformat_index_get_entry(st, entry);
+    if (!indexEntry || (indexEntry->pos < size - maxBytes) || (indexEntry->timestamp == int64_t(AV_NOPTS_VALUE))) {
+        return nullptr;
+    }
+
+    return indexEntry;
+}
+
 // Read the last packets of the file, to get the end of the movie (the largest PTS + duration of the packets of all
 // streams, in AV_TIME_BASE units) and the largest PTS of the video stream (in its time base). This reads at most
 // kMaxEndProbeBytes. The demuxer is positioned in one of these ways:
-// - through its index (the MOV/MP4 samples, the Matroska cues);
-// - in FLV, at one of the last tags;
+// - through its index, if it reaches the last kMaxEndProbeBytes (EndProbeIndexEntry(), e.g. the MOV/MP4 samples, the
+//   Matroska cues), whatever the container (issue #342);
+// - in FLV, at one of the last tags (see below);
 // - when the duration was estimated from the timestamps, near the end that this duration gives (see below).
 // Returns false if they cannot be read (e.g. the input is not seekable, the index does not reach the end, or the
 // last FLV tag is not valid, as in a truncated file), and the caller then uses the duration.
@@ -1728,13 +1775,12 @@ FFmpegFile::probeEnd(Stream& stream,
     if (size <= 0) {
         return false;
     }
-    // The FLV tag walk and the reading of the packets each read at most kMaxEndProbeBytes (the Matroska and MOV/MP4
-    // seeks only read the index: the cues, read at the first seek, or nothing). This is per video stream: with
-    // several matching video streams (views), each one is probed.
+    // The FLV tag walk and the reading of the packets each read at most kMaxEndProbeBytes (the seeks through the
+    // index only read the index: e.g. the Matroska cues, read at the first seek, or nothing). This is per video
+    // stream: with several matching video streams (views), each one is probed.
     const int64_t kMaxEndProbeBytes = int64_t(4) << 20;
     const char* formatName = _context->iformat->name;
     const bool isFlv = (std::strcmp(formatName, "flv") == 0) || (std::strcmp(formatName, "live_flv") == 0);
-    const bool isMatroska = std::strstr(formatName, "matroska") != nullptr;
     _readAtOpen = true;
     // A byte seek goes to the last 1 MB. If that has too few video packets (e.g. at a high bit rate), the probe
     // seeks again, to the last 4 MB.
@@ -1752,6 +1798,16 @@ FFmpegFile::probeEnd(Stream& stream,
     const bool durationFromPts = _context->duration_estimation_method == AVFMT_DURATION_FROM_PTS;
     const bool seekByBytes = durationFromPts && HasTsDiscontinuities(_context);
     if (isFlv) {
+        // FLV is the one container walked by hand (#335, row 6): it has no index of its last tags (only of the
+        // keyframes read so far, or of those in its metadata), and its demuxer cannot resume after a byte seek. It
+        // reads the bytes there as a tag header, and skips an unknown tag by the size that they give
+        // (libavformat/flvdec.c:1544-1556 in FFmpeg n9.0.2, 1521-1534 in n8.0.1), resyncing only on a size mismatch
+        // after a whole tag (flvdec.c:1944-1958 in n9.0.2, 1900-1914 in n8.0.1). Its AVFMT_TS_DISCONT (live_flv,
+        // flvdec.c:2009) is no sign that it resyncs after a byte seek, as it is for MPEG-TS and MPEG-PS (see
+        // seekByBytes below, which never applies to FLV, whose duration is not estimated from the timestamps). Measured
+        // on a 60 s 5 MB H.264 FLV: a byte seek to its last 256 kB gives no packet ("Unable to seek to the next
+        // packet"), and one to its last 1 MB reads 2 MB. The previous tag size that follows each tag gives the start of
+        // the last ones exactly (FlvLastTagsStart()).
         // Enough video tags for the reordered frames (with B-frames, the last tag is not the last frame).
         const int64_t pos = FlvLastTagsStart(pb, size, kMaxEndProbeBytes);
         if ((pos < 0) || (av_seek_frame(_context, -1, pos, AVSEEK_FLAG_BYTE) < 0)) {
@@ -1768,30 +1824,19 @@ FFmpegFile::probeEnd(Stream& stream,
             return false;
         }
     } else {
-        if (isMatroska) {
-            // the Matroska demuxer reads the cues at the first seek
-            av_seek_frame(_context, stream._idx, stream._startPTS, AVSEEK_FLAG_BACKWARD);
-        }
-        // The index entry to seek to: in MOV/MP4, where every sample is indexed, one of the last samples
-        // (with AVSEEK_FLAG_ANY, so that only the last samples are read, whatever the GOP), enough before
-        // the last one to read the reordered ones; in Matroska, the last cue (a keyframe). It must be within
-        // the last kMaxEndProbeBytes of the file: otherwise (e.g. a long GOP in Matroska, or no cues near the
-        // end, e.g. written to a pipe, or truncated), the demuxer would read too much.
-        const int entries = avformat_index_get_entries_count(stream._avstream);
-        const bool isMov = std::strstr(formatName, "mov") != nullptr;
-        int entry = entries - 1;
-        if (isMov) {
-            entry -= stream._codecContext->has_b_frames + 4;
-        }
-        if (entries < 1) {
+        // A demuxer may read its index at the first seek (Matroska: matroska_read_seek(), libavformat/matroskadec.c:
+        // 4508-4512 in FFmpeg n9.0.2, 4328-4332 in n8.0.1), so the probe seeks once to the start of the stream before
+        // it looks at the index, as it did for Matroska only. (The other demuxers that come here have an index of every
+        // sample, read at open, see getStreamFrames(): the seek only reads their index.) The entry must be in the last
+        // kMaxEndProbeBytes of the file: otherwise (e.g. a long GOP in Matroska, or no cues near the end, e.g. written
+        // to a pipe, or truncated), the demuxer would read too much from it.
+        av_seek_frame(_context, stream._idx, stream._startPTS, AVSEEK_FLAG_BACKWARD);
+        const AVIndexEntry* indexEntry = EndProbeIndexEntry(stream._avstream, stream._codecContext->has_b_frames, size, kMaxEndProbeBytes);
+        if (!indexEntry) {
             return false;
         }
-        entry = (std::max)(0, entry);
-        const AVIndexEntry* indexEntry = avformat_index_get_entry(stream._avstream, entry);
-        if (!indexEntry || (indexEntry->pos < size - kMaxEndProbeBytes) || (indexEntry->timestamp == int64_t(AV_NOPTS_VALUE))) {
-            return false;
-        }
-        if (av_seek_frame(_context, stream._idx, indexEntry->timestamp, AVSEEK_FLAG_BACKWARD | (isMov ? AVSEEK_FLAG_ANY : 0)) < 0) {
+        const int anySample = (indexEntry->flags & AVINDEX_KEYFRAME) ? 0 : AVSEEK_FLAG_ANY;
+        if (av_seek_frame(_context, stream._idx, indexEntry->timestamp, AVSEEK_FLAG_BACKWARD | anySample) < 0) {
             return false;
         }
     }
@@ -2007,6 +2052,9 @@ FFmpegFile::getStreamFrames(Stream& stream)
         // frame). But FFmpeg reports the duration stored by some containers as is, and it is not counted from the
         // start of the movie: Matroska/WebM store the duration of their timeline, which begins at timestamp 0 (e.g.
         // with a start time of 10 s, a 40-frame 24 fps movie has a duration of 11.667 s), and FLV see below.
+        // These container cases stay: libavformat does not say where a stored duration is counted from (it only says
+        // how it was estimated, AVFormatContext::duration_estimation_method), and they are what the duration means
+        // when the last packets cannot be read (issue #335, row 7).
         const char* formatName = _context->iformat->name;
         const bool isMatroska = std::strstr(formatName, "matroska") != nullptr;
         const bool isMov = std::strstr(formatName, "mov") != nullptr;
@@ -2025,6 +2073,18 @@ FFmpegFile::getStreamFrames(Stream& stream)
         // A probed end is not trusted far from the duration (e.g. a damaged last FLV tag, or a timestamp
         // discontinuity): it must be within 10 % of the duration, and at least 2 s.
         const int64_t probeTolerance = (std::max)(_context->duration / 10, int64_t(2) * AV_TIME_BASE);
+        // The last packets are read at most once (see probeEnd()).
+        bool probed = false;
+        bool probeOk = false;
+        int64_t probedEnd = AV_NOPTS_VALUE;
+        int64_t lastVideoPts = AV_NOPTS_VALUE;
+        auto probe = [&]() -> bool {
+            if (!probed) {
+                probed = true;
+                probeOk = probeEnd(stream, probedEnd, lastVideoPts);
+            }
+            return probeOk;
+        };
         int64_t movieEnd = AV_NOPTS_VALUE;
         if (isFlv) {
             // FLV timestamps are DTS (with a composition time offset for the PTS). FFmpeg's FLV muxer stores the
@@ -2036,10 +2096,7 @@ FFmpegFile::getStreamFrames(Stream& stream)
             // metadata), which does not tell; count it from the start of the video stream, as before, which
             // includes the B-frame delay: never fewer frames than the duration.
             const int64_t durationEnd = _context->duration + videoStart;
-            int64_t lastVideoPts;
-            if (!probeEnd(stream, movieEnd, lastVideoPts) || (movieEnd > durationEnd + probeTolerance)) {
-                movieEnd = durationEnd;
-            }
+            movieEnd = (!probe() || (probedEnd > durationEnd + probeTolerance)) ? durationEnd : probedEnd;
         } else if (_context->duration_estimation_method == AVFMT_DURATION_FROM_PTS) {
             // The duration was estimated from the timestamps (#215, #331). For MPEG-TS and MPEG-PS, libavformat
             // reads it from the last packets, and may miss the last video frames (e.g. at a high bit rate). For
@@ -2047,8 +2104,7 @@ FFmpegFile::getStreamFrames(Stream& stream)
             // PTS of the last syncpoint. So the end (PTS + duration) is read from the last packets.
             // With timestamp discontinuities, the probed end is only trusted near the estimate.
             movieEnd = TimestampDurationEnd(_context, videoStart, stream.frameDuration());
-            int64_t probedEnd, lastVideoPts;
-            if (probeEnd(stream, probedEnd, lastVideoPts)) {
+            if (probe()) {
                 const bool nearEstimate = std::abs(double(probedEnd - movieEnd)) <= double(probeTolerance);
                 if (!HasTsDiscontinuities(_context) || nearEstimate) {
                     movieEnd = probedEnd;
@@ -2063,8 +2119,9 @@ FFmpegFile::getStreamFrames(Stream& stream)
             // time, read the end of the movie from the last packets, as for FLV.
             // Without a duration in the file (e.g. written to a pipe), FFmpeg estimates it from the bit rate, as a
             // length from the start.
-            int64_t lastVideoPts;
-            if ((_context->start_time <= 0) || !probeEnd(stream, movieEnd, lastVideoPts)) {
+            if ((_context->start_time > 0) && probe()) {
+                movieEnd = probedEnd;
+            } else {
                 movieEnd = _context->duration;
                 if ((_context->duration_estimation_method == AVFMT_DURATION_FROM_BITRATE) && (_context->start_time > 0)) {
                     movieEnd += _context->start_time;
@@ -2105,9 +2162,13 @@ FFmpegFile::getStreamFrames(Stream& stream)
         if ((streamFrames > 0) && (std::abs(frames - streamFrames) <= 1)) {
             frames = streamFrames;
         }
-        if (isMov && (streamFrames > 0)) {
-            int64_t probedEnd, lastVideoPts;
-            if (probeEnd(stream, probedEnd, lastVideoPts) && (lastVideoPts != int64_t(AV_NOPTS_VALUE))) {
+        // Not only in MOV/MP4 (issue #342): in any stream whose index has every sample (e.g. also AVI), where the last
+        // packets are found without reading the file (see probeEnd()). Not in the other streams whose demuxer gives a
+        // number of frames (e.g. IVF, GIF), whose last packets libavformat's generic seek would read forward from the
+        // last index entry, up to the next keyframe (seek_frame_generic(), libavformat/seek.c:542-575 in FFmpeg n9.0.2
+        // and n8.0.1): 0.75 MB at the open of a 60 s VP9 IVF, instead of 32 kB.
+        if ((streamFrames > 0) && IndexHoldsEverySample(stream._avstream)) {
+            if (probe() && (lastVideoPts != int64_t(AV_NOPTS_VALUE))) {
                 frames = (std::max)(frames, int64_t(stream.ptsToFrame(lastVideoPts)) + 1);
             }
         }
@@ -3695,14 +3756,17 @@ FFmpegFile::Stream::isCleanRestartFrame(const AVFrame* f) const
 //   (e.g. an H.264 recovery point with a recovery frame count, whose frames are only output from the recovery point
 //   on, libavcodec/h264_slice.c:1372-1384 and 1649-1681 in FFmpeg 9.0.2, 1373-1385 and 1644-1676 in 8.0.1): no clean
 //   restart.
-// In that last case, if that frame does not conceal damage and no other packet with the keyframe flag was sent since
-// the restart keyframe (_restartKeyPackets), the decoder held the frames back until it recovered (gradual decoding
+// In that last case, if that frame does not conceal damage, fewer than kRestartKeyframes other packets with the
+// keyframe flag were sent since the restart keyframe (_restartKeyPackets), and more packets without the flag than with
+// it (_restartPackets; with one keyframe packet, at least two without), so that this is not a stream whose packets all
+// have the flag, the decoder held the frames back until it recovered (gradual decoding
 // refresh: H.264 marks a frame "recovered" at the frame_num that the recovery point SEI gives, h264_slice.c:1649-1676,
 // and outputs only recovered frames, h264_slice.c:1372-1384, h264dec.c:927-929 in 9.0.2; the ffmpeg CLI decodes once
 // and uses every frame that the decoder outputs, fftools/ffmpeg_dec.c:719-772, and ffplay flushes it only on a seek,
 // ffplay.c:632-637). Restarting it again at the next keyframe would flush it before it recovers from that one too,
 // and the stream would stay tainted to its end (issue #516). The decoder is then not restarted at the next
-// kRestartKeyframes packets with the keyframe flag (skipRestartAfterHeldBack()), and the last one is the restart point:
+// packets with the keyframe flag up to the kRestartKeyframes-th one after the restart keyframe (skipRestartAfterHeldBack(),
+// counting those already sent), and that one is the restart point:
 // its frame is clean if the decoder outputs it without concealing damage (_restartAfterRecovery), with no keyframe
 // flag or picture type needed (a recovery point with a recovery frame count is a P-frame, which the decoder does not
 // flag as a keyframe, h264dec.c:880-881). Not the first one: after a restart at a recovery point whose frame_num is 0,
@@ -3710,15 +3774,17 @@ FFmpegFile::Stream::isCleanRestartFrame(const AVFrame* f) const
 // without any flag up to the end of the refresh of the next recovery point (issue #442, the same rule as the two
 // keyframes back of earlierRestartTs()). The frames from the restart keyframe to the restart point stay tainted, and
 // damage in between taints them again as usual (taint()).
-// This assumes, as earlierRestartTs() does, that each refresh ends before the next keyframe, and that no frame from the
-// restart point on references a picture before the restart keyframe (e.g. refreshes of about the same length, as
-// libx264 writes them). _restartKeyPackets == 0 checks the first part for the restart keyframe: the decoder output a
-// frame before the next keyframe packet. A stream whose refresh spans the next keyframe (e.g. libx264 intra refresh
-// with B-frames, whose recovery frame count is in reference frames) keeps the old behaviour: the decoder restarts at
-// each keyframe. So does a stream whose packets all have the keyframe flag (e.g. a MOV without a sync-sample table,
-// libavformat/mov.c:4947): the frame that shows the hold-back comes after the next packet, which has the flag, so that
-// a predicted frame that the MPEG-4 Part 2 decoder decodes from a gray frame after it skipped a B-frame
-// (libavcodec/h263dec.c:545-547) is not used.
+// This assumes that no frame from the restart point on references a picture before the restart keyframe (e.g. refreshes
+// of about the same length, shorter than two keyframe intervals, as libx264 writes them). The refresh of the restart
+// keyframe may span the next keyframe: e.g. libx264 intra refresh with B-frames, whose recovery frame count is in
+// reference frames (frame_num), 20 for keyframes about 26 frames apart, so that the decoder outputs its first frame
+// after the next keyframe packet (issue #543); the restart point is still the second keyframe after the restart, whose
+// refresh then decodes with its real references. A refresh that spans kRestartKeyframes keyframes keeps the old
+// behaviour: the decoder restarts at each keyframe, and the frames fail. So does a stream in which as many packets have
+// the keyframe flag as not (e.g. every packet, in a MOV without a sync-sample table, libavformat/mov.c:4947): the flag
+// then says nothing about the restart points, and the frame that shows the hold-back comes after the next packet, which
+// has the flag, so that a predicted frame that the MPEG-4 Part 2 decoder decodes from a gray frame after it skipped a
+// B-frame (libavcodec/h263dec.c:545-547) is not used.
 void
 FFmpegFile::Stream::settleRestart(const AVFrame* f)
 {
@@ -3736,11 +3802,13 @@ FFmpegFile::Stream::settleRestart(const AVFrame* f)
             _restartPts = f->pts;
             verifyRestart(true);
         } else {
-            const bool heldBack = !_restartAfterRecovery && (_restartKeyPackets == 0) && !ConcealsDamage(f);
+            const bool sparseKeys = (_restartKeyPackets == 0) || (_restartPackets - _restartKeyPackets > _restartKeyPackets);
+            const bool heldBack = !_restartAfterRecovery && (_restartKeyPackets < kRestartKeyframes) && sparseKeys && !ConcealsDamage(f);
+            const int keysLeft = kRestartKeyframes - _restartKeyPackets;
             const int64_t restartPts = _restartPts;
             verifyRestart(false);
             if (heldBack) {
-                _recoveryKeysLeft = kRestartKeyframes;
+                _recoveryKeysLeft = keysLeft;
                 _heldBackRestartPts = restartPts;
                 // (a request before the restart point then retries from two keyframes before, see decode())
                 _seekLanding = SeekLanding::eHeldBack;
