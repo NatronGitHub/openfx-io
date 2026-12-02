@@ -2,7 +2,8 @@ name: Continuous Integration
 
 # Per push/PR: exactly three full CMake builds + tests (macOS/MacPorts, Linux, Windows/MSYS2 UCRT64): Release, C++17
 # (Natron's Qt5 builds); and the sanitizer tests, on Linux (linux-sanitizers, in parallel with the others). Extra
-# variants (Debug builds with C++20, Natron's Qt6 builds, also with CMake, and their tests) only run weekly or on demand.
+# variants (Debug builds with C++20, Natron's Qt6 builds, also with CMake, and their tests; linux-tsan, the
+# ThreadSanitizer tests against TSan-built libraries) only run weekly or on demand.
 # Every build, test and dependency build uses CMake (and ctest), openfx-io's only build system.
 #
 # Natron's testing bundles (the natron_testing assets, see "Natron's testing bundles" in README.md) are built by the
@@ -19,7 +20,8 @@ name: Continuous Integration
 # Weekly run (Saturdays): every job's upstream moves (linux: Ubuntu 26.04's updates and runner image; windows: MSYS2
 # UCRT64, a rolling distribution; macos: MacPorts, updated by "port selfupdate"; the natron_testing jobs: the
 # container's and MSYS2's packages, and the newest SDKs), so they all run every week, even if master didn't change, so
-# that an upstream update that breaks the build is seen within a week.
+# that an upstream update that breaks the build is seen within a week. (linux-sanitizers and linux-tsan move as linux;
+# linux-tsan's TSan-built libraries are cached across weeks, and rebuilt when their key changes.)
 #
 # Frugal CI (NatronGitHub runners are shared by all repos): one run per change. The macOS job (scarce runners)
 # only runs after the Linux and Windows jobs passed; merging requires only Linux and Windows. Pushes run CI only on
@@ -304,7 +306,8 @@ jobs:
       - name: Install Ubuntu system packages
         run: |
           sudo apt-get update
-          # ffmpeg: test-readffmpeg-views-concurrent-tsan makes its clip with the ffmpeg CLI; openimageio-tools: the
+          # ffmpeg: test-readffmpeg-views-concurrent-tsan makes its clip with the ffmpeg CLI, and test-ffmpeg-leaks-asan
+          # (tests/run_ffmpeg_leak_test.sh) reads clips that it makes; openimageio-tools: the
           # imported targets of OpenImageIO's CMake package (OpenImageIO::iconvert...) need its programs;
           # fonts-freefont-ttf: OIIOText's default font (test-ofx14-scan-asan renders it), as in the "linux" job
           sudo apt-get install -y cmake libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
@@ -323,14 +326,128 @@ jobs:
           sudo sysctl -w vm.mmap_rnd_bits=28
           # the tests that IO_TESTS_SANITIZERS adds, named *-tsan, *-asan, *-ubsan, *-tsan-debug, *-asan-full...
           # (tests/CMakeLists.txt); no match fails. ([-], not -: ctest takes a value that starts with - for an option)
-          # Not in CI (#471): the ThreadSanitizer tests whose OpenColorIO or OpenEXR calls give false races with
-          # Ubuntu's uninstrumented libraries (their own synchronisation is invisible to TSan), which tests/tsan.supp
-          # can't suppress without "unlock of an unlocked mutex" reports (see there): test-ocio-processor-cache-tsan (its
-          # purges during renders; test-ocio-processor-cache-renders-tsan runs the rest) and the exr-*-tsan tests. They
-          # stay registered and run locally (e.g. macOS, where TSan ignores uninstrumented libraries). Runs here: the ASan
-          # and UBSan tests (with test-writer-input-connect-ubsan-debug, #522), and 6 TSan tests (11 tests).
+          # Not here: the ThreadSanitizer tests whose OpenColorIO or OpenEXR calls give false races with Ubuntu's
+          # uninstrumented libraries (their own synchronisation is invisible to TSan), which tests/tsan.supp can't
+          # suppress without "unlock of an unlocked mutex" reports (see there): test-ocio-processor-cache-tsan (its
+          # purges during renders; test-ocio-processor-cache-renders-tsan runs the rest) and the exr-*-tsan tests. The
+          # weekly and manual runs' linux-tsan job runs them, with all the other TSan tests, against TSan-built
+          # libraries (#471); they also run locally (e.g. macOS, where TSan ignores uninstrumented libraries). Runs
+          # here: the ASan and UBSan tests (with test-writer-input-connect-ubsan-debug, #522), and 6 TSan tests.
           ctest --test-dir build --output-on-failure --no-tests=error -R '[-](a|t|ub)san([-]|$)' \
             -E '^test-(ocio-processor-cache-tsan|exr-tsan|exr-multiplanar-tsan|exr-tsan-debug)$'
+
+  linux-tsan:
+    # The ThreadSanitizer tests (IO_TESTS_SANITIZERS' *-tsan and *-tsan-debug), against OpenEXR, OpenColorIO and
+    # OpenImageIO built with TSan (#471), at the versions of Ubuntu 26.04's packages (TSAN_LIBS_VERSIONS). Ubuntu's own
+    # packages are not built with TSan: TSan can't see their synchronisation and reports false races, which
+    # tests/tsan.supp can't suppress for OpenEXR and OpenColorIO without hiding their mutexes ("unlock of an unlocked
+    # mutex"). Built with TSan, they need no suppression (IO_TESTS_TSAN_SUPPRESSIONS empty), and races between
+    # openfx-io's code and theirs are found. The other libraries (Imath, FFmpeg, LibRaw...) are Ubuntu's: openfx-io's
+    # tests don't rely on their synchronisation. OpenColorIO < 2.6 (2.5.1) also keeps the GetEnvVariable() race that
+    # test-ocio-processor-cache-tsan checks (#461).
+    # The libraries are built by tsan_libs_build.sh (6.4 min on the first run, 46839417018) and cached (TSanLibs):
+    # saved as soon as they are built, so that a failing test doesn't build them again. GitHub evicts a cache entry
+    # unused for 7 days, so a weekly run may find none and build them again (about 6 min); a manual run on a branch can
+    # restore master's entry.
+    # An extra variant (as EXTRA_VARIANTS, which a job's "if" can't read): only in the weekly and manual runs, in
+    # parallel with the other jobs, and nothing waits for it. Pull requests keep linux-sanitizers' TSan tests (with
+    # tests/tsan.supp, against Ubuntu's libraries). It builds only the TSan test programs (and the libraries they
+    # link), not the plug-ins.
+    name: Linux ThreadSanitizer (Ubuntu 26.04, TSan-built OpenEXR, OpenColorIO, OpenImageIO)
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-26.04
+    # (a cache miss: the libraries' build, then the TSan programs' build and the tests)
+    timeout-minutes: 30
+    env:
+      # the versions of Ubuntu 26.04's libopenexr-dev (3.1.13), libopencolorio-dev (2.5.1) and libopenimageio-dev
+      # (2.5.19.1); their SHA-256 are in tsan_libs_build.sh
+      TSAN_LIBS_VERSIONS: openexr=3.1.13 opencolorio=2.5.1 openimageio=2.5.19.1
+      # their compile flags (part of the cache key): -O2 as Ubuntu's packages, -g1 for the line numbers of TSan's stacks
+      TSAN_LIBS_FLAGS: -fsanitize=thread -O2 -g1
+      # the Ubuntu packages they are built against (part of the cache key, with their versions): those of OpenEXR
+      # (Imath, zlib), OpenColorIO (expat, yaml-cpp, pystring, minizip-ng) and OpenImageIO (Boost.Thread, libtiff,
+      # libjpeg, libpng, robin-map, fmt, LibRaw)
+      TSAN_LIBS_DEPS: >-
+        libimath-dev zlib1g-dev libexpat1-dev libyaml-cpp-dev libpystring-dev libminizip-ng-dev libboost-thread-dev
+        libtiff-dev libjpeg-dev libpng-dev robin-map-dev libfmt-dev libraw-dev
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4.1.1
+        with:
+          submodules: recursive
+      - name: Install Ubuntu system packages
+        run: |
+          sudo apt-get update
+          # Not libopenexr-dev, libopencolorio-dev or libopenimageio-dev: TSanLibs has them. TSAN_LIBS_DEPS, and the
+          # other dependencies of openfx-io's build (as in linux-sanitizers); ffmpeg:
+          # test-readffmpeg-views-concurrent-tsan makes its clip with the ffmpeg CLI
+          # shellcheck disable=SC2086 # TSAN_LIBS_DEPS: a space-separated list
+          sudo apt-get install -y cmake $TSAN_LIBS_DEPS libgl-dev libegl-dev liblcms2-dev libavcodec-dev libavformat-dev \
+            libavutil-dev libswscale-dev ffmpeg
+          # ThreadSanitizer's shadow memory needs at most 28 bits of mmap randomization: the runners' kernels may use
+          # more (vm.mmap_rnd_bits=32), and TSan programs then fail at start ("unexpected memory mapping")
+          sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: TSan libraries' cache key
+        id: tsan-libs-key
+        run: |
+          # The compiler (gcc -dumpfullversion) and the Ubuntu packages that the libraries are built against
+          # (TSAN_LIBS_DEPS): an update of one builds them again
+          # shellcheck disable=SC2086 # TSAN_LIBS_DEPS: a space-separated list
+          deps=$(dpkg-query -W -f '${Package}=${Version}\n' $TSAN_LIBS_DEPS)
+          echo "$deps"
+          echo "key=tsan-libs-ubuntu-26.04-gcc$(gcc -dumpfullversion)-$(sha256sum <<< "$deps" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Restore the TSan libraries
+        id: cache-tsan-libs
+        uses: actions/cache/restore@v4
+        with:
+          path: TSanLibs
+          key: ${{ steps.tsan-libs-key.outputs.key }}-${{ hashFiles('.github/workflows/tsan_libs_build.sh') }}-${{ env.TSAN_LIBS_VERSIONS }}-${{ env.TSAN_LIBS_FLAGS }}
+      - name: Build OpenEXR, OpenColorIO and OpenImageIO with TSan
+        if: steps.cache-tsan-libs.outputs.cache-hit != 'true'
+        run: CMAKE_BUILD_PARALLEL_LEVEL=4 .github/workflows/tsan_libs_build.sh "$GITHUB_WORKSPACE/TSanLibs"
+      - name: Save the TSan libraries
+        if: steps.cache-tsan-libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: TSanLibs
+          key: ${{ steps.cache-tsan-libs.outputs.cache-primary-key }}
+      - name: Build the TSan tests (C++17, CMake, IO_TESTS_SANITIZERS)
+        run: |
+          # OFX_IO_REQUIRE_ALL: a missing library fails here, instead of silently dropping its tests.
+          # IO_TESTS_TSAN_SUPPRESSIONS empty: no tests/tsan.supp (its entries are for uninstrumented libraries).
+          # OIIO_THREAD_ALLOW_DCLP=0: as for TSanLibs' OpenImageIO, for the inline code of its thread.h.
+          # Unix Makefiles: the target list below parses their help target.
+          cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DOFX_IO_WITH_SEEXPR=OFF \
+            -DIO_TESTS_SANITIZERS=ON -DIO_TESTS_TSAN_SUPPRESSIONS= -DCMAKE_PREFIX_PATH="$PWD/TSanLibs" \
+            -DCMAKE_CXX_FLAGS=-DOIIO_THREAD_ALLOW_DCLP=0
+          # only the TSan programs (*_tsan, *_tsan_debug), from the "... <target>" lines of the generated Makefiles'
+          # help target
+          mapfile -t targets < <(cmake --build build --target help | sed -n 's/^\.\.\. \([A-Za-z0-9_]*_tsan\(_debug\)\{0,1\}\)$/\1/p')
+          echo "TSan programs: ${targets[*]}"
+          [ "${#targets[@]}" -gt 0 ] || { echo "::error::no *_tsan target"; exit 1; }
+          cmake --build build -j4 --target "${targets[@]}"
+      - name: Check that the TSan programs load TSanLibs' libraries
+        run: |
+          # not an uninstrumented copy (e.g. one that another package pulled in)
+          n=0
+          for p in build/tests/*_tsan build/tests/*_tsan_debug; do
+            [ -x "$p" ] || continue
+            libs=$(ldd "$p" | grep -E 'lib(OpenEXR|IlmThread|Iex|OpenColorIO|OpenImageIO)' || true)
+            if grep -v "$PWD/TSanLibs/lib/" <<< "$libs" | grep -q .; then
+              echo "$libs"
+              echo "::error::$p loads one of these libraries from outside TSanLibs"
+              exit 1
+            fi
+            n=$((n + 1))
+          done
+          [ "$n" -gt 0 ] || { echo "::error::no TSan program in build/tests"; exit 1; }
+      - name: ThreadSanitizer tests
+        # the ThreadSanitizer tests that IO_TESTS_SANITIZERS adds, named *-tsan and *-tsan-debug (tests/CMakeLists.txt);
+        # no match fails
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '[-]tsan([-]|$)'
 
   macos:
     name: macOS 15 (Xcode clang, MacPorts)

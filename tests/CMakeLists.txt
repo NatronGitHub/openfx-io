@@ -168,9 +168,15 @@ endfunction()
 set(_io_ocio_env "OCIO=${T}/test.ocio")
 set(_io_swap_env "OCIO=${T}/swap.ocio")
 set(_io_asan_env "ASAN_OPTIONS=detect_leaks=0 $ENV{ASAN_OPTIONS}")
-# the options of the ThreadSanitizer runs: stop at the first report, and the suppressions of tsan.supp (the races that
-# uninstrumented libraries order themselves)
-set(_io_tsan_options "halt_on_error=1 suppressions='${T}/tsan.supp'")
+# the options of the ThreadSanitizer runs: stop at the first report, and the suppressions of IO_TESTS_TSAN_SUPPRESSIONS
+# (default tsan.supp: the races that uninstrumented libraries order themselves; empty: none, for libraries built with
+# TSan, as in CI's linux-tsan job, #471)
+set(IO_TESTS_TSAN_SUPPRESSIONS "${T}/tsan.supp" CACHE FILEPATH
+    "ThreadSanitizer suppressions file of the *-tsan tests (empty: none)")
+set(_io_tsan_options "halt_on_error=1")
+if(IO_TESTS_TSAN_SUPPRESSIONS)
+  string(APPEND _io_tsan_options " suppressions='${IO_TESTS_TSAN_SUPPRESSIONS}'")
+endif()
 set(_io_tsan_env "TSAN_OPTIONS=${_io_tsan_options} $ENV{TSAN_OPTIONS}")
 find_program(IO_BASH NAMES bash)
 
@@ -488,7 +494,8 @@ if(TARGET io_tests_ofx)
             ENV "${_io_tsan_env}"
             COMMAND $<TARGET_FILE:ocio_processor_cache_test_tsan> "${B}/.ocio_processor_cache_tsan")
     # test-ocio-processor-cache-renders-tsan: the same without the purges during renders, whose only reports with
-    # uninstrumented OpenColorIO libraries are false positives (CI runs this one, not the one above: #471)
+    # uninstrumented OpenColorIO libraries are false positives (CI's linux-sanitizers runs this one on every pull
+    # request; the weekly linux-tsan runs both, against a TSan-built OpenColorIO: #471)
     io_test(test-ocio-processor-cache-renders-tsan DIR "${B}/.ocio_processor_cache_renders_tsan"
             ENV "${_io_tsan_env}"
             COMMAND $<TARGET_FILE:ocio_processor_cache_test_tsan> --no-purge-during-renders

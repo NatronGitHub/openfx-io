@@ -35,9 +35,10 @@
  * The plug-ins are linked directly and driven through the OFX actions by the in-process host of ofx_test_host.h.
  * Usage: ocio_processor_cache_test [--no-purge-during-renders] <dir>
  * --no-purge-during-renders: without the purges while 3 threads render (part 4), whose only ThreadSanitizer reports
- * with uninstrumented OpenColorIO libraries are false positives in OCIO's file cache (CI's
- * test-ocio-processor-cache-renders-tsan; the concurrent renders of the other parts, e.g. the GetEnvVariable() race of
- * OpenColorIO < 2.6 that OCIOOptimizedProcessorLock fixes, are still checked).
+ * with uninstrumented OpenColorIO libraries are false positives in OCIO's file cache
+ * (test-ocio-processor-cache-renders-tsan, which CI's linux-sanitizers runs on every pull request; the concurrent
+ * renders of the other parts, e.g. the GetEnvVariable() race of OpenColorIO < 2.6 that OCIOOptimizedProcessorLock
+ * fixes, are still checked. The weekly linux-tsan job runs the whole test against a TSan-built OpenColorIO, #471).
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
