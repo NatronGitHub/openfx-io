@@ -80,6 +80,7 @@
 #include <map>
 #include <memory>
 #include <regex>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #ifdef _WIN32
@@ -119,6 +120,7 @@ struct Variant {
     const char* seqStatus = nullptr;  // OFX14_SEQSTATUS: kOfxImageEffectPropSequentialRenderStatus (default 1)
     const char* skipParams = nullptr; // OFX14_SKIPPARAMS: the params without an InstanceChanged (comma-separated)
     const char* setInt = nullptr;     // OFX14_SETINT: name=value of int params (comma-separated)
+    std::set<std::string> setIntApplied; // the OFX14_SETINT names that a tested plug-in has (main() fails on others)
     bool forceScale = false;          // OFX14_FORCESCALE: OFX14_SCALE also for the plug-ins without multi-resolution
                                       // and for the writers
     bool noContexts = false;          // OFX14_NOCTX: no instance in every context
@@ -658,7 +660,11 @@ testPlugin(OfxPlugin* p,
     if (gVariant.setInt) {
         for (auto& kv : splitc(gVariant.setInt)) {
             size_t q = kv.find('='); std::string n = kv.substr(0, q);
-            if (ctx.params.count(n)) { setOverrideInt(&ctx, n.c_str(), std::atoi(kv.c_str() + q + 1)); std::printf("  set %s\n", kv.c_str()); }
+            if (ctx.params.count(n)) {
+                setOverrideInt(&ctx, n.c_str(), std::atoi(kv.c_str() + q + 1));
+                std::printf("  set %s\n", kv.c_str());
+                gVariant.setIntApplied.insert(n);
+            }
         }
     }
     for (const auto& sp : s.strings) {
@@ -1231,6 +1237,15 @@ main(int argc,
         }
         if (!found) {
             std::printf("--   %s is not in this build\n", s.id);
+        }
+    }
+    if (gVariant.setInt) {
+        // a renamed param would silently make the run test nothing (#549)
+        for (const std::string& kv : splitc(gVariant.setInt)) {
+            const std::string name = kv.substr(0, kv.find('='));
+            if (!gVariant.setIntApplied.count(name)) {
+                fail("OFX14_SETINT: no tested plug-in has a %s param", name.c_str());
+            }
         }
     }
     for (int i = 0; i < n; ++i) {

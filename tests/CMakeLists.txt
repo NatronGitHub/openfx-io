@@ -751,11 +751,14 @@ if(TARGET io_tests_ofx)
     # a user edit (every plug-in is run so in the full host, test-ofx14-full-setvalue-create)
     io_test(test-ofx14-full-setvalue DIR "${B}/.ofx14full-setvalue" ENV "${_io_ocio_env}" OFX14_SETVALUE_CHANGED=1
             COMMAND ${_p} --full "${B}/.ofx14full-setvalue")
-    # test-ofx14-full-setvalue-create (#531): every plug-in in the full host, also during CreateInstance (beyond the
-    # spec): the readers and writers crashed in GenericOCIO's constructor, whose setValue reached their changedParam()
-    # (in a default instance: the OCIO plug-ins' GenericOCIO sets no param there, see #549)
+    # test-ofx14-full-setvalue-create (#531, #549): every plug-in in the full host, also during CreateInstance (beyond
+    # the spec): the readers and writers (#531) and the OCIO plug-ins (#549) crashed in GenericOCIO's constructor, whose
+    # setValue reached their changedParam(). OFX14_SETINT sets a colorspace menu index that doesn't match the
+    # colorspace string (as when a project with a non-default colorspace is loaded: the menus are not saved), so
+    # GenericOCIO sets the menu there; ofx14_host_test fails if no tested plug-in has that param
     io_test(test-ofx14-full-setvalue-create DIR "${B}/.ofx14full-setvalue-create" ENV "${_io_ocio_env}"
-            OFX14_SETVALUE_CHANGED=2 COMMAND ${_p} --full "${B}/.ofx14full-setvalue-create")
+            OFX14_SETVALUE_CHANGED=2 OFX14_SETINT=ocioInputSpaceIndex=1
+            COMMAND ${_p} --full "${B}/.ofx14full-setvalue-create")
     if(_io_t_seexpr)
       io_test(test-ofx14-11-setvalue DIR "${B}/.ofx14-11-setvalue" ENV "${_io_ocio_env}" OFX14_LEVEL=11
               OFX14_SETVALUE_CHANGED=2 COMMAND ${_p} --only net.sf.openfx.SeNoise "${B}/.ofx14-11-setvalue")

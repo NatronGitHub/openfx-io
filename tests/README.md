@@ -1198,8 +1198,11 @@ host:
   host with `OFX14_SETVALUE_CHANGED=2`, [#531](https://github.com/NatronGitHub/openfx-io/issues/531)): the readers and
   writers (GenericReader, GenericWriter) crashed, because the `GenericOCIO` constructor sets params and their
   `changedParam()` used it before it was assigned; they now create it last in their constructor and ignore the action
-  until then. The OCIO plug-ins have the same pattern, which a default instance doesn't reach (their `GenericOCIO`
-  sets no param then, [#549](https://github.com/NatronGitHub/openfx-io/issues/549));
+  until then. The OCIO plug-ins (OCIOColorSpace, OCIODisplay, OCIOLookTransform) now do the same
+  ([#549](https://github.com/NatronGitHub/openfx-io/issues/549)). The run sets `OFX14_SETINT=ocioInputSpaceIndex=1`
+  (`param=value,...`, set in the main instance of each plug-in that has the param; the run fails if none has it), a
+  colorspace menu index that doesn't match the colorspace string (as when a project with a non-default colorspace is
+  loaded: the menus are not saved), so `GenericOCIO` sets the menu during `kOfxActionCreateInstance`;
 * render scales 0.75 (not a power of two) and 0.5 (`OFX14_SCALE`: the render scale of the plug-ins that support
   multiple resolutions, except the writers, which render at scale 1 only, `test-writer-render-scale`): the readers
   read the writers' files at that scale, and every plug-in that supports multiple resolutions writes its whole render
@@ -1208,7 +1211,7 @@ host:
 Local debugging knobs, which no ctest test or CI job sets (see `ofx_test_host.h` and `ofx14_host_test.cpp`):
 `OFX14_NOSUITE` (suites to drop), `OFX14_COMPS` and `OFX14_DEPTHS` (the host's components and depths), `OFX14_NOTILES`,
 `OFX14_NOMULTIRES`, `OFX14_NOOVERLAYS`, `OFX14_FORCESCALE` (`OFX14_SCALE` for every plug-in, including the writers and
-the plug-ins without multiple resolutions), `OFX14_SETINT` (`param=value,...`), `OFX14_SKIPPARAMS`, `OFX14_NOCTX` (no
+the plug-ins without multiple resolutions), `OFX14_SKIPPARAMS`, `OFX14_NOCTX` (no
 instance in every context), `OFX14_KEEPMSG2` (the Message suite V2 even with `OFX14_LEVEL` below 12), and
 `--only <plug-in identifier>`. With `OFX14_FORCESCALE` and an `OFX14_SCALE` other than 1, the writers fail by design,
 as they do at any render scale other than 1 (`test-writer-render-scale`). It sets `OCIO=test.ocio`; a build configured

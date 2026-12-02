@@ -201,7 +201,7 @@ OCIOColorSpacePlugin::OCIOColorSpacePlugin(OfxImageEffectHandle handle)
     , _maskClip(NULL)
     , _mix(NULL)
     , _maskInvert(NULL)
-    , _ocio(new GenericOCIO(this, kColorspaceMenu))
+    , _ocio() // (set in the constructor body, #549)
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     , _openGLContextData(NULL)
 #endif
@@ -220,6 +220,10 @@ OCIOColorSpacePlugin::OCIOColorSpacePlugin(OfxImageEffectHandle handle)
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     setSupportsOpenGLAndTileInfo();
 #endif
+
+    // assigned only once constructed: its constructor sets the colorspace menus, and a host may send instanceChanged
+    // for them during kOfxActionCreateInstance (#549), which changedParam() ignores while _ocio is NULL
+    _ocio.reset(new GenericOCIO(this, kColorspaceMenu));
 }
 
 OCIOColorSpacePlugin::~OCIOColorSpacePlugin()
@@ -636,6 +640,14 @@ void
 OCIOColorSpacePlugin::changedParam(const InstanceChangedArgs& args,
                                    const string& paramName)
 {
+    if (!_ocio) {
+        // #549: a host sent kOfxActionInstanceChanged for a setValue of the GenericOCIO constructor, during
+        // kOfxActionCreateInstance, which is beyond the spec ("kOfxActionCreateInstance has been called on the
+        // instance handle", ofxCore.h). Nothing is lost: GenericOCIO::changedParam() ignores its own setValues of the
+        // menus (SettingColorspaces)
+        return;
+    }
+
     // must clear persistent message, or render() is not called by Nuke after an error
     clearPersistentMessage();
     changedPremultParam(args, paramName); // (#457)

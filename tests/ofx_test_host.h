@@ -161,8 +161,8 @@ bool gResetDisplayRangeOnSetRange = false;
 // spec (kOfxActionInstanceChanged requires that "kOfxActionCreateInstance has been called on the instance handle",
 // ofxCore.h), as a robustness stress: SeNoise's constructor handles it, and so do the readers and writers (#531: the
 // GenericOCIO constructor sets params, and their changedParam() used that GenericOCIO before it was assigned; it now
-// ignores the action until then). The OCIO plug-ins still have that pattern, which a default instance doesn't reach
-// (#549). 0 (the default): never, as the other tests expect.
+// ignores the action until then), and so do the OCIO plug-ins (#549, reached when the colorspace menu's index differs
+// from the colorspace string's). 0 (the default): never, as the other tests expect.
 int gInstanceChangedOnSetValue = 0;
 double gProjectSize[2] = { 0., 0. };   // of the last setInstanceProps()
 double gProjectOffset[2] = { 0., 0. };

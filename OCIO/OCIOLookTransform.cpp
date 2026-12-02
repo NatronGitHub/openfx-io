@@ -294,7 +294,7 @@ OCIOLookTransformPlugin::OCIOLookTransformPlugin(OfxImageEffectHandle handle)
     , _mix(NULL)
     , _maskApply(NULL)
     , _maskInvert(NULL)
-    , _ocio(new GenericOCIO(this))
+    , _ocio() // (set in the constructor body, #549)
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     , _openGLContextData(NULL)
 #endif
@@ -325,6 +325,11 @@ OCIOLookTransformPlugin::OCIOLookTransformPlugin(OfxImageEffectHandle handle)
     _lookChoice->setEvaluateOnChange(singleLook);
     _lookCombination->setEnabled(!singleLook);
     _lookCombination->setEvaluateOnChange(!singleLook);
+
+    // assigned only once constructed: its constructor sets the colorspace menus, and a host may send instanceChanged
+    // for them during kOfxActionCreateInstance (#549), which changedParam() ignores while _ocio is NULL (not last: the
+    // code below uses it)
+    _ocio.reset(new GenericOCIO(this));
 
     AutoSetAndRestoreThreadLocale locale;
     OCIO::ConstConfigRcPtr config = _ocio->getConfig();
@@ -824,6 +829,14 @@ void
 OCIOLookTransformPlugin::changedParam(const InstanceChangedArgs& args,
                                       const string& paramName)
 {
+    if (!_ocio) {
+        // #549: a host sent kOfxActionInstanceChanged for a setValue of the GenericOCIO constructor, during
+        // kOfxActionCreateInstance, which is beyond the spec ("kOfxActionCreateInstance has been called on the
+        // instance handle", ofxCore.h). Nothing is lost: GenericOCIO::changedParam() ignores its own setValues of the
+        // menus (SettingColorspaces)
+        return;
+    }
+
     // must clear persistent message, or render() is not called by Nuke after an error
     clearPersistentMessage();
     changedPremultParam(args, paramName); // (#457)
