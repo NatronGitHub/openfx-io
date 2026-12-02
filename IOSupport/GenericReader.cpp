@@ -1753,6 +1753,11 @@ GenericReaderPlugin::render(const RenderArguments& args)
     if (!renderWindowInBounds(args.renderWindow, firstBounds)) {
         persistentErrorAndThrow(*this, "OFX Host gave a render window that is not in the output image");
     }
+    // An empty render window (x1 == x2 or y1 == y2) has no pixel to write ("Regions are x1 <= x < x2",
+    // ofxCore.h:988-990): the file is not read (#568).
+    if ((args.renderWindow.x1 == args.renderWindow.x2) || (args.renderWindow.y1 == args.renderWindow.y2)) {
+        return;
+    }
 
     double sequenceTime;
     GetSequenceTimeRetEnum getSequenceTimeRet = getSequenceTime(args.time, &sequenceTime);
@@ -1948,16 +1953,6 @@ GenericReaderPlugin::render(const RenderArguments& args)
         }
     }
 
-    // A tiled file that stores reduced resolutions (#72): read the MIP level the reader can, and halve only what is
-    // left. From here on, frameBounds and renderWindowFullRes are in the pixel coordinates of that level.
-    unsigned int fileLevel = 0;
-    if (kSupportsRenderScale && !resample && !readsProxy && (downscaleLevels > 0) && (tile_width > 0) && (tile_height > 0)) {
-        fileLevel = (std::min)(getMipmapLevel(filename, sequenceTime, args.renderView, frameBounds, (unsigned int)downscaleLevels), (unsigned int)downscaleLevels);
-        if (fileLevel > 0) {
-            frameBounds = Coords::downscalePowerOfTwoSmallestEnclosing(frameBounds, fileLevel);
-            downscaleLevels -= (int)fileLevel;
-        }
-    }
     if (resample) {
         renderWindowFullRes = unscaleSmallestEnclosing(renderWindow, args.renderScale);
     } else {
@@ -1971,10 +1966,10 @@ GenericReaderPlugin::render(const RenderArguments& args)
     // See below: we round the render window to the tile size
     renderWindowNotRounded = renderWindowFullRes;
 
-    // decode() and decodePlane() get a window in the pixel coordinates of the file, at full resolution or at the MIP
-    // level fileLevel (the scaling to the render scale, if any, is done below by scalePixelData() or
-    // resampleWindow()): their render scale is fileScale.
-    const OfxPointD fileScale = { 1. / (double)(1u << fileLevel), 1. / (double)(1u << fileLevel) };
+    // decode() and decodePlane() get a window in the pixel coordinates of the file, at full resolution (the
+    // scaling to the render scale, if any, is done below by scalePixelData() or resampleWindow()): their render scale
+    // is 1.
+    const OfxPointD fileScale = { 1., 1. };
 
     try {
         for (std::list<PlaneToRender>::iterator it = planes.begin(); it != planes.end(); ++it) {
@@ -2077,19 +2072,21 @@ GenericReaderPlugin::render(const RenderArguments& args)
                     const double th = tile_height;
                     const OfxRectD rw = { (double)renderWindowFullRes.x1, (double)renderWindowFullRes.y1, (double)renderWindowFullRes.x2, (double)renderWindowFullRes.y2 };
                     const OfxRectD fb = { (double)frameBounds.x1, (double)frameBounds.y1, (double)frameBounds.x2, (double)frameBounds.y2 };
+                    // The tiles start at the left edge of the frame bounds, and at their top edge (top-down tiles,
+                    // see isTileOrientationTopDown()) or bottom edge: the window is rounded outwards to them, in the
+                    // frame bounds (#564). With the black border of ReadOIIO's Edge Pixels, the frame bounds are one
+                    // pixel larger than the data window where the tiles start: ReadOIIO rounds the window to its tiles
+                    // again (the result is the same, only slower).
                     OfxRectD rounded;
+                    rounded.x1 = (std::max)(fb.x1 + std::floor((rw.x1 - fb.x1) / tw) * tw, fb.x1);
+                    rounded.x2 = (std::min)(fb.x1 + std::ceil((rw.x2 - fb.x1) / tw) * tw, fb.x2);
                     if (isTileOrientationTopDown()) {
-                        // invert Y before rounding, and back after
-                        const double frameHeight = fb.y2 - fb.y1;
-                        rounded.x1 = (std::min)(std::ceil(rw.x1 / tw) * tw, fb.x1);
-                        rounded.y1 = frameHeight - (std::min)(std::ceil((frameHeight - rw.y1) / th) * th, frameHeight - fb.y1);
-                        rounded.x2 = (std::max)(std::floor(rw.x2 / tw) * tw, fb.x2);
-                        rounded.y2 = frameHeight - (std::max)(std::floor((frameHeight - rw.y2) / th) * th, frameHeight - fb.y2);
+                        // (the distance from the top edge, rounded)
+                        rounded.y1 = (std::max)(fb.y2 - std::ceil((fb.y2 - rw.y1) / th) * th, fb.y1);
+                        rounded.y2 = (std::min)(fb.y2 - std::floor((fb.y2 - rw.y2) / th) * th, fb.y2);
                     } else {
-                        rounded.x1 = (std::max)(std::floor(rw.x1 / tw) * tw, fb.x1);
-                        rounded.y1 = (std::max)(std::floor(rw.y1 / th) * th, fb.y1);
-                        rounded.x2 = (std::min)(std::ceil(rw.x2 / tw) * tw, fb.x2);
-                        rounded.y2 = (std::min)(std::ceil(rw.y2 / th) * th, fb.y2);
+                        rounded.y1 = (std::max)(fb.y1 + std::floor((rw.y1 - fb.y1) / th) * th, fb.y1);
+                        rounded.y2 = (std::min)(fb.y1 + std::ceil((rw.y2 - fb.y1) / th) * th, fb.y2);
                     }
                     renderWindowFullRes.x1 = Coords::pixelToIntClamped(rounded.x1, kOfxFlagInfiniteMin);
                     renderWindowFullRes.y1 = Coords::pixelToIntClamped(rounded.y1, kOfxFlagInfiniteMin);

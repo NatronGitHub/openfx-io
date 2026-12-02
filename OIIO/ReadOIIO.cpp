@@ -120,10 +120,18 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "When reading an OpenEXR file with a dataWindow, it is converted to an OpenFX "     \
     "region of definition by flipping the y axis (y axis goes down in OpenEXR, "        \
     "up in OpenFX), and adding 1 pixel in every direction if the \"Edge Pixels\" "      \
-    "parameter says that a black border should be added."
+    "parameter says that a black border should be added.\n\n"                           \
+    "Multi-resolution files (MIP-mapped or RIP-mapped OpenEXR and TIFF textures, "      \
+    "pyramid TIFF files): only the full-resolution image is read (level 0, or the "     \
+    "first page). Reduced pages and MIP levels are never used: at render scales "       \
+    "below 1 (in proxy mode, or when the viewer is zoomed out), the full-resolution "   \
+    "image is downscaled, with the same black border as at full scale. A later "        \
+    "subimage of a file is a layer in \"Output Layer\" only if it has a name or a "     \
+    "view of its own (OpenEXR parts, PSD layers, stereo views); the other pages are "   \
+    "not read."
 #define kPluginIdentifier "fr.inria.openfx.ReadOIIO"
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 1 // Increment this when you have fixed a bug or made it faster.
 #define kPluginEvaluation 91
 
 #define kSupportsRGBA true
@@ -430,15 +438,12 @@ private:
     void getOIIOChannelIndexesFromLayerName(const string& filename, int view, const string& layerName, PixelComponentEnum pixelComponents, const vector<ImageSpec>& subimages, vector<int>& channels, int& numChannels, int& subImageIndex);
 
     // throws (with a persistent message) if the file cannot be opened: never returns null
-    std::unique_ptr<ImageInput> openFile(const string& filename, vector<ImageSpec>* subimages);
+    // (fileSubimages: see getSpecsFromImageInput())
+    std::unique_ptr<ImageInput> openFile(const string& filename, vector<ImageSpec>* subimages, vector<int>* fileSubimages = nullptr);
 
     virtual bool getFrameBounds(const string& filename, OfxTime time, int view, OfxRectI* bounds, OfxRectI* format, double* par, string* error, int* tile_width, int* tile_height) OVERRIDE FINAL;
 
-    virtual unsigned int getMipmapLevel(const string& filename, OfxTime time, int view, const OfxRectI& frameBounds, unsigned int level) OVERRIDE FINAL;
-
     string metadata(const string& filename);
-
-    void getSpecsFromImageInput(ImageInput& img, vector<ImageSpec>* subimages) const;
 
     void getSpecs(const string& filename, vector<ImageSpec>* subimages, string* error = 0) const;
 
@@ -788,15 +793,38 @@ ReadOIIOPlugin::buildOutputLayerMenu(const vector<ImageSpec>& subimages)
     }
 } // buildOutputLayerMenu
 
-void
-ReadOIIOPlugin::getSpecsFromImageInput(ImageInput& img,
-                                       vector<ImageSpec>* subimages) const
+// Whether ReadOIIO reads a later subimage `spec` of a file, after the first (#563): only if it has an oiio:subimagename
+// or a view of its own (the parts of an OpenEXR file, the layers of a PSD file, the views of a stereo file). A repeated
+// name is a layer too, which getImageLayers() names Part1.<name>, as Natron 2.5.0 did. The others are not layers, and
+// are not read: the pages of a TIFF file (also the reduced pages of a pyramid TIFF file), the frames of an animated GIF,
+// WebP or HEIF file, the other icons of an ICO file. ReadOIIO reads the first page or level 0 of a multi-resolution
+// file, and GenericReader downscales it at render scales below 1.
+static bool
+isLayerSubimage(const ImageSpec& spec)
+{
+    return !spec.get_string_attribute("oiio:subimagename").empty() || !spec.get_string_attribute("view").empty();
+}
+
+// The specs of the subimages of img that ReadOIIO reads: the first, and the later ones that are layers
+// (isLayerSubimage(), #563); and, if fileSubimages is not null, the index of each of them in the file
+static void
+getSpecsFromImageInput(ImageInput& img,
+                       vector<ImageSpec>* subimages,
+                       vector<int>* fileSubimages = nullptr)
 {
     subimages->clear();
+    if (fileSubimages) {
+        fileSubimages->clear();
+    }
     int subImageIndex = 0;
     ImageSpec spec;
     while (img.seek_subimage(subImageIndex, 0, spec)) {
-        subimages->push_back(spec);
+        if ((subImageIndex == 0) || isLayerSubimage(spec)) {
+            subimages->push_back(spec);
+            if (fileSubimages) {
+                fileSubimages->push_back(subImageIndex);
+            }
+        }
         ++subImageIndex;
 #ifndef OFX_READ_OIIO_SUPPORTS_SUBIMAGES
         break;
@@ -1467,7 +1495,8 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
 
 std::unique_ptr<ImageInput>
 ReadOIIOPlugin::openFile(const string& filename,
-                         vector<ImageSpec>* subimages)
+                         vector<ImageSpec>* subimages,
+                         vector<int>* fileSubimages)
 {
     // use the right config
     ImageSpec config;
@@ -1480,7 +1509,7 @@ ReadOIIOPlugin::openFile(const string& filename,
         setPersistentMessage(Message::eMessageError, "", string("Cannot open file ") + filename + (error.empty() ? "" : ": " + error));
         throwSuiteStatusException(kOfxStatFailed);
     }
-    getSpecsFromImageInput(*img, subimages);
+    getSpecsFromImageInput(*img, subimages, fileSubimages);
 
     return img;
 }
@@ -1803,49 +1832,6 @@ specWindowsInt(const ImageSpec& spec,
     format->y2 = static_cast<int>(w.formatY2);
 }
 
-// The data window of the MIP level `level` (> 0) of a subimage whose level 0 has the data window level0 (in OFX pixel
-// coordinates, specWindowsInt()), in the OFX pixel coordinates of that level (#72, see
-// GenericReaderPlugin::getMipmapLevel()), and dataOffset and fileY2, which map them to the coordinates of the file's
-// level: x - dataOffset and fileY2 - y, as specWindows() does for level 0. The level's top-left pixel is that of level
-// 0's data window, whatever origin the file gives the level (level 0's in OpenEXR, which has no windows per level,
-// OpenImageIO 3.2.3 exrinput.cpp:1085-1101; 0 in the TIFF levels that maketx writes, maketexture.cpp:873-876): only
-// levelSpec's size is used for the windows, and its origin to read the file. The level is used only if its pixels are
-// exactly the boxes of 2^level pixels of level 0 that GenericReader halves into one: the left and top edges of level0
-// (y up) on multiples of 2^level, and no rounding of the size (the level's size times 2^level is level 0's). A level
-// whose size was rounded (an odd size, in OpenEXR's levels and maketx's) is stretched over the whole image (maketx
-// resizes each level over the display window): its pixels would be up to half a level pixel off. Else false (also for
-// OpenEXR's RIPMAP levels, which OpenImageIO reports at full size).
-static bool
-mipLevelWindow(const OfxRectI level0,
-               const ImageSpec& levelSpec,
-               unsigned int level,
-               OfxRectI* levelBounds,
-               int* dataOffset,
-               int* fileY2)
-{
-    if ((level == 0) || (level > 30) || (levelSpec.format == TypeDesc::UNKNOWN) || levelSpec.deep || (levelSpec.nchannels <= 0)) {
-        return false;
-    }
-    const std::int64_t pot = (std::int64_t)1 << level;
-    if ((level0.x1 % pot != 0) || (level0.y2 % pot != 0) || ((std::int64_t)levelSpec.width * pot != (std::int64_t)level0.x2 - level0.x1)
-        || ((std::int64_t)levelSpec.height * pot != (std::int64_t)level0.y2 - level0.y1)) {
-        return false;
-    }
-    // (exact: downscalePowerOfTwoSmallestEnclosing() rounds nothing)
-    const OfxRectI lb = Coords::downscalePowerOfTwoSmallestEnclosing(level0, level);
-    const std::int64_t offset = (std::int64_t)lb.x1 - levelSpec.x;
-    const std::int64_t y2 = (std::int64_t)levelSpec.y + lb.y2;
-    if ((offset < INT_MIN) || (offset > INT_MAX) || (y2 < INT_MIN) || (y2 > INT_MAX)
-        || ((std::int64_t)levelSpec.x + levelSpec.width > INT_MAX) || ((std::int64_t)levelSpec.y + levelSpec.height > INT_MAX)) {
-        return false;
-    }
-    *levelBounds = lb;
-    *dataOffset = (int)offset;
-    *fileY2 = (int)y2;
-
-    return true;
-}
-
 // The frame bounds and the format of an image whose subimages are specs (see ReadOIIOPlugin::getFrameBounds()): the
 // union of the data windows (with the black border of edgePixelsMode), and the intersection of the display windows.
 static void
@@ -1933,9 +1919,8 @@ ReadOIIOPlugin::decodePlane(const string& filename,
                             const string& rawComponents,
                             int rowBytes)
 {
-    // the MIP level to read: 0, or the one that getMipmapLevel() returned, at the render scale 1/2^mipLevel (#72)
-    const unsigned int mipLevel = getLevelFromScale(renderScale.x);
-    assert(renderScale.x == renderScale.y && renderScale.x == Coords::scaleFromMipmapLevel(mipLevel));
+    assert(renderScale.x == 1. && renderScale.y == 1.);
+    unused(renderScale);
     unused(pixelComponentCount);
     // assert(kSupportsTiles || (renderWindow.x1 == 0 && renderWindow.x2 == spec.full_width && renderWindow.y1 == 0 && renderWindow.y2 == spec.full_height));
     // assert((renderWindow.x2 - renderWindow.x1) <= spec.width && (renderWindow.y2 - renderWindow.y1) <= spec.height);
@@ -1968,7 +1953,8 @@ ReadOIIOPlugin::decodePlane(const string& filename,
     vector<int> channels;
     int numChannels = 0;
     vector<ImageSpec> subimages;
-    std::unique_ptr<ImageInput> img = openFile(filename, &subimages);
+    vector<int> fileSubimages; // (the index of each of subimages in the file)
+    std::unique_ptr<ImageInput> img = openFile(filename, &subimages, &fileSubimages);
     if (!std::strcmp(img->format_name(), "raw")) {
         pinOpenMPAfterRawRead.raw = true;
     }
@@ -2097,10 +2083,12 @@ ReadOIIOPlugin::decodePlane(const string& filename,
 #endif
 
     // (into a local spec: subimages must stay the specs of all the subimages, see getFrameBoundsOfSpecs() below)
+    // the subimage of the file that is read
+    const int fileSubimage = fileSubimages[subImageIndex];
     ImageSpec seekSpec;
-    if (!img->seek_subimage(subImageIndex, 0, seekSpec)) {
+    if (!img->seek_subimage(fileSubimage, 0, seekSpec)) {
         stringstream ss;
-        ss << "Cannot seek subimage " << subImageIndex << " in " << filename;
+        ss << "Cannot seek subimage " << fileSubimage << " in " << filename;
         setPersistentMessage(Message::eMessageError, "", ss.str());
         throwSuiteStatusException(kOfxStatFailed);
 
@@ -2127,24 +2115,13 @@ ReadOIIOPlugin::decodePlane(const string& filename,
         }
     }
 
-    // The spec of the level that is read: level 0's, or that of the MIP level (#72).
     // Non const because ImageSpec::valid_tile_range is not const...
-    ImageSpec levelSpec;
-    ImageSpec& spec = (mipLevel > 0) ? levelSpec : subimages[subImageIndex];
+    ImageSpec& spec = subimages[subImageIndex];
 
-    // The data window and the X offset, as in getFrameBounds(), and the file's y of the top of the data window
-    // (ybegin and yend below)
+    // The data window and the X offset, as in getFrameBounds()
     int dataOffset;
     OfxRectI specBounds, specFormat;
-    specWindowsInt(subimages[subImageIndex], offsetNegativeDisplayWindow, &specBounds, &specFormat, &dataOffset);
-    int fileY2 = subimages[subImageIndex].full_y + subimages[subImageIndex].full_height; // (specWindowsFitInt())
-    if (mipLevel > 0) {
-        levelSpec = img->spec(subImageIndex, (int)mipLevel); // (an unknown format if there is no such level)
-    }
-    if ((mipLevel > 0) && !mipLevelWindow(specBounds, levelSpec, mipLevel, &specBounds, &dataOffset, &fileY2)) {
-        // (getMipmapLevel() found it)
-        persistentErrorAndThrow(*this, string("File changed while it was read: ") + filename);
-    }
+    specWindowsInt(spec, offsetNegativeDisplayWindow, &specBounds, &specFormat, &dataOffset);
 
     // Where to write the data in the buffer, everything outside of that is black (including the extra padding we
     // added in getFrameBounds). The render window may be any part of bounds (e.g. a few columns or rows), and may not
@@ -2163,9 +2140,6 @@ ReadOIIOPlugin::decodePlane(const string& filename,
         }
         OfxRectI fileBounds, fileFormat;
         getFrameBoundsOfSpecs(subimages, offsetNegativeDisplayWindow, edgePixelsMode, &fileBounds, &fileFormat);
-        if (mipLevel > 0) {
-            fileBounds = specBounds; // (getMipmapLevel(): the frame bounds are the data window, without black border)
-        }
         OfxRectI fileWindow;
         intersectWindow(renderWindow, fileBounds, &fileWindow);
         setDecodedWindow(fileWindow);
@@ -2211,8 +2185,8 @@ ReadOIIOPlugin::decodePlane(const string& filename,
     xend = renderWindowUnPadded.x2 - dataOffset;
 
     // Invert what was done in getframebound
-    yend = fileY2 - renderWindowUnPadded.y1;
-    ybegin = fileY2 - renderWindowUnPadded.y2;
+    yend = spec.full_height + spec.full_y - renderWindowUnPadded.y1;
+    ybegin = spec.full_height + spec.full_y - renderWindowUnPadded.y2;
     // (in the data window)
     assert(spec.x <= xbegin && xbegin < xend && xend <= spec.x + spec.width);
     assert(spec.y <= ybegin && ybegin < yend && yend <= spec.y + spec.height);
@@ -2279,7 +2253,7 @@ ReadOIIOPlugin::decodePlane(const string& filename,
                 // Read by scanlines: read_scanlines() reads whole lines of the data window, here as wide as the
                 // render window
 
-                if (!img->read_scanlines(subImageIndex, (int)mipLevel, ybeginClamped, // y begin
+                if (!img->read_scanlines(fileSubimage, 0, ybeginClamped, // y begin
                                          yendClamped, // y end
                                          zbegin, // z
                                          chbegin, // chan begin
@@ -2307,7 +2281,7 @@ ReadOIIOPlugin::decodePlane(const string& filename,
                 // (ye is computed without going past yendClamped, which may be INT_MAX, #485)
                 for (int yb = ybeginClamped, ye = yb; yb < yendClamped; yb = ye) {
                     ye = yb + (std::min)(blockLines, yendClamped - yb);
-                    if (!img->read_scanlines(subImageIndex, (int)mipLevel, yb, ye, zbegin, chbegin, chend, TypeDesc::FLOAT, &lines.front(), AutoStride, AutoStride)) {
+                    if (!img->read_scanlines(fileSubimage, 0, yb, ye, zbegin, chbegin, chend, TypeDesc::FLOAT, &lines.front(), AutoStride, AutoStride)) {
                         setPersistentMessage(Message::eMessageError, "", img->geterror());
                         throwSuiteStatusException(kOfxStatFailed);
 
@@ -2384,7 +2358,7 @@ ReadOIIOPlugin::decodePlane(const string& filename,
 
                 // Pass the valid tile range and buffer to OIIO and decode with a negative Y stride from
                 // top to bottom
-                if (!img->read_tiles(subImageIndex, (int)mipLevel, tiledXBegin, // x begin
+                if (!img->read_tiles(fileSubimage, 0, tiledXBegin, // x begin
                                      tiledXEnd, // x end
                                      tiledYBegin, // y begin
                                      tiledYEnd, // y end
@@ -2489,76 +2463,6 @@ ReadOIIOPlugin::getFrameBounds(const string& filename,
 
     return true;
 } // ReadOIIOPlugin::getFrameBounds
-
-// #72: the MIP level of a tiled, multi-resolution file (OpenImageIO's MIP levels, ImageInput::spec(subimage,
-// miplevel)) to read at the render scale 1/2^level: the largest m <= level that every subimage has, exactly at that
-// scale (mipLevelWindow()). Only for a file whose subimages all have the frame bounds as their data window (no black
-// border of the Edge Pixels param, which a level doesn't have): else 0, and GenericReader halves level 0.
-unsigned int
-ReadOIIOPlugin::getMipmapLevel(const string& filename,
-                               OfxTime /*time*/,
-                               int /*view*/,
-                               const OfxRectI& frameBounds,
-                               unsigned int level)
-{
-    ImageSpec config;
-    getConfig(&config);
-    std::unique_ptr<ImageInput> img = ImageInput::open(filename, &config);
-    if (!img) {
-        (void)OIIO::geterror(); // (decodePlane() reports it)
-
-        return 0;
-    }
-    vector<ImageSpec> subimages;
-    getSpecsFromImageInput(*img, &subimages);
-    bool offsetNegativeDisplayWindow;
-    _offsetNegativeDispWindow->getValue(offsetNegativeDisplayWindow);
-    EdgePixelsEnum edgePixelsMode;
-    {
-        int edgeMode_i;
-        _edgePixels->getValue(edgeMode_i);
-        edgePixelsMode = (EdgePixelsEnum)edgeMode_i;
-    }
-    // (GenericReader calls it only for tiled files; OpenEXR's levels are tiled, and so are maketx's)
-    if (subimages.empty() || (subimages[0].tile_width <= 0) || !subimagesWindowsError(subimages, offsetNegativeDisplayWindow, filename).empty()) {
-        return 0;
-    }
-    const auto sameRect = [](const OfxRectI& a, const OfxRectI& b) {
-        return (a.x1 == b.x1) && (a.y1 == b.y1) && (a.x2 == b.x2) && (a.y2 == b.y2);
-    };
-    {
-        OfxRectI fileBounds, fileFormat;
-        getFrameBoundsOfSpecs(subimages, offsetNegativeDisplayWindow, edgePixelsMode, &fileBounds, &fileFormat);
-        if (!sameRect(fileBounds, frameBounds)) {
-            return 0; // (a black border, or the file changed)
-        }
-        for (const ImageSpec& spec : subimages) {
-            OfxRectI specBounds, specFormat;
-            int dataOffset;
-            specWindowsInt(spec, offsetNegativeDisplayWindow, &specBounds, &specFormat, &dataOffset);
-            if (spec.deep || !sameRect(specBounds, frameBounds)) {
-                return 0;
-            }
-        }
-    }
-    unsigned int m = level;
-    for (; m > 0; --m) {
-        bool found = true;
-        for (std::size_t s = 0; found && (s < subimages.size()); ++s) {
-            const ImageSpec levelSpec = img->spec_dimensions((int)s, (int)m); // (an unknown format if there is no such level)
-            OfxRectI b;
-            int dataOffset, fileY2;
-            found = (levelSpec.nchannels == subimages[s].nchannels) && mipLevelWindow(frameBounds, levelSpec, m, &b, &dataOffset, &fileY2);
-        }
-        if (found) {
-            break;
-        }
-    }
-    (void)img->geterror(); // (the levels that don't exist)
-    img->close();
-
-    return m;
-}
 
 string
 ReadOIIOPlugin::metadata(const string& filename)

@@ -468,7 +468,8 @@ if(TARGET io_tests_ofx)
   io_test_program(oiio_layers_test OFX SOURCES ${T}/oiio_layers_test.cpp ${_io_srcs})
   io_test(test-layers COMMAND oiio_layers_test)
 
-  # test-reader-hooks: GenericReader's hooks, on test readers
+  # test-reader-hooks: GenericReader's hooks, on test readers (also the rounding to the tiles, #564, and empty render
+  # windows, #568)
   # with the UBSan checks of test-writer-int-ranges (#184: tiles and sequence times near the limits of an int)
   io_test_program(reader_hooks_test OFX THREADS SOURCES ${T}/reader_hooks_test.cpp ${_io_reader_srcs} SANITIZE ${_io_int_ubsan})
   io_test(test-reader-hooks ENV "${_io_ocio_env}" COMMAND reader_hooks_test "${B}/.reader_hooks")
@@ -562,7 +563,7 @@ if(TARGET io_tests_ofx)
   io_test(test-oiio-edge ENV "${_io_ocio_env}" COMMAND oiio_edge_test)
 
   # test-reader-window: ReadOIIO, ReadPFM and ReadPNG (with libpng): render windows narrower than the image, render
-  # scale 1/2, files rewritten while rendering, ReadOIIO's MIP levels (#72), with AddressSanitizer
+  # scale 1/2, files rewritten while rendering, ReadOIIO's multi-resolution files (#563, #566), with AddressSanitizer
   set(_io_rw_srcs ${S}/OIIO/ReadOIIO.cpp ${S}/OIIO/OIIOGlobal.cpp ${S}/PFM/ReadPFM.cpp)
   set(_io_rw_defs "")
   set(_io_rw_libs "")

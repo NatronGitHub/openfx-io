@@ -29,9 +29,8 @@ sides. Its fields:
   "edge" check checks what the decision gives: edge alpha in (0, 1], and
   black outside the scaled data window;
 - "known": {(check, scale): reason} for a known difference, a strict
-  expected failure; the reason gives the maintainer's decision and what
-  ReadOIIO does on master. The ReadOIIO follow-up (#578, reworked to the
-  decisions) makes them pass, and removes these entries.
+  expected failure whose reason gives the maintainer's decision and what
+  ReadOIIO does (none left: ReadOIIO reads level 0 only, openfx-io#578).
 
 What the reference does (measured on these samples, no proxy file):
 - it reads the first page of a TIFF file and the first level of an OpenEXR
@@ -84,18 +83,6 @@ Not tested here (measured once, see the PR):
 TIFF = 2.5e-3
 EXACT = 1e-6
 
-DECISION = "maintainer decision, 2026-12-03, openfx-io#578"
-LEVEL = ("%s: ReadOIIO reads level 0 only, as the reference host does (it "
-         "box-downscales level 0 at a proxy scale); on master, ReadOIIO "
-         "reads the file's MIP level" % DECISION)
-
-
-def _known(reason, *checks):
-    """{(check, scale): reason} for the checks at 1/2 and 1/4."""
-    return {(check, scale): reason for check in checks
-            for scale in (.5, .25)}
-
-
 CASES = [
     {"name": "pyramid", "sample": "pyramid.tif", "tolerance": TIFF,
      "markers": True},
@@ -104,23 +91,20 @@ CASES = [
     {"name": "pyramid_striped", "sample": "pyramid_striped.tif",
      "tolerance": EXACT, "markers": True},
     {"name": "texture", "sample": "texture.tif", "tolerance": TIFF,
-     "markers": True, "known": _known(LEVEL, "level")},
-    # (on master, ReadOIIO doesn't read levels whose size doesn't halve
-    # exactly, so the 61x44 files have no "level" difference)
+     "markers": True},
     {"name": "texture_odd", "sample": "texture_odd.tif", "tolerance": TIFF,
      "markers": True, "rounded_out": (.25,)},
-    {"name": "maketx", "sample": "maketx.tif", "tolerance": TIFF,
-     "known": _known(LEVEL, "pixels")},
+    {"name": "maketx", "sample": "maketx.tif", "tolerance": TIFF},
     {"name": "maketx_odd", "sample": "maketx_odd.tif", "tolerance": TIFF,
      "rounded_out": (.25,)},
     {"name": "pages", "sample": "pages.tif", "tolerance": TIFF,
      "markers": True},
     {"name": "mip", "sample": "mip.exr", "tolerance": EXACT,
-     "markers": True, "known": _known(LEVEL, "level")},
+     "markers": True},
     {"name": "mip_odd", "sample": "mip_odd.exr", "tolerance": EXACT,
      "markers": True, "rounded_out": (.25,)},
     {"name": "mip_exrmaketiled", "sample": "mip_exrmaketiled.exr",
-     "tolerance": EXACT, "known": _known(LEVEL, "pixels")},
+     "tolerance": EXACT},
     {"name": "rip", "sample": "rip.exr", "tolerance": EXACT},
     {"name": "onelevel", "sample": "onelevel.exr", "tolerance": EXACT,
      "markers": True},
