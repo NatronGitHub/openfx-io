@@ -19,6 +19,7 @@
  *  - OIIOResize and OIIOText with images they can't render (depths that differ or are not supported, a render window
  *    out of the output image): the render fails with kOfxStatFailed, the only failure code the OFX spec lists for it,
  *    and an error message (#494: kOfxStatErrImageFormat, ErrUnsupported, ErrFormat or ErrValue, and no message).
+ *    OIIOText also with a reversed render window (x1 > x2 or y1 > y2) whose ends are in the image (#545).
  *
  * OIIOText needs one of OpenImageIO's default fonts (DroidSans, cour, Courier New or FreeMono), or a directory with
  * one of them in $OPENIMAGEIO_FONTS.
@@ -457,12 +458,21 @@ testText()
         check(r.st == kOfxStatFailed && !gPersistentError.empty(), "8-bit images: render = %d (expected %d, kOfxStatFailed), error: \"%s\"",
               r.st, kOfxStatFailed, gPersistentError.c_str());
     }
-    {
-        const int window[4] = { 8, 8, 32, 32 }; // past the 16x16 output image
-        const TextRender r = renderText(p, ctx, 4., 4., "", kOfxBitDepthFloat, window);
+    // render windows that are not in the 16x16 output image: past it, or reversed (x1 > x2 or y1 > y2) with their ends
+    // in the image, which renderWindowInBounds() accepted (#545: OIIOText then allocated a buffer of a negative size)
+    const struct {
+        const char* what;
+        int window[4];
+    } badWindows[] = {
+        { "past the output image", { 8, 8, 32, 32 } },
+        { "reversed in x (#545)", { 12, 0, 4, 16 } },
+        { "reversed in y (#545)", { 0, 12, 16, 4 } },
+    };
+    for (const auto& w : badWindows) {
+        const TextRender r = renderText(p, ctx, 4., 4., "", kOfxBitDepthFloat, w.window);
         check(r.st == kOfxStatFailed && !gPersistentError.empty(),
-              "render window out of the output image: render = %d (expected %d, kOfxStatFailed), error: \"%s\"", r.st, kOfxStatFailed,
-              gPersistentError.c_str());
+              "render window %d,%d,%d,%d, %s: render = %d (expected %d, kOfxStatFailed), error: \"%s\"", w.window[0], w.window[1],
+              w.window[2], w.window[3], w.what, r.st, kOfxStatFailed, gPersistentError.c_str());
     }
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 }

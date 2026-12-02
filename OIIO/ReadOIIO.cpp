@@ -653,13 +653,14 @@ ReadOIIOPlugin::getLayers(const vector<ImageSpec>& subimages,
             // We have to pass TypeDesc::UNKNOWN because if we pass TypeDesc::String OIIO will also check the type length which is encoded in the type
             // but we do not know it yet
             // See https://github.com/OpenImageIO/oiio/issues/1247
+            // A multiView that is not an array of strings (e.g. a float[5] from another application) is ignored, as
+            // if the file had no views: its data are not ustrings (#557).
             const ParamValue* multiviewValue = spec.find_attribute("multiView", TypeDesc::UNKNOWN);
-            if (multiviewValue) {
+            if (multiviewValue && (multiviewValue->type().basetype == TypeDesc::STRING) && (multiviewValue->type().arraylen > 0)) {
                 /// This is the only way to retrieve the array size currently, see issue above
-                int nValues = multiviewValue->type().arraylen;
-                const ustring* dataPtr = (const ustring*)multiviewValue->data();
+                const int nValues = multiviewValue->type().arraylen;
                 for (int v = 0; v < nValues; ++v) {
-                    part.multiView.push_back(string(dataPtr[v].data()));
+                    part.multiView.push_back(multiviewValue->get<ustring>(v).string());
                 }
             }
         } else {

@@ -29,8 +29,9 @@
  * proxy file is read at render scale 1/2, the full-resolution file at scale 1; a proxy file at scale 1/3 is read at
  * render scale 1/3 (#194).
  *
- * And that a render into an output image without pixel data (a NULL kOfxImagePropData, #278) fails with an error
- * message, without calling decode().
+ * And that a render into an output image without pixel data (a NULL kOfxImagePropData, #278), or with a render window
+ * that is not in the output image (past it, or reversed: x1 > x2 or y1 > y2, #545), fails with an error message, without
+ * calling decode().
  *
  * And, near the limits of an int (#184), the render window rounded to 64x64 tiles for frame bounds near INT_MIN, and the
  * sequence frame of Loop, Bounce and Hold for a frame range of 4e9 frames and times out of the range of int.
@@ -2064,6 +2065,61 @@ testNullPixelData(OfxPlugin* pDefault, const std::string& still)
     check(!error.empty(), "NULL pixel data: persistent error message \"%s\"", error.c_str());
 }
 
+// 8. A render window that is not in the output image (#545): past it, or reversed (x1 > x2 or y1 > y2) with its ends in
+// the image, which renderWindowInBounds() accepted: render() succeeded and called decode() with the reversed window
+// (ReadOIIO's decodePlane() then fails its assert x1 <= x2, test-ofx14). render() must fail with kOfxStatFailed and
+// an error message, without calling decode(). An empty window (x1 == x2) in the image is valid, and renders.
+void
+testRenderWindowNotInImage(OfxPlugin* pTiles, const std::string& still)
+{
+    std::printf("==== render window not in the output image: past it, reversed (#545) ====\n");
+    const OfxRectI frame = { 0, 0, 16, 16 }; // the frame bounds, the host's RoD and the output image's bounds
+    gMipmapContent.bounds = frame;
+    gMipmapContent.value = [](int x, int y, int c) -> float { return (float)(x + 2 * y + c); };
+    Reader r;
+    if (!r.create(pTiles, still)) {
+        ++gFailures;
+
+        return;
+    }
+    const struct {
+        const char* what;
+        OfxRectI window;
+        bool valid;
+    } cases[] = {
+        { "past the output image", { 8, 8, 32, 32 }, false },
+        { "reversed in x", { 12, 0, 4, 16 }, false },
+        { "reversed in y", { 0, 12, 16, 4 }, false },
+        { "reversed in x and y", { 12, 12, 4, 4 }, false },
+        { "empty (x1 == x2)", { 10, 0, 10, 16 }, true },
+    };
+    for (const auto& c : cases) {
+        r.plugin->records.clear();
+        r.plugin->throwInDecode = !c.valid; // a render that reaches decode() fails instead of writing the window
+        {
+            std::lock_guard<std::mutex> lock(gMessagesMutex);
+            gPersistentError.clear();
+        }
+        std::fflush(stdout); // in case it aborts
+        const OfxStatus st = r.renderWithRoD(frame, frame, c.window);
+        std::string error;
+        {
+            std::lock_guard<std::mutex> lock(gMessagesMutex);
+            error = gPersistentError;
+        }
+        const OfxRectI& w = c.window;
+        if (c.valid) {
+            check(ok(st), "render window %d,%d,%d,%d, %s: render = %d", w.x1, w.y1, w.x2, w.y2, c.what, st);
+        } else {
+            check(st == kOfxStatFailed && r.plugin->records.empty() && !error.empty(),
+                  "render window %d,%d,%d,%d, %s: render = %d (expected kOfxStatFailed = %d), decode() called %zu time(s), "
+                  "error \"%s\"",
+                  w.x1, w.y1, w.x2, w.y2, c.what, st, kOfxStatFailed, r.plugin->records.size(), error.c_str());
+        }
+    }
+    r.plugin->throwInDecode = false;
+}
+
 // 3. downscaling by GenericReader for a reader that doesn't support render scale (issue #104)
 
 // floor(a / 2^l) and ceil(a / 2^l)
@@ -2440,6 +2496,7 @@ main(int argc, char** argv)
     testClipToFileHelper();
     testOpaqueClip(pClip, still);
     testNullPixelData(pDefault, still);
+    testRenderWindowNotInImage(pTiles, still);
 
     pDefault->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     pFrameVarying->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);

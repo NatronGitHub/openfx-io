@@ -8305,6 +8305,7 @@ int testWriteOIIOClipPreferencesAfterPlaneFound(const std::string& outFile, cons
 // #473: the writers fail render and beginSequenceRender with kOfxStatFailed and a persistent message, the failure that
 // the spec lists for these actions ("kOfxStatFailed, something wrong, but no error code appropriate, plugin to post
 // message", ofxImageEffect.h). They returned kOfxStatErrImageFormat or kOfxStatErrFormat, which are not listed.
+// Also a reversed render window (#545).
 // kOfxActionInstanceChanged too fails with kOfxStatFailed (ofxCore.h).
 int testWriterStatusCodes(const std::string& outFile)
 {
@@ -8342,6 +8343,30 @@ int testWriterStatusCodes(const std::string& outFile)
         if (!messages.empty() && (messages.back() == '\n')) messages.pop_back();
         expect((st == kOfxStatFailed) && (messages.find("Unsupported file extension") != std::string::npos),
                "WritePFM, unsupported extension: instanceChanged on the file = " + std::to_string(st) + ", messages: \"" + messages + "\"");
+        std::remove(file.c_str());
+    }
+    {
+        // #545: a reversed render window (x1 > x2, then y1 > y2) fails with kOfxStatFailed and a message, and leaves no
+        // file. GenericWriter did not check it: its buffer sizes were negative (a huge allocation, or a wrapped-around
+        // size when both are reversed), and the encoder got bounds of a negative size.
+        const std::string file = outFile + ".i545.pfm";
+        const OfxRectI reversed[] = { { 7, 0, 1, 4 }, { 0, 3, 8, 1 }, { 7, 3, 1, 1 } };
+        for (const OfxRectI& w : reversed) {
+            std::remove(file.c_str());
+            WriterSession s;
+            if (s.create(file, 8, 4, 1, WriterParams(), "fr.inria.openfx.WritePFM")) return failures + 1;
+            OfxStatus st = s.begin(1);
+            msgClear(nullptr);
+            st = ok(st) ? s.render(1, w) : st;
+            const std::string error = persistentError();
+            s.end(1);
+            const bool noFile = !std::ifstream(file).good();
+            expect((st == kOfxStatFailed) && (error.find("reversed") != std::string::npos) && noFile,
+                   "WritePFM, reversed render window " + std::to_string(w.x1) + "," + std::to_string(w.y1) + ","
+                       + std::to_string(w.x2) + "," + std::to_string(w.y2) + ": render = " + std::to_string(st)
+                       + " (kOfxStatFailed = " + std::to_string(kOfxStatFailed) + "), error: \"" + error + "\", "
+                       + (noFile ? "no file" : "a file was written"));
+        }
         std::remove(file.c_str());
     }
     {

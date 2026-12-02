@@ -253,16 +253,23 @@ intersectWindow(const OfxRectI& renderWindow,
 
 /**
  * @brief true if the render window is in the image bounds: x1 is in [bounds.x1, bounds.x2) and x2 in
- * (bounds.x1, bounds.x2], and likewise in y. The render actions check it before they write the render window into an
- * image with these bounds (#534: OCIOPluginBase, GenericOCIO, GenericReader and OIIOText). It accepts an empty or a
- * reversed window (x1 >= x2 or y1 >= y2) whose ends are in the bounds.
+ * (bounds.x1, bounds.x2], and likewise in y, and it is not reversed (x1 <= x2 and y1 <= y2). The render actions check
+ * it before they write the render window into an image with these bounds (#534: OCIOPluginBase, GenericOCIO,
+ * GenericReader and OIIOText), and the code after it assumes x1 <= x2 and y1 <= y2 (#545). An empty window (x1 == x2
+ * or y1 == y2) whose ends are in the bounds is accepted.
+ * The OFX spec doesn't say what a reversed window means. kOfxImageEffectPropRenderWindow is only "The region to be
+ * rendered. [...] The order of the values is x1, y1, x2, y2. This will be in PixelCoordinates"
+ * (ofxImageEffect.h:1925-1933), and OfxRectI says "Regions are x1 <= x < x2" (ofxCore.h:988-990), which makes it an
+ * empty set. It is rejected rather than rendered as empty: it can only come from a host bug (swapped coordinates, a
+ * wrong Y flip), which the render's error message then shows, as for a window out of the image (#534).
  **/
 inline bool
 renderWindowInBounds(const OfxRectI& renderWindow,
                      const OfxRectI& bounds)
 {
     return (bounds.x1 <= renderWindow.x1) && (renderWindow.x1 < bounds.x2) && (bounds.y1 <= renderWindow.y1) && (renderWindow.y1 < bounds.y2)
-        && (bounds.x1 < renderWindow.x2) && (renderWindow.x2 <= bounds.x2) && (bounds.y1 < renderWindow.y2) && (renderWindow.y2 <= bounds.y2);
+        && (bounds.x1 < renderWindow.x2) && (renderWindow.x2 <= bounds.x2) && (bounds.y1 < renderWindow.y2) && (renderWindow.y2 <= bounds.y2)
+        && (renderWindow.x1 <= renderWindow.x2) && (renderWindow.y1 <= renderWindow.y2);
 }
 
 /**

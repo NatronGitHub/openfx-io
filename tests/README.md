@@ -118,12 +118,12 @@ test-writer-file-change-during-render # WriteFFmpeg: a file change from .mov to 
 test-writeffmpeg-interactive # WriteFFmpeg writes a movie when the host sets kOfxPropIsInteractive for several frames (#460)
 test-writer-input-connect # connecting the input keeps the Input Premult that the user set (#457) and the Output Components (#522); WriteFFmpeg follows the input's FPS in a new instance, keeps a saved FPS (#521), and clears an earlier error (#548)
 test-writer-input-connect-ubsan-debug # the same in a DEBUG build, with UBSan (#522; IO_TESTS_SANITIZERS)
-test-spec-statuses # the writers fail with kOfxStatFailed and a message; the test host brackets instanceChanged (#473, #474)
+test-spec-statuses # the writers fail with kOfxStatFailed and a message, also for a reversed render window (#545); the test host brackets instanceChanged (#473, #474)
 test-writer-int-ranges # GenericWriter and WriteFFmpeg with host values out of the range of int, with UBSan (#184)
 test-readffmpeg-views-concurrent # ReadFFmpeg: concurrent renders of the views of a stereo movie get their own view (#291)
 test-readffmpeg-views-concurrent-tsan # the same with ThreadSanitizer
-test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs)
-test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getMipmapLevel() hooks (#96, #163, #232, #72)
+test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs); a multiView attribute that is not an array of strings is ignored (#557)
+test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getMipmapLevel() hooks (#96, #163, #232, #72); a render window not in the output image fails (#545)
 test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457)
 test-ocio-filetransform # OCIOFileTransform's CCC Id param, with AddressSanitizer
 test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402)
@@ -137,7 +137,7 @@ test-oiio-threads-tsan # the same with ThreadSanitizer (instances counted from s
 test-exit-without-unload # a host renders ReadOIIO, destroys the instance and exits without kOfxActionUnload (10 times)
 test-raw-unload # a host renders a DNG file with ReadOIIO (LibRaw, OpenMP), unloads IO.ofx, keeps running, exits (5 times)
 test-sequence-parsing # SequenceParsing: its own test (patterns, views, UTF-8, negative frames, %d, padding, int limits) and UTF-8 cases (UBSan)
-test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images they can't render fail with kOfxStatFailed and a message (#494); OIIOResize keeps a Type, Size or Format set before the Source is connected (#523)
+test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images and render windows they can't render fail with kOfxStatFailed and a message (#494, #545); OIIOResize keeps a Type, Size or Format set before the Source is connected (#523)
 test-exr      # ReadEXR: pixels, data/display windows, UINT, truncated file, concurrent renders, layers, views
 test-exr-tsan # test-exr, built with ThreadSanitizer
 test-exr-ubsan # test-exr, built with UndefinedBehaviorSanitizer
@@ -147,11 +147,11 @@ test-oiio-layer-menu # ReadOIIO: the output-layer menu rebuilt by a file change 
 test-oiio-layer-menu-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-png-corrupt # ReadPNG and WritePNG on libpng errors: corrupt PNG files fail cleanly, with kOfxStatFailed (#494) (ASan, UBSan, no leak)
 test-reader-window-host # the same readers and ReadFFmpeg in a host built on openfx's HostSupport (needs expat, oiiotool, ffmpeg)
-test-ofx14    # every plug-in described, instantiated and rendered in an OFX 1.4-only host (and the full host); half float images that a filter or reader didn't declare fail with kOfxStatFailed and a message (#494)
+test-ofx14    # every plug-in described, instantiated and rendered in an OFX 1.4-only host (and the full host); half float images that a filter or reader didn't declare fail with kOfxStatFailed and a message (#494); a reversed render window fails or renders nothing (#545)
 test-ofx14-scan # the same after a plug-in scan (Load, Describe, then Unload of every plug-in, openfx #174)
 test-ofx14-scan-asan # the same, built with AddressSanitizer
 test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow check (#456)
-test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME)
+test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545)
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
 
@@ -784,7 +784,9 @@ set the Output Components from the input.
 `beginSequenceRender` of a writer must return `kOfxStatFailed` with a persistent error message, the failure that the
 OFX spec lists for these actions ("kOfxStatFailed, something wrong, but no error code appropriate, plugin to post
 message", `ofxImageEffect.h`): WritePFM with an unsupported file extension (`beginSequenceRender`, `render`, and
-`kOfxActionInstanceChanged` on the file), and WriteFFmpeg given a frame at another pixel aspect ratio. They returned
+`kOfxActionInstanceChanged` on the file), WriteFFmpeg given a frame at another pixel aspect ratio, and WritePFM given
+a reversed render window (x1 > x2, y1 > y2, or both, [#545](https://github.com/NatronGitHub/openfx-io/issues/545):
+GenericWriter's buffers got a negative or wrapped-around size), which must also leave no file. They returned
 `kOfxStatErrImageFormat` and `kOfxStatErrFormat`. The test host's `instanceChanged()` must send
 `kOfxActionBeginInstanceChanged`, `kOfxActionInstanceChanged` and `kOfxActionEndInstanceChanged`, with the same
 change reason, as the spec asks (`ofxCore.h`): a recording plug-in checks it.
@@ -888,6 +890,11 @@ host of `ofx_test_host.h`, linked with `GenericReader.cpp` and its dependencies 
   clamps the bounds one pixel inside the flags).
 * **An output image without pixel data** (#278): a host whose `clipGetImage` succeeds with a NULL `kOfxImagePropData`:
   the render fails with kOfxStatFailed and an error message, and `decode()` is not called.
+* **A render window not in the output image**
+  ([#545](https://github.com/NatronGitHub/openfx-io/issues/545)): past the image, or reversed (x1 > x2, y1 > y2, or
+  both) with its ends in the image, which `renderWindowInBounds()` (IOUtility.h) accepted, and `decode()` got the
+  reversed window: the render fails with kOfxStatFailed and an error message, and `decode()` is not called. An empty
+  window (x1 == x2) in the image renders.
 * **Tiles near the limits of an int** (#184): a test reader with 64x64 tiles (top-down) and frame bounds of 100 rows
   from y = -2147483600: the render window, rounded to the tiles with Y inverted (`frameHeight - y`, above `INT_MAX`),
   is the exact window (it was computed in int), and the window's pixels are the file's.
@@ -1147,6 +1154,9 @@ test depend on the network.
 * **OIIOText**: a text position of +-DBL_MAX or 1e12 renders the source (it was converted to int).
 * **OIIOText, a font that doesn't exist**: the render fails (`kOfxStatFailed`) with OpenImageIO's error message
   about the font (it succeeded, and passed the source through without the text, #295).
+* **OIIOText, a render window not in the output image**: past it, or reversed in x or in y with its ends in the image
+  ([#545](https://github.com/NatronGitHub/openfx-io/issues/545): it was accepted, and OIIOText allocated a buffer of
+  a negative size): the render fails (`kOfxStatFailed`) with an error message.
 * **OIIOResize, Type, Size or Format set before the Source is connected**
   ([#523](https://github.com/NatronGitHub/openfx-io/issues/523)): the user sets one of them (a user edit), then
   connects an 8x8 Source: the Type, the Size (100x50) and the Format are kept; they were replaced by the source's. Without
@@ -1198,6 +1208,14 @@ did not declare it must fail with `kOfxStatFailed` and an error message, the cod
 ("plugin to post message"; no message in the OFX 1.1 host, which has no Message suite V2); GenericReader, the OCIO plug-ins, SeExpr, SeGrain and SeNoise returned
 `kOfxStatErrFormat`, `kOfxStatErrImageFormat` or `kOfxStatErrUnsupported`, mostly without a message. (Not the
 writers: a failed render removes their file, which the readers read; `test-spec-statuses` checks them.)
+Each filter and reader also renders with a reversed render window (x1 > x2, then y1 > y2) whose ends are in the
+output image ([#545](https://github.com/NatronGitHub/openfx-io/issues/545)): it must fail with `kOfxStatFailed` and
+an error message (GenericReader, the OCIO plug-ins and OIIOText, which accepted it: ReadOIIO then failed an assert in
+a debug build, and ReadPNG, the OCIO plug-ins and OIIOText ran out of memory; and SeExpr, which didn't check the
+window), or render nothing (SeGrain,
+SeNoise and RunScript use SupportExt's processors, which return early). A plug-in that doesn't support tiles
+(`kOfxImageEffectPropSupportsTiles` 0: OIIOResize, which renders its whole output image) may also render as for its
+RoD.
 It also checks some host quirks of
 [openfx-misc's README-hosts.txt](https://github.com/NatronGitHub/openfx-misc/blob/master/README-hosts.txt), for every
 plug-in and context: every XY or XYAbsolute param with a non-zero default sets `kOfxParamPropDefaultCoordinateSystem`
@@ -1580,6 +1598,9 @@ with the SeExpr of the CMake build), in the Filter context:
   value at another time (70), have their value at the render time (10, then 20), even when the variable is only
   read at one pixel (`x == 3 && y == 3 ? color1 : 0`): it was not initialized on its first evaluation. The RoD
   (Region of Definition "Size") has the animated `bottomLeft` and `size` at the requested time.
+* **render window**: a window past the 8x8 output image, across its right edge, or reversed fails with
+  `kOfxStatFailed` and a message ([#545](https://github.com/NatronGitHub/openfx-io/issues/545): SeExpr's processor
+  wrote the window without checking it, out of the image's buffer); a window in the image renders.
 * **SeNoise** with a noise size of 0, a denormal size (1e-310) or a render scale of 0, and **SeGrain** with a render
   scale of 0: no output value may be NaN or infinite. A positive noise size below 0.001 (0.0005) is used as is.
 * **SeNoise Reset Center**: after the user moves the center (which sets the hidden `transformCenterChanged` flag),
@@ -2149,7 +2170,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `hostdemo/exit_without_unload.cpp`, `hostdemo/exit_without_unload.sh` | A host that renders ReadOIIO, destroys the instance and exits without kOfxActionUnload (`test-exit-without-unload`, #250). |
 | `hostdemo/raw_unload.cpp`, `hostdemo/raw_unload.sh` | A host that renders a DNG file with ReadOIIO (LibRaw, OpenMP), unloads the plug-ins and keeps running; the binary must be unmapped (`test-raw-unload`, #239, #264). |
 | `ofx14_names.h`             | The names defined by the OFX 1.4 headers, for the OFX 1.4-only mode of `ofx_test_host.h`. |
-| `oiio_layers_test.cpp`      | ReadOIIO's EXR channel name -> view/layer mapping (OpenEXR and Nuke multi-view layouts), on in-memory `ImageSpec`s. |
+| `oiio_layers_test.cpp`      | ReadOIIO's EXR channel name -> view/layer mapping (OpenEXR and Nuke multi-view layouts), on in-memory `ImageSpec`s, also with a `multiView` that is a float[5] (#557). |
 | `test.ocio`                 | Minimal OpenColorIO config for the render test (GenericOCIO needs `$OCIO`). |
 | `swap.ocio`                 | OpenColorIO config where xN is N times the reference (`test-ocio-anim`, `hostdemo/run.sh`). |
 | `ofx_entrypoints_test.cpp`  | OFX C-ABI enumeration/identity unit test. |

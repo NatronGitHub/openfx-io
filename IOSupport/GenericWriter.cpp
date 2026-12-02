@@ -932,6 +932,13 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
         renderScaleError(*this, "Writers render", args.renderScale);
     }
 
+    // A reversed render window (x1 > x2 or y1 > y2) can only come from a host bug: the buffer sizes below would be
+    // negative, and the encoder would get bounds of a negative size (#545, see renderWindowInBounds()). Only the order
+    // is checked: a window larger than the input is valid (the writer writes black out of the input).
+    if ((args.renderWindow.x1 > args.renderWindow.x2) || (args.renderWindow.y1 > args.renderWindow.y2)) {
+        persistentErrorAndThrow(*this, "The render window is reversed (x1 > x2 or y1 > y2).");
+    }
+
     if (!_inputClip) {
         throwSuiteStatusException(kOfxStatFailed);
 

@@ -16,6 +16,8 @@
  *    (paramGetValueAtTime), not at the host's current time (paramGetValue), from the first evaluation of the
  *    expression on (it returned an uninitialized value when the variable was first read at a pixel, in a branch that
  *    the evaluation before the render did not take); the RoD (Size) has bottomLeft and size at the requested time.
+ *  - render: a render window that is not in the output image (past it, across its edge, or reversed) fails with
+ *    kOfxStatFailed and a message (#545: the processor wrote it out of the image's buffer).
  *  - SeNoise with a noise size of 0 (the range of the param starts at 0) or a render scale of 0: the scale was
  *    infinite, and the noise NaN. A size of 0 or less is replaced by 0.001; a positive size (e.g. 0.0005) is used
  *    as is.
@@ -1104,6 +1106,38 @@ main(int /*argc*/,
             check(!clamped && covers(r, { 5., 15., 10., 10. }) && (v == 0.f),
                   "%s at 10: frames %s (expected the default range and the current frame, not INT_MAX or INT_MIN), render %g (expected 0)", script,
                   rangesString(r).c_str(), v);
+        }
+    }
+
+    // #545: a render window that is not in the 8x8 output image (past it, across its right edge, or reversed): the
+    // render fails with kOfxStatFailed and a message. SeExpr's processor wrote the window without checking it: out of
+    // the image's buffer (through a NULL row address for a row out of the image).
+    std::printf("==== render: a render window not in the output image fails (#545) ====\n");
+    {
+        setOverrideString(&ctx, "script", "Cs");
+        const struct {
+            const char* what;
+            int window[4];
+            bool valid;
+        } windows[] = {
+            { "in the image", { 0, 0, 4, 8 }, true },
+            { "past the image", { 4, 4, 16, 16 }, false },
+            { "across the right edge", { 2, 0, 16, 8 }, false },
+            { "reversed in x", { 6, 0, 2, 8 }, false },
+        };
+        for (const auto& w : windows) {
+            PropSet a = makeRenderInArgs(10., W, H8);
+            pSetIntN(PH(&a), kOfxImageEffectPropRenderWindow, 4, w.window);
+            msgClear(nullptr);
+            std::fflush(stdout); // in case it crashes
+            const OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+            if (w.valid) {
+                check(ok(st), "render window %d,%d,%d,%d (%s): render = %d", w.window[0], w.window[1], w.window[2], w.window[3], w.what, st);
+            } else {
+                check((st == kOfxStatFailed) && !gPersistentError.empty(),
+                      "render window %d,%d,%d,%d (%s): render = %d (expected kOfxStatFailed = %d), error: \"%s\"", w.window[0],
+                      w.window[1], w.window[2], w.window[3], w.what, st, kOfxStatFailed, gPersistentError.c_str());
+            }
         }
     }
 

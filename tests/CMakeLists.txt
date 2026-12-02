@@ -459,7 +459,8 @@ if(TARGET io_tests_ofx)
   io_render_test(test-writeffmpeg-format-from-filename --format-from-filename OUT "${B}/.render_out.i382")
   set_tests_properties(test-writeffmpeg-format-from-filename PROPERTIES SKIP_RETURN_CODE 77)
 
-  # test-layers: ReadOIIO's EXR channel name -> view/layer mapping (the test includes ReadOIIO.cpp)
+  # test-layers: ReadOIIO's EXR channel name -> view/layer mapping (the test includes ReadOIIO.cpp), and a multiView
+  # attribute that is not an array of strings (#557)
   set(_io_srcs ${_io_plugin_srcs})
   list(REMOVE_ITEM _io_srcs ${S}/OIIO/ReadOIIO.cpp)
   io_test_program(oiio_layers_test OFX SOURCES ${T}/oiio_layers_test.cpp ${_io_srcs})

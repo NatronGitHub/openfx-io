@@ -37,6 +37,9 @@
  * Each filter and reader then renders with half float images (#494), a depth that only RunScript declares:
  * a plug-in that did not declare it must fail with kOfxStatFailed and an error message (the code that the OFX spec
  * lists for render: "something wrong, but no error code appropriate, plugin to post message").
+ * Each filter and reader then renders with a reversed render window (x1 > x2, then y1 > y2) whose ends are in the
+ * output image (#545): it must fail with kOfxStatFailed and an error message, or render nothing; a plug-in that
+ * doesn't support tiles (OIIOResize) may also render as for its RoD.
  * Each writer also gets an InstanceChanged on its filename, its time domain must be its input's frame range (1..3:
  * the default frame range is the time line's, and the host never has the optional TimeLine suite), and its RoD the
  * input's, also with the input format (formatType 0, without Natron's kOfxImageClipPropFormat).
@@ -1251,6 +1254,8 @@ testPlugin(OfxPlugin* p,
     // can't be posted. (Not the writers: a failed render removes their file, which the
     // readers read, and test-spec-statuses checks them.)
     if ((s.kind != eWriter) && !gVariant.rowLayouts) {
+        // (an OFX 1.1 host has no Message suite V2: no persistent message can be posted there)
+        const bool persistentMessages = !gOfx14Only || (gOfxLevel >= 12) || gKeepMessageSuiteV2;
         if (errorMessages(&msgs)) fail("error messages: %s", msgs.c_str());
         msgs.clear();
         bool declaresHalf = false;
@@ -1271,8 +1276,6 @@ testPlugin(OfxPlugin* p,
         st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
         std::string error;
         const bool posted = errorMessages(&error);
-        // (an OFX 1.1 host has no Message suite V2: no persistent message can be posted there)
-        const bool persistentMessages = !gOfx14Only || (gOfxLevel >= 12) || gKeepMessageSuiteV2;
         if ((st == kOfxStatFailed) && (posted || !persistentMessages)) {
             std::printf("  half float output image%s: kOfxStatFailed, %s\n", declaresHalf ? "" : " (not declared)", error.c_str());
         } else if (declaresHalf && ok(st)) {
@@ -1281,10 +1284,64 @@ testPlugin(OfxPlugin* p,
             fail("half float output image%s: Render = %d (expected kOfxStatFailed = %d and an error message), error: %s",
                  declaresHalf ? "" : " (not declared)", st, kOfxStatFailed, posted ? error.c_str() : "(none)");
         }
+        // (the images as the render of the RoD above had them)
         if (src) {
             setupImage(src, full, srcComps);
+            fillColour(src, srcComps);
         }
         setupImage(out, rod, outComps);
+
+        // #545: a reversed render window (x1 > x2, then y1 > y2) whose ends are in the output image. GenericReader,
+        // the OCIO plug-ins and OIIOText accepted it (renderWindowInBounds()): ReadOIIO then failed an assert
+        // x1 <= x2 in a debug build, and ReadPNG, the OCIO plug-ins and OIIOText allocated a buffer of a negative size
+        // (kOfxStatErrMemory, without a message). The render must fail with kOfxStatFailed and an error message, as
+        // for a window out of the image, or succeed without writing the output image (SeGrain, SeNoise and RunScript
+        // use SupportExt's processors, which return early). A plug-in that doesn't support tiles (OIIOResize) may also
+        // render its whole output image, as for its RoD: the host gives it full images. (SeExpr, which didn't check
+        // the window, now fails like the others.)
+        bool supportsTiles = true; // (the default of kOfxImageEffectPropSupportsTiles)
+        {
+            const auto it = desc.props.props.find(kOfxImageEffectPropSupportsTiles);
+            if ((it != desc.props.props.end()) && !it->second.i.empty()) {
+                supportsTiles = (it->second.i[0] != 0);
+            }
+        }
+        const struct {
+            const char* what;
+            int win[4];
+        } reversed[] = {
+            { "x1 > x2", { rod[2] - 1, rod[1], rod[0] + 1, rod[3] } },
+            { "y1 > y2", { rod[0], rod[3] - 1, rod[2], rod[1] + 1 } },
+        };
+        for (const auto& r : reversed) {
+            {
+                std::vector<uint8_t> v(out->pixelRowBytes * out->rows);
+                fillUnwrittenV(v, npix * on, gDepth);
+                setPackedPixels(out, v);
+            }
+            PropSet ra = makeRenderInArgs(t, kW, kH);
+            int rwin[4] = { r.win[0], r.win[1], r.win[2], r.win[3] };
+            pSetIntN(PH(&ra), kOfxImageEffectPropRenderWindow, 4, rwin);
+            std::fflush(stdout); // in case it aborts
+            st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&ra), nullptr);
+            std::string rerror;
+            const bool rposted = errorMessages(&rerror);
+            const std::vector<uint8_t> o = packedPixels(out);
+            size_t nWritten = 0;
+            for (size_t i = 0; i < npix * on; ++i) nWritten += unwrittenV(o, i, gDepth) ? 0 : 1;
+            if ((st == kOfxStatFailed) && (rposted || !persistentMessages)) {
+                std::printf("  reversed render window (%s): kOfxStatFailed, %s\n", r.what, rerror.c_str());
+            } else if (ok(st) && !rposted && (nWritten == 0)) {
+                std::printf("  reversed render window (%s): rendered nothing\n", r.what);
+            } else if (!supportsTiles && ok(st) && !rposted && (o == output)) {
+                std::printf("  reversed render window (%s): rendered the whole image, as for its RoD (no tiles)\n", r.what);
+            } else {
+                fail("reversed render window %d,%d,%d,%d (%s): Render = %d, %zu output values written (expected kOfxStatFailed = %d "
+                     "and an error message, nothing written%s), error: %s",
+                     rwin[0], rwin[1], rwin[2], rwin[3], r.what, st, nWritten, kOfxStatFailed,
+                     supportsTiles ? "" : ", or the render of the RoD", rposted ? rerror.c_str() : "(none)");
+            }
+        }
     }
 
     st = p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
