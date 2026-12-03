@@ -1,0 +1,19 @@
+# ThreadSanitizer suppressions for the *-tsan tests against OpenEXR, OpenColorIO and OpenImageIO built with TSan (CI's
+# linux-tsan job: IO_TESTS_TSAN_SUPPRESSIONS=tests/tsan-libs.supp, #471). Only races inside those libraries that
+# their upstream has fixed in a release newer than the one tested (TSAN_LIBS_VERSIONS: Ubuntu 26.04's). Races in
+# openfx-io's code are fixed, not suppressed. tests/tsan.supp is for uninstrumented libraries instead.
+
+# OpenEXR 3.1.13 (OpenEXRCore unpack.c:1308-1311): internal_exr_match_decode() selects the half-to-float routine on
+# its first call, through a plain `static int init_cpu_check`, which decode threads read and clear concurrently (OpenImageIO
+# 2.5's OpenEXRCoreInput::read_native_scanlines() decodes chunks in parallel_for_chunked). Both threads write the same
+# function pointer, so the race is harmless in practice. Upstream made the flag atomic in OpenEXR 3.3.0
+# (https://github.com/AcademySoftwareFoundation/openexr/commit/8c7563efa3), and fixed the race fully in 3.5.3
+# (https://github.com/AcademySoftwareFoundation/openexr/pull/2699, issue
+# https://github.com/AcademySoftwareFoundation/openexr/issues/2670): the routine is chosen in a load-time
+# constructor. No 3.1.x or 3.2.x release has either fix. The entry also covers the write of that function pointer
+# (half_to_float_buffer, by choose_half_to_float_impl(), called from it) against its reads by the unpack routines.
+# What it hides: any other race of which one side is in internal_exr_match_decode(), which otherwise only reads its
+# arguments and the fields of the decode pipeline that its caller owns.
+# (test-oiio-layer-menu-tsan, run 47111673953)
+# Remove this entry when TSAN_LIBS_VERSIONS (.github/workflows/ci.yml, linux-tsan) has OpenEXR >= 3.5.3.
+race:internal_exr_match_decode

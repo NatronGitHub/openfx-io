@@ -136,9 +136,11 @@ jobs:
         run: |
           sudo apt-get update
           # fonts-freefont-ttf: FreeMono, one of the default fonts of OpenImageIO (DroidSans, cour, Courier New, FreeMono),
-          # for OIIOText (io-hostdemo); python3-dev, nanobind and NumPy: openfx's ofxh module, the host of io-hostdemo
+          # for OIIOText (io-hostdemo); python3-dev, nanobind and NumPy: openfx's ofxh module, the host of io-hostdemo;
+          # libegl-mesa0 and libgl1-mesa-dri: Mesa's EGL and llvmpipe, the offscreen OpenGL context of the V1 overlay
+          # draws (test-ofx14-overlays-glctx, test-ofx14-full-overlays-glctx, #575)
           sudo apt-get install -y cmake bison flex libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
-            libgl-dev libegl-dev liblcms2-dev libraw-dev libwebp-dev libtiff-dev libopenjp2-7-dev libpng-dev \
+            libgl-dev libegl-dev libegl-mesa0 libgl1-mesa-dri liblcms2-dev libraw-dev libwebp-dev libtiff-dev libopenjp2-7-dev libpng-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg patchelf libexpat1-dev fonts-freefont-ttf \
             python3-dev python3-nanobind nanobind-dev python3-numpy
       - name: Configure a source archive (no .git, no submodules)
@@ -185,6 +187,11 @@ jobs:
           cmake --build build -j4
           # installs Bundle/IO.ofx.bundle
           cmake --install build
+          # the V1 overlay draws with an OpenGL context (#575): both -glctx tests must be registered (CMake drops them,
+          # with only a status line, if it doesn't find OpenGL::EGL)
+          glctx=$(ctest --test-dir build -N -R '[-]glctx$')
+          grep -q '^Total Tests: 2$' <<< "$glctx" \
+            || { echo "$glctx"; echo "::error::test-ofx14-overlays-glctx and test-ofx14-full-overlays-glctx are not both registered (OpenGL::EGL?)"; exit 1; }
       - name: Check the installed bundle (linuxCheckBundle.sh)
         # openfx's linuxCheckBundle.sh (OFX_LINUX_CHECK_BUNDLE): no bundled system library, no GLIBC_PRIVATE, GLIBC_ABI_*,
         # DT_RELR or unnumbered version need, only $ORIGIN rpaths (or OFX_ABI_RPATH_ALLOW's). This build uses
@@ -341,7 +348,8 @@ jobs:
     # OpenImageIO built with TSan (#471), at the versions of Ubuntu 26.04's packages (TSAN_LIBS_VERSIONS). Ubuntu's own
     # packages are not built with TSan: TSan can't see their synchronisation and reports false races, which
     # tests/tsan.supp can't suppress for OpenEXR and OpenColorIO without hiding their mutexes ("unlock of an unlocked
-    # mutex"). Built with TSan, they need no suppression (IO_TESTS_TSAN_SUPPRESSIONS empty), and races between
+    # mutex"). Built with TSan, they need only tests/tsan-libs.supp (IO_TESTS_TSAN_SUPPRESSIONS): races inside them
+    # that a newer upstream release fixes, such as OpenEXR 3.1.13's half-to-float selection (run 47111673953). Races between
     # openfx-io's code and theirs are found. The other libraries (Imath, FFmpeg, LibRaw...) are Ubuntu's: openfx-io's
     # tests don't rely on their synchronisation. OpenColorIO < 2.6 (2.5.1) also keeps the GetEnvVariable() race that
     # test-ocio-processor-cache-tsan checks (#461).
@@ -361,6 +369,7 @@ jobs:
     env:
       # the versions of Ubuntu 26.04's libopenexr-dev (3.1.13), libopencolorio-dev (2.5.1) and libopenimageio-dev
       # (2.5.19.1); their SHA-256 are in tsan_libs_build.sh
+      # (a version change: review tests/tsan-libs.supp, whose entries name the release that makes each one unneeded)
       TSAN_LIBS_VERSIONS: openexr=3.1.13 opencolorio=2.5.1 openimageio=2.5.19.1
       # their compile flags (part of the cache key): -O2 as Ubuntu's packages, -g1 for the line numbers of TSan's stacks
       TSAN_LIBS_FLAGS: -fsanitize=thread -O2 -g1
@@ -417,11 +426,12 @@ jobs:
       - name: Build the TSan tests (C++17, CMake, IO_TESTS_SANITIZERS)
         run: |
           # OFX_IO_REQUIRE_ALL: a missing library fails here, instead of silently dropping its tests.
-          # IO_TESTS_TSAN_SUPPRESSIONS empty: no tests/tsan.supp (its entries are for uninstrumented libraries).
+          # IO_TESTS_TSAN_SUPPRESSIONS: tests/tsan-libs.supp, not tests/tsan.supp (its entries are for uninstrumented
+          # libraries).
           # OIIO_THREAD_ALLOW_DCLP=0: as for TSanLibs' OpenImageIO, for the inline code of its thread.h.
           # Unix Makefiles: the target list below parses their help target.
           cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DOFX_IO_WITH_SEEXPR=OFF \
-            -DIO_TESTS_SANITIZERS=ON -DIO_TESTS_TSAN_SUPPRESSIONS= -DCMAKE_PREFIX_PATH="$PWD/TSanLibs" \
+            -DIO_TESTS_SANITIZERS=ON -DIO_TESTS_TSAN_SUPPRESSIONS="$PWD/tests/tsan-libs.supp" -DCMAKE_PREFIX_PATH="$PWD/TSanLibs" \
             -DCMAKE_CXX_FLAGS=-DOIIO_THREAD_ALLOW_DCLP=0
           # only the TSan programs (*_tsan, *_tsan_debug), from the "... <target>" lines of the generated Makefiles'
           # help target

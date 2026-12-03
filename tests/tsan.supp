@@ -2,7 +2,7 @@
 # Only races that a library orders with its own synchronisation, which TSan can't see in code that is
 # not built with TSan. Races in openfx-io's code are fixed, not suppressed. Seen with Ubuntu 26.04's libraries (CI's
 # linux-sanitizers job, runs 45729104322, 45748061028 and 45748096175; CI's weekly linux-tsan job runs the TSan tests
-# against TSan-built libraries, without this file, #471). macOS doesn't report them: TSan's
+# against TSan-built libraries, with tests/tsan-libs.supp instead of this file, #471). macOS doesn't report them: TSan's
 # ignore_noninstrumented_modules defaults to 1 on Darwin, so accesses from uninstrumented libraries (MacPorts'
 # OpenImageIO, OpenEXR, OpenColorIO...) are ignored there.
 #
@@ -37,5 +37,5 @@ called_from_lib:libOpenImageIO_Util.so
 # renders give those reports; test-exr-tsan, test-exr-multiplanar-tsan, test-exr-tsan-debug) don't pass with Ubuntu's
 # libraries: CI's linux-sanitizers job excludes them (ctest -E in .github/workflows/ci.yml). CI's linux-tsan job
 # (weekly and manual runs) runs all the TSan tests against OpenEXR, OpenColorIO and OpenImageIO built with TSan (#471,
-# .github/workflows/tsan_libs_build.sh), without this file (IO_TESTS_TSAN_SUPPRESSIONS empty). They also run on
+# .github/workflows/tsan_libs_build.sh), with tests/tsan-libs.supp instead of this file. They also run on
 # macOS, where TSan ignores uninstrumented libraries.
