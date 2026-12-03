@@ -405,8 +405,13 @@ OCIODisplayPlugin::OCIODisplayPlugin(OfxImageEffectHandle handle)
     _gamma = fetchDoubleParam(kParamGamma);
     _channel = fetchChoiceParam(kParamChannelSelector);
     assert(_display && _view && _gain && _gamma && _channel);
-    _display = fetchStringParam(kParamDisplay);
-    _view = fetchStringParam(kParamView);
+    // (#544; before _ocio is set, so that changedParam() ignores the changes that a host may report, #549)
+    GenericOCIO::removeSavedKeys(_view);
+    if (gHostIsNatron) {
+        _displayChoice = fetchChoiceParam(kParamDisplayChoice);
+        _viewChoice = fetchChoiceParam(kParamViewChoice);
+        GenericOCIO::removeSavedKeys(_viewChoice);
+    }
 
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     setSupportsOpenGLAndTileInfo();
@@ -420,8 +425,6 @@ OCIODisplayPlugin::OCIODisplayPlugin(OfxImageEffectHandle handle)
     if (gHostIsNatron) {
         _display->setIsSecretAndDisabled(true);
         _view->setIsSecretAndDisabled(true);
-        _displayChoice = fetchChoiceParam(kParamDisplayChoice);
-        _viewChoice = fetchChoiceParam(kParamViewChoice);
         // the choice menu can only be modified in Natron
         // Natron supports changing the entries in a choiceparam
         // Nuke (at least up to 8.0v3) does not
@@ -514,8 +517,8 @@ OCIODisplayPlugin::viewsAtTime(const OCIO::ConstConfigRcPtr& config,
 }
 
 // (The menu has the views for the input colorspace at the time of the last change of the input colorspace, the
-// display or the config: it is not rebuilt when the time changes, even if the input colorspace is animated. Its
-// indices always map to its own entries.)
+// display or the config. These params don't animate (#544), but one may have an expression: the menu is not rebuilt
+// when the time changes, since OFX has no action for that. Its indices always map to its own entries.)
 void
 OCIODisplayPlugin::refreshViewMenu(double time,
                                    bool setDefaultIfInvalid)
@@ -1207,7 +1210,9 @@ OCIODisplayPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         if (display) {
             param->setDefault(view);
         }
-        param->setAnimates(true);
+        // (like the input colorspace, #544: the View menu is built for the input colorspace and the display at the time
+        // of their last edit, see refreshViewMenu())
+        param->setAnimates(false);
         if (page) {
             page->addChild(*param);
         }
@@ -1223,10 +1228,9 @@ OCIODisplayPluginFactory::describeInContext(ImageEffectDescriptor& desc,
             // param->setEnabled(false); // done in constructor
         }
         // The view string param is saved and rendered, and the menu shows it (viewCheck()): the menu is not saved,
-        // and its entries depend on the input colorspace (#354). Its keys never changed the view string param (an
-        // edit of the menu sets its value), so it doesn't animate. (Natron still restores the value of a param saved
-        // before it was made non-persistent, Engine/Node.cpp loadKnob(), before kOfxActionCreateInstance, whose
-        // viewCheck() then sets the menu from the string.)
+        // and its entries depend on the input colorspace (#354). (Natron still restores the value, and the keys, of a
+        // param saved before it was made non-persistent and non-animating, Engine/Node.cpp loadKnob(), before
+        // kOfxActionCreateInstance, whose removeSavedKeys() and viewCheck() then set the menu from the string.)
         param->setAnimates(false);
         param->setIsPersistent(false);
         if (page) {

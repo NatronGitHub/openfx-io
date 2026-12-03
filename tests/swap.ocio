@@ -1,4 +1,4 @@
-# OpenColorIO config of the tests of animated colorspaces (ocio_colorspace_anim_test, hostdemo/run.sh):
+# OpenColorIO config of the tests of the colorspace params (ocio_static_params_test, hostdemo/run.sh):
 # xN is N times the reference (x1), so that converting from xN to xM multiplies by N / M.
 ocio_profile_version: 2
 search_path: ""

@@ -40,12 +40,8 @@
    texture_paint - Similar to matte_paint but for painting textures for 3D objects (see the description of texture painting in SPI’s pipeline)
  */
 
-#include <algorithm> // std::find, std::sort
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
-#include <map>
 #include <utility> // std::swap
 #ifdef DEBUG
 #include <cstdio>
@@ -285,7 +281,6 @@ GenericOCIO::GenericOCIO(ImageEffect* parent,
 #ifdef OFX_OCIO_CHOICE
     , _choiceIsOk(true)
     , _choiceFileName()
-    , _choiceAnimSynced(true)
 #endif
     , _contextKeys()
     , _contextValues()
@@ -308,7 +303,6 @@ GenericOCIO::GenericOCIO(ImageEffect* parent,
         Side& side = _sides[i];
         side.str = i ? _outputSpace : _inputSpace;
         side.choice = side.str ? _parent->fetchChoiceParam(i ? kOCIOParamOutputSpaceChoice : kOCIOParamInputSpaceChoice) : NULL;
-        side.initialIndex = -1;
         side.strExpression.reset();
         side.choiceExpression.reset();
     }
@@ -335,23 +329,24 @@ GenericOCIO::GenericOCIO(ImageEffect* parent,
         }
     }
 #endif
-    // setup the GUI
-    // setValue() may be called from createInstance, according to
-    // http://openfx.sourceforge.net/Documentation/1.3/ofxProgrammingReference.html#SettingParams
-    // (this only sets the values of the menus, see Side in GenericOCIO.h)
-    refreshInputAndOutputState(0.);
-#if defined(OFX_IO_USING_OCIO) && defined(OFX_OCIO_CHOICE)
-    _choiceAnimSynced = true;
+#ifdef OFX_IO_USING_OCIO
+    // the keys that a project saved when these params animated may have (#544, see removeSavedKeys())
+    removeSavedKeys(_inputSpace);
+    removeSavedKeys(_outputSpace);
+#ifdef OFX_OCIO_CHOICE
     for (int i = 0; i < 2; ++i) {
-        Side& side = _sides[i];
-        if (side.str) {
-            side.choice->getValue(side.initialIndex);
-            if (choiceMirrorsString(side) && (numKeys(side.str) > 0)) {
-                _choiceAnimSynced = false;
-            }
-        }
+        removeSavedKeys(_sides[i].choice);
     }
 #endif
+    for (int i = 0; i < kContextVariables; ++i) {
+        removeSavedKeys(_contextKeys[i]);
+        removeSavedKeys(_contextValues[i]);
+    }
+#endif
+    // setup the GUI
+    // setValue() may be called from createInstance (OFX ofxParameter.rst, "Setting Parameters")
+    // (this only sets the values of the menus, see Side in GenericOCIO.h)
+    refreshInputAndOutputState(0.);
 #ifndef OFX_IO_USING_OCIO
     (void)menu;
 #endif
@@ -675,56 +670,12 @@ GenericOCIO::resetExpressionCache()
 
 #ifdef OFX_IO_USING_OCIO
 namespace {
-// OFX doesn't say how string and choice params are interpolated, but their value can only depend on their keys (in
-// Natron, it is held from a key to the next one, and before the first key it is that of the first key): two params
-// with keys at the same times, with the same values, have the same value at all times.
-
-// (key times are compared exactly: Natron keeps keys at their exact times, even less than 1e-6 apart, but its OFX key
-// list only reports the first of the keys less than 1e-6 apart, OfxKeyFrames_compare in Engine/OfxParamInstance.cpp)
-bool
-containsTime(const std::vector<double>& times,
-             double t)
-{
-    return std::find(times.begin(), times.end(), t) != times.end();
-}
-
-// Natron's OFX key list only reports the first of the keys less than this apart (see above): the others are hidden
-// from GenericOCIO
-constexpr double kNatronKeyTimeEpsilon = 1e-6;
-
-// true if t is less than kNatronKeyTimeEpsilon from one of times
-bool
-nearAny(const std::vector<double>& times,
-        double t)
-{
-    for (double u : times) {
-        if (std::fabs(u - t) < kNatronKeyTimeEpsilon) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-template <typename ParamT>
-std::vector<double>
-getKeyTimes(ParamT* p)
-{
-    std::vector<double> times;
-    const unsigned int n = numKeys(p);
-    times.reserve(n);
-    for (unsigned int i = 0; i < n; ++i) {
-        times.push_back(p->getKeyTime((int)i));
-    }
-
-    return times;
-}
 
 // Natron reports two keys, at times 0 and 1, for a param that has an expression (e.g. that of "Link to"), whatever
-// its keys (so that a plug-in sees that its value may vary): setting or deleting keys at these times would change the
-// param's real keys. (A param linked by paste-link or clone has the keys of its master.) String and choice values are
-// held from a key to the next one: if the value is not that of the key at 0 before time 0.5, or that of the key at 1
-// after it, the param has an expression. (Natron reads a string param at floor(time + 0.5), see
+// its keys (so that a plug-in sees that its value may vary), even if the param doesn't animate. (A param linked by
+// paste-link or clone has the keys of its master.) String and choice values are held from a key to the next one: if
+// the value is not that of the key at 0 before time 0.5, or that of the key at 1 after it, the param has an
+// expression. (Natron reads a string param at floor(time + 0.5), see
 // OfxStringInstance::get(): no sample is in [0.5, 1). An expression that has these values at the times sampled here
 // is not detected: e.g. the value of a "Link to" choice param doesn't depend on the time (NatronGitHub/Natron#1336), so
 // that its menu gets keys at 0 and 1, with that value, which changes nothing.)
@@ -799,409 +750,59 @@ colorspaceOfIndex(const OCIOMenuEntries& menu,
     return string();
 }
 
-// The colorspaces of a param, at the time of a change: its keys, if it has any, and its value at that time
-struct ColorspaceAnimation {
-    std::vector<std::pair<double, string>> keys; // (time, colorspace), in time order; empty if not animated
-    string value; // at the time of the change
-};
-
-// The value of a string param's key at time t (or, if t is not a key time, the value it has from time t on). Natron
-// reads a string param at the frame floor(time + 0.5) (OfxStringInstance::get()), but sets keys at any time (e.g.
-// from a script): there, a key at a fractional time is read at the next frame (it can't be read if another key is at
-// or before that frame), except the first key, whose value is also that of the param before it. Other hosts read
-// it at its time.
-string
-stringAtKeyTime(StringParam* str,
-                double t)
-{
-    double readTime = t;
-    if (getImageEffectHostDescription()->isNatron) {
-        const bool beforeKeys = (numKeys(str) == 0) || (t <= str->getKeyTime(0));
-        readTime = beforeKeys ? std::floor(t) : std::ceil(t);
-    }
-    string v;
-    str->getValueAtTime(readTime, v);
-
-    return v;
-}
-
-// the keys of a string param (time, colorspace), in time order (see stringAtKeyTime())
-std::vector<std::pair<double, string>>
-getStringKeys(StringParam* str)
-{
-    std::vector<std::pair<double, string>> keys;
-    const std::vector<double> times = getKeyTimes(str);
-    for (size_t i = 0; i < times.size(); ++i) {
-        keys.push_back(std::make_pair(times[i], stringAtKeyTime(str, times[i])));
-    }
-
-    return keys;
-}
-
-ColorspaceAnimation
-getStringAnimation(StringParam* str,
-                   double time)
-{
-    ColorspaceAnimation a;
-    str->getValueAtTime(time, a.value);
-    a.keys = getStringKeys(str);
-
-    return a;
-}
-
-// the colorspaces of the choice's keys and value (those of the menu entries; a key without a menu entry is skipped)
-ColorspaceAnimation
-getChoiceAnimation(const OCIOMenuEntries& menu,
-                   ChoiceParam* choice,
-                   double time)
-{
-    ColorspaceAnimation a;
-    int index;
-    choice->getValueAtTime(time, index);
-    a.value = colorspaceOfIndex(menu, index);
-    const std::vector<double> times = getKeyTimes(choice);
-    for (size_t i = 0; i < times.size(); ++i) {
-        choice->getValueAtTime(times[i], index);
-        const string v = colorspaceOfIndex(menu, index);
-        if (!v.empty()) {
-            a.keys.push_back(std::make_pair(times[i], v));
-        }
-    }
-
-    return a;
-}
-
-// true if two colorspaces are the same, or (if byMenu) have the same menu entry (e.g. the role "scene_linear" and its
-// colorspace "linear": the menu entries have canonical names)
-bool
-sameColorspace(const OCIOMenuEntries& menu,
-               const string& a,
-               const string& b,
-               bool byMenu)
-{
-    if (a == b) {
-        return true;
-    }
-    if (!byMenu) {
-        return false;
-    }
-    const int index = colorspaceIndex(menu, a);
-
-    return (index >= 0) && (index == colorspaceIndex(menu, b));
-}
-
-// The key time of an element of getKeyTimes() or getStringKeys()
-double
-keyTime(double t)
-{
-    return t;
-}
-
-double
-keyTime(const std::pair<double, string>& key)
-{
-    return key.first;
-}
-
-// the most passes of deleteKeysUntilStable()
-constexpr int kMaxRevealPasses = 100;
-
-// In Natron, deleting a key reveals the next key if it was less than kNatronKeyTimeEpsilon after it (it was hidden
-// from GenericOCIO), which may have to be deleted too. Delete the keys of p (keysOf(p), from the last one) for which
-// shouldDelete(key) is true, then again for the keys that are then reported, until none is deleted (at most
-// kMaxRevealPasses passes). Returns the keys that were read last. shouldDelete is called again for the same keys on
-// each pass: it may record the keys that it keeps (e.g. in applyStringKeys()), if recording a key twice is harmless.
-template <typename ParamT, typename Key, typename Pred>
-std::vector<Key>
-deleteKeysUntilStable(ParamT* p,
-                      std::vector<Key> (*keysOf)(ParamT*),
-                      Pred shouldDelete)
-{
-    std::vector<Key> keys;
-    for (int pass = 0; pass < kMaxRevealPasses; ++pass) {
-        keys = keysOf(p);
-        bool deleted = false;
-        for (size_t i = keys.size(); i > 0; --i) {
-            if (shouldDelete(keys[i - 1])) {
-                p->deleteKeyAtTime(keyTime(keys[i - 1]));
-                deleted = true;
-            }
-        }
-        if (!deleted) {
-            break;
-        }
-    }
-
-    return keys;
-}
-
-// the options of applyStringKeys() (a bitmask)
-enum class StringKeys : unsigned {
-    none = 0,
-    deleteOthers = 1, //< delete the param's keys at other times
-    fromMenu = 2, //< the keys come from the menu
-    exactTimes = 4, //< don't move a key to a nearby key of the param
-};
-
-} // namespace
-
-template <>
-struct IsFlagEnum<StringKeys> : std::true_type {}; // (in the namespace of IsFlagEnum)
-
-namespace {
-
-// Give the string param the keys of target (time, colorspace), or the colorspace value if target has no keys (it then
-// has no keys). With deleteOthers, its keys at other times are deleted, except, with fromMenu (target comes from the
-// menu), those whose colorspace has no menu entry (and thus no key in the menu); fromMenu also compares the
-// colorspaces by menu entry. The keys are deleted first, then set in time order: a key that is not in the param or
-// whose colorspace differs, and every key after the first key that is added or deleted, with the string it had (read
-// before any change; a key whose new colorspace is the same keeps its name, e.g. "x1" is not replaced by its role
-// "scene_linear"). In Natron before 2.6 (without NatronGitHub/Natron#1291), a key of a string param holds its index in
-// the param's keys sorted by time (which indexes their strings), which is not updated when an earlier key is added or
-// deleted, so that the later keys then have other strings (NatronGitHub/Natron#1290): setting them again, in time
-// order, fixes them. Elsewhere, this gives them their own values. In an edit block (Swap Colorspaces), Natron's undo
-// command records every key that a plug-in sets: from Natron 2.6, a key set to its own string is a modification if it
-// is the first or the last key and its neighbour has another string (the curve's derivatives are compared too), which
-// undo sets back to the same string; without it, such a key is recorded as added, and undo removes it.
+// Before #544, the colorspace params and the like (see removeSavedKeys() in GenericOCIO.h) animated. A project saved
+// then may have keys for them, which Natron (RB-2.6) restores whatever kOfxParamPropAnimates: Node::loadKnob()
+// (Engine/Node.cpp) clones the saved knob's curves (Knob<T>::cloneAndUpdateGui(), Engine/KnobImpl.h), before
+// kOfxActionCreateInstance (OfxEffectInstance::createOfxImageEffectInstance(), Engine/OfxEffectInstance.cpp). The
+// param then follows its keys, which the user can neither edit (with animation disabled, Knob<T>::setValue() sets no
+// key, Engine/KnobImpl.h) nor delete (Natron shows no animation menu, Gui/KnobGui.cpp), NatronGitHub/Natron#2341
+// (fixed by NatronGitHub/Natron#2342, which drops them on load). OFX says nothing about this case (ofxParameter.rst,
+// "Parameter Persistence"). The param gets the value of its first key, which doesn't depend on the time at which the
+// project is loaded (a string or choice value before the first key is that of the first key; Natron reads a string
+// param at floor(time + 0.5), still before it), and its keys are deleted.
+// This is best effort: ofxParameter.rst ("Setting Parameters") lets a plug-in set params in kOfxActionCreateInstance,
+// but ofxParam.h says of paramDeleteAllKeys "V1.4: This function can be called the ::kOfxActionInstanceChanged
+// action". Natron accepts it there (deleteAllKeys(), Engine/OfxParamInstance.cpp); a host that refuses it (an error
+// status, or no paramDeleteAllKeys) keeps the keys, and the instance is still created.
+// A param with an expression (see hasExpressionKeys()) is not changed. (During a Natron project load, expressions
+// and links are restored after every node is created, Engine/NodeGroupSerialization.cpp: a saved param has none yet,
+// its keys are deleted, and its expression then works as before. This case is that of a duplicated node.)
+template <typename T, typename ParamT>
 void
-applyStringKeys(const OCIOMenuEntries& menu,
-                StringParam* str,
-                const ColorspaceAnimation& target,
-                StringKeys options)
+removeSavedKeysT(ParamT* p)
 {
-    const bool deleteOthers = has(options, StringKeys::deleteOthers);
-    const bool fromMenu = has(options, StringKeys::fromMenu);
-    ColorspaceAnimation old;
-    old.keys = getStringKeys(str);
-    if (target.keys.empty()) {
-        if (!old.keys.empty()) {
-            str->deleteAllKeys();
-        }
-        string value;
-        str->getValue(value);
-        if (!sameColorspace(menu, value, target.value, fromMenu)) {
-            str->setValue(target.value);
-        }
-
+    if (!p) {
         return;
     }
-    // the keys of the param after the change, and the time of the first key that is added or deleted
-    std::map<double, string> keys;
-    double firstChange = std::numeric_limits<double>::infinity();
-    for (size_t i = 0; i < old.keys.size(); ++i) {
-        keys[old.keys[i].first] = old.keys[i].second;
-    }
-    // The time of the param's key that each key of target sets: the key at the same time, else, without exactTimes and
-    // deleteOthers, the nearest key less than 1e-6 away that no other key of target sets (a new key there would
-    // be hidden from GenericOCIO: Natron's OFX key list only reports the first of the keys less than 1e-6 apart), else
-    // its own time. With deleteOthers (target is the menu, whose reported keys are at least 1e-6 apart), the
-    // param's other keys are deleted, including those less than 1e-6 from a key of target that have no menu entry;
-    // a key that is then reported (it was less than 1e-6 after a deleted one, hidden from GenericOCIO and from the
-    // menu) is kept, unless it is less than 1e-6 from a key of target, and the menu gets it.
-    std::vector<double> times(target.keys.size());
-    std::vector<bool> oldUsed(old.keys.size(), false);
-    std::vector<bool> matched(target.keys.size(), false);
-    for (size_t j = 0; j < target.keys.size(); ++j) {
-        times[j] = target.keys[j].first;
-        for (size_t i = 0; i < old.keys.size(); ++i) {
-            if (!oldUsed[i] && (old.keys[i].first == times[j])) {
-                oldUsed[i] = true;
-                matched[j] = true;
-                break;
-            }
-        }
-    }
-    for (size_t j = 0; !has(options, StringKeys::exactTimes) && !deleteOthers && (j < target.keys.size()); ++j) {
-        int nearestIndex = -1;
-        for (size_t i = 0; !matched[j] && (i < old.keys.size()); ++i) {
-            const double d = std::fabs(old.keys[i].first - times[j]);
-            if (!oldUsed[i] && (d < kNatronKeyTimeEpsilon) && ((nearestIndex < 0) || (d < std::fabs(old.keys[nearestIndex].first - times[j])))) {
-                nearestIndex = (int)i;
-            }
-        }
-        if (nearestIndex >= 0) {
-            oldUsed[nearestIndex] = true;
-            times[j] = old.keys[nearestIndex].first;
-        }
-    }
-    if (deleteOthers) {
-        for (size_t i = old.keys.size(); i > 0; --i) {
-            const double t = old.keys[i - 1].first;
-            if (oldUsed[i - 1] || (fromMenu && !nearAny(times, t) && (colorspaceIndex(menu, old.keys[i - 1].second) < 0))) {
-                continue;
-            }
-            str->deleteKeyAtTime(t);
-            keys.erase(t);
-            firstChange = std::min(firstChange, t);
-        }
-        // (a key less than 1e-6 after a deleted one is then reported: keep it, unless it is less than 1e-6 from a key of
-        // target, and delete it then, which may report another one)
-        deleteKeysUntilStable(str, &getStringKeys, [&](const std::pair<double, string>& key) {
-            const double t = key.first;
-            if ((keys.find(t) != keys.end()) || containsTime(times, t)) {
-                return false;
-            }
-            if (!nearAny(times, t)) {
-                keys[t] = key.second;
-
-                return false;
-            }
-            firstChange = std::min(firstChange, t);
-
-            return true;
-        });
-    }
-    std::map<double, string> before = keys;
-    for (size_t j = 0; j < target.keys.size(); ++j) {
-        const double t = times[j];
-        if (before.find(t) == before.end()) {
-            firstChange = std::min(firstChange, t);
-        }
-        keys[t] = target.keys[j].second;
-    }
-    for (std::map<double, string>::const_iterator it = keys.begin(); it != keys.end(); ++it) {
-        std::map<double, string>::const_iterator itOld = before.find(it->first);
-        const bool same = (itOld != before.end()) && sameColorspace(menu, itOld->second, it->second, fromMenu);
-        if (same && (it->first < firstChange)) {
-            continue;
-        }
-        str->setValueAtTime(it->first, same ? itOld->second : it->second);
-    }
-}
-
-// Give the choice menu the colorspaces of a: its keys (only those that differ are set, and the others are deleted),
-// or its value if it has none. A colorspace that has no menu entry is
-// skipped: colorspaceCheck() then shows the string param instead of the menu.
-void
-setChoiceAnimation(const OCIOMenuEntries& menu,
-                   ChoiceParam* choice,
-                   const ColorspaceAnimation& a,
-                   bool animates)
-{
-    if (animates && !a.keys.empty()) {
-        // (the menu gets the exact key times of a: its keys at other times, even less than 1e-6 away, are deleted
-        // first)
-        std::vector<double> times;
-        for (size_t i = 0; i < a.keys.size(); ++i) {
-            if (colorspaceIndex(menu, a.keys[i].second) >= 0) {
-                times.push_back(a.keys[i].first);
-            }
-        }
-        if (!times.empty()) {
-            // (a key less than 1e-6 after a deleted one is then reported: delete it too, until the menu has no key at
-            // other times)
-            const std::vector<double> oldTimes = deleteKeysUntilStable(choice, &getKeyTimes<ChoiceParam>, [&](double t) {
-                return !containsTime(times, t);
-            });
-            for (size_t i = 0; i < a.keys.size(); ++i) {
-                const double t = a.keys[i].first;
-                const int index = colorspaceIndex(menu, a.keys[i].second);
-                if (index < 0) {
-                    continue;
-                }
-                if (containsTime(oldTimes, t)) {
-                    int old;
-                    choice->getValueAtTime(t, old);
-                    if (old == index) {
-                        continue;
-                    }
-                }
-                choice->setValueAtTime(t, index);
-            }
-
+    try {
+        if ((numKeys(p) == 0) || hasExpressionKeys(p)) {
             return;
         }
-    }
-    if (numKeys(choice) > 0) {
-        choice->deleteAllKeys();
-    }
-    const int index = colorspaceIndex(menu, a.value);
-    if (index < 0) {
-        return;
-    }
-    int old;
-    choice->getValue(old);
-    if (old != index) {
-        choice->setValue(index);
+        T v {};
+        p->getValueAtTime(p->getKeyTime(0) - 1., v);
+        p->deleteAllKeys();
+        p->setValue(v);
+    } catch (const OFX::Exception::Suite&) {
+        // (the host refused: the param keeps its keys)
+    } catch (const OFX::Exception::HostInadequate&) {
+    } catch (const std::out_of_range&) {
+        // (getKeyTime(): the host reported a key that it doesn't have)
     }
 }
 
-// the times of the keys of a and b, sorted, each once
-std::vector<double>
-mergedKeyTimes(const ColorspaceAnimation& a,
-               const ColorspaceAnimation& b)
-{
-    std::vector<double> times;
-    for (size_t i = 0; i < a.keys.size(); ++i) {
-        times.push_back(a.keys[i].first);
-    }
-    for (size_t i = 0; i < b.keys.size(); ++i) {
-        if (!containsTime(times, b.keys[i].first)) {
-            times.push_back(b.keys[i].first);
-        }
-    }
-    std::sort(times.begin(), times.end());
-
-    return times;
-}
-
-// the keys of the swap that moveNatronNearKeys() moves or drops
-struct NatronNearKeys {
-    std::vector<std::pair<double, double>> movedFrom; // (new time, original time) of the swap's keys that are moved
-    std::vector<double> owned[2]; // the keys of each side (input, output) that are moved or dropped
-};
-
-// For Swap Colorspaces in Natron, times are the times of the keys of both sides (input and output), sorted.
-// A key that a side has less than 1e-6 after a key of the other side would be hidden from GenericOCIO on the other
-// side (its OFX key list only reports the first of the keys less than 1e-6 apart). Natron reads string params at
-// frames (floor(time + 0.5)), so that the value of such a key is read from the next frame on (ceil(time)): it is set
-// there instead, on both sides, or nowhere if another key is at or before that frame (no frame reads it), and the
-// side's own key is deleted (Natron's undo doesn't restore it). Likewise for a key at a frame less than 1e-6 after
-// another one: the other one is only read before the first key, it is then set at its frame (floor(time)), else
-// nowhere. times gets the new times.
-NatronNearKeys
-moveNatronNearKeys(StringParam* input,
-                   StringParam* output,
-                   std::vector<double>& times)
-{
-    NatronNearKeys result;
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (size_t i = 1; i < times.size(); ++i) {
-            if (!(times[i] - times[i - 1] < kNatronKeyTimeEpsilon)) {
-                continue;
-            }
-            size_t moved = i;
-            double newTime = std::ceil(times[i]);
-            bool drop = (i + 1 < times.size()) && (times[i + 1] <= newTime);
-            if (newTime == times[i]) {
-                // (times[i] is at a frame: times[i - 1] is only read before the first key)
-                moved = i - 1;
-                newTime = std::floor(times[i - 1]);
-                drop = (i - 1 > 0);
-            }
-            for (int side = 0; side < 2; ++side) {
-                if (containsTime(getKeyTimes(side ? output : input), times[moved])) {
-                    result.owned[side].push_back(times[moved]);
-                }
-            }
-            if (drop) {
-                times.erase(times.begin() + moved);
-            } else {
-                // (read the values at the original time, see stringAtKeyTime())
-                result.movedFrom.push_back(std::make_pair(newTime, times[moved]));
-                times[moved] = newTime;
-            }
-            changed = true;
-
-            break;
-        }
-    }
-
-    return result;
-}
 } // namespace
+
+void
+GenericOCIO::removeSavedKeys(StringParam* p)
+{
+    removeSavedKeysT<string>(p);
+}
+
+void
+GenericOCIO::removeSavedKeys(ChoiceParam* p)
+{
+    removeSavedKeysT<int>(p);
+}
 
 bool
 GenericOCIO::isUserInputColorspaceEdit(const InstanceChangedArgs& args,
@@ -1272,36 +873,6 @@ GenericOCIO::choiceHasExpression(Side& side)
     return cachedExpression(_instanceChangedDepth > 0, side.choiceExpression, side.choice);
 }
 
-// In a host that animates strings and choices (Natron), the menus have the same keys as the string params, with the
-// same colorspaces: the string params are rendered and saved, and the menus show them and are used to edit them.
-// Else, they are not keyed together: in a host that doesn't animate strings, e.g., only the menus can have keys, and
-// the string params get the colorspace of the last edit of a menu. A string param or a menu with an expression (see
-// hasExpressionKeys()) is not keyed with the other.
-bool
-GenericOCIO::choiceMirrorsString(Side& side)
-{
-    const ImageEffectHostDescription* host = getImageEffectHostDescription();
-
-    return mainConfig() && _choiceIsOk && host && host->supportsStringAnimation && host->supportsChoiceAnimation && !strHasExpression(side) && !choiceHasExpression(side);
-}
-
-// Give the menus the keys of the string params, and set _choiceAnimSynced. Only in an instance changed action (see
-// InstanceChanged).
-void
-GenericOCIO::syncChoicesFromStrings()
-{
-    assert(_instanceChangedDepth > 0);
-    SettingColorspaces setting(this);
-    for (int i = 0; i < 2; ++i) {
-        Side& side = _sides[i];
-        if (side.str && choiceMirrorsString(side)) {
-            // (without keys, the value at any time is the param's value)
-            setChoiceAnimation(menuEntries(), side.choice, getStringAnimation(side.str, 0.), true);
-        }
-    }
-    _choiceAnimSynced = true;
-}
-
 // Show the menu of a colorspace and hide its string param, or (if !menu) the other way round
 static void
 showColorspaceMenu(StringParam* str,
@@ -1317,12 +888,9 @@ showColorspaceMenu(StringParam* str,
 #endif
 }
 
-// Show the menu (and hide the string param) if the string's colorspace at time is in the menu, and set the menu: in an
-// instance changed action (see InstanceChanged), if choiceMirrorsString(), give it the string's keys; else set its
-// value at time (a key if it has keys, only in an instance changed action, and if it has no expression, which would
-// hide the key), only if it differs (to avoid an infinite loop on bad hosts, for examples those which don't set
-// args.reason correctly). A value set outside of an instance changed action is the value that the menu shows until
-// it has the string's keys (initialIndex, see Side in GenericOCIO.h).
+// Show the menu (and hide the string param) if the string's colorspace at time is in the menu, and set the menu's value
+// to it, only if it differs (to avoid an infinite loop on bad hosts, for examples those which don't set args.reason
+// correctly), and not if the menu has an expression (see hasExpressionKeys(): its value is that of the expression)
 void
 GenericOCIO::colorspaceCheck(Side& side,
                              double time)
@@ -1341,26 +909,12 @@ GenericOCIO::colorspaceCheck(Side& side,
     string name;
     str->getValueAtTime(time, name);
     const int index = colorspaceIndex(menuEntries(), name);
-    const bool inInstanceChanged = (_instanceChangedDepth > 0);
-    if (inInstanceChanged && _choiceAnimSynced && choiceMirrorsString(side)) {
-        SettingColorspaces setting(this);
-        setChoiceAnimation(menuEntries(), choice, getStringAnimation(str, time), true);
-    } else if (index >= 0) {
+    if (index >= 0) {
         int indexOld;
         choice->getValueAtTime(time, indexOld);
-        if (indexOld != index) {
+        if ((indexOld != index) && !choiceHasExpression(side)) {
             SettingColorspaces setting(this);
-            if (numKeys(choice) == 0) {
-                choice->setValue(index);
-                if (!inInstanceChanged) {
-                    side.initialIndex = index;
-                }
-            } else if (inInstanceChanged && !choiceHasExpression(side)) {
-                // (setValue() would set a key at the host's current time; a key less than 1e-6 from another one would
-                // be hidden from the plug-in, see applyStringKeys(): set the other one)
-                const int k = choice->getKeyIndex(time, eKeySearchNear);
-                choice->setValueAtTime((k >= 0) ? choice->getKeyTime(k) : time, index);
-            }
+            choice->setValue(index);
         }
     }
     // (the string param if the colorspace name is not valid)
@@ -1528,44 +1082,13 @@ GenericOCIO::apply(double time,
 #endif
 }
 
-#ifdef OFX_IO_USING_OCIO
-// set a colorspace string param at time: a key if it has keys (setValue() would set it at the host's current time)
-static void
-setColorspaceAtTime(StringParam* str,
-                    double time,
-                    const string& colorspace)
-{
-    if (numKeys(str) > 0) {
-        ColorspaceAnimation a;
-        a.keys.push_back(std::make_pair(time, colorspace));
-        applyStringKeys(OCIOMenuEntries { OCIO::ConstConfigRcPtr(), OCIOColorspaceMenu::colorspaces }, str, a, StringKeys::none); // (no menu: without fromMenu)
-    } else {
-        str->setValue(colorspace);
-    }
-}
-#endif
-
 #if defined(OFX_IO_USING_OCIO) && defined(OFX_OCIO_CHOICE)
-// Set the string param of a side from its menu, after a user edit of the menu at time.
-// If choiceMirrorsString() (Natron), the string param gets all the keys of the menu, or its value if it has none.
-// OFX has no action for the deletion or the move of keys, and Natron reports them as user edits of the param at
-// various times: deleting a key (or several, one by one), at the time of each key; moving keys, at the current time
-// (curve editor) or at the new time of each key (dope sheet); pasting keys, removing the animation, restoring the
-// default value, at the current time. It also sets a key at the current time before reporting a user edit of a
-// param that has keys. So, whatever the edit, the menu's keys are what the user wants, and a menu without keys means
-// that the user removed its animation: the string param's keys are deleted. A key of the string param whose
-// colorspace has no menu entry (and thus no key in the menu) is kept.
-// This needs the menu to have the string's keys before the edit (_choiceAnimSynced, see Side in GenericOCIO.h). If
-// the user edits a menu before that, its keys come from that edit: the string param gets them, and keeps its other
-// keys, but a key with the value initialIndex (e.g. Set Key on the menu, or a pasted key with that value) gets the
-// string's colorspace at its time, which the menu should have shown; if the menu has no keys, the string param gets
-// the menu's colorspace at time (a key, if it has keys), unless it is initialIndex. So Restore default (reported as a
-// user edit, like an edit of the value) then sets a key with the default value at the current time, unless it is
-// initialIndex, where once the menus have the strings' keys it removes the animation.
-// Else, the string param gets the menu's colorspace at time: a key, if it has keys and the host animates strings,
-// else its value; e.g. if the menu has an expression (see hasExpressionKeys()), whose changes Natron reports as user
-// edits (but not the setting of the expression, NatronGitHub/Natron#1336, so that the string param doesn't get its
-// value until then). A string param with an expression is not set.
+// Set the string param of a side from its menu, after a user edit of the menu at time, if the menu's colorspace
+// differs (compared by menu entry, to avoid an infinite loop on bad hosts, for examples those which don't set
+// args.reason correctly). The menu may have an expression (see hasExpressionKeys()), whose changes Natron reports as
+// user edits (but not the setting of the expression, NatronGitHub/Natron#1336, so that the string param doesn't get
+// its value until then). A string param with an expression is not set (its value is that of the expression;
+// colorspaceCheck() then gives the menu the expression's value at that time).
 void
 GenericOCIO::changedChoice(Side& side,
                            double time)
@@ -1579,80 +1102,26 @@ GenericOCIO::changedChoice(Side& side,
         return;
     }
     SettingColorspaces setting(this);
-    const bool mirror = choiceMirrorsString(side);
-    if (strHasExpression(side)) {
-        // the string param's value is that of its expression: setting it would only add keys under the expression
-        // (colorspaceCheck() then gives the menu the expression's value at that time)
-    } else if (mirror && !_choiceAnimSynced) {
-        const ColorspaceAnimation a = getChoiceAnimation(menuEntries(), choice, time);
-        ColorspaceAnimation target;
-        if (a.keys.empty()) {
-            string old;
-            str->getValueAtTime(time, old);
-            if ((index != side.initialIndex) && (colorspaceIndex(menuEntries(), old) != index)) {
-                if (numKeys(str) > 0) {
-                    target.keys.push_back(std::make_pair(time, colorspace));
-                } else {
-                    target.value = colorspace;
-                }
-            } else {
-                str->getValue(target.value);
-            }
-        }
-        for (size_t i = 0; i < a.keys.size(); ++i) {
-            const double t = a.keys[i].first;
-            if (colorspaceIndex(menuEntries(), a.keys[i].second) == side.initialIndex) {
-                // the colorspace that the menu should have shown at that time
-                target.keys.push_back(std::make_pair(t, stringAtKeyTime(str, t)));
-            } else {
-                target.keys.push_back(a.keys[i]);
-            }
-        }
-        if (target.keys.empty() && (numKeys(str) > 0)) {
-            // (nothing changed)
-        } else {
-            applyStringKeys(menuEntries(), str, target, StringKeys::fromMenu);
-        }
-    } else if (mirror) {
-        applyStringKeys(menuEntries(), str, getChoiceAnimation(menuEntries(), choice, time), StringKeys::deleteOthers | StringKeys::fromMenu);
-    } else {
+    if (!strHasExpression(side)) {
         string old;
         str->getValueAtTime(time, old);
-        // (the colorspaces are compared by menu entry, to avoid an infinite loop on bad hosts, for examples those
-        // which don't set args.reason correctly)
         if (colorspaceIndex(menuEntries(), old) != index) {
-            setColorspaceAtTime(str, time, colorspace);
+            str->setValue(colorspace);
         }
-    }
-    if (!_choiceAnimSynced) {
-        syncChoicesFromStrings();
     }
     refreshInputAndOutputState(time);
 }
-#endif
 
-#if defined(OFX_IO_USING_OCIO) && defined(OFX_OCIO_CHOICE)
-// true if a colorspace string param that changed at time may be canonicalized, or reset to a valid colorspace,
-// at that time: if it has no keys, or a key at that time (else, e.g. after the deletion of a key, reported at the
-// time of the deleted key, this would set a key again)
-static bool
-canFixColorspaceAtTime(StringParam* str,
-                       double time)
-{
-    return (numKeys(str) == 0) || (str->getKeyIndex(time, eKeySearchNear) >= 0);
-}
-
-// Fix a colorspace string param that changed at time (if canFixColorspaceAtTime()): with canonicalize, give it the
-// canonical name of its colorspace; with fallback, if its colorspace is not in the config, give it the default
-// colorspace (or the first one), with a warning with warn.
+// Fix a colorspace string param that changed at time: with canonicalize, give it the canonical name of its colorspace;
+// with fallback, if its colorspace is not in the config, give it the default colorspace (or the first one), with a
+// warning with warn. A string param with an expression is not set.
 void
 GenericOCIO::fixColorspaceAtTime(Side& side,
                                  double time,
                                  FixColorspace what)
 {
     StringParam* str = side.str;
-    if (!canFixColorspaceAtTime(str, time) || strHasExpression(side)) {
-        // (the value of a string param with an expression is that of the expression: setting it would add a key)
+    if (strHasExpression(side)) {
         return;
     }
     string colorspace;
@@ -1660,7 +1129,7 @@ GenericOCIO::fixColorspaceAtTime(Side& side,
     if (has(what, FixColorspace::canonicalize)) {
         const string canonical = canonicalizeColorSpace(mainConfig(), colorspace);
         if (canonical != colorspace) {
-            setColorspaceAtTime(str, time, canonical);
+            str->setValue(canonical);
             colorspace = canonical;
         }
     }
@@ -1676,7 +1145,7 @@ GenericOCIO::fixColorspaceAtTime(Side& side,
         // no default colorspace, fallback to the first one
         cs = config->getColorSpace(config->getColorSpaceNameByIndex(0));
     }
-    setColorspaceAtTime(str, time, cs ? string(cs->getName()) : string(OCIO::ROLE_DEFAULT));
+    str->setValue(cs ? string(cs->getName()) : string(OCIO::ROLE_DEFAULT));
 }
 #endif
 
@@ -1695,13 +1164,6 @@ GenericOCIO::changedParam(const InstanceChangedArgs& args,
         // GenericOCIO is setting them (see SettingColorspaces)
         return;
     }
-#ifdef OFX_OCIO_CHOICE
-    if (!_choiceAnimSynced && (paramName != kOCIOParamInputSpaceChoice) && (paramName != kOCIOParamOutputSpaceChoice)) {
-        // the first instance changed action after loading a project: give the menus the keys of the string params
-        // (changedChoice() does it after an edit of a menu)
-        syncChoicesFromStrings();
-    }
-#endif
     if ((paramName == kOCIOParamConfigFile) && (args.reason != eChangeTime)) {
         SettingColorspaces setting(this);
         // must clear persistent message, or render() is not called by Nuke after an error
@@ -1984,8 +1446,8 @@ GenericOCIO::setInputColorspace(const char* name)
 {
 #ifdef OFX_IO_USING_OCIO
     assert(_inputSpace);
-    // (a colorspace that has keys was set by the user: keep it. Also, setValue() would set a key at the host's
-    // current time.)
+    // (a colorspace without keys: one with keys has an expression, see hasExpressionKeys(), or keys that a Natron
+    // script added despite kOfxParamPropAnimates 0, NatronGitHub/Natron#2341)
     if (numKeys(_inputSpace) == 0) {
         _inputSpace->setValue(name);
     }
@@ -1999,8 +1461,8 @@ GenericOCIO::setOutputColorspace(const char* name)
 {
 #ifdef OFX_IO_USING_OCIO
     assert(_outputSpace);
-    // (a colorspace that has keys was set by the user: keep it. Also, setValue() would set a key at the host's
-    // current time.)
+    // (a colorspace without keys: one with keys has an expression, see hasExpressionKeys(), or keys that a Natron
+    // script added despite kOfxParamPropAnimates 0, NatronGitHub/Natron#2341)
     if (numKeys(_outputSpace) == 0) {
         _outputSpace->setValue(name);
     }
@@ -2028,28 +1490,10 @@ GenericOCIO::getProcessingColorspacesAtTime(double time,
 #endif
 }
 
-// Swap the input and output colorspaces: their keys, if they have any, else their values at the given time. The string
-// params, which are rendered and saved, get the colorspaces of the other side. If choiceMirrorsString() (Natron), the
-// choice menus then get the keys of the string params. Else, in a host that doesn't animate strings, only the menus may
-// have keys: they get the keys of the other side's menu, and the string params the other side's colorspace at the given
-// time. No key of the string params is deleted, since Natron's undo doesn't restore the keys that a plug-in deletes: if
-// a side has keys, both sides get keys at the times of the keys of both sides (string and choice values are held from a
-// key to the next one, so that this is the other side's animation), and only the keys that differ are set. In Natron
-// with the fix of NatronGitHub/Natron#1335 (NatronGitHub/Natron#1341), the undo of the swap's edit block then removes
-// the keys that the swap added and restores those it changed, which restores the animation of a side that had keys
-// (without it, e.g. in the current RB-2.6, Natron ends the edit block when the instance changed action of the swap's
-// first change returns, so that its undo only undoes that change, e.g. the input's first key, and the swap's other
-// changes are not undoable). That of a side that had no keys is not restored: when undo removes its last key, Natron
-// gives it the value of that key, i.e. the other side's colorspace (before the swap) at the time of its last key, not
-// its value before the swap. The menus are not undone either (their edits are not undoable), but they get the keys of
-// the string params again at the next instance changed action of a string param. A string param with an expression (see
-// hasExpressionKeys()) has no real keys: then only the values at the given time are swapped, and a side with an
-// expression is not set (its value is that of the expression). This is only right in Natron 2.6 and later, which have
-// NatronGitHub/Natron#1291 (the fix of NatronGitHub/Natron#1290): before, a key of a string param holds its index in
-// the param's keys sorted by time, which is not updated when an earlier key is added, so that later keys may then have
-// other strings (applyStringKeys() sets them again), and its undo removes the keys that were changed (and the first and
-// last keys that were set again to their own strings, see applyStringKeys()), not only those that were added, so that
-// the animation is lost.
+// Swap the input and output colorspaces at the given time: the string params, which are rendered and saved, get the
+// colorspaces of the other side, in one undoable edit block, and the menus then show them. A side whose string param
+// has an expression (see hasExpressionKeys()) is not set (its value is that of the expression): it only gives the
+// other side its value at that time.
 void
 GenericOCIO::swapColorspaces(double time)
 {
@@ -2060,11 +1504,11 @@ GenericOCIO::swapColorspaces(double time)
     // set first, so that it is still set when the edit block ends (a host may report the changes then)
     InstanceChanged instanceChanged(this);
     SettingColorspaces setting(this);
-    const ImageEffectHostDescription* host = getImageEffectHostDescription();
-    const bool stringAnimates = host->supportsStringAnimation;
     // read both sides before changing any
-    ColorspaceAnimation input = getStringAnimation(_inputSpace, time);
-    ColorspaceAnimation output = getStringAnimation(_outputSpace, time);
+    string input;
+    string output;
+    _inputSpace->getValueAtTime(time, input);
+    _outputSpace->getValueAtTime(time, output);
 #ifdef OFX_OCIO_CHOICE
     const bool inputExpression = strHasExpression(_sides[0]);
     const bool outputExpression = strHasExpression(_sides[1]);
@@ -2072,104 +1516,19 @@ GenericOCIO::swapColorspaces(double time)
     const bool inputExpression = hasExpressionKeys(_inputSpace);
     const bool outputExpression = hasExpressionKeys(_outputSpace);
 #endif
-    const bool expression = inputExpression || outputExpression;
-    NatronNearKeys moved; // the keys that are moved or dropped, see moveNatronNearKeys()
-    if (expression) {
-        input.keys.clear();
-        output.keys.clear();
-    } else if (stringAnimates && (!input.keys.empty() || !output.keys.empty())) {
-        // the colorspaces of both sides at the times of the keys of both sides
-        std::vector<double> times = mergedKeyTimes(input, output);
-        input.keys.clear();
-        output.keys.clear();
-        if (host->isNatron) {
-            moved = moveNatronNearKeys(_inputSpace, _outputSpace, times);
-        }
-        for (size_t i = 0; i < times.size(); ++i) {
-            double readTime = times[i];
-            for (size_t m = 0; m < moved.movedFrom.size(); ++m) {
-                if (moved.movedFrom[m].first == times[i]) {
-                    readTime = moved.movedFrom[m].second;
-                }
-            }
-            input.keys.push_back(std::make_pair(times[i], stringAtKeyTime(_inputSpace, readTime)));
-            output.keys.push_back(std::make_pair(times[i], stringAtKeyTime(_outputSpace, readTime)));
-        }
-    }
-#ifdef OFX_OCIO_CHOICE
-    // the choice menus are only those of the colorspaces if they were built from the current config
-    const bool hasChoice = mainConfig() && _choiceIsOk;
-    const bool mirror = hasChoice && host->supportsStringAnimation && host->supportsChoiceAnimation;
-    ColorspaceAnimation inputChoice;
-    ColorspaceAnimation outputChoice;
-    if (hasChoice && !mirror) {
-        inputChoice = getChoiceAnimation(menuEntries(), _sides[0].choice, time);
-        outputChoice = getChoiceAnimation(menuEntries(), _sides[1].choice, time);
-        // the menus may have keys, and not the strings (which have the colorspace of the last edit of a menu): the
-        // strings get the colorspace of the menu at the given time
-        if (input.keys.empty() && !inputChoice.keys.empty()) {
-            input.value = inputChoice.value;
-        }
-        if (output.keys.empty() && !outputChoice.keys.empty()) {
-            output.value = outputChoice.value;
-        }
-    }
-#endif
-    // one undoable change (hosts may also skip rendering the intermediate state, where both colorspaces are
-    // equal, but OFX edit blocks are only defined for undo). The block is closed even if a setValue() throws,
-    // and hosts without edit blocks get no block.
-    ParamSet::EditBlock editBlock(*_parent, "Swap Colorspaces", ParamSet::EditBlock::eBeginNow, ParamSet::EditBlock::eHostErrorsIgnore);
-    if (expression) {
-        // (the value of a side with an expression is that of the expression: it is not set)
+    if (input != output) {
+        // one undoable change (hosts may also skip rendering the intermediate state, where both colorspaces are
+        // equal, but OFX edit blocks are only defined for undo). The block is closed even if a setValue() throws,
+        // and hosts without edit blocks get no block.
+        ParamSet::EditBlock editBlock(*_parent, "Swap Colorspaces", ParamSet::EditBlock::eBeginNow, ParamSet::EditBlock::eHostErrorsIgnore);
         if (!inputExpression) {
-            setColorspaceAtTime(_inputSpace, time, output.value);
+            _inputSpace->setValue(output);
         }
         if (!outputExpression) {
-            setColorspaceAtTime(_outputSpace, time, input.value);
+            _outputSpace->setValue(input);
         }
-    } else {
-        // (without string animation, the strings have no keys; the keys of both sides are at the same times, matched
-        // exactly)
-        // (the swap's keys are at the same times on both sides)
-        std::vector<double> swapTimes;
-        for (size_t j = 0; j < input.keys.size(); ++j) {
-            swapTimes.push_back(input.keys[j].first);
-        }
-        for (int side = 0; side < 2; ++side) {
-            StringParam* str = side ? _outputSpace : _inputSpace;
-            if (moved.owned[side].empty()) {
-                continue;
-            }
-            for (size_t i = 0; i < moved.owned[side].size(); ++i) {
-                str->deleteKeyAtTime(moved.owned[side][i]);
-            }
-            // (a key that was hidden less than 1e-6 after a deleted one is then reported: it is deleted too if it is less
-            // than 1e-6 from a key of the swap, which would hide it again)
-            deleteKeysUntilStable(str, &getKeyTimes<StringParam>, [&](double t) {
-                return !containsTime(swapTimes, t) && nearAny(swapTimes, t);
-            });
-        }
-        applyStringKeys(menuEntries(), _inputSpace, output, StringKeys::exactTimes);
-        applyStringKeys(menuEntries(), _outputSpace, input, StringKeys::exactTimes);
     }
-#ifdef OFX_OCIO_CHOICE
-    if (mirror) {
-        syncChoicesFromStrings();
-    } else if (hasChoice) {
-        // (a colorspace that is not in the config has no menu entry: colorspaceCheck() then shows the string param)
-        const bool choiceAnimates = host->supportsChoiceAnimation;
-        // a menu without keys gives the other menu the value of its string at that time
-        if (inputChoice.keys.empty()) {
-            inputChoice.value = input.value;
-        }
-        if (outputChoice.keys.empty()) {
-            outputChoice.value = output.value;
-        }
-        setChoiceAnimation(menuEntries(), _sides[0].choice, outputChoice, choiceAnimates);
-        setChoiceAnimation(menuEntries(), _sides[1].choice, inputChoice, choiceAnimates);
-    }
-#endif
-    // update the state of the choice menus at that time
+    // update the choice menus
     refreshInputAndOutputState(time);
 #else
     unused(time);
@@ -2307,7 +1666,7 @@ GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamInputSpace);
         param->setLabelAndHint(inputSpaceLabel, colorspaceHint(kOCIOParamInputSpaceHint, menu));
-        param->setAnimates(true);
+        param->setAnimates(false); // (#544, see removeSavedKeys())
         if (config) {
             param->setDefault(inputSpaceName);
         } else {
@@ -2329,7 +1688,7 @@ GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
             // param->setEnabled(false); // done in the plugin constructor
             // param->setIsSecret(true); // done in the plugin constructor
         }
-        param->setAnimates(true);
+        param->setAnimates(false);
         param->setEvaluateOnChange(false); // evaluate only when the StringParam is changed
         param->setIsPersistent(false); // don't save/serialize
         if (page) {
@@ -2373,7 +1732,7 @@ GenericOCIO::describeInContextOutput(ImageEffectDescriptor& desc,
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamOutputSpace);
         param->setLabelAndHint(outputSpaceLabel, colorspaceHint(kOCIOParamOutputSpaceHint, menu));
-        param->setAnimates(true);
+        param->setAnimates(false); // (#544, see removeSavedKeys())
         if (config) {
             param->setDefault(outputSpaceName);
         } else {
@@ -2395,7 +1754,7 @@ GenericOCIO::describeInContextOutput(ImageEffectDescriptor& desc,
             // param->setEnabled(false); // done in the plugin constructor
             // param->setIsSecret(true); // done in the plugin constructor
         }
-        param->setAnimates(true);
+        param->setAnimates(false);
         param->setEvaluateOnChange(false); // evaluate only when the StringParam is changed
         param->setIsPersistent(false); // don't save/serialize
         if (page) {
@@ -2414,6 +1773,7 @@ GenericOCIO::describeInContextContext(ImageEffectDescriptor& desc,
                                       PageParamDescriptor* page)
 {
 #ifdef OFX_IO_USING_OCIO
+    // (the context variables don't animate, like the colorspaces, #544)
     GroupParamDescriptor* group = desc.defineGroupParam(kOCIOParamContext);
     group->setLabelAndHint(kOCIOParamContextLabel, kOCIOParamContextHint);
     group->setOpen(false);
@@ -2421,7 +1781,7 @@ GenericOCIO::describeInContextContext(ImageEffectDescriptor& desc,
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamContextKey1);
         param->setHint(kOCIOParamContextHint);
-        param->setAnimates(true);
+        param->setAnimates(false);
         param->setParent(*group);
         param->setLayoutHint(eLayoutHintNoNewLine, 1);
         if (page) {
@@ -2431,7 +1791,7 @@ GenericOCIO::describeInContextContext(ImageEffectDescriptor& desc,
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamContextValue1);
         param->setHint(kOCIOParamContextHint);
-        param->setAnimates(true);
+        param->setAnimates(false);
         param->setParent(*group);
         if (page) {
             page->addChild(*param);
@@ -2440,7 +1800,7 @@ GenericOCIO::describeInContextContext(ImageEffectDescriptor& desc,
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamContextKey2);
         param->setHint(kOCIOParamContextHint);
-        param->setAnimates(true);
+        param->setAnimates(false);
         param->setParent(*group);
         param->setLayoutHint(eLayoutHintNoNewLine, 1);
         if (page) {
@@ -2450,7 +1810,7 @@ GenericOCIO::describeInContextContext(ImageEffectDescriptor& desc,
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamContextValue2);
         param->setHint(kOCIOParamContextHint);
-        param->setAnimates(true);
+        param->setAnimates(false);
         param->setParent(*group);
         if (page) {
             page->addChild(*param);
@@ -2459,7 +1819,7 @@ GenericOCIO::describeInContextContext(ImageEffectDescriptor& desc,
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamContextKey3);
         param->setHint(kOCIOParamContextHint);
-        param->setAnimates(true);
+        param->setAnimates(false);
         param->setParent(*group);
         param->setLayoutHint(eLayoutHintNoNewLine, 1);
         if (page) {
@@ -2469,7 +1829,7 @@ GenericOCIO::describeInContextContext(ImageEffectDescriptor& desc,
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamContextValue3);
         param->setHint(kOCIOParamContextHint);
-        param->setAnimates(true);
+        param->setAnimates(false);
         param->setParent(*group);
         if (page) {
             page->addChild(*param);
@@ -2478,7 +1838,7 @@ GenericOCIO::describeInContextContext(ImageEffectDescriptor& desc,
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamContextKey4);
         param->setHint(kOCIOParamContextHint);
-        param->setAnimates(true);
+        param->setAnimates(false);
         param->setParent(*group);
         param->setLayoutHint(eLayoutHintNoNewLine, 1);
         if (page) {
@@ -2488,7 +1848,7 @@ GenericOCIO::describeInContextContext(ImageEffectDescriptor& desc,
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamContextValue4);
         param->setHint(kOCIOParamContextHint);
-        param->setAnimates(true);
+        param->setAnimates(false);
         param->setParent(*group);
         if (page) {
             page->addChild(*param);
