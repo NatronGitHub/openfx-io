@@ -185,6 +185,9 @@
  *     - without Clip To RoD, a TIFF file of a format at a negative offset is the whole image at (0,0)
  *     - the Metadata param: typed and guessed attributes in EXR, ImageDescription and Artist in TIFF, the attributes
  *       of a texture; the invalid and refused lines show their error when the param changes and fail the render
+ *     - the Metadata param's SMPTE timecode (hh:mm:ss:ff, hh:mm:ss;ff) and keycode in EXR and DPX, read back as
+ *       OpenImageIO's TypeTimeCode and TypeKeyCode; a timecode that is not one, a keycode out of OpenEXR's ranges
+ *       (which OpenEXR's reader refuses), and the names of the windows and of the texture format are refused
  *
  *   WriteOIIO, the clip preferences of the call that finds the output plane again (issue #536), with the option
  *   --writeoiio-clip-prefs (only this test; a multi-planar host), in the Writer and General contexts:
@@ -4412,7 +4415,22 @@ int testWriteOIIOMetadata(const std::string& outFile)
         { "float hf = 0x1p3\n", "\"0x1p3\" is not a number of type float" },
         { "int h = 0x10\n", "\"0x10\" is not a number of type int" },
         { "int p = +-5\n", "\"+-5\" is not a number of type int" },
-        { "timecode tc = 01:00:00:00\n", "the timecode type is not supported" },
+        { "timecode tc = 24:00:00:00\n", "a timecode is hh:mm:ss:ff, or hh:mm:ss;ff for drop frame" },
+        { "timecode tc = 01:00:60:00\n", "a timecode is hh:mm:ss:ff" },
+        // (frames 0 to 29: from 40 on, the tens digit would set the drop frame flag)
+        { "timecode tc = 01:00:00:30\n", "and frames below 30" },
+        { "timecode tc = 01:00:00:45\n", "and frames below 30" },
+        { "timecode tc = 01:00:00\n", "a timecode is hh:mm:ss:ff" },
+        { "timecode tc = 01;00:00:00\n", "a timecode is hh:mm:ss:ff" },
+        { "timecode tc = 001:00:00:00\n", "a timecode is hh:mm:ss:ff" },
+        { "timecode tc = 01:00:00:00:00\n", "a timecode is hh:mm:ss:ff" },
+        { "timecode tc = 16777216 0\n", "a timecode is hh:mm:ss:ff" },
+        { "timecode[3] tc = 01:00:00:00\n", "unsupported type \"timecode[3]\"" },
+        { "keycode kc = 1 2 3\n", "a keycode has 7 values, not 3" },
+        { "keycode kc = 0 0 0 0 0 0 0\n", "the perforations per frame of a keycode is 1 to 15, not 0" },
+        { "keycode kc = 100 0 0 0 0 1 20\n", "the film manufacturer code of a keycode is 0 to 99, not 100" },
+        { "keycode kc = 0 0 0 0 0 1 121\n", "the perforations per count of a keycode is 20 to 120, not 121" },
+        { "keycode[2] kc = 1 2\n", "unsupported type \"keycode[2]\"" },
         { "float[100000000] a = 1\n", "more than 1024 values" },
         { "matrix[2000000000] m = 1\n", "more than 1024 values" },
         { "take = 1\n\nTake = 2\n", "Metadata line 3 \"Take = 2\": \"Take\" is already given on line 1" },
@@ -4421,6 +4439,9 @@ int testWriteOIIOMetadata(const std::string& outFile)
         { "CompressionQuality = 50\n", "\"CompressionQuality\" is written by this plug-in" },
         { "iccprofile = abc\n", "\"iccprofile\" is written by this plug-in" },
         { "float[5] multiView = 1 2 3 4 5\n", "\"multiView\" is written by this plug-in" },
+        { "textureformat = Plain Texture\n", "\"textureformat\" is written by this plug-in" },
+        { "box2i dataWindow = 0 0 1 1\n", "\"dataWindow\" is written by this plug-in" },
+        { "box2i DisplayWindow = 0 0 99 99\n", "\"DisplayWindow\" is written by this plug-in" },
         { "oiio:UnassociatedAlpha = 1\n", "\"oiio:\" are instructions to OpenImageIO" },
         { "maketx:filtername = lanczos3\n", "\"maketx:\" are instructions to OpenImageIO" },
     };
@@ -4459,6 +4480,73 @@ int testWriteOIIOMetadata(const std::string& outFile)
             const std::string after = persistentError();
             std::printf("  invalid then valid text: error shown %s, then \"%s\"\n", shown ? "yes" : "no", after.c_str());
             if (!shown || !after.empty()) { std::printf("  FAIL: expected the error to be shown, then cleared\n"); ++failures; }
+        }
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #81: the Metadata param's SMPTE time code and key code (the last of #81's metadata). "timecode smpte:TimeCode =
+// hh:mm:ss:ff" (";ff" for drop frame) is the 2 packed ints of OpenImageIO's TypeTimeCode, in OpenEXR's 60-field
+// packing; "keycode smpte:KeyCode = ..." its 7 ints. OpenImageIO's EXR and DPX writers store both, and its readers
+// give them back (DPX: the time code and the first 4 numbers of the key code). The timecode type was refused.
+int testWriteOIIOMetadataTimecode(const std::string& outFile)
+{
+    const int W = 16, H = 8;
+    std::printf("==== WriteOIIO Metadata: SMPTE timecode and keycode in EXR and DPX (issue #81) ====\n");
+    int failures = 0;
+    struct Case {
+        const char* text;
+        unsigned int timeAndFlags; // the first int of the timecode
+        const char* shown;         // as OpenImageIO prints it (TypeDesc::tostring(), without the drop frame flag)
+        int keycode[7];            // the numbers of the key code
+    };
+    // (BCD: frames in bits 0-5, the drop frame flag in bit 6, seconds in 8-14, minutes in 16-22, hours in 24-29)
+    const Case cases[] = {
+        { "timecode smpte:TimeCode = 01:02:03:04\nkeycode smpte:KeyCode = 1 2 3 4 5 4 64\n", 0x01020304u, "01:02:03:04",
+          { 1, 2, 3, 4, 5, 4, 64 } },
+        { "timecode smpte:TimeCode = 23:59:59;29\nkeycode smpte:KeyCode = 99, 99, 999999, 9999, 119, 15, 120\n", 0x23595969u,
+          "23:59:59:29", { 99, 99, 999999, 9999, 119, 15, 120 } },
+        { "timecode smpte:TimeCode = 0:0:0:0\nkeycode smpte:KeyCode = 0 0 0 0 0 1 20\n", 0u, "00:00:00:00", { 0, 0, 0, 0, 0, 1, 20 } },
+    };
+    for (const char* ext : { "exr", "dpx" }) {
+        for (const Case& c : cases) {
+            const std::string file = outFile + ".i81tc." + ext;
+            const ScopedRemove removeFile { file };
+            std::string shownText = c.text; // (on one line)
+            for (size_t i = shownText.find('\n'); i != std::string::npos; i = shownText.find('\n', i)) shownText.replace(i, 1, "\\n");
+            const std::string label = std::string(ext) + " \"" + shownText + "\"";
+            WriterSession s;
+            if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+            s.setString("metadata", c.text);
+            if (s.renderAll(1)) { std::printf("  FAIL: %s: the render: \"%s\"\n", label.c_str(), persistentError().c_str()); ++failures; continue; }
+            auto in = OIIO::ImageInput::open(file);
+            if (!in) { std::printf("  FAIL: %s: cannot read back %s: %s\n", label.c_str(), file.c_str(), OIIO::geterror().c_str()); ++failures; continue; }
+            const OIIO::ImageSpec spec = in->spec();
+            in->close();
+            const OIIO::ParamValue* tc = spec.find_attribute("smpte:TimeCode", OIIO::TypeTimeCode);
+            const unsigned int* tv = tc ? static_cast<const unsigned int*>(tc->data()) : nullptr;
+            const std::string tcShown = tc ? spec.metadata_val(*tc) : std::string("(none)");
+            std::printf("  %s: smpte:TimeCode %s (0x%08x)\n", label.c_str(), tcShown.c_str(), tv ? tv[0] : 0u);
+            if (!tv || (tv[0] != c.timeAndFlags) || (tv[1] != 0u) || (tcShown.find(c.shown) == std::string::npos)) {
+                std::printf("  FAIL: %s: expected the timecode %s (0x%08x, user data 0)\n", label.c_str(), c.shown, c.timeAndFlags);
+                ++failures;
+            }
+            const OIIO::ParamValue* kc = spec.find_attribute("smpte:KeyCode", OIIO::TypeKeyCode);
+            const std::string kcShown = kc ? spec.metadata_val(*kc) : std::string("(none)");
+            std::printf("  %s: smpte:KeyCode %s\n", label.c_str(), kcShown.c_str());
+            // DPX keeps the first 4 numbers only: the perforation offset in 2 digits (OpenImageIO 3.1.17
+            // dpxoutput.cpp:760-763), and OpenImageIO's DPX reader gives back 4 and 64 perforations per frame and per count
+            // whatever the film format written, since it compares the NUL-padded 32-byte format field with the format
+            // names (dpxinput.cpp:728-745; an upstream bug)
+            const int* kv = kc ? static_cast<const int*>(kc->data()) : nullptr; // (find_attribute() checked the type)
+            const int compared = (std::string(ext) == "dpx") ? 4 : 7;
+            if (!kv || !std::equal(kv, kv + compared, c.keycode)) {
+                std::string expected;
+                for (int i = 0; i < compared; ++i) expected += (i ? ", " : "") + std::to_string(c.keycode[i]);
+                std::printf("  FAIL: %s: expected the keycode %s%s\n", label.c_str(), expected.c_str(), (compared < 7) ? ", ..." : "");
+                ++failures;
+            }
         }
     }
     if (!failures) std::printf("  PASS\n");
@@ -9345,7 +9433,7 @@ main(int argc, char** argv)
             failures = testWriteOIIODiskFull(outFile);
         } else if (mode == "--writeoiio-windows-metadata") {
             failures = testWriteOIIOClipToRoDWindows(outFile) + testWriteOIIONegativeFormatOffset(outFile) + testWriteOIIOFormatOffsetWindows(outFile)
-                + testWriteOIIOMetadata(outFile);
+                + testWriteOIIOMetadata(outFile) + testWriteOIIOMetadataTimecode(outFile);
         } else if (mode == "--writeoiio-files") {
             failures = testWriteOIIOFiles(outFile) + testWriteOIIOEXRZstd(outFile) + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
                 + testWriteOIIOTextures(outFile) + testWriteOIIOInteropColorSpace(outFile);

@@ -23,6 +23,7 @@
  */
 
 #include <algorithm> // std::replace()
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cfloat> // DBL_MAX
@@ -31,10 +32,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring> // std::memcpy()
+#include <iterator> // std::size()
 #include <limits>
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <system_error> // std::generic_category()
@@ -319,21 +322,25 @@ enum EParamWrapMode {
 // each writer stores those that its format can hold
 #define kParamOutputMetadata "metadata"
 #define kParamOutputMetadataLabel "Metadata"
-#define kParamOutputMetadataHint                                                                                       \
-    "Metadata attributes written to the file, for example:\n"                                                          \
-    "Artist = Jane Doe\n"                                                                                              \
-    "float[3] whitePoint = 0.31 0.33 1\n"                                                                              \
-    "One attribute per line, \"name = value\" or \"type name = value\"; a line that starts with # is a comment. "      \
-    "The type is an OpenImageIO type: int, float, double, string, matrix, vector, color, point, normal, rational "     \
-    "(also written a/b), box2i, or an array such as float[3]; a value has exactly the numbers of its type, written "   \
-    "in decimal and separated by blanks or commas. Without a type, the value is an int, a float or a string, from "    \
-    "how it reads (as with oiiotool --attrib; nan and inf are strings). Each format stores the attributes it can "     \
-    "hold (OpenEXR: most of them, e.g. numbers, strings, vectors, matrices, rationals; other formats: their "          \
-    "standard ones, e.g. ImageDescription, Artist, Copyright, Exif:*) and ignores the others. A name that the format " \
-    "itself defines (e.g. OpenEXR's version, chromaticities) must have that format's type, or it is dropped or "       \
-    "converted. The names that this plug-in writes from its other params (compression, CompressionQuality, "           \
-    "Orientation, PixelAspectRatio, ICCProfile, multiView, view, openexr:lineOrder, wrapmodes) and the names that "    \
-    "start with oiio: or maketx: (instructions to OpenImageIO) are refused. A line that can't be read fails the "      \
+#define kParamOutputMetadataHint                                                                                   \
+    "Metadata attributes written to the file, for example:\n"                                                      \
+    "Artist = Jane Doe\n"                                                                                          \
+    "float[3] whitePoint = 0.31 0.33 1\n"                                                                          \
+    "One attribute per line, \"name = value\" or \"type name = value\"; a line that starts with # is a comment. "  \
+    "The type is an OpenImageIO type: int, float, double, string, matrix, vector, color, point, normal, rational " \
+    "(also written a/b), box2i, or an array such as float[3]; a value has exactly the numbers of its type, "       \
+    "written in decimal and separated by blanks or commas. A SMPTE time code is \"timecode smpte:TimeCode = "      \
+    "hh:mm:ss:ff\" (hh:mm:ss;ff for drop frame; frames below 30), and a key code \"keycode smpte:KeyCode =\" and " \
+    "its 7 numbers (film manufacturer code, film type, prefix, count, perforation offset, perforations per "       \
+    "frame, perforations per count). OpenEXR stores both; DPX the time code and part of the key code. Without a "  \
+    "type, the value is an int, a float or a string, from how it reads (as with oiiotool --attrib; nan and inf "   \
+    "are strings). Each format stores the attributes it can hold (OpenEXR: most of them, e.g. numbers, strings, "  \
+    "vectors, matrices, rationals; other formats: their standard ones, e.g. ImageDescription, Artist, Copyright, " \
+    "Exif:*) and ignores the others. A name that the format itself defines (e.g. OpenEXR's version, "              \
+    "chromaticities) must have that format's type, or it is dropped or converted. The names that this plug-in "    \
+    "writes from its other params (compression, CompressionQuality, Orientation, PixelAspectRatio, ICCProfile, "   \
+    "multiView, view, openexr:lineOrder, wrapmodes, textureformat, dataWindow, displayWindow) and the names that " \
+    "start with oiio: or maketx: (instructions to OpenImageIO) are refused. A line that can't be read fails the "  \
     "render, with its line number."
 
 static string addMetadataAttributes(const string& text, ImageSpec* spec);
@@ -1032,10 +1039,17 @@ canEmbedICCProfile(const ImageOutput& output)
 // ICCProfile, multiView and view, be read as bytes or strings whatever its type. With the prefixes of OpenImageIO's
 // instructions to its writers: oiio: (e.g. oiio:UnassociatedAlpha changes the pixels that are written) and maketx:
 // (they change the texture). This is the plug-in's list, not a format's (#335). (CompressionQuality is the quality
-// that OpenImageIO reads when the compression has none: the Quality param's.)
+// that OpenImageIO reads when the compression has none: the Quality param's.) textureformat is the Texture Format
+// param's (make_texture() writes it, OpenImageIO 3.1.17 maketexture.cpp:1636-1647): in a regular image, the OpenEXR
+// writer would read it as an instruction to write MIP levels, which WriteOIIO does not write (exroutput.cpp:1077-1089).
+// dataWindow and displayWindow are the windows, which WriteOIIO writes from the format and Clip To RoD: the OpenEXR
+// writer copies an attribute of either name over the window of the ImageSpec, since its list of the header attributes
+// that it drops has no entry for them (exroutput.cpp:1126-1148), so that "box2i dataWindow = 0 0 1 1" cropped the
+// image to 2x2 pixels.
 static const char* const kMetadataPluginNames[] = { "compression", "CompressionQuality", "Orientation",
                                                     "PixelAspectRatio", "ICCProfile", "multiView", "view",
-                                                    "openexr:lineOrder", "wrapmodes" };
+                                                    "openexr:lineOrder", "wrapmodes", "textureformat",
+                                                    "dataWindow", "displayWindow" };
 static const char* const kMetadataRefusedPrefixes[] = { "oiio:", "maketx:", "ICCProfile:" };
 // the most numbers in a typed value (e.g. float[1024]): a header attribute, not image data, and the size of the
 // attribute that OpenImageIO allocates (a typo such as matrix[2000000000] would ask for 128 GB)
@@ -1181,6 +1195,66 @@ parseMetadataNumber(TypeDesc type,
     }
 }
 
+// #81: the SMPTE time code value, "hh:mm:ss:ff" (or "hh:mm:ss;ff", drop frame), as the 2 ints of OpenImageIO's
+// TypeTimeCode: the time and flags, in OpenEXR's packing for 60-field television (OpenEXR 3.5.5 ImfTimeCode.h:49-70:
+// binary-coded decimal frames in bits 0-5, the drop frame flag in bit 6, seconds in 8-14, minutes in 16-22, hours in
+// 24-29), which OpenImageIO's TypeDesc::tostring() unpacks (OpenImageIO 3.1.17 typedesc.cpp:640-648), and the user
+// data, 0. Packed here, as OpenImageIO unpacks it, so that WriteOIIO does not link OpenEXR. The ranges are those of
+// Imf::TimeCode (OpenEXR 3.5.5 ImfTimeCode.h:21-25): frames 0 to 29, whose tens digit has 2 bits (a frame from 40 on
+// would set the drop frame flag). Returns nothing if value is not a time code (see kMetadataTimecodeError).
+#define kMetadataTimecodeError                                                                                      \
+    "a timecode is hh:mm:ss:ff, or hh:mm:ss;ff for drop frame, with hours below 24, minutes and seconds below 60, " \
+    "and frames below 30"
+static std::optional<std::array<unsigned int, 2>>
+parseMetadataTimecode(string_view value)
+{
+    unsigned int fields[4] = { 0, 0, 0, 0 }; // hours, minutes, seconds, frames
+    bool dropFrame = false;
+    size_t pos = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (i > 0) {
+            if ((pos >= value.size()) || ((value[pos] != ':') && ((i != 3) || (value[pos] != ';')))) {
+                return std::nullopt;
+            }
+            dropFrame = (value[pos] == ';');
+            ++pos;
+        }
+        const size_t begin = pos;
+        while ((pos < value.size()) && (pos - begin < 2) && ('0' <= value[pos]) && (value[pos] <= '9')) {
+            fields[i] = fields[i] * 10 + static_cast<unsigned int>(value[pos] - '0');
+            ++pos;
+        }
+        if (pos == begin) {
+            return std::nullopt;
+        }
+    }
+    if ((pos != value.size()) || (fields[0] > 23) || (fields[1] > 59) || (fields[2] > 59) || (fields[3] > 29)) {
+        return std::nullopt;
+    }
+    const auto bcd = [](unsigned int v) { return ((v / 10) << 4) | (v % 10); };
+    const unsigned int timeAndFlags = bcd(fields[3]) | (dropFrame ? (1u << 6) : 0u) | (bcd(fields[2]) << 8) | (bcd(fields[1]) << 16) | (bcd(fields[0]) << 24);
+
+    return std::array<unsigned int, 2> { timeAndFlags, 0u };
+}
+
+// #81: the ranges of the 7 ints of a SMPTE key code (OpenImageIO's TypeKeyCode), those of OpenEXR's KeyCode (OpenEXR
+// 3.5.5 ImfKeyCode.h:14-44), in the order of its members (ImfKeyCode.h:139-145), which OpenImageIO copies
+// (OpenImageIO 3.1.17 exroutput.cpp:1466-1470). OpenEXR's reader refuses a file whose
+// key code is out of them (exrheader: "Invalid key code number of perforations per frame (must be between 1 and
+// 15)"), so the line is refused instead.
+struct MetadataKeyCodeField {
+    const char* name;
+    int min;
+    int max;
+};
+static const MetadataKeyCodeField kMetadataKeyCodeFields[] = { { "film manufacturer code", 0, 99 },
+                                                               { "film type", 0, 99 },
+                                                               { "prefix", 0, 999999 },
+                                                               { "count", 0, 9999 },
+                                                               { "perforation offset", 0, 119 },
+                                                               { "perforations per frame", 1, 15 },
+                                                               { "perforations per count", 20, 120 } };
+
 // Adds the attribute name of the type typeName (an OpenImageIO type name) to spec, from value. Returns an empty
 // string, or why it can't. The value has exactly the numbers of the type, separated by blanks or commas; a rational
 // may also be a/b, as oiiotool --attrib reads it. A string is the whole value. The value is parsed here, not by
@@ -1193,7 +1267,7 @@ addTypedMetadataAttribute(string_view typeName,
                           ImageSpec* spec)
 {
     TypeDesc type;
-    const string unsupported = "unsupported type \"" + string(typeName) + "\" (int, float, double, string, or their arrays, vectors and matrices)";
+    const string unsupported = "unsupported type \"" + string(typeName) + "\" (int, float, double, string, or their arrays, vectors and matrices, timecode, keycode)";
     if ((type.fromstring(typeName) != typeName.size()) || (type.arraylen < 0)) {
         return unsupported;
     }
@@ -1209,8 +1283,19 @@ addTypedMetadataAttribute(string_view typeName,
         return unsupported; // (e.g. pointer, or an array of strings)
     }
     if (type.vecsemantics == TypeDesc::TIMECODE) {
-        // (a SMPTE time code is 2 packed ints, not the numbers of hh:mm:ss:ff)
-        return "the timecode type is not supported";
+        if (type != TypeTimeCode) {
+            return unsupported; // (e.g. timecode[3]; "timecode[2]" reads as timecode, whose 2 ints are an array)
+        }
+        const std::optional<std::array<unsigned int, 2>> packed = parseMetadataTimecode(value);
+        if (!packed) {
+            return kMetadataTimecodeError;
+        }
+        spec->attribute(name, TypeTimeCode, packed->data());
+
+        return string();
+    }
+    if ((type.vecsemantics == TypeDesc::KEYCODE) && (type != TypeKeyCode)) {
+        return unsupported; // (e.g. keycode[2])
     }
     if (type.arraylen > kMetadataMaxValues) {
         return "more than " + std::to_string(kMetadataMaxValues) + " values";
@@ -1255,6 +1340,17 @@ addTypedMetadataAttribute(string_view typeName,
         if ((type.vecsemantics == TypeDesc::RATIONAL) && (i % 2 == 1)
             && std::all_of(element, element + valueBytes, [](unsigned char b) { return b == 0; })) {
             return "a rational's denominator cannot be 0";
+        }
+    }
+    if (type == TypeKeyCode) {
+        static_assert(std::size(kMetadataKeyCodeFields) == 7, "the 7 ints of a key code");
+        for (size_t i = 0; i < count; ++i) {
+            int v;
+            std::memcpy(&v, data.data() + i * sizeof(int), sizeof(int));
+            const MetadataKeyCodeField& f = kMetadataKeyCodeFields[i];
+            if ((v < f.min) || (f.max < v)) {
+                return "the " + string(f.name) + " of a keycode is " + std::to_string(f.min) + " to " + std::to_string(f.max) + ", not " + std::to_string(v);
+            }
         }
     }
     spec->attribute(name, type, data.data());
