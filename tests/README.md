@@ -91,7 +91,7 @@ test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd warning (#171); PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
-test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the Metadata param, typed and guessed attributes, refused and invalid lines (#81)
+test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
 test-writer-remove-partial-file # a failed or aborted render of an image file leaves no partial file (#251; the WritePNG part: not on MS Windows, needs libpng)
@@ -548,13 +548,27 @@ values, `float tiny = 1e-400` and `float u = 1e-99999999999` 0, and `double big 
 and `double z = 0.0000123e310` those numbers, and `where = Inf` and `level = nan` strings; in TIFF, ImageDescription
 and Artist must be there; in the texture, Artist and shot. Each invalid line must show its error as soon as the
 param changes, and fail the render with the same error, which names the line: a line without `=`, an unsupported
-type (`pointer`, `float[]`, `string[2]`, `timecode`), an empty name, a name with blanks, a value that is not a
+type (`pointer`, `float[]`, `string[2]`, `timecode[3]`, `keycode[2]`), an empty name, a name with blanks, a value that is not a
 decimal number of its type (`abc`, `nan`, `-inf`, `0x1p3`, `0x10`, `+-5`, `70000` for a uint16) or is out of the
 range of its type (`1e39` for a float, `1e400` and `1e99999999999` for a double), or has the wrong count of numbers,
-a rational whose denominator is 0, more than 1024 numbers (`matrix[2000000000]`), a name given twice
-(case-insensitive), a name that the plug-in writes from its params (Orientation, PixelAspectRatio,
-CompressionQuality, ICCProfile, multiView) and the `oiio:` and `maketx:` prefixes. A valid text then clears the
-error.
+a rational whose denominator is 0, a timecode that is not `hh:mm:ss:ff` or `hh:mm:ss;ff` with hours below 24,
+minutes and seconds below 60 and frames below 30 (`24:00:00:00`, `01:00:60:00`, `01:00:00:30`, `01:00:00:45`, whose
+tens digit would set the drop frame flag, three or five fields, `;` before the minutes,
+three digits, the two packed numbers), a keycode with a number out of OpenEXR's ranges (0 perforations per frame,
+a film manufacturer code of 100, 121 perforations per count) or without its 7 numbers, more than 1024 numbers
+(`matrix[2000000000]`), a name given twice (case-insensitive), a name that the plug-in writes from its params
+(Orientation, PixelAspectRatio, CompressionQuality, ICCProfile, multiView, textureformat, dataWindow,
+DisplayWindow) and the `oiio:` and `maketx:` prefixes. A valid text then clears the error. Before, `timecode` was
+an unsupported type; a keycode with 0 perforations per frame was written, and OpenEXR's reader then refused the file
+(`exrheader`: "Invalid key code number of perforations per frame (must be between 1 and 15)"); `box2i dataWindow =
+0 0 1 1` was written over the data window by OpenImageIO's OpenEXR writer, which cropped the image to 2x2 pixels;
+and `textureformat = Plain Texture` made it open a regular tiled image as MIP-mapped. Last, EXR and DPX files
+written with `timecode smpte:TimeCode = 01:02:03:04`, `23:59:59;29` (drop frame) and `0:0:0:0`, and keycodes at the
+ends of their ranges, must read back with OpenImageIO as those packed time codes (binary-coded decimal in OpenEXR's
+60-field packing, user data 0) and key codes; in DPX, only the first 4 numbers of the key code are compared: DPX
+stores the perforation offset in 2 digits, and OpenImageIO's DPX reader gives back 4 and 64 perforations per frame
+and per count whatever was written (it compares the NUL-padded format field with the film format names, an upstream
+bug).
 
 `test-writeoiio-clip-prefs` (issue #536) runs `ofx_render_test OUT --writeoiio-clip-prefs`, in a multi-planar host
 (dynamic choices), in the Writer and the General contexts. WriteOIIO hides Output Components while its output plane
