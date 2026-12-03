@@ -1,0 +1,407 @@
+"""Renders the sample files with ReadOIIO and with the reference host.
+
+Each case (cases.py) reads one sample file (samples.py) with the reference
+host's Read node, in the host's terminal mode (one process per case: a
+Non-Commercial session allows only 10 node objects), and with ReadOIIO in
+openfx's hostDemo, at full scale and at proxy scales. The tests then
+compare, at each scale, the output bounds (pixels at that scale, from the
+bottom left), the stored level the pixels come from, and the pixels. The
+layers that each side offers are not compared here: hostDemo's report has
+the value of ReadOIIO's Output Layer param, not its options.
+
+The reference renders a scale s with the root proxy mode on, proxy type
+"scale", proxy scale s and no proxy file; hostDemo with --scale s.
+
+$IO_TEST_WRAPPER, if set, is a command (e.g. natron-lldb.sh) that runs the
+reference and hostDemo: `$IO_TEST_WRAPPER program args...`.
+
+Generic parts (run_command, read_pfm, the reference's command line and
+--safe) follow openfx-misc's tests/nuke/harness.py.
+"""
+
+import json
+import math
+import os
+import re
+import subprocess
+
+import numpy as np
+import OpenImageIO as oiio
+
+import samples
+
+READER = "fr.inria.openfx.ReadOIIO"
+SCALES = (1., .5, .25)
+# The reference host's terminal mode, Non-Commercial; --safe skips the
+# user's init files and plug-in path, so the reference has only its own
+# knob defaults.
+REFERENCE_ARGS = ["--nc", "--safe", "-t"]
+REFERENCE_TIMEOUT = 300  # seconds, per case
+HOSTDEMO_TIMEOUT = 120  # seconds, per render
+TERM_GRACE = 10  # seconds between SIGTERM and SIGKILL, after a timeout
+CHANNEL_INDEX = {"r": 0, "g": 1, "b": 2, "a": 3}
+# ReadOIIO's OpenColorIO config: its colour spaces are identities, as the
+# reference's raw reads (a user's $OCIO would convert the pixels)
+TEST_OCIO = os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "test.ocio")
+
+
+class CaseError(Exception):
+    """A case could not be run (the reference or hostDemo failed)."""
+
+
+class ReferenceUnavailable(CaseError):
+    """The reference host cannot run (not given, or not signed in)."""
+
+
+def case_slug(case):
+    """A file-name-safe version of the case name."""
+    return re.sub(r"[^A-Za-z0-9]+", "_", case["name"])
+
+
+def wrapped(command):
+    """The command, run by $IO_TEST_WRAPPER if it is set."""
+    wrapper = os.environ.get("IO_TEST_WRAPPER")
+    return [wrapper] + command if wrapper else command
+
+
+def run_command(command, log, timeout, **kwargs):
+    """Runs a command with its output in the file log; returns its status.
+
+    A command that times out gets SIGTERM, and SIGKILL only if it is still
+    running TERM_GRACE seconds later.
+
+    Raises:
+        CaseError: the command could not be run, or timed out.
+    """
+    try:
+        with open(log, "w") as out:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                       stdout=out, stderr=subprocess.STDOUT,
+                                       **kwargs)
+            try:
+                return process.wait(timeout)
+            except subprocess.TimeoutExpired as ex:
+                process.terminate()
+                try:
+                    process.wait(TERM_GRACE)
+                except subprocess.TimeoutExpired:
+                    process.kill()  # (a last resort: it ignored SIGTERM)
+                    process.wait()
+                raise CaseError("%s timed out, see %s"
+                                % (command[0], log)) from ex
+    except OSError as ex:
+        raise CaseError("cannot run %s: %s" % (command[0], ex)) from ex
+
+
+def read_pfm(path):
+    """Reads a PFM file: an array of rows from the bottom, (h, w, comps)."""
+    with open(path, "rb") as f:
+        kind = f.readline().strip()
+        width, height = (int(v) for v in f.readline().split())
+        scale = float(f.readline())
+        components = 3 if kind == b"PF" else 1
+        data = np.frombuffer(f.read(4 * width * height * components),
+                             dtype="<f4" if scale < 0 else ">f4")
+    return data.reshape(height, width, components)
+
+
+class Image:
+    """An RGBA float image and its bounds, in pixels from the bottom left.
+
+    `pixels` is an array of rows from the bottom, (y2 - y1, x2 - x1, 4).
+    """
+
+    def __init__(self, bounds, pixels):
+        self.bounds = tuple(int(v) for v in bounds)
+        self.pixels = pixels
+
+    def at(self, x, y):
+        """The RGBA pixel at (x, y), 0 outside the bounds."""
+        x1, y1, x2, y2 = self.bounds
+        if x1 <= x < x2 and y1 <= y < y2:
+            return self.pixels[y - y1, x - x1]
+        return np.zeros(4, np.float32)
+
+
+def read_exr(path):
+    """Reads an image that the reference wrote (OpenEXR, RGBA float).
+
+    Its data window is its bounds, in a display window at (0, 0) whose
+    height is the format's: rows go from the top in the file.
+    """
+    img = oiio.ImageInput.open(path)
+    if img is None:
+        raise CaseError("cannot read %s: %s" % (path, oiio.geterror()))
+    try:
+        spec = img.spec()
+        data = img.read_image(oiio.FLOAT)
+    finally:
+        img.close()
+    names = list(spec.channelnames)
+    pixels = np.zeros((spec.height, spec.width, 4), np.float32)
+    for c, name in enumerate(("R", "G", "B", "A")):
+        if name in names:
+            pixels[..., c] = data[..., names.index(name)]
+    top = spec.full_y + spec.full_height
+    bounds = (spec.x, top - (spec.y + spec.height), spec.x + spec.width,
+              top - spec.y)
+    return Image(bounds, pixels[::-1])
+
+
+# The script of the reference, run as `<host> --nc --safe -t script FILE
+# OUTDIR SCALE...`: a Read node of FILE, made as the user would (createNode,
+# then the file as typed), raw (no colour conversion), written to OpenEXR
+# at each scale by a Write node. ref.json gets, at each scale, the Read
+# node's channels, format and bounding box, and the image file.
+REFERENCE_SCRIPT = """\
+import json
+import os
+import sys
+
+import nuke
+
+path, outdir, scales = sys.argv[1], sys.argv[2], sys.argv[3:]
+root = nuke.root()
+read = nuke.createNode("Read", inpanel=False)
+read["file"].fromUserText(path)
+
+
+def state(node):
+    f = node.format()
+    b = node.bbox()
+    return {"channels": node.channels(), "error": node.hasError(),
+            "format": [f.width(), f.height(), f.pixelAspect()],
+            "bbox": [b.x(), b.y(), b.x() + b.w(), b.y() + b.h()]}
+
+
+result = {"knobs": {k: v.toScript() for k, v in read.knobs().items()},
+          "default": state(read), "renders": {}}
+read["raw"].setValue(True)
+write = nuke.nodes.Write(inputs=[read])
+write["file_type"].setValue("exr")
+write["raw"].setValue(True)
+write["channels"].setValue("rgba")
+write["datatype"].setValue("32 bit float")
+first = int(read["first"].value())
+for scale in scales:
+    s = float(scale)
+    root["proxy"].setValue(s != 1.)
+    root["proxy_type"].setValue("scale")
+    root["proxy_scale"].setValue(s)
+    out = os.path.join(outdir, "ref_s%s.exr" % scale)
+    write["file"].setValue(out)
+    write["proxy"].setValue(out)  # the file written in proxy mode
+    render = state(read)
+    try:
+        nuke.execute(write, first, first)
+        render["file"] = out if os.path.exists(out) else None
+    except RuntimeError as ex:
+        render["file"] = None
+        render["exception"] = str(ex)
+    result["renders"][scale] = render
+root["proxy"].setValue(False)
+with open(os.path.join(outdir, "ref.json"), "w") as f:
+    json.dump(result, f, indent=1, sort_keys=True)
+"""
+
+
+def check_reference(reference, work):
+    """Raises ReferenceUnavailable unless the reference renders a node."""
+    if not reference or not os.access(reference, os.X_OK):
+        raise ReferenceUnavailable(
+            "no reference host: use --reference or $REFERENCE_HOST")
+    script = os.path.join(work, "check_reference.py")
+    result = os.path.join(work, "check_reference.json")
+    with open(script, "w") as f:
+        f.write("import json\nimport nuke\n"
+                "c = nuke.nodes.Constant(color=0.5)\n"
+                "with open(%r, 'w') as f:\n"
+                "    json.dump(c.sample('rgba.red', 0.5, 0.5), f)\n" % result)
+    if os.path.exists(result):
+        os.remove(result)
+    log = os.path.join(work, "check_reference.log")
+    status = run_command(wrapped([reference] + REFERENCE_ARGS + [script]),
+                         log, 120, cwd=work)
+    if status != 0 or not os.path.exists(result):
+        raise ReferenceUnavailable(
+            "%s %s failed (exit status %d, see %s): sign in (Non-Commercial"
+            " is enough)" % (reference, " ".join(REFERENCE_ARGS), status,
+                             log))
+
+
+def run_reference(reference, path, case_dir):
+    """Reads path with the reference at every scale.
+
+    Returns:
+        The ref.json dict, with each render's "image" (an Image, or None).
+    """
+    script = os.path.join(case_dir, "ref.py")
+    with open(script, "w") as f:
+        f.write(REFERENCE_SCRIPT)
+    result_path = os.path.join(case_dir, "ref.json")
+    if os.path.exists(result_path):
+        os.remove(result_path)
+    log = os.path.join(case_dir, "ref.log")
+    status = run_command(wrapped([reference] + REFERENCE_ARGS
+                                 + [script, path, case_dir]
+                                 + ["%g" % s for s in SCALES]),
+                         log, REFERENCE_TIMEOUT, cwd=case_dir)
+    if status != 0 or not os.path.exists(result_path):
+        raise CaseError("the reference failed (exit status %d), see %s"
+                        % (status, log))
+    with open(result_path) as f:
+        result = json.load(f)
+    for render in result["renders"].values():
+        render["image"] = (read_exr(render["file"]) if render.get("file")
+                           else None)
+    return result
+
+
+def run_reader(hostdemo, plugin_path, path, scale, case_dir):
+    """Reads path with ReadOIIO in hostDemo at a render scale.
+
+    Returns:
+        Its Image, or None if it rendered nothing.
+    """
+    name = "ofx_s%g" % scale
+    for old in os.listdir(case_dir):
+        if old.startswith(name + "."):
+            os.remove(os.path.join(case_dir, old))
+    command = wrapped([
+        hostdemo, "--no-std-paths", "--no-cache", "--quiet",
+        "-p", READER, "-c", "general", "-d", "float", "--format", "pfm",
+        "--frames", "0", "--scale", "%g" % scale,
+        "--report", name + ".json", "-o", name,
+        "-s", "filename=%s" % path])
+    env = dict(os.environ, OFX_PLUGIN_PATH=plugin_path, OCIO=TEST_OCIO)
+    log = os.path.join(case_dir, name + ".log")
+    status = run_command(command, log, HOSTDEMO_TIMEOUT, cwd=case_dir,
+                         env=env)
+    report_path = os.path.join(case_dir, name + ".json")
+    if status != 0 or not os.path.exists(report_path):
+        raise CaseError("hostDemo failed (exit status %d), see %s"
+                        % (status, log))
+    with open(report_path) as f:
+        report = json.load(f)
+    renders = report.get("renders") or []
+    output = renders[0].get("output") if renders else None
+    if not output or not output.get("files"):
+        return None
+    x1, y1, x2, y2 = output["bounds"]
+    color = read_pfm(os.path.join(case_dir, output["files"][0]))
+    pixels = np.zeros((y2 - y1, x2 - x1, 4), np.float32)
+    pixels[..., :3] = color[..., :3]
+    if len(output["files"]) > 1:
+        pixels[..., 3] = read_pfm(os.path.join(
+            case_dir, output["files"][1]))[..., 0]
+    return Image((x1, y1, x2, y2), pixels)
+
+
+def intersection(a, b):
+    """The intersection of two bounds (x1, y1, x2, y2); None if empty."""
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    return (x1, y1, x2, y2) if x1 < x2 and y1 < y2 else None
+
+
+def compare_images(ref, ofx, channels, region=None):
+    """The largest difference in channels where both images are defined.
+
+    The bounds are checked by their own test; pixels outside the
+    intersection of the bounds (and of region, if given) are not compared
+    here.
+
+    Returns:
+        (worst, where): the largest absolute difference (inf for a NaN on
+        one side only, or for an empty intersection), and a description of
+        the worst pixel.
+    """
+    box = intersection(ref.bounds, ofx.bounds)
+    if box is not None and region is not None:
+        box = intersection(box, region)
+    if box is None:
+        return math.inf, ("nothing to compare: the intersection of the "
+                          "reference's bounds %r, ReadOIIO's %r and the "
+                          "compared region %r is empty"
+                          % (ref.bounds, ofx.bounds, region))
+    x1, y1, x2, y2 = box
+    worst, where = 0., "no pixel"
+    for y in range(y1, y2):
+        for x in range(x1, x2):
+            r, o = ref.at(x, y), ofx.at(x, y)
+            for c in channels:
+                a, b = float(r[CHANNEL_INDEX[c]]), float(o[CHANNEL_INDEX[c]])
+                if math.isnan(a) and math.isnan(b):
+                    continue
+                d = (math.inf if math.isnan(a) or math.isnan(b)
+                     else abs(a - b))
+                if d > worst:
+                    worst = d
+                    where = ("x=%d y=%d %s: reference %.6g, ReadOIIO %.6g"
+                             % (x, y, c, a, b))
+    return worst, where
+
+
+def reference_bounds(ref, scale):
+    """The reference's output bounds at a scale, in pixels at that scale.
+
+    They are the Read node's bounding box, which it reports in full-scale
+    units also in proxy mode, times the scale, rounded out. (The files that
+    its Write node writes leave out a black outer row or column of that
+    box, e.g. the one-pixel border of a smaller data window, so they are
+    not used for the bounds.)
+    """
+    x1, y1, x2, y2 = ref["renders"]["%g" % scale]["bbox"]
+    return (math.floor(x1 * scale), math.floor(y1 * scale),
+            math.ceil(x2 * scale), math.ceil(y2 * scale))
+
+
+def scaled_data_window(ref, scale):
+    """The data window of a case with a one-pixel black border, at a scale.
+
+    It is the reference's full-scale Read node box without its border,
+    times the scale, rounded out (cases.py: "window").
+    """
+    x1, y1, x2, y2 = reference_bounds(ref, 1.)
+    return (math.floor((x1 + 1) * scale), math.floor((y1 + 1) * scale),
+            math.ceil((x2 - 1) * scale), math.ceil((y2 - 1) * scale))
+
+
+def rounded_out_bounds(ref, scale):
+    """The reference's full-scale bounds times scale, rounded out.
+
+    These are the bounds that GenericReader gives at that scale (cases.py:
+    "rounded_out").
+    """
+    x1, y1, x2, y2 = reference_bounds(ref, 1.)
+    return (math.floor(x1 * scale), math.floor(y1 * scale),
+            math.ceil(x2 * scale), math.ceil(y2 * scale))
+
+
+def stored_level(image):
+    """The stored level an image was made from (samples.py: blue = L / 8).
+
+    It is read from the median blue; None for an empty image.
+    """
+    if image is None or not image.pixels.size:
+        return None
+    return int(round(float(np.median(image.pixels[..., 2])) * 8.))
+
+
+def run_case(reference, hostdemo, plugin_path, case, work):
+    """Renders a case with the reference and with ReadOIIO.
+
+    Returns:
+        (the reference's result, {scale: ReadOIIO's Image or None}).
+    """
+    case_dir = os.path.join(work, case_slug(case))
+    os.makedirs(case_dir, exist_ok=True)
+    try:
+        path = samples.write_sample(case["sample"], work)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as ex:
+        raise CaseError("cannot write %s: %s" % (case["sample"], ex)) from ex
+    ofx = {s: run_reader(hostdemo, plugin_path, path, s, case_dir)
+           for s in SCALES}
+    ref = run_reference(reference, path, case_dir)
+    return ref, ofx
