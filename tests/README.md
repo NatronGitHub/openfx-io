@@ -70,8 +70,8 @@ nothing (e.g. a control clip of `test-ffmpeg` that no longer shows its bug): `ct
 apart from the skips (a notice per test in CI), and they don't fail `FFMPEG_READ_TEST_STRICT=1`. A test that can never
 run on a platform is not registered there.
 
-`bench-exr` is not a ctest test: `cmake --build build --target bench-exr`. The tests (ctest names, or the prefixes of
-the groups above):
+`bench-exr` is not a ctest test: `cmake --build build --target bench-exr`. Nor is `tests/nuke`, a local pytest
+(section 4b). The tests (ctest names, or the prefixes of the groups above):
 
 ```sh
 test-ffmpeg   # FFmpeg reader-core: frame-accuracy + seek validation
@@ -2132,6 +2132,49 @@ nanobind, or `BUILD_TESTING=OFF`).
 Not tested: ReadOIIO's RAW support (LibRaw). No RAW file can be generated at test time (no writer makes camera RAW
 files), and real camera RAW or DNG files are much larger than the few KB a test file may take.
 
+### 4b. `tests/nuke` — ReadOIIO and the reference host on multi-resolution files (local only)
+
+A local pytest, not a ctest test (CI has no reference host), modelled on openfx-misc's
+[tests/nuke](https://github.com/NatronGitHub/openfx-misc/tree/master/tests/nuke) (see its README for signing in). It
+writes multi-resolution sample files ([`nuke/samples.py`](nuke/samples.py): pyramid TIFF files with reduced pages,
+TIFF textures, a maketx texture, a multi-page TIFF whose pages halve, MIP-, RIP- and one-level tiled OpenEXR files
+(from OpenImageIO and from `exrmaketiled`), a data window smaller than the display window, and 61x44 versions). It
+reads each of them with the reference host's Read node and with ReadOIIO in openfx's hostDemo, at full scale and at
+proxy scales 1/2 and 1/4, and compares the output bounds, the stored level that the pixels come from (each level that
+the test writes has its own blue value), and the pixels ([`nuke/cases.py`](nuke/cases.py) says what the reference
+does, and which differences are known or accepted). A known difference is a strict expected failure whose reason is
+the maintainer's decision; the change that fixes it removes the case's `known` entry.
+
+Not tested here: the layers that ReadOIIO offers (only subimages with their own name or view are layers). hostDemo
+reports a choice param's value, not its options, so the ReadOIIO change
+([#578](https://github.com/NatronGitHub/openfx-io/pull/578)) tests the layer menu with a ctest,
+`test-reader-window-multiplane` ([`reader_window_test.cpp`](reader_window_test.cpp)). `cases.py` also says why SubIFD,
+ICO, 32-bit float TIFF, PSD and GIF files are left out.
+
+Requirements: a build with openfx's example hosts (`-DBUILD_EXAMPLE_HOSTS=ON`, target `hostDemo`) and the `IO`
+bundle, OpenImageIO's Python module and NumPy, pytest, `maketx` and `exrmaketiled` (the cases that need a missing tool
+are skipped), and the reference host, signed in (a Non-Commercial licence is enough: one `--nc --safe -t` process per
+case). Without the Python modules, the bundle, hostDemo or the reference host, every test is skipped. There is no
+default path for the reference host: give it with `--reference` or `$REFERENCE_HOST`. On the shared Mac, inside the
+build slot:
+
+```sh
+IO_TEST_WRAPPER=/tmp/ff9/natron-lldb.sh timeout -s TERM 1800 /tmp/ff9/natron-lldb.sh \
+  /opt/local/bin/python3.11 -m pytest tests/nuke --io-plugin-path build/Plugins \
+  --hostdemo build/openfx/HostSupport/examples/hostDemo --reference "$REFERENCE_HOST" [--keep DIR] [-n 2]
+```
+
+- `--io-plugin-path`, `--hostdemo` and `--reference` default to `$IO_PLUGIN_PATH`, `$HOSTDEMO_BIN` and
+  `$REFERENCE_HOST`.
+- `$IO_TEST_WRAPPER` is a command that runs the reference and hostDemo (e.g. `natron-lldb.sh`). It is not
+  openfx-misc's `$HOSTDEMO`, which replaces hostDemo itself.
+- A command that times out gets SIGTERM, and SIGKILL only 10 s later if it still runs.
+- hostDemo always gets [`test.ocio`](test.ocio) as `$OCIO`: its colour spaces are identities, as the reference reads
+  raw.
+- pytest-xdist: `-n 2` at most (two reference sessions at once); more is refused.
+- `--keep DIR` keeps the scripts, logs and images of each case; the samples are written again at each run.
+- Tested on macOS 27 (arm64), with OpenImageIO 3.1.17 and the reference host's current release.
+
 ### 5. FFmpeg version compile check
 
 The FFmpeg plug-ins support [FFmpeg](https://ffmpeg.org) 8.0.1 and later (libavcodec 62.11.100, libavformat 62.3.100,
@@ -2172,6 +2215,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `reader_window_test.cpp`    | ReadOIIO, ReadPFM and ReadPNG (`test-reader-window`): narrow render windows, windows out of the RoD, render scale 1/2, scales that are not a power of two (#194), PNG offsets near the int limits at scales 1/2 and 1/4, rewritten files, with ASan, UBSan (signed-integer-overflow) and guard pages. |
 | `oiio_layer_menu_test.cpp`  | ReadOIIO's output-layer menu, rebuilt by file changes on the main thread while 4 threads render one instance and call isIdentity, in a Natron-like host (`test-oiio-layer-menu`, `test-oiio-layer-menu-tsan`, #298). |
 | `png_corrupt_test.cpp`      | ReadPNG and WritePNG on libpng errors (`test-png-corrupt`): corrupt and truncated PNG files, an image too wide for libpng, an oFFs offset out of range, text chunk labels, an 8 TB image, with ASan, UBSan (signed overflow) and a leak check. |
+| `nuke/*.py`, `nuke/pytest.ini` | ReadOIIO and the reference host on multi-resolution files: samples, cases, harness and tests (a local pytest, section 4b). |
 | `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (`test-reader-window-host`, ctest `io-reader-window`). |
 | `oiio_edge_test.cpp`        | OIIOResize and OIIOText with degenerate inputs and images they can't render, OIIOResize's size set before the Source is connected (`test-oiio-edge`). |
 | `oiio_threadpool_test.cpp`  | OpenImageIO's thread pool, started and stopped by the OIIO plug-ins' instances, loads and unloads, also from several threads (`test-oiio-threads`, `test-oiio-threads-tsan`, #118, #250, #256). |

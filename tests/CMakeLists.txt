@@ -10,6 +10,7 @@
 # Options (IO_TESTS_WITH_LIBRAW, IO_TESTS_TIMEOUT, IO_TESTS_FUZZ_OPS, IO_TESTS_SANITIZERS, and the tests that
 # IO_TESTS_SANITIZERS adds): see tests/README.md.
 # bench-exr is not a test: cmake --build <dir> --target bench-exr.
+# tests/nuke is not a ctest test either: a local pytest (tests/README.md, section 4b).
 
 option(IO_TESTS_WITH_LIBRAW "Build ReadOIIO's RAW support in the tests that link it, when the bundle has it" ON)
 set(IO_TESTS_FUZZ_OPS 2000 CACHE STRING "Operations of each short fuzz run of test-ocio-anim")
