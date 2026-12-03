@@ -88,6 +88,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "so the interpreter must take a script file followed by literal arguments (e.g. `#!python`, `#!py -3`, `#!powershell -NoProfile -ExecutionPolicy Bypass`, but not `powershell -Command`). " \
     "For `powershell` and `pwsh`, `-File` is added after the options if they do not end with it (Windows PowerShell would otherwise run the arguments as code), and `-Command` is not allowed; " \
     "`-NoProfile` and `-ExecutionPolicy Bypass` are not added (the default execution policy may not allow running a script file). " \
+    "Windows PowerShell (`powershell`) runs as a command what follows an option it does not know, so only these options are allowed for it, with a single `-` (or `/`), each as its full name or a prefix of it no shorter than the form in parentheses: " \
+    "`-NoLogo` (`-nol`), `-NoProfile` (`-nop`), `-NonInteractive` (`-noni`), `-ExecutionPolicy` (`-ex`, or `-ep`), `-WindowStyle` (`-w`), `-Sta`, `-Mta`, `-InputFormat` (`-in`), `-OutputFormat` (`-o`), then `-File` (`-f`), and a value-taking option must be followed by its value. The shebang line cannot contain control characters (other than tabs). " \
     "With `-File`, Windows PowerShell 5.1 may bind an argument that begins with `-` to a parameter of the script (declared with `param()`), rather than pass it in `$args`. " \
     "`wsl` cannot be the interpreter (it passes the arguments to the Linux shell, which would interpret them). " \
     "A path that contains spaces must be quoted: `#!\"C:\\Program Files\\Git\\bin\\bash.exe\"`. " \
@@ -99,6 +101,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "A `bash.exe` alias in `%LOCALAPPDATA%\\Microsoft\\WindowsApps` (WSL) may also be found in the PATH. " \
     "`python3` or `python` in the PATH may be the Microsoft Store installer stub: prefer `#!py -3` (the Python launcher) or a full path. " \
     "Arguments are always quoted, so that MSYS2/Cygwin programs do not expand wildcards in them, but some programs read an argument that begins with `@` as a file of arguments.\n" \
+    "The standard error of the script is read as UTF-8 if it is valid UTF-8, else in the OEM code page (that of cmd.exe and the console programs). " \
+    "The script is written in a private directory of the temporary directory, which is removed when the script exits, with what the script wrote in it: a program started with `start` must not rely on files in that directory. " \
     "The script runs without a console window, with no standard input. Rendering waits for the script to exit (not for the programs it started with `start`), and aborting the render kills the script and the programs it started.\n"
 #define kPluginGrouping "Image"
 #define kPluginDescription                                                                                                                                                                                                         \

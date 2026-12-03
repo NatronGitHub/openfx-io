@@ -12,7 +12,13 @@
  * DACL of a directory ("acl"), or where NoDefaultCurrentDirectoryInExePath is in its environment block ("env").
  * PowerShell scripts, wsl, CR line endings and the private temporary directory (#126). The child's environment
  * block is sorted, and WSL's bash.exe (in the system directory) is skipped by "#!bash" and rejected by its full path,
- * also through an alias of the system directory, which a Unix-style name skips in the PATH too (#131).
+ * also through an alias of the system directory, which a Unix-style name skips in the PATH too (#131). The leftovers
+ * of #131: stderr that is not valid UTF-8 is read in the OEM code page; the private directory is removed with what the
+ * script wrote in it (a read-only file, a subdirectory, a junction, whose target is kept); removeStaleDirectories()
+ * removes the private directory of a dead process, and only that (not the current process's, not a running process's,
+ * not one with an inherited DACL, not a junction); Windows PowerShell 5.1 takes only its allowlisted options, each
+ * checked with the real powershell.exe (every shortest form is accepted by it as an option, not run as a command); and
+ * a control character on the shebang line is an error.
  *
  * MS Windows only (RunScript uses RunScriptPosix.h elsewhere): it does not compile on other systems, where
  * tests/CMakeLists.txt does not build it (#309).
@@ -29,8 +35,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-// shellapi.h (CommandLineToArgvW) needs windows.h first
+// shellapi.h (CommandLineToArgvW) and sddl.h (ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW)
+// need windows.h first
 #include <shellapi.h>
+#include <sddl.h>
 
 #include <cstdio>
 #include <cwchar> // wcslen
@@ -368,6 +376,104 @@ static bool
 abortAfterAFewPolls(void*)
 {
     return ++gAbortPolls > 10;
+}
+
+static bool
+exists(const wstring& path)
+{
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+static bool
+writeSmallFile(const wstring& path)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD w = 0;
+    const bool ok = WriteFile(h, "x", 1, &w, NULL) && (w == 1);
+    CloseHandle(h);
+
+    return ok;
+}
+
+// create a directory as RunScriptWin32.cpp's writeTempFile() does: a protected DACL that gives full access to the user
+// and SYSTEM only (and the token's default owner)
+static bool
+createPrivateDirectory(const wstring& path)
+{
+    HANDLE token = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, NULL, 0, &size);
+    vector<char> user(size ? size : 1);
+    const bool gotUser = size && GetTokenInformation(token, TokenUser, &user[0], size, &size);
+    CloseHandle(token);
+    wchar_t* sid = NULL;
+    if (!gotUser || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(&user[0])->User.Sid, &sid)) {
+        return false;
+    }
+    const wstring sddl = wstring(L"D:P(A;OICI;FA;;;") + sid + L")(A;OICI;FA;;;SY)";
+    LocalFree(sid);
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, NULL)) {
+        return false;
+    }
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    const bool ok = CreateDirectoryW(path.c_str(), &sa) != 0;
+    LocalFree(sd);
+
+    return ok;
+}
+
+// Start this program with an unknown test mode (it exits at once with code 2), or suspended (it runs until it is
+// terminated); NULL on failure. Close the handle only after the test: while it is open, the process id is not reused,
+// so that a process that has exited is still known to have exited, and not taken for another process that got its id.
+static HANDLE
+startChild(const wstring& self,
+           bool suspended,
+           DWORD* pid)
+{
+    SetEnvironmentVariableW(L"RUNSCRIPT_TEST_MODE", L"exit");
+    vector<wchar_t> cmd(self.begin(), self.end());
+    cmd.push_back(L'\0');
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    const bool created = CreateProcessW(self.c_str(), &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW | (suspended ? CREATE_SUSPENDED : 0), NULL, NULL,
+                                        &si, &pi) != 0;
+    SetEnvironmentVariableW(L"RUNSCRIPT_TEST_MODE", NULL);
+    if (!created) {
+        return NULL;
+    }
+    CloseHandle(pi.hThread);
+    if (!suspended) {
+        WaitForSingleObject(pi.hProcess, 30000);
+    }
+    *pid = pi.dwProcessId;
+
+    return pi.hProcess;
+}
+
+// make a junction link to the directory target, with cmd.exe's mklink (no privilege is needed for a junction)
+static bool
+makeJunction(const wstring& link,
+             const wstring& target)
+{
+    vector<string> errLines;
+    unsigned long code = 1;
+    string error;
+
+    return (runScript("@mklink /J \"" + wideToUtf8(link) + "\" \"" + wideToUtf8(target) + "\" >NUL\n", vector<string>(), &errLines, &code, &error) == eRunOK)
+        && (code == 0) && exists(link);
 }
 
 int
@@ -850,6 +956,170 @@ main()
                 CHECK(errLines[1] == "aces=2 protected=1", ("private DACL (the user and SYSTEM, not inherited): " + errLines[1]).c_str());
                 CHECK(GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES, "the directory is removed afterwards");
             }
+        }
+    }
+
+    // 11. the leftovers of #131
+    std::printf("stderr code page, removal of the private directory, stale directories, Windows PowerShell options:\n");
+    {
+        string error;
+        // stderr: valid UTF-8 as it is, else the OEM code page (the bytes were passed on as they were)
+        CHECK(stderrLineToUtf8("") == "" && stderrLineToUtf8("plain ascii") == "plain ascii" && stderrLineToUtf8("caf\xC3\xA9 \xE6\x97\xA5") == "caf\xC3\xA9 \xE6\x97\xA5",
+              "stderrLineToUtf8 leaves ASCII and valid UTF-8 unchanged");
+        const UINT oem = GetOEMCP();
+        const bool oemHasE82 = (oem == 437) || (oem == 850) || (oem == 858); // 0x82 is "\u00e9" in these
+        if (!oemHasE82) {
+            std::printf("  SKIPPED: the OEM code page is %u, not 437, 850 or 858\n", oem);
+        } else {
+            CHECK(stderrLineToUtf8("caf\x82") == "caf\xC3\xA9", ("stderrLineToUtf8 reads an invalid UTF-8 line in the OEM code page: " + stderrLineToUtf8("caf\x82")).c_str());
+            vector<string> errLines;
+            unsigned long code = 0;
+            // cmd.exe reads the batch file and writes to the pipe in the OEM code page
+            RunResult r = runScript("@echo off\n>&2 echo caf\x82\n", vector<string>(), &errLines, &code, &cleared(error));
+            CHECK(r == eRunOK && errLines.size() == 1 && errLines[0] == "caf\xC3\xA9", ("the OEM stderr of cmd.exe is read as UTF-8: " + error + show(errLines)).c_str());
+        }
+        {
+            vector<string> errLines;
+            unsigned long code = 0;
+            RunResult r = runScript("@echo off\nchcp 65001 >NUL\n>&2 echo caf\xC3\xA9\n", vector<string>(), &errLines, &code, &cleared(error));
+            CHECK(r == eRunOK && errLines.size() == 1 && errLines[0] == "caf\xC3\xA9", ("the UTF-8 stderr of cmd.exe after chcp 65001 is unchanged: " + error + show(errLines)).c_str());
+        }
+
+        // the private directory is removed with what the script wrote in it, and a junction in it is removed itself, not
+        // what is in its target (it was left: RemoveDirectoryW only removes an empty directory)
+        const wstring outside = tmp + L"rs_test_outside";
+        CreateDirectoryW(outside.c_str(), NULL);
+        writeSmallFile(outside + L"\\keep.txt");
+        {
+            vector<string> errLines;
+            unsigned long code = 0;
+            const string script = "@echo off\n>&2 echo %~dp0\n"
+                                  "echo x> \"%~dp0written.txt\"\n"
+                                  "echo x> \"%~dp0readonly.txt\"\n"
+                                  "attrib +r \"%~dp0readonly.txt\"\n"
+                                  "mkdir \"%~dp0sub\\deeper\"\n"
+                                  "echo x> \"%~dp0sub\\deeper\\f.txt\"\n"
+                                  "mklink /J \"%~dp0junction\" \"" + wideToUtf8(outside) + "\" >NUL\n"
+                                  "if errorlevel 1 exit /b 5\n"
+                                  "if not exist \"%~dp0junction\\keep.txt\" exit /b 6\n";
+            RunResult r = runScript(script, vector<string>(), &errLines, &code, &cleared(error));
+            CHECK(r == eRunOK && code == 0 && errLines.size() == 1, ("the script wrote files, a directory and a junction next to it: " + std::to_string(code) + " " + error + show(errLines)).c_str());
+            if (errLines.size() == 1) {
+                CHECK(!exists(utf8ToWide(errLines[0])), ("its directory is removed with what it contains: " + errLines[0]).c_str());
+            }
+            CHECK(exists(outside + L"\\keep.txt"), "the target of the junction is kept");
+        }
+
+        // removeStaleDirectories(): only the private directory of a process that has exited
+        {
+            HANDLE th = CreateFileW(tmp.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            DWORD fsFlags = 0;
+            const bool acls = (th != INVALID_HANDLE_VALUE) && GetVolumeInformationByHandleW(th, NULL, 0, NULL, NULL, &fsFlags, NULL, 0) && (fsFlags & FILE_PERSISTENT_ACLS);
+            if (th != INVALID_HANDLE_VALUE) {
+                CloseHandle(th);
+            }
+            DWORD dead = 0;
+            DWORD live = 0;
+            HANDLE deadProcess = startChild(self, false, &dead);
+            HANDLE liveProcess = startChild(self, true, &live);
+            if (!acls || !deadProcess || !liveProcess) {
+                std::printf("  SKIPPED: the temporary directory has no ACLs, or no process could be run\n");
+            } else {
+                const wstring prefix = tmp + L"runscript" + std::to_wstring(dead);
+                const wstring stale = prefix + L"_1_1";
+                const wstring inherited = prefix + L"_2_1";
+                const wstring link = prefix + L"_3_1";
+                const wstring current = tmp + L"runscript" + std::to_wstring(GetCurrentProcessId()) + L"_999999_1";
+                const wstring running = tmp + L"runscript" + std::to_wstring(live) + L"_4_1";
+                bool made = createPrivateDirectory(stale) && writeSmallFile(stale + L"\\f.txt") && writeSmallFile(stale + L"\\ro.txt")
+                    && SetFileAttributesW((stale + L"\\ro.txt").c_str(), FILE_ATTRIBUTE_READONLY) && CreateDirectoryW((stale + L"\\sub").c_str(), NULL)
+                    && writeSmallFile(stale + L"\\sub\\g.txt") && makeJunction(stale + L"\\junction", outside);
+                made = made && CreateDirectoryW(inherited.c_str(), NULL) && writeSmallFile(inherited + L"\\f.txt");
+                made = made && makeJunction(link, outside);
+                made = made && createPrivateDirectory(current) && writeSmallFile(current + L"\\f.txt");
+                made = made && createPrivateDirectory(running) && writeSmallFile(running + L"\\f.txt");
+                CHECK(made, "stale directories made");
+                removeStaleDirectories(tmp);
+                CHECK(!exists(stale), "the private directory of a process that has exited is removed, with what it contains");
+                CHECK(exists(outside + L"\\keep.txt"), "the target of a junction in it is kept");
+                CHECK(exists(inherited + L"\\f.txt"), "a directory with an inherited DACL (not a private one) is kept");
+                CHECK(exists(link), "a junction named runscript<pid>_* is kept, and not followed");
+                CHECK(exists(current + L"\\f.txt"), "a directory of the current process is kept");
+                CHECK(exists(running + L"\\f.txt"), "a directory of another process that is running is kept");
+                DeleteFileW((inherited + L"\\f.txt").c_str());
+                RemoveDirectoryW(inherited.c_str());
+                RemoveDirectoryW(link.c_str()); // (the junction itself)
+                DeleteFileW((current + L"\\f.txt").c_str());
+                RemoveDirectoryW(current.c_str());
+                DeleteFileW((running + L"\\f.txt").c_str());
+                RemoveDirectoryW(running.c_str());
+            }
+            if (liveProcess) {
+                TerminateProcess(liveProcess, 1);
+                WaitForSingleObject(liveProcess, 30000);
+                CloseHandle(liveProcess);
+            }
+            if (deadProcess) {
+                CloseHandle(deadProcess);
+            }
+        }
+        DeleteFileW((outside + L"\\keep.txt").c_str());
+        RemoveDirectoryW(outside.c_str());
+
+        // Windows PowerShell 5.1: the allowed options, checked with the real powershell.exe: each one (its shortest
+        // form, its full name, other dashes and case) is taken as an option, and the script runs with -File with the
+        // arguments as literal strings (if powershell.exe did not know one, it would run it and the rest as a command)
+        const string marker = wideToUtf8(gMarker);
+        vector<string> args;
+        args.push_back("plain");
+        args.push_back("x; Set-Content -LiteralPath '" + marker + "' -Value PWNED");
+        args.push_back("$(Set-Content -LiteralPath '" + marker + "' -Value PWNED)");
+        const string psScript = "[IO.File]::WriteAllText($env:RUNSCRIPT_TEST_OUT, ($args -join \"`0\") + \"`0\")\nexit 3\n";
+        const char* const allowed[] = {
+            "-NoProfile -ExecutionPolicy Bypass -NoLogo", "-NoProfile -ExecutionPolicy Bypass -nol", "-NoProfile -ExecutionPolicy Bypass /nologo",
+            "-nop -ExecutionPolicy Bypass", "-NOPROFILE -ExecutionPolicy Bypass", "/nop -ExecutionPolicy Bypass",
+            "-NoProfile -ExecutionPolicy Bypass -NonInteractive", "-NoProfile -ExecutionPolicy Bypass -noni",
+            "-NoProfile -ex Bypass", "-NoProfile -ep Bypass", "-NoProfile /ep Bypass", "-NoProfile -EXECUTIONPOLICY bypass",
+            "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden", "-NoProfile -ExecutionPolicy Bypass -w hidden",
+            "-NoProfile -ExecutionPolicy Bypass -Sta", "-NoProfile -ExecutionPolicy Bypass -Mta",
+            "-NoProfile -ExecutionPolicy Bypass -InputFormat Text", "-NoProfile -ExecutionPolicy Bypass -in text",
+            "-NoProfile -ExecutionPolicy Bypass -OutputFormat Text", "-NoProfile -ExecutionPolicy Bypass -o text",
+            "-NoProfile -ExecutionPolicy Bypass -File", "-NoProfile -ExecutionPolicy Bypass -f", "-NoProfile -ExecutionPolicy Bypass /file",
+        };
+        for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); ++i) {
+            vector<string> errLines;
+            unsigned long code = 0;
+            const RunResult r = runScript(string("#!powershell ") + allowed[i] + "\n" + psScript, args, &errLines, &code, &cleared(error));
+            const vector<string> got = readChildArgs(outFile);
+            CHECK(r == eRunOK && code == 3 && got == args && !markerExists(),
+                  ("#!powershell " + string(allowed[i]) + ": run with -File (exit code " + std::to_string(code) + "): " + error + show(got) + show(errLines)).c_str());
+            DeleteFileW(gMarker.c_str());
+        }
+        // the others are an error, and nothing runs
+        const char* const rejected[] = {
+            "-NoProfiles", "--NoProfile", "--file", "\xE2\x80\x93NoProfile", "\xE2\x80\x94" "File", "-no", "-s", "-non", "-NoExit", "-Help", "-?",
+            "-Version 5.1", "-PSConsoleFile x.psc1", "-ConfigurationName x", "-ExecutionPolicy", "-ExecutionPolicy -File", "-w", "-w -nop",
+            "Bypass", "-ExecutionPolicy \"Bypass\"", "-NoProfile -", "-NoProfile -File -NoLogo",
+        };
+        // a control character on the shebang line (a NUL would end the command line before the script path)
+        {
+            vector<string> errLines;
+            unsigned long code = 0;
+            string withNul = "#!powershell -NoProfile -ep Bypass";
+            withNul.push_back('\0');
+            withNul += "x\n";
+            CHECK(runScript(withNul + psScript, args, &errLines, &code, &cleared(error)) == eRunFailed
+                      && readChildArgs(outFile).empty(),
+                  ("a NUL on the shebang line is an error: " + error).c_str());
+            CHECK(runScript("#!powershell -NoProfile\x01\n" + psScript, args, &errLines, &code, &cleared(error)) == eRunFailed, ("a control character on the shebang line is an error: " + error).c_str());
+        }
+        for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i) {
+            vector<string> errLines;
+            unsigned long code = 0;
+            const RunResult r = runScript(string("#!powershell ") + rejected[i] + "\n" + psScript, args, &errLines, &code, &cleared(error));
+            CHECK(r == eRunFailed && readChildArgs(outFile).empty() && !markerExists(), ("#!powershell " + string(rejected[i]) + " is an error: " + error).c_str());
+            DeleteFileW(gMarker.c_str());
         }
     }
 

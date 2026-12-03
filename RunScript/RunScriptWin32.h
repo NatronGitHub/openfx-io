@@ -37,6 +37,11 @@ namespace RunScriptWin32 {
 std::wstring utf8ToWide(const std::string& s);
 std::string wideToUtf8(const std::wstring& s);
 
+// A line of the standard error of the script, in UTF-8 (#131): unchanged if it is valid UTF-8 (as written by Git's
+// tools, Python in UTF-8 mode, or cmd.exe after "chcp 65001"), else decoded from the OEM code page, in which cmd.exe and
+// the console programs write to a pipe by default.
+std::string stderrLineToUtf8(const std::string& line);
+
 // Quote one argument so that CommandLineToArgvW() (and the MSVC/UCRT runtime) gives it back unchanged.
 // It is always quoted, so that MSYS2/Cygwin programs do not expand wildcards (*.exr, a[1].png) in it.
 std::wstring quoteArg(const std::wstring& arg);
@@ -77,6 +82,13 @@ bool buildCommandLine(const std::wstring& program,
                       std::wstring* commandLine,
                       std::string* error);
 
+// Remove the private directories that runScript() left in tempDir when its process was killed while a script ran:
+// "runscript<pid>_*" directories of a process that is no longer running, owned by the user and with a protected DACL
+// (as runScript() creates them), on a file system with ACLs (elsewhere, nothing tells whose a directory is). A junction
+// or a symbolic link is never followed: one named runscript<pid>_* is left, and one in such a directory is removed
+// itself. Called once per process by runScript().
+void removeStaleDirectories(const std::wstring& tempDir);
+
 typedef RunScriptOutput::AbortCallback AbortCallback;
 
 enum RunResult {
@@ -87,7 +99,7 @@ enum RunResult {
 
 // Run a command line built by buildCommandLine(), in a job object, without a console window, with stdin from NUL,
 // stdout to the host's stdout if it is a file or a pipe (else NUL), and stderr captured line by line into
-// *errLines (like the POSIX version, RunScriptPosix.h), split by
+// *errLines (like the POSIX version, RunScriptPosix.h), in UTF-8 (see stderrLineToUtf8()), split by
 // RunScriptOutput::LineCollector (a lone '\r' starts the line again; long lines are cut, and only the last lines are
 // kept). Waits for the process to exit, polling aborted(abortContext) if aborted is not NULL (at least every 64 KB
 // of stderr). Processes that it started
@@ -113,7 +125,12 @@ RunResult runProcess(const std::wstring& applicationName,
 //   wsl.exe is rejected (it passes the command line to the Linux shell). The first line may end with LF, CRLF or CR.
 // - otherwise, it is a batch file, saved as a .bat file (with CRLF line endings) and run by cmd.exe.
 // The file is written in a new directory in the temporary directory, which only the current user (and SYSTEM) can
-// access, so that another user cannot replace it before it runs; both are removed afterwards.
+// access, so that another user cannot replace it before it runs. The directory is removed when the script exits, with
+// what the script wrote in it (a junction or a symbolic link in it is removed itself, never followed): a program that
+// the script started with "start" must not rely on files in it. A control character on the shebang line is an error. The first call in the
+// process first calls removeStaleDirectories().
+// For Windows PowerShell 5.1 (powershell.exe), only some options are allowed before -File (see
+// kWindowsPowerShellOptions in RunScriptWin32.cpp): it runs as a command what follows an option that it does not know.
 RunResult runScript(const std::string& script,
                     const std::vector<std::string>& args,
                     std::vector<std::string>* errLines,

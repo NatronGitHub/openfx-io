@@ -46,6 +46,7 @@
 #include "RunScriptWin32.h"
 #include "RunScriptOutput.h"
 
+#include <atomic>
 #include <cstdio> // snprintf, _snwprintf
 #include <cctype> // tolower
 #include <cstddef> // ptrdiff_t
@@ -90,6 +91,26 @@ wideToUtf8(const wstring& w)
     WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, NULL, NULL);
 
     return s;
+}
+
+string
+stderrLineToUtf8(const string& line)
+{
+    if (line.empty() || (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line.data(), (int)line.size(), NULL, 0) > 0)) {
+        return line; // valid UTF-8 (or ASCII)
+    }
+    // (a line that RunScriptOutput::LineCollector cut was cut as UTF-8: a few non-ASCII OEM bytes at its end may have
+    // been dropped before the "...")
+    // (without MB_ERR_INVALID_CHARS, a byte that is not valid in the OEM code page, e.g. a lone lead byte of a
+    // double-byte code page, becomes a replacement character: the conversion does not fail)
+    const int n = MultiByteToWideChar(CP_OEMCP, 0, line.data(), (int)line.size(), NULL, 0);
+    if (n <= 0) {
+        return line;
+    }
+    wstring w(n, L'\0');
+    MultiByteToWideChar(CP_OEMCP, 0, line.data(), (int)line.size(), &w[0], n);
+
+    return wideToUtf8(w);
 }
 
 // the system error message for an error code, in UTF-8
@@ -291,6 +312,14 @@ struct FileId {
     DWORD indexLow;
 };
 
+static FileId
+fileIdOf(const BY_HANDLE_FILE_INFORMATION& info)
+{
+    FileId id = { info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow };
+
+    return id;
+}
+
 static bool
 getFileId(const wstring& p,
           FileId* id)
@@ -306,9 +335,7 @@ getFileId(const wstring& p,
     const bool ok = GetFileInformationByHandle(h, &info) != 0;
     CloseHandle(h);
     if (ok) {
-        id->volume = info.dwVolumeSerialNumber;
-        id->indexHigh = info.nFileIndexHigh;
-        id->indexLow = info.nFileIndexLow;
+        *id = fileIdOf(info);
     }
 
     return ok;
@@ -817,6 +844,9 @@ runProcess(const wstring& applicationName,
     }
     lines.finish();
     closeHandle(&errRead);
+    for (size_t i = 0; i < errLines->size(); ++i) {
+        (*errLines)[i] = stderrLineToUtf8((*errLines)[i]);
+    }
 
     DWORD code = 0;
     if (GetExitCodeProcess(pi.hProcess, &code)) {
@@ -962,16 +992,55 @@ powerShellOptionName(const string& w,
     return !name->empty();
 }
 
+// The options of Windows PowerShell 5.1 (powershell.exe) that a shebang line may give before -File (#131). It runs as
+// a command (-Command) everything from the first word that is not one of its options, and it does not take "--name":
+// "#!powershell --file", or a typo such as "-NoProfiles", would run the script path and its arguments as code. So only
+// these options are allowed, as their full name or a prefix of it at least minLength characters long, or as their
+// alias. powershell.exe takes a prefix of a parameter's name if it is long enough; its documentation (about_PowerShell_exe
+// for 5.1) lists no abbreviation, so these minimum lengths are checked against the real powershell.exe by
+// runscript_win32_test (Windows CI), which runs each shortest form: one that powershell.exe did not take as an option
+// would start -Command mode, and the script would not get its arguments. The options that run the script differently
+// or not at all are left out: -Command, -EncodedCommand and -EncodedArguments run code; -Version starts another
+// version of PowerShell, which parses the rest of the line again; -NoExit waits for input after the script; -Help runs
+// nothing; -PSConsoleFile and -ConfigurationName load other configurations.
+struct WindowsPowerShellOption {
+    const char* name; // lowercase
+    size_t minLength;
+    const char* alias; // or NULL
+    bool takesValue;
+};
+
+static const WindowsPowerShellOption kWindowsPowerShellOptions[] = {
+    { "nologo", 3, NULL, false },
+    { "noprofile", 3, NULL, false },
+    { "noninteractive", 4, NULL, false },
+    { "executionpolicy", 2, "ep", true },
+    { "windowstyle", 1, NULL, true },
+    { "sta", 3, NULL, false },
+    { "mta", 3, NULL, false },
+    { "inputformat", 2, NULL, true },
+    { "outputformat", 1, NULL, true },
+};
+
 // Make sure that the shebang options of powershell.exe or pwsh.exe end with -File, so that the script is run as a
 // file, with its arguments passed as literal strings: "-File" is appended unless the last option is already -File.
 // Options that would run the arguments as code (-Command, -EncodedCommand, ...) or -File elsewhere are an error.
+// For Windows PowerShell 5.1 (windowsPowerShell), only the options of kWindowsPowerShellOptions are allowed, with a
+// '-' or '/' dash, each value-taking option followed by a value that is not an option, and no double quote.
 // -NoProfile and -ExecutionPolicy are left to the user (a script file may not run with the default policy).
 // Note that with -File, Windows PowerShell 5.1 may bind an argument that begins with '-' to a parameter of the script
 // (declared with param()), rather than pass it in $args.
 static bool
-powerShellFileOptions(string* options,
+powerShellFileOptions(bool windowsPowerShell,
+                      string* options,
                       string* error)
 {
+    if (windowsPowerShell && (options->find('"') != string::npos)) {
+        // the options need no quotes, and one would let powershell.exe split the words differently
+        *error = "Windows PowerShell options cannot contain a double quote: " + *options;
+
+        return false;
+    }
     vector<string> words;
     {
         string rest = *options;
@@ -989,12 +1058,23 @@ powerShellFileOptions(string* options,
     for (size_t i = 0; i < words.size(); ++i) {
         string o;
         if (!powerShellOptionName(words[i], &o)) {
+            if (windowsPowerShell) {
+                *error = "\"" + words[i] + "\" is not a Windows PowerShell option: powershell.exe would run it and the rest of the line as a command";
+
+                return false;
+            }
             continue;
         }
         if (isPowerShellParameter(o, "command", 1) || isPowerShellParameter(o, "commandwithargs", 1) || o == "cwa"
             || o == "e" || o == "ec" || isPowerShellParameter(o, "encodedcommand", 2)
             || o == "ea" || isPowerShellParameter(o, "encodedarguments", 2)) {
             *error = "PowerShell option " + words[i] + " is not allowed: the script must be run with -File (its arguments would be run as code)";
+
+            return false;
+        }
+        // (powershell.exe takes '-' and '/' only, not "--name": "#!powershell --file" would run the script as code)
+        if (windowsPowerShell && (((words[i][0] != '-') && (words[i][0] != '/')) || ((words[i].size() > 1) && (words[i][1] == '-')))) {
+            *error = "Windows PowerShell option " + words[i] + " must begin with a single '-' (or '/')";
 
             return false;
         }
@@ -1006,6 +1086,32 @@ powerShellFileOptions(string* options,
             }
 
             return true; // already ends with -File
+        }
+        if (windowsPowerShell) {
+            const WindowsPowerShellOption* option = NULL;
+            for (size_t k = 0; !option && k < sizeof(kWindowsPowerShellOptions) / sizeof(kWindowsPowerShellOptions[0]); ++k) {
+                const WindowsPowerShellOption& p = kWindowsPowerShellOptions[k];
+                if (isPowerShellParameter(o, p.name, p.minLength) || (p.alias && (o == p.alias))) {
+                    option = &p;
+                }
+            }
+            if (!option) {
+                *error = "Windows PowerShell option " + words[i] + " is not allowed (allowed: -NoLogo, -NoProfile, -NonInteractive,"
+                         " -ExecutionPolicy, -WindowStyle, -Sta, -Mta, -InputFormat, -OutputFormat, then -File): powershell.exe could run"
+                         " the rest of the line as a command";
+
+                return false;
+            }
+            if (option->takesValue) {
+                string value;
+                if ((i + 1 < words.size()) && !powerShellOptionName(words[i + 1], &value)) {
+                    ++i; // its value
+                } else {
+                    *error = "Windows PowerShell option " + words[i] + " needs a value";
+
+                    return false;
+                }
+            }
         }
     }
     *options += options->empty() ? "-File" : " -File";
@@ -1139,11 +1245,222 @@ isOwnPrivateDirectory(HANDLE h,
     return ok;
 }
 
+// Mark the file or directory opened as h (with DELETE access) for deletion: it is removed when its last handle is
+// closed, and a directory must be empty.
+static bool
+deleteOnClose(HANDLE h)
+{
+    // (aggregate initialization: the only member of FILE_DISPOSITION_INFO, DeleteFile, is also a macro of windows.h)
+    FILE_DISPOSITION_INFO info = { TRUE };
+
+    return SetFileInformationByHandle(h, FileDispositionInfo, &info, sizeof(info)) != 0;
+}
+
+// Delete the file or directory opened as h (with DELETE access), with POSIX semantics: its name is removed at once,
+// even if another process (an anti-virus, the indexer) has it open with FILE_SHARE_DELETE, so that its directory can be
+// removed next, and a read-only file is deleted without changing its attributes (which a hard link to it would share).
+// FileDispositionInfoEx (Windows 10 1809, on NTFS); false elsewhere (FAT, exFAT, older systems): use deleteOnClose().
+// The values are those of FILE_INFO_BY_HANDLE_CLASS and FILE_DISPOSITION_INFO_EX in winbase.h, which the MinGW-w64
+// headers only declare for _WIN32_WINNT >= 0x0A00.
+static bool
+deletePosix(HANDLE h)
+{
+    const FILE_INFO_BY_HANDLE_CLASS kFileDispositionInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
+    const ULONG kDelete = 0x1; // FILE_DISPOSITION_FLAG_DELETE
+    const ULONG kPosixSemantics = 0x2; // FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+    const ULONG kIgnoreReadOnlyAttribute = 0x10; // FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+    struct {
+        ULONG flags;
+    } info = { kDelete | kPosixSemantics | kIgnoreReadOnlyAttribute }; // FILE_DISPOSITION_INFO_EX
+
+    return SetFileInformationByHandle(h, kFileDispositionInfoEx, &info, sizeof(info)) != 0;
+}
+
+// Delete the file or directory opened as h (with DELETE access, and FILE_WRITE_ATTRIBUTES for a read-only file) whose
+// attributes are attributes: deletePosix(), else deleteOnClose(), after making a read-only file writable (which
+// DeleteFile and the disposition require).
+static bool
+deleteByHandle(HANDLE h,
+               DWORD attributes)
+{
+    if (deletePosix(h)) {
+        return true;
+    }
+    // only if POSIX deletion is not supported (by the file system or the system): if it was refused (the directory is
+    // not empty, the file is running...), the classic deletion would be refused too, after changing the attributes
+    const DWORD err = GetLastError();
+    if ((err != ERROR_INVALID_PARAMETER) && (err != ERROR_NOT_SUPPORTED) && (err != ERROR_INVALID_FUNCTION)) {
+        return false;
+    }
+    if (attributes & FILE_ATTRIBUTE_READONLY) {
+        FILE_BASIC_INFO basic;
+        ZeroMemory(&basic, sizeof(basic)); // the times are unchanged when 0
+        basic.FileAttributes = attributes & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
+        if (basic.FileAttributes == 0) {
+            basic.FileAttributes = FILE_ATTRIBUTE_NORMAL; // (0 would leave the attributes unchanged)
+        }
+        SetFileInformationByHandle(h, FileBasicInfo, &basic, sizeof(basic));
+    }
+
+    return deleteOnClose(h);
+}
+
+// path, made absolute and normalized by GetFullPathNameW (a '/' becomes a backslash, "." and ".." are resolved: the
+// "\\?\" prefix turns this off), with the "\\?\" prefix, so that a tree that the script wrote deeper than MAX_PATH can
+// be removed too. A device path ("\\.\C:\dir") gets the same prefix, and a UNC path ("\\server\share") "\\?\UNC\".
+static wstring
+extendedLengthPath(const wstring& path)
+{
+    if (path.compare(0, 4, L"\\\\?\\") == 0) {
+        return path;
+    }
+    wstring full = path;
+    const DWORD n = GetFullPathNameW(path.c_str(), 0, NULL, NULL);
+    if (n > 0) {
+        vector<wchar_t> buf(n + 1);
+        const DWORD m = GetFullPathNameW(path.c_str(), static_cast<DWORD>(buf.size()), &buf[0], NULL);
+        if ((m > 0) && (m < buf.size())) {
+            full.assign(&buf[0], m);
+        }
+    }
+    if (full.compare(0, 4, L"\\\\.\\") == 0) {
+        return L"\\\\?\\" + full.substr(4);
+    }
+    if (full.compare(0, 2, L"\\\\") == 0) {
+        return L"\\\\?\\UNC\\" + full.substr(2);
+    }
+
+    return L"\\\\?\\" + full;
+}
+
+static bool removeDirectoryContents(const wstring& dir, int depth);
+
+// Remove path (an extended-length path, see extendedLengthPath()), a file or directory in a directory that is open (so
+// that it cannot be replaced): a directory is emptied first (removeDirectoryContents()). It is opened with
+// FILE_FLAG_OPEN_REPARSE_POINT and its attributes are read from the handle, so that a junction or a symbolic link is
+// removed itself, and what it points to is never opened or removed.
+static bool
+removeEntry(const wstring& path,
+            int depth)
+{
+    HANDLE h = CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info = {};
+    bool ok = GetFileInformationByHandle(h, &info) != 0;
+    if (ok && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        // h is open without FILE_SHARE_DELETE: the directory cannot be renamed, or replaced, while it is emptied
+        ok = removeDirectoryContents(path, depth + 1);
+    }
+    ok = ok && deleteByHandle(h, info.dwFileAttributes);
+    CloseHandle(h);
+
+    return ok;
+}
+
+// Remove what the directory dir (an extended-length path) contains (see removeEntry()), at most 32 levels deep. dir
+// must be open, without FILE_SHARE_DELETE, so that it is not replaced while its entries are enumerated. Returns false
+// if something could not be removed (e.g. a file that a program started by the script still has open without
+// FILE_SHARE_DELETE): the rest is removed.
+static bool
+removeDirectoryContents(const wstring& dir,
+                        int depth)
+{
+    if (depth > 32) {
+        return false;
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    }
+    bool ok = true;
+    do {
+        const wstring name(fd.cFileName);
+        if ((name != L".") && (name != L"..")) {
+            ok = removeEntry(dir + L"\\" + name, depth) && ok;
+        }
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+
+    return ok;
+}
+
+// true if the process pid may be running: it exists, or it cannot be queried (e.g. another user's)
+static bool
+processMayBeRunning(DWORD pid)
+{
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) {
+        return GetLastError() != ERROR_INVALID_PARAMETER; // (no process has this id)
+    }
+    DWORD code = 0;
+    const bool running = !GetExitCodeProcess(p, &code) || (code == STILL_ACTIVE);
+    CloseHandle(p);
+
+    return running;
+}
+
+void
+removeStaleDirectories(const wstring& tempDir)
+{
+    wstring tmpdir = tempDir;
+    if (!tmpdir.empty() && tmpdir[tmpdir.size() - 1] != L'\\') {
+        tmpdir.push_back(L'\\');
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW((tmpdir + L"runscript*").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        // "runscript<pid>_...", see writeTempFile()
+        const wstring name(fd.cFileName);
+        size_t end = 9; // after "runscript"
+        unsigned long long id = 0;
+        while ((end < name.size()) && (end < 9 + 10) && (name[end] >= L'0') && (name[end] <= L'9')) {
+            id = id * 10 + static_cast<unsigned long long>(name[end] - L'0');
+            ++end;
+        }
+        const DWORD pid = static_cast<DWORD>(id);
+        // (FindFirstFileW also matches the short names: the long name is checked)
+        if ((name.compare(0, 9, L"runscript") != 0) || (end == 9) || (end >= name.size()) || (name[end] != L'_') || (id > 0xFFFFFFFFULL)
+            || !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+            || (pid == GetCurrentProcessId()) || processMayBeRunning(pid)) {
+            continue;
+        }
+        const wstring path = extendedLengthPath(tmpdir + name);
+        // without FILE_SHARE_DELETE (it cannot be replaced while it is checked and emptied), and without following a
+        // junction: checked again from the handle
+        HANDLE h = CreateFileW(path.c_str(), DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        BY_HANDLE_FILE_INFORMATION info = {};
+        DWORD fsFlags = 0;
+        DWORD err = 0;
+        // only a private directory of the user (see isOwnPrivateDirectory()), on a file system with ACLs: elsewhere,
+        // nothing tells whose it is
+        if (GetFileInformationByHandle(h, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && GetVolumeInformationByHandleW(h, NULL, 0, NULL, NULL, &fsFlags, NULL, 0)
+            && (fsFlags & FILE_PERSISTENT_ACLS) && isOwnPrivateDirectory(h, &err)) {
+            if (removeDirectoryContents(path, 0)) {
+                deleteByHandle(h, info.dwFileAttributes);
+            }
+        }
+        CloseHandle(h);
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+} // removeStaleDirectories
+
 // Create a new directory with a unique name in the temporary directory, which only the current user can access, and
 // a new file in it, and write data to it. In the temporary directory itself, which may be shared (TMP=C:\Temp),
 // another user could replace the file before the interpreter opens it.
 // *dirHandle is a handle to the directory, opened without FILE_SHARE_DELETE, so that the directory cannot be renamed
-// or deleted (and replaced) while it is open: close it before removing the directory.
+// or deleted (and replaced) while it is open: remove it with removeScriptDirectory().
 static bool
 writeTempFile(const wchar_t* extension,
               const string& data,
@@ -1169,6 +1486,11 @@ writeTempFile(const wchar_t* extension,
     wstring tmpdir(&dir[0], n);
     if (!tmpdir.empty() && tmpdir[tmpdir.size() - 1] != L'\\') {
         tmpdir.push_back(L'\\');
+    }
+    // once per process: the directories that a host killed while a script ran left behind (#131)
+    static std::atomic<bool> swept(false);
+    if (!swept.exchange(true)) {
+        removeStaleDirectories(tmpdir);
     }
 
     DWORD sdError = 0;
@@ -1213,7 +1535,8 @@ writeTempFile(const wchar_t* extension,
     }
     // FILE_FLAG_BACKUP_SEMANTICS: needed to open a directory; READ_CONTROL: for isOwnPrivateDirectory();
     // FILE_FLAG_OPEN_REPARSE_POINT: a junction that another user put in its place is opened itself (it is the other
-    // user's), not its target, which could be one of the user's own directories (#131)
+    // user's), not its target, which could be one of the user's own directories (#131). Not DELETE: the script could
+    // not make it its current directory ("cd /d %~dp0"), which is opened without FILE_SHARE_DELETE.
     *dirHandle = CreateFileW(dirPath->c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (*dirHandle == INVALID_HANDLE_VALUE) {
@@ -1282,6 +1605,38 @@ writeTempFile(const wchar_t* extension,
     return true;
 } // writeTempFile
 
+// Remove the private directory that writeTempFile() created, with the script and what the script wrote in it (#131),
+// and close its handle. What a program started by the script still has open without FILE_SHARE_DELETE is left (with
+// the directory).
+static void
+removeScriptDirectory(const wstring& dirPath,
+                      HANDLE* dirHandle)
+{
+    // emptied while it is open (it cannot be replaced); it is private: only the user, or SYSTEM, can have put something
+    // in it
+    const wstring path = extendedLengthPath(dirPath);
+    BY_HANDLE_FILE_INFORMATION before = {};
+    const bool known = GetFileInformationByHandle(*dirHandle, &before) != 0;
+    const bool empty = removeDirectoryContents(path, 0);
+    closeHandle(dirHandle);
+    if (!known || !empty) {
+        return;
+    }
+    // Opened again, with DELETE (which the first handle does not have, see writeTempFile()), and removed only if it is
+    // still the same directory: between the two handles, another user who can delete in the temporary directory could
+    // have put something else in its place.
+    HANDLE h = CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    BY_HANDLE_FILE_INFORMATION after = {};
+    if (GetFileInformationByHandle(h, &after) && (fileIdOf(after) == fileIdOf(before))) {
+        deleteByHandle(h, after.dwFileAttributes);
+    }
+    CloseHandle(h);
+}
+
 RunResult
 runScript(const string& scriptContents,
           const vector<string>& args,
@@ -1306,6 +1661,16 @@ runScript(const string& scriptContents,
         // the first line ends with "\n", "\r\n" or a lone "\r" (classic Mac OS line endings)
         const size_t eol = script.find_first_of("\r\n");
         string line = trimRight(script.substr(2, eol == string::npos ? string::npos : eol - 2));
+        for (size_t i = 0; i < line.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(line[i]);
+            if (((c < 0x20) && (c != '\t')) || (c == 0x7F)) {
+                // e.g. a NUL would end the command line before the script path (Windows PowerShell would then run
+                // nothing, and exit with code 0)
+                *error = "the first line of the script contains a control character";
+
+                return eRunFailed;
+            }
+        }
         splitFirstWord(line, &name, &options);
         bool fromUnixPath = false;
         // "#!/usr/bin/env name [options]": search name in the PATH
@@ -1360,7 +1725,7 @@ runScript(const string& scriptContents,
         } else if (isProgram(interpreter, L"powershell") || isProgram(interpreter, L"pwsh")) {
             // Windows PowerShell runs its first argument as a command (-Command), not as a script file: the script
             // path and the arguments would be parsed as PowerShell code
-            if (!powerShellFileOptions(&options, error)) {
+            if (!powerShellFileOptions(isProgram(interpreter, L"powershell"), &options, error)) {
                 *error = "interpreter on the first line of the script: " + *error;
 
                 return eRunFailed;
@@ -1412,10 +1777,7 @@ runScript(const string& scriptContents,
         result = runProcess(applicationName, commandLine, errLines, exitCode, error, aborted, abortContext);
     }
 
-    // remove the script (this may fail if a process started by the script still has it open)
-    DeleteFileW(scriptPath.c_str());
-    closeHandle(&scriptDirHandle);
-    RemoveDirectoryW(scriptDir.c_str());
+    removeScriptDirectory(scriptDir, &scriptDirHandle);
 
     return result;
 } // runScript
