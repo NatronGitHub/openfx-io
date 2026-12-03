@@ -170,8 +170,8 @@ set(_io_ocio_env "OCIO=${T}/test.ocio")
 set(_io_swap_env "OCIO=${T}/swap.ocio")
 set(_io_asan_env "ASAN_OPTIONS=detect_leaks=0 $ENV{ASAN_OPTIONS}")
 # the options of the ThreadSanitizer runs: stop at the first report, and the suppressions of IO_TESTS_TSAN_SUPPRESSIONS
-# (default tsan.supp: the races that uninstrumented libraries order themselves; empty: none, for libraries built with
-# TSan, as in CI's linux-tsan job, #471)
+# (default tsan.supp: the races that uninstrumented libraries order themselves; tsan-libs.supp, for libraries built
+# with TSan, as in CI's linux-tsan job, #471: races inside them that a newer upstream release fixes; empty: none)
 set(IO_TESTS_TSAN_SUPPRESSIONS "${T}/tsan.supp" CACHE FILEPATH
     "ThreadSanitizer suppressions file of the *-tsan tests (empty: none)")
 set(_io_tsan_options "halt_on_error=1")
@@ -742,8 +742,24 @@ if(TARGET io_tests_ofx)
       list(APPEND _io_ofx14_libs io_png)
     endif()
     set(_io_ofx14_incs ${S}/EXR ${S}/OCIO ${S}/PFM ${S}/PNG ${S}/SeExpr ${S}/SupportExt/glad ${S}/openfx/Support/Plugins/include)
+    # OFX14_GLCTX's offscreen OpenGL context (#201, #575): CGL on macOS; EGL (Mesa's llvmpipe) on the other Unix systems
+    # where OpenGL::EGL is found (Ubuntu: libegl-dev, libegl-mesa0, libgl1-mesa-dri); none on MS Windows. Only
+    # ofx14_host_test links EGL (_io_ofx14_egl_libs), not the sanitizer variants, which don't use OFX14_GLCTX.
+    set(_io_ofx14_defs ${_io_gl_defs})
+    set(_io_ofx14_egl_libs "")
+    set(_io_ofx14_glctx ${APPLE})
+    if(UNIX AND NOT APPLE)
+      find_package(OpenGL OPTIONAL_COMPONENTS EGL)
+      if(TARGET OpenGL::EGL)
+        set(_io_ofx14_glctx ON)
+        list(APPEND _io_ofx14_defs IO_OFX14_EGL)
+        set(_io_ofx14_egl_libs OpenGL::EGL)
+      else()
+        message(STATUS "tests: no test-ofx14-overlays-glctx, test-ofx14-full-overlays-glctx (they need OpenGL::EGL)")
+      endif()
+    endif()
     io_test_program(ofx14_host_test OFX THREADS SOURCES ${_io_ofx14_srcs}
-                    DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_ofx14_incs} LIBS ${_io_ofx14_libs})
+                    DEFINITIONS ${_io_ofx14_defs} INCLUDES ${_io_ofx14_incs} LIBS ${_io_ofx14_libs} ${_io_ofx14_egl_libs})
     set(_p $<TARGET_FILE:ofx14_host_test>)
     # the OFX 1.4-only host; an OFX 1.1 host; OFX 1.4 with the optional OpenGL render suite and a sequential render
     # status of 0; the full host
@@ -756,12 +772,12 @@ if(TARGET io_tests_ofx)
     io_test(test-ofx14-full DIR "${B}/.ofx14full" ENV "${_io_ocio_env}" COMMAND ${_p} --full "${B}/.ofx14full")
     # the overlays (#201): in the full host with overlays and the DrawSuite (a stub that checks the draw context and
     # counts the calls), each entry of each overlay (V1, and V2 where the plug-in has one) gets Draw without and with a
-    # draw context, the pen, key and focus actions: V2 draws with the DrawSuite only, V1 never with it; on macOS, also
-    # with an offscreen OpenGL context during the overlay actions, in the OFX 1.4-only host (V1 only) and the full
-    # host: V1 draws pixels, V2 none
+    # draw context, the pen, key and focus actions: V2 draws with the DrawSuite only, V1 never with it; on macOS and
+    # Linux, also with an offscreen OpenGL context during the overlay actions, in the OFX 1.4-only host (V1 only) and
+    # the full host: V1 draws pixels, V2 none
     io_test(test-ofx14-full-overlays DIR "${B}/.ofx14full-overlays" ENV "${_io_ocio_env}" OFX14_OVERLAYS=1
             OFX14_DRAWSUITE=1 COMMAND ${_p} --full "${B}/.ofx14full-overlays")
-    if(APPLE)
+    if(_io_ofx14_glctx)
       io_test(test-ofx14-overlays-glctx DIR "${B}/.ofx14-overlays-glctx" ENV "${_io_ocio_env}" OFX14_GLCTX=1
               COMMAND ${_p} "${B}/.ofx14-overlays-glctx")
       io_test(test-ofx14-full-overlays-glctx DIR "${B}/.ofx14full-overlays-glctx" ENV "${_io_ocio_env}" OFX14_OVERLAYS=1

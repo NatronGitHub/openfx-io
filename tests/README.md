@@ -21,7 +21,7 @@ of runs shares a name prefix (`test-<name>`, plus a suffix for each further run:
 `test-ofx-actions` are `test-ofx`; `test-ocio-anim`, `test-ocio-anim-not-natron` and the `test-ocio-anim-fuzz-*`
 runs are `test-ocio-anim`; `test-ofx14`, `test-ofx14-11`, `test-ofx14-gl`, `test-ofx14-resolve`, `test-ofx14-full`,
 `test-ofx14-11-setvalue`, `test-ofx14-full-setvalue`, `test-ofx14-full-setvalue-create`, `test-ofx14-full-overlays`,
-`test-ofx14-overlays-glctx` and `test-ofx14-full-overlays-glctx` (both macOS only), `test-ofx14-scale075` and
+`test-ofx14-overlays-glctx` and `test-ofx14-full-overlays-glctx` (macOS, and Linux with `OpenGL::EGL`), `test-ofx14-scale075` and
 `test-ofx14-scale05` are `test-ofx14`; `test-ofx14-scan` and `test-ofx14-scan-full` are `test-ofx14-scan`; `test-ofx14-rowbytes` and `test-ofx14-rowbytes-full` are `test-ofx14-rowbytes`;
 `test-runscript-win32` (MS Windows only), `test-runscript-output` and `test-runscript-render` (POSIX only) are
 `test-runscript`). A test is only added if the bundle has the plug-ins
@@ -54,7 +54,9 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
   request. On macOS, TSan ignores uninstrumented libraries (`ignore_noninstrumented_modules=1` by default on Darwin),
   so all the TSan tests run with MacPorts' libraries.
 * `IO_TESTS_TSAN_SUPPRESSIONS` (`tests/tsan.supp`): the ThreadSanitizer suppressions file of the TSan tests
-  (`TSAN_OPTIONS=suppressions=...`); empty: none, for libraries built with TSan (CI's `linux-tsan`). [`tsan.supp`](tsan.supp)
+  (`TSAN_OPTIONS=suppressions=...`); empty: none. For libraries built with TSan (CI's `linux-tsan`):
+  [`tsan-libs.supp`](tsan-libs.supp), the races inside them that a newer upstream release fixes (one entry,
+  `race:internal_exr_match_decode`: OpenEXR 3.1.13's half-to-float selection, fixed in OpenEXR 3.5.3). [`tsan.supp`](tsan.supp)
   has one entry, `called_from_lib:libOpenImageIO_Util.so` (OpenImageIO's thread pool), with its stacks, its reason and
   what it hides. TSan then ignores the interceptors (allocation, `memcpy`, mutexes) called directly from that library,
   also their synchronisation, while the accesses of instrumented code, ours included, are still checked. The same
@@ -1246,7 +1248,7 @@ host that resets the display range when the range is set, as OFX 1.5.1 asks (`of
 param must keep its display range there, i.e. the plug-in sets the range before the display range.
 
 `test-ofx14` runs it in five hosts, twice more with instanceChanged from setValue, once more in the full host with
-overlays (and, on macOS, twice with an OpenGL context), and twice more in the OFX 1.4-only host:
+overlays (and, on macOS and Linux, twice with an OpenGL context), and twice more in the OFX 1.4-only host:
 
 * OFX 1.4 only;
 * OFX 1.1 (`OFX14_LEVEL=11`): also without the properties of OFX 1.2 to 1.4 (e.g.
@@ -1289,10 +1291,14 @@ overlays (and, on macOS, twice with an OpenGL context), and twice more in the OF
   values, and counts the calls). "If this is called via kOfxImageEffectPluginPropOverlayInteractV2, drawing MUST use
   DrawSuite. If this is called via kOfxImageEffectPluginPropOverlayInteractV1, drawing SHOULD use OpenGL"
   (`ofxInteract.h`, `kOfxInteractActionDraw`): a V2 draw must make DrawSuite calls with a draw context and none
-  without, and a V1 draw none, even with a draw context (HostSupport passes one to every overlay). On macOS,
-  `test-ofx14-overlays-glctx` (the OFX 1.4-only host) and `test-ofx14-full-overlays-glctx` also make an offscreen OpenGL
-  context current during the overlay actions (`OFX14_GLCTX=1`: software CGL and a framebuffer object, as openfx's
-  `DrawContextOpenGLTest.cpp`), with canonical coordinates in pixels: a V1 draw must draw pixels, and a V2 draw none.
+  without, and a V1 draw none, even with a draw context (HostSupport passes one to every overlay). On macOS and
+  Linux, `test-ofx14-overlays-glctx` (the OFX 1.4-only host) and `test-ofx14-full-overlays-glctx` also make an
+  offscreen OpenGL context current during the overlay actions (`OFX14_GLCTX=1`), with canonical coordinates in pixels:
+  a V1 draw must draw pixels, and a V2 draw none. The context uses a software renderer: on macOS, CGL's and a
+  framebuffer object, as openfx's `DrawContextOpenGLTest.cpp`; on Linux
+  ([#575](https://github.com/NatronGitHub/openfx-io/issues/575)), EGL on Mesa's llvmpipe (`LIBGL_ALWAYS_SOFTWARE=1`)
+  with a pbuffer, on Mesa's surfaceless platform (no display server). The Linux tests are added only if CMake finds
+  `OpenGL::EGL` (Ubuntu: `libegl-dev`, `libegl-mesa0` and `libgl1-mesa-dri`, as CI's Linux job installs); MS Windows has none.
   Without that context, the V1 draws are not tested: a V1 host has a current OpenGL context, and SupportExt's
   `PointsInteract::drawPoints()` (OIIOText's overlay) crashes in `glGetDoublev()` without one
   ([NatronGitHub/openfx-supportext#325](https://github.com/NatronGitHub/openfx-supportext/issues/325)): the other runs
@@ -2237,6 +2243,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `run_ffmpeg_read_test.sh`   | Generates known clips and runs the reader harness. |
 | `run_ffmpeg_leak_test.sh`   | Runs the AddressSanitizer reader harness on one clip with LeakSanitizer on (`test-ffmpeg-leaks-asan`, Linux, #519). |
 | `tsan.supp`                 | ThreadSanitizer suppressions of the `*-tsan` tests (`IO_TESTS_TSAN_SUPPRESSIONS`): races ordered by uninstrumented libraries, each with its reason and what it hides. |
+| `tsan-libs.supp`            | ThreadSanitizer suppressions of the `*-tsan` tests against libraries built with TSan (CI's `linux-tsan`): races inside them that a newer upstream release fixes, each with the upstream fix and what it hides. |
 | `ffmpeg_read_strict_test.sh` | The strict mode of `run_ffmpeg_read_test.sh` (`FFMPEG_READ_TEST_STRICT`), with `ffmpeg` stubs (`test-ffmpeg-strict`). |
 | `run_oiio_roundtrip_test.sh`| OpenImageIO format roundtrip sanity check. |
 | `ffmpeg_syntax_check.sh`    | Compile check of the FFmpeg plug-ins against the FFmpeg found by pkg-config (e.g. a given FFmpeg version). |
