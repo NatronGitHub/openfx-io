@@ -34,6 +34,9 @@
 #                           PNG SEEXPR RUNSCRIPT LCMS2 (LCMS2: the ICC profiles that WriteOIIO and WritePNG generate
 #                           from the OCIO colour space)
 #   OFX_IO_REQUIRE_ALL      fail if a group that is not disabled can't be built (default OFF; for packagers)
+#   OFX_IO_SDK_RPATH        Linux, FreeBSD: builds against an SDK outside the system (e.g. Natron's Linux SDK): put
+#                           the library directories of FFmpeg and LibRaw and of their dependencies into IO.ofx's rpath
+#                           (default OFF; see "The IO.ofx bundle" below)
 #   IO_HOSTDEMO_TESTS       build openfx's Python host (the ofxh module, OFX_PYTHON_BINDINGS: needs nanobind and
 #                           NumPy); ctest renders every plug-in of the installed bundle with its hostDemo command line,
 #                           ofxhost.hostdemo (io-hostdemo, tests/hostdemo/run.sh), and again with --ofx14
@@ -124,6 +127,8 @@ endforeach()
 # Packagers (e.g. Natron's build-plugins.sh): fail if a group that is not disabled can't be built, rather than
 # silently building a bundle without it
 option(OFX_IO_REQUIRE_ALL "Fail if the libraries of a plug-in group that is not disabled (OFX_IO_WITH_<group>) are not found" OFF)
+# Builds against an SDK outside the system, e.g. Natron's Linux SDK (#555): see "The IO.ofx bundle" below
+option(OFX_IO_SDK_RPATH "Linux, FreeBSD: put the non-system library directories of FFmpeg and LibRaw, and of their dependencies, into IO.ofx's DT_RPATH" OFF)
 
 # Link -lGL (Linux, FreeBSD), -weak_framework OpenGL, -lopengl32: the legacy libGL, not GLVND's libOpenGL + libGLX
 if(NOT DEFINED OpenGL_GL_PREFERENCE)
@@ -361,6 +366,16 @@ ofx_target_filter_missing_includes(OpenColorIO::OpenColorIO OpenEXR::OpenEXR Ope
 # CI's SeExprBuild, or an FFmpeg built in the source tree: add SeExpr's and FFmpeg's directories explicitly when they
 # are in one of those trees. (Other dependencies installed in the source or build tree need OFX_PLUGIN_RPATH.) Not on
 # macOS, where the libraries have absolute install names (and ofx_deploy_bundle rewrites them).
+#
+# INSTALL_RPATH_USE_LINK_PATH also skips the directories of the LIBRARY_PATH environment variable: GCC passes them to
+# the linker, so CMake counts them as implicit link directories. A build with an SDK's environment, e.g. Natron's
+# Linux SDK (natron-sdk-env.sh), then gives IO.ofx no rpath into the SDK, and it only loads with the SDK's
+# LD_LIBRARY_PATH (#555). OFX_IO_SDK_RPATH (OFF by default: it puts build-machine paths into the installed IO.ofx)
+# adds the -L directories that pkg-config gives for FFmpeg and LibRaw with --static, which include those of their own
+# dependencies (Libs.private, Requires.private), e.g. the SDK's libmodplug.so.1, which its libavformat needs: the
+# SDK's FFmpeg libraries have no rpath of their own. FindPkgConfig sets PKG_CONFIG_ALLOW_SYSTEM_LIBS, so these lists
+# may have system directories too: the platform's implicit link directories are removed (not the compiler's,
+# CMAKE_<LANG>_IMPLICIT_LINK_DIRECTORIES, which have the LIBRARY_PATH ones).
 set(_io_extra_rpath "")
 if(UNIX AND NOT APPLE)
   set(_io_lib_dirs "")
@@ -369,7 +384,7 @@ if(UNIX AND NOT APPLE)
     list(APPEND _io_lib_dirs "${_d}")
   endif()
   if(OFX_IO_WITH_FFMPEG AND TARGET PkgConfig::FFMPEG)
-    # the -L directories of the FFmpeg modules (pkg-config leaves out the system ones)
+    # the -L directories of the FFmpeg modules (only those in the source or build tree are kept below)
     list(APPEND _io_lib_dirs ${FFMPEG_LIBRARY_DIRS})
   endif()
   foreach(_d IN LISTS _io_lib_dirs)
@@ -379,15 +394,38 @@ if(UNIX AND NOT APPLE)
       list(APPEND _io_extra_rpath "${_d}")
     endif()
   endforeach()
-  list(REMOVE_DUPLICATES _io_extra_rpath)
 endif()
+if(OFX_IO_SDK_RPATH AND UNIX AND NOT APPLE)
+  set(_io_sdk_rpath "")
+  if(OFX_IO_WITH_FFMPEG AND TARGET PkgConfig::FFMPEG)
+    list(APPEND _io_sdk_rpath ${FFMPEG_STATIC_LIBRARY_DIRS})
+  endif()
+  if(OFX_IO_WITH_OIIO AND OFX_IO_WITH_LIBRAW AND TARGET PkgConfig::LIBRAW)
+    list(APPEND _io_sdk_rpath ${LIBRAW_STATIC_LIBRARY_DIRS})
+  endif()
+  set(_io_system_dirs ${CMAKE_PLATFORM_IMPLICIT_LINK_DIRECTORIES})
+  if(CMAKE_LIBRARY_ARCHITECTURE)
+    list(APPEND _io_system_dirs "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}" "/lib/${CMAKE_LIBRARY_ARCHITECTURE}")
+  endif()
+  if(_io_sdk_rpath AND _io_system_dirs)
+    list(REMOVE_ITEM _io_sdk_rpath ${_io_system_dirs})
+  endif()
+  list(REMOVE_DUPLICATES _io_sdk_rpath)
+  message(STATUS "IO.ofx: OFX_IO_SDK_RPATH: rpath ${_io_sdk_rpath}")
+  list(APPEND _io_extra_rpath ${_io_sdk_rpath})
+elseif(OFX_IO_SDK_RPATH)
+  message(STATUS "IO.ofx: OFX_IO_SDK_RPATH is only used on Linux and FreeBSD")
+endif()
+list(REMOVE_DUPLICATES _io_extra_rpath)
 add_ofx_plugin(IO INFO_PLIST IO/Info.plist RPATH ${_io_extra_rpath})
 if(_io_extra_rpath)
-  # DT_RPATH instead of DT_RUNPATH: a DT_RUNPATH only applies to IO.ofx's own (direct) dependencies, not to theirs
-  # (ld.so(8)), and an in-tree FFmpeg's libraries have no rpath of their own, e.g. libavformat needs
-  # libswresample, which is in the same directory. The DT_RPATH of IO.ofx also applies to them, as in the testing
-  # bundle (patchelf --force-rpath). The side effect, a DT_RPATH taking precedence over LD_LIBRARY_PATH, only
-  # applies to these builds with an in-tree SeExpr or FFmpeg.
+  # DT_RPATH instead of DT_RUNPATH: a DT_RUNPATH only applies to IO.ofx's own (direct) dependencies, not to theirs,
+  # while the DT_RPATH of IO.ofx is also searched for the dependencies of every library that IO.ofx loads, unless
+  # that library has a DT_RUNPATH (ld.so(8); glibc's _dl_map_object, elf/dl-load.c, walks the loaders' DT_RPATHs up
+  # to the executable). An in-tree or SDK FFmpeg's libraries have no rpath of their own, e.g.
+  # libavformat needs libswresample, which is in the same directory, and the SDK's libmodplug. The testing bundles
+  # rely on the same rule (patchelf --force-rpath). The side effect, a DT_RPATH taking precedence over
+  # LD_LIBRARY_PATH, only applies to these builds (an in-tree SeExpr or FFmpeg, or OFX_IO_SDK_RPATH).
   target_link_options(IO PRIVATE "LINKER:--disable-new-dtags")
 endif()
 # (add_ofx_plugin links openfx::Api only)

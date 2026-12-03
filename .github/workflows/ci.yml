@@ -13,7 +13,8 @@ name: Continuous Integration
 # repository, installed by install_natron_pacman_repo.sh: openfx-io-build-windows_ucrt64-testing) and macos-natron
 # (macOS 15 targeting macOS 14.0, arm64, with Natron's macOS SDK, unpacked by macos_sdk.sh, skipped if Natron
 # publishes none: openfx-io-build-macos_arm64-testing). They run on pushes to master, RB-* and
-# tags, weekly and on demand, not for pull requests. The last openfx-io-build-ubuntu_24-testing.zip asset stays on
+# tags, weekly and on demand, not for pull requests. Weekly and on demand, rocky9-clean also loads the rocky9 bundle in
+# a clean Rocky Linux 9 container (#554). The last openfx-io-build-ubuntu_24-testing.zip asset stays on
 # natron_testing and must not be deleted until Natron's Linux CI has switched to the Rocky Linux 9 one
 # (https://github.com/NatronGitHub/Natron/issues/2223).
 #
@@ -501,8 +502,9 @@ jobs:
       FFMPEG_BIN_SUFFIX: "8"
       # test-ffmpeg (tests/run_ffmpeg_read_test.sh) fails on a skipped section (#198), except these, which depend on
       # the options and version of MacPorts' ffmpeg8 (hap: libsnappy; FFV1 Bayer: bgr0, as Ubuntu's FFmpeg 8.0.1) or
-      # on the runner (VideoToolbox's HEVC encoder, which a virtual machine may not have). Not yet seen in a run: to
-      # be narrowed from the first ones.
+      # on the runner (VideoToolbox's HEVC encoder, which a virtual machine may not have). Seen in run 47161292282:
+      # the hap and FFV1 Bayer skips (and libx265's 8-bit one, fixed by x265 +highdepth, #587); the
+      # VideoToolbox ones depend on the runner.
       FFMPEG_READ_TEST_STRICT: 1
       FFMPEG_READ_TEST_EXPECTED_SKIPS: '^(no hap encoder|ffv1 wrote .*, not bayer_rggb16le$|no hevc_videotoolbox encoder|the ffmpeg CLI could not encode .* with hevc_videotoolbox:|hevc_videotoolbox wrote )'
     defaults:
@@ -523,6 +525,66 @@ jobs:
           # Use only MacPorts tools and libraries: take Homebrew out of PATH.
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
           sudo port -N selfupdate
+          # the x265 port's version and revision, and the archive platform (darwin_<kernel major>), for its cache key
+          v=$(port info --line --version --revision x265 | tr '\t' '_')
+          echo "X265_CACHE_KEY=x265-${v}+highdepth-darwin_$(uname -r | cut -d. -f1)" >> "$GITHUB_ENV"
+      - name: Restore x265 +highdepth
+        id: cache-x265
+        uses: actions/cache/restore@v4
+        with:
+          path: x265-archive
+          # the MacPorts version (its archive format and paths), the port's version and revision, the archive
+          # platform, OS and arch; rebuilt by the weekly and manual runs (a run_id suffix: never found), as MacPorts
+          # moves
+          key: x265-archive-macports-${{ env.MACPORTS_VERSION }}-${{ env.X265_CACHE_KEY }}-${{ runner.os }}-${{ runner.arch }}${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('-{0}', github.run_id) || '' }}
+      - name: Install x265 +highdepth
+        run: |
+          export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+          # x265 with its 10- and 12-bit libraries (the highdepth variant, x265's multi-library interface), before
+          # ffmpeg8 pulls in the default, 8-bit only build: FFmpeg's libx265 encoder offers 10-bit pixel formats only
+          # if x265_api_get(10) succeeds (libx265_get_supported_config, libavcodec/libx265.c:1017 in n9.0.2), and
+          # test-ffmpeg's HEVC Main 10 section needs them (#587). ffmpeg8's archive works with it unchanged (same
+          # libx265 soname, and the bit depths are chosen at run time). Natron's MacPorts x265 port always builds them
+          # (files/configure.sh). A non-default variant has no MacPorts binary archive, so x265 builds from source
+          # (three bit depths), and its archive is cached (MacPorts 2.12.7 sources):
+          # - hit: the archive goes to incoming/verified, where a fetched archive goes. archivefetch then finds it
+          #   (find_portarchive_path, port1.0/portutil.tcl:2730), marks fetch to destroot as done
+          #   (package1.0/portarchivefetch.tcl:466-476), and install moves and installs it
+          #   (port1.0/portinstall.tcl:295-303); an available archive also skips the build dependencies
+          #   (macports1.0/macports.tcl:3154);
+          # - miss: build, then "port archive" makes the archive from the installed image
+          #   (package1.0/portarchive.tcl:187-222): with an APFS software directory, MacPorts keeps only the
+          #   extracted image (portimage_mode directory, macports1.0/macports.tcl:1489-1495).
+          incoming=/opt/local/var/macports/incoming/verified
+          shopt -s nullglob
+          cached=(x265-archive/x265-*+highdepth.*.tbz2)
+          if [ ${#cached[@]} -eq 1 ]; then
+            sudo mkdir -p "$incoming"
+            sudo cp "${cached[0]}" "$incoming/"
+          fi
+          sudo port -N install x265 +highdepth 2>&1 | tee "$RUNNER_TEMP/x265.log"
+          if [ ${#cached[@]} -eq 1 ]; then
+            if grep -q 'Building x265' "$RUNNER_TEMP/x265.log"; then
+              echo "::warning::x265 +highdepth was built, not installed from the cached ${cached[0]##*/}"
+            fi
+          else
+            sudo port -N archive x265 +highdepth
+            mkdir -p x265-archive
+            archives=(/opt/local/var/macports/software/x265/x265-*+highdepth.*.tbz2)
+            [ ${#archives[@]} -eq 1 ] || { echo "expected one x265 +highdepth archive, found: ${archives[*]}"; exit 1; }
+            cp "${archives[0]}" x265-archive/
+          fi
+          ls -l x265-archive
+      - name: Save x265 +highdepth
+        # right after the build, so that a later failure of the job doesn't lose it
+        if: steps.cache-x265.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: x265-archive
+          key: ${{ steps.cache-x265.outputs.cache-primary-key }}
+      - name: Install the other MacPorts packages
+        run: |
+          export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
           # python311, py311-nanobind, py311-numpy: openfx's ofxh module, the host of io-hostdemo
           sudo port -N install pkgconfig cmake bison flex gsed libomp openimageio opencolorio openexr libraw ffmpeg8 libpng lcms2 expat \
             python311 py311-nanobind py311-numpy
@@ -932,7 +994,7 @@ jobs:
           # below. The tests are built too (with FFmpeg 9), but only the load checks of ctest run here.
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME="$SDK_HOME" \
             -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PATH/lib/pkgconfig" -DCMAKE_PREFIX_PATH="$LIBRAW_PATH;$FFMPEG_PATH;$SDK_HOME" \
-            -DCMAKE_INSTALL_PREFIX="$PWD" -DPLUGIN_INSTALLDIR=Bundle -DBUILD_EXAMPLE_HOSTS=ON
+            -DCMAKE_INSTALL_PREFIX="$PWD" -DPLUGIN_INSTALLDIR=Bundle -DBUILD_EXAMPLE_HOSTS=ON -DOFX_IO_SDK_RPATH=ON
           cmake --build build -j4
           cmake --build build -j4 --target hostDemo
           # installs Bundle/IO.ofx.bundle
@@ -940,31 +1002,73 @@ jobs:
       - name: Load the build-tree IO.ofx (ctest io-load, io-icons)
         shell: scl enable gcc-toolset-14 -- bash -eo pipefail {0}
         run: |
-          # The DT_RPATH of an in-tree FFmpeg (#273, checked by the "linux" job with its in-tree SeExpr) doesn't apply:
-          # the SDK's FFmpeg is outside the source and build trees. Its directories don't get into the rpath either:
-          # natron-sdk-env.sh's LIBRARY_PATH makes GCC pass them to the linker, so CMake counts them as implicit link
-          # directories, which INSTALL_RPATH_USE_LINK_PATH leaves out. IO.ofx only has add_ofx_plugin's
-          # $ORIGIN/../../Libraries (run 46756363017). So the build-tree and installed IO.ofx find the SDK's libraries
-          # (and FFmpeg's libraries, which have no rpath, find theirs) through the SDK's LD_LIBRARY_PATH only, as
-          # Natron's SDK builds do; io-load-installed, which unsets it, isn't run. Checked here: no rpath entry of
-          # the build machine (e.g. /opt/Natron-sdk), only $ORIGIN ones. The testing bundle below needs no
-          # LD_LIBRARY_PATH.
+          . "$SDK_HOME/natron-sdk-env.sh"
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons)$'
+      - name: Load the build-tree and installed IO.ofx without LD_LIBRARY_PATH (OFX_IO_SDK_RPATH)
+        run: |
+          # The SDK's directories are implicit link directories (natron-sdk-env.sh's LIBRARY_PATH makes GCC pass them
+          # to the linker), which INSTALL_RPATH_USE_LINK_PATH leaves out: without OFX_IO_SDK_RPATH, IO.ofx only has
+          # add_ofx_plugin's $ORIGIN/../../Libraries, and loads only with the SDK's LD_LIBRARY_PATH (run 46756363017,
+          # #555). With it, IO.ofx gets a DT_RPATH (no DT_RUNPATH) with the -L directories of the SDK's FFmpeg and
+          # LibRaw and of their dependencies (pkg-config --static), e.g. $SDK_HOME/lib, where libmodplug.so.1 is, which
+          # the SDK's libavformat (no rpath of its own) needs. The testing bundle below gets $ORIGIN instead
+          # (make_linux_testing_bundle.sh).
+          . "$SDK_HOME/natron-sdk-env.sh"
+          # The load checker, without an rpath: natron-sdk-env.sh sets LD_RUN_PATH, which gives the SDK's directories
+          # to the binaries linked without -rpath (ld(1)), and an executable's DT_RPATH also applies to the libraries
+          # that IO.ofx needs, which would hide a missing IO.ofx rpath. (This copy also checks the testing bundle
+          # below, and is rocky9-clean's: in the workspace, since the upload-artifact path of a container job can't
+          # be in runner.temp, the host's path.)
+          vp=$(find build -type f -name io_verify_plugin_loads -perm -u+x | head -1)
+          mkdir -p verify
+          cp "$vp" verify/io_verify_plugin_loads
+          vp="$PWD/verify/io_verify_plugin_loads"
+          readelf -d "$vp" | grep -E 'R(UN)?PATH' || true
+          patchelf --remove-rpath "$vp"
+          unset LD_LIBRARY_PATH
           n=0
           while IFS= read -r f; do
             n=$((n + 1))
             dyn=$(readelf -d "$f")
-            tags=$(grep -E 'R(UN)?PATH' <<< "$dyn" || true)
-            echo "$f: ${tags:-no rpath}"
-            # the entries of each "Library r(un)path: [a:b]" line
-            entries=$(sed -n 's/.*Library r[a-z]*path: \[\(.*\)\]$/\1/p' <<< "$tags" | tr ':' '\n')
-            # shellcheck disable=SC2016
-            if grep -v '^\$ORIGIN' <<< "$entries" | grep .; then
-              echo "$f: the rpath entries above are not \$ORIGIN ones"; exit 1
+            grep -E 'R(UN)?PATH' <<< "$dyn" | sed "s|^|$f: |"
+            if grep -q RUNPATH <<< "$dyn" || ! grep -q '(RPATH)' <<< "$dyn"; then
+              echo "$f: expected a DT_RPATH and no DT_RUNPATH"; exit 1
             fi
+            entries=$(sed -n 's/.*Library rpath: \[\(.*\)\]$/\1/p' <<< "$dyn" | tr ':' '\n')
+            for d in "$FFMPEG_PATH/lib" "$LIBRAW_PATH/lib" "$SDK_HOME/lib"; do
+              grep -qxF "$d" <<< "$entries" || { echo "$f: $d is not in the rpath"; exit 1; }
+            done
+            # shellcheck disable=SC2016
+            if grep -v '^\$ORIGIN' <<< "$entries" | grep -v -F "$SDK_HOME/"; then
+              echo "$f: the rpath entries above are neither \$ORIGIN nor the SDK's"; exit 1
+            fi
+            if ldd "$f" | grep 'not found'; then exit 1; fi
+            # (io_verify_plugin_loads: RTLD_NOW, so that missing symbols make loading fail)
+            "$vp" "$f" | grep '^Num_plugins: '
           done < <(find build Bundle -path '*/Contents/Linux-x86-64/IO.ofx' -type f)
           [ "$n" -ge 2 ] || { echo "found $n IO.ofx, expected the build-tree and installed ones"; exit 1; }
-          . "$SDK_HOME/natron-sdk-env.sh"
-          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons)$'
+          # Why a DT_RPATH: the same IO.ofx with its rpath as a DT_RUNPATH (patchelf --set-rpath without
+          # --force-rpath) finds its own dependencies, but not theirs (ld.so(8)), so it doesn't load
+          mkdir -p "$RUNNER_TEMP/runpath"
+          f="$RUNNER_TEMP/runpath/IO.ofx"
+          cp Bundle/IO.ofx.bundle/Contents/Linux-x86-64/IO.ofx "$f"
+          patchelf --set-rpath "$(patchelf --print-rpath "$f")" "$f"
+          dyn=$(readelf -d "$f")
+          grep -E 'R(UN)?PATH' <<< "$dyn"
+          if ! grep -q '(RUNPATH)' <<< "$dyn" || grep -q '(RPATH)' <<< "$dyn"; then
+            echo "$f: patchelf did not turn the DT_RPATH into a DT_RUNPATH"; exit 1
+          fi
+          direct=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+          missing=$(ldd "$f" | awk '/not found/ {print $1}' | sort -u)
+          echo "not found with a DT_RUNPATH:" $missing
+          # (if the SDK's libraries get rpaths of their own, these become warnings: the option may then be unneeded)
+          if [ -z "$(grep -vxF -f <(echo "$direct") <<< "$missing")" ]; then
+            echo "::warning::with a DT_RUNPATH, IO.ofx still finds its dependencies' dependencies:" \
+              "is OFX_IO_SDK_RPATH still needed?"
+          fi
+          if "$vp" "$f"; then
+            echo "::warning::IO.ofx with a DT_RUNPATH loads: the DT_RPATH check above doesn't show why it is needed"
+          fi
       - name: Generate testing bundle
         run: |
           . "$SDK_HOME/natron-sdk-env.sh"
@@ -974,7 +1078,8 @@ jobs:
             "It carries the libraries of Natron's Linux SDK (FFmpeg, OpenImageIO, OpenColorIO, LibRaw, SeExpr...) that" \
             "IO.ofx needs (and of Rocky Linux 9, if the SDK lacks one), but no system libraries: glibc, libstdc++, libgcc_s, libgomp, libatomic," \
             "libGL (GLVND), libdrm, libselinux, libudev and the desktop libraries (libX11, libxcb...) come from the" \
-            "system, and those of Rocky Linux 9 (glibc 2.34, GCC 11) or later are needed." \
+            "system, and those of Rocky Linux 9 (glibc 2.34, GCC 11) or later are needed. Rocky Linux 9 packages:" \
+            "$(.github/workflows/check_testing_bundle.sh --packages rpm)" \
             "The licences of the bundled libraries are in IO.ofx.bundle/Contents/Resources/Licenses: the licence files" \
             "of any Rocky Linux package, and for the SDK's libraries (natron-sdk), which have no licence file of" \
             "their own in the SDK, Natron's component licence texts (not every library's own notice) and the SDK's" \
@@ -1011,8 +1116,9 @@ jobs:
             echo "these libraries are not the bundle's"; exit 1
           fi
           hd=$(find build -type f -name hostDemo -perm -u+x | head -1)
-          vp=$(find build -type f -name io_verify_plugin_loads -perm -u+x | head -1)
-          test -n "$hd" && test -n "$vp"
+          # (the load checker without an rpath, see the step above)
+          vp="$PWD/verify/io_verify_plugin_loads"
+          test -n "$hd" && test -x "$vp"
           # Load check (io_verify_plugin_loads: RTLD_NOW, so that missing symbols make loading fail)
           "$vp" ${BINARY_PATH}/IO.ofx
           # hostDemo renders every plug-in of the testing bundle (tests/hostdemo/run.sh, as io-hostdemo), including
@@ -1026,15 +1132,63 @@ jobs:
           path: hostdemo-testing/out
           if-no-files-found: ignore
       - name: Upload testing artifacts
-        if: env.UPLOAD_BUNDLES == 'true'
+        # also on the weekly run, for rocky9-clean
+        if: env.UPLOAD_BUNDLES == 'true' || github.event_name == 'schedule'
         uses: actions/upload-artifact@v4.3.1
         with:
           # the name of the natron_testing asset (with .zip)
           name: openfx-io-build-rocky9-testing
           path: TestingBundle
-          # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it (Natron's
-          # testing assets are made from these bundles)
-          retention-days: 90
+          if-no-files-found: error
+          # 90 days (manual runs and tags): the repository's default and maximum, pinned so that a lower default
+          # doesn't shorten it (Natron's testing assets are made from these bundles); 1 day on the weekly run, whose
+          # bundle only rocky9-clean uses
+          retention-days: ${{ env.UPLOAD_BUNDLES == 'true' && 90 || 1 }}
+      - name: Upload the load checker (for rocky9-clean)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4.3.1
+        with:
+          name: io-verify-plugin-loads-rocky9
+          path: verify/io_verify_plugin_loads
+          if-no-files-found: error
+          retention-days: 1
+
+  rocky9-clean:
+    # #554: the rocky9 testing bundle (linux-natron's artifact) in a clean rockylinux/rockylinux:9 container, with only
+    # the runtime packages of "Linux runtime requirements" in README.md (RUNTIME_PACKAGES_RPM), as the ubuntu_26 one is
+    # checked in a clean ubuntu:26.04 (check_testing_bundle.sh, #270). linux-natron loads it in the container that
+    # built it, which has every package of Natron's SDK image: a library that the bundle needs but neither carries
+    # nor documents is only caught here. Weekly and on demand only (linux-natron uploads its bundle on these runs).
+    name: Rocky Linux 9 testing bundle on a clean Rocky Linux 9 (docker)
+    needs: linux-natron
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Checkout check_testing_bundle.sh
+        uses: actions/checkout@v4.1.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/check_testing_bundle.sh
+          sparse-checkout-cone-mode: false
+      - name: Download the rocky9 testing bundle
+        uses: actions/download-artifact@v4.1.7
+        with:
+          name: openfx-io-build-rocky9-testing
+          path: TestingBundle
+      - name: Download the load checker
+        uses: actions/download-artifact@v4.1.7
+        with:
+          name: io-verify-plugin-loads-rocky9
+          path: verify
+      - name: Check the testing bundle on a clean Rocky Linux 9 (docker)
+        run: |
+          # (artifacts don't keep the file modes)
+          chmod +x verify/io_verify_plugin_loads
+          .github/workflows/check_testing_bundle.sh TestingBundle/IO.ofx.bundle rockylinux/rockylinux:9 verify/io_verify_plugin_loads
 
   windows-natron:
     # Natron's Windows testing bundle, the natron_testing asset openfx-io-build-windows_ucrt64-testing.zip: MSYS2
