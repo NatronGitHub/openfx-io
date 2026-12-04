@@ -18,6 +18,12 @@
  *    the evaluation before the render did not take); the RoD (Size) has bottomLeft and size at the requested time.
  *  - render: a render window that is not in the output image (past it, across its edge, or reversed) fails with
  *    kOfxStatFailed and a message (#545: the processor wrote it out of the image's buffer).
+ *  - render: cpixel() with Impulse (its default) takes the source pixel that contains the position, and a
+ *    position within 1e-9 pixel of a pixel edge is on the edge, so the pixel after it (SupportExt's
+ *    ofxsNearestPixel(), NatronGitHub/openfx-misc#492; it took the pixel before).
+ *  - render: cpixel()'s interp numbers select the filters of its help (0 impulse, 1 bilinear... 8 notch, above 8 notch):
+ *    they were cast to SupportExt's FilterEnum, where 1 is Box (black in SeExpr) and 2..8 are the filters documented
+ *    one lower (9 and above gave notch, as now); not bounded (NaN, infinite, beyond 1e100) or negative: impulse.
  *  - SeNoise with a noise size of 0 (the range of the param starts at 0) or a render scale of 0: the scale was
  *    infinite, and the noise NaN. A size of 0 or less is replaced by 0.001; a positive size (e.g. 0.0005) is used
  *    as is.
@@ -29,6 +35,7 @@
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
+#include "ofxsFilter.h" // the filters of cpixel()'s interp, as references
 
 #include <algorithm>
 #include <cstdarg>
@@ -1138,6 +1145,90 @@ main(int /*argc*/,
                       "render window %d,%d,%d,%d (%s): render = %d (expected kOfxStatFailed = %d), error: \"%s\"", w.window[0],
                       w.window[1], w.window[2], w.window[3], w.what, st, kOfxStatFailed, gPersistentError.c_str());
             }
+        }
+    }
+
+    // cpixel()'s Impulse filter (the default) takes the source pixel that contains the position, pixel i
+    // covering [i, i+1) in OFX coordinates (x + 0.5, as pixel (0,0) is centred at (0.5,0.5)); a position within 1e-9
+    // pixel of a pixel edge is on the edge (SupportExt's ofxsNearestPixel(), NatronGitHub/openfx-misc#492): x + 0.5 -
+    // 1e-12 is the next pixel's left edge, so pixel x + 1 (it was pixel x), and x + 0.5 - 1e-6 is still pixel x.
+    std::printf("==== render: cpixel() with Impulse at a pixel edge takes the pixel after it ====\n");
+    {
+        float* const s = reinterpret_cast<float*>(src->buffer.data());
+        for (int y = 0; y < H8; ++y) {
+            for (int x = 0; x < W; ++x) {
+                s[((size_t)y * W + x) * 4] = (float)x; // red: the column
+            }
+        }
+        const struct {
+            const char* script;
+            float column; // of the source pixel, at output pixel (3, 3)
+        } cases[] = {
+            { "cpixel(1, frame, x + 0.5, y)", 4.f },
+            { "cpixel(1, frame, x + 0.5 - 1e-12, y)", 4.f },
+            { "cpixel(1, frame, x + 0.5 - 1e-6, y)", 3.f },
+            { "cpixel(1, frame, x - 0.5 - 1e-12, y)", 3.f },
+        };
+        for (const auto& c : cases) {
+            const float v = renderRed(p, ctx, inst, out, c.script, 10., W, H8, 3, 3);
+            check(v == c.column, "%s at pixel 3: column %g (expected %g)", c.script, v, c.column);
+        }
+        for (size_t i = 0; i < (size_t)W * H8 * 4; ++i) {
+            s[i] = 0.5f;
+        }
+    }
+
+    // cpixel()'s interp argument selects the filter of the help ("0: impulse", "1: bilinear", "2: cubic", "3: Keys",
+    // "4: Simon", "5: Rifman", "6: Mitchell", "7: Parzen", "8: notch"; above 8, notch). It was cast to SupportExt's
+    // FilterEnum, which has Box at 1: interp = 1 gave black, and 2 to 8 the filter documented one lower (9 and above gave notch, as now). On a source
+    // whose red depends only on the column (0.9, 0.2, 0.7, 0.3 in columns 2 to 5), at 0.25 pixel right of the centre
+    // of column 3, each filter gives a different value: the reference is SupportExt's 1D filter (clamped, as SeExpr
+    // renders with clamp), whose 2D version on identical rows is the same.
+    std::printf("==== render: cpixel()'s interp values select the filters of the help ====\n");
+    {
+        const float columns[8] = { 0.4f, 0.6f, 0.9f, 0.2f, 0.7f, 0.3f, 0.5f, 0.1f };
+        float* const s = reinterpret_cast<float*>(src->buffer.data());
+        for (int y = 0; y < H8; ++y) {
+            for (int x = 0; x < W; ++x) {
+                s[((size_t)y * W + x) * 4] = columns[x];
+            }
+        }
+        const double Ip = columns[2], Ic = columns[3], In = columns[4], Ia = columns[5], d = 0.25;
+        const struct {
+            const char* interp;
+            const char* filter;
+            double value;
+        } cases[] = {
+            { "0", "impulse", Ic },
+            { "1", "bilinear", OFX::ofxsFilterLinear(Ic, In, d) },
+            { "2", "cubic", OFX::ofxsFilterCubic(Ic, In, d, true) },
+            { "3", "Keys", OFX::ofxsFilterKeys(Ip, Ic, In, Ia, d, true) },
+            { "4", "Simon", OFX::ofxsFilterSimon(Ip, Ic, In, Ia, d, true) },
+            { "5", "Rifman", OFX::ofxsFilterRifman(Ip, Ic, In, Ia, d, true) },
+            { "6", "Mitchell", OFX::ofxsFilterMitchell(Ip, Ic, In, Ia, d, true) },
+            { "7", "Parzen", OFX::ofxsFilterParzen(Ip, Ic, In, Ia, d, true) },
+            { "8", "notch", OFX::ofxsFilterNotch(Ip, Ic, In, Ia, d, true) },
+            // out of 0..8: above, notch; negative or not bounded (beyond 1e100, infinite, NaN), impulse
+            { "9", "notch", OFX::ofxsFilterNotch(Ip, Ic, In, Ia, d, true) },
+            { "1e99", "notch", OFX::ofxsFilterNotch(Ip, Ic, In, Ia, d, true) },
+            { "-1", "impulse", Ic },
+            { "1e300", "impulse", Ic },
+            { "1e400", "impulse", Ic },
+            { "sqrt(-1)", "impulse", Ic },
+        };
+        // (the values tell the filters apart)
+        for (int i = 0; i < 9; ++i) {
+            for (int j = i + 1; j < 9; ++j) {
+                check(std::fabs(cases[i].value - cases[j].value) > 1e-3, "the reference values of %s and %s differ", cases[i].filter, cases[j].filter);
+            }
+        }
+        for (const auto& c : cases) {
+            const std::string script = std::string("cpixel(1, frame, x + 0.25, y, ") + c.interp + ")";
+            const float v = renderRed(p, ctx, inst, out, script.c_str(), 10., W, H8, 3, 3);
+            check(std::fabs(v - c.value) < 1e-5, "%s at pixel 3: %.6g (expected %.6g, %s)", script.c_str(), v, c.value, c.filter);
+        }
+        for (size_t i = 0; i < (size_t)W * H8 * 4; ++i) {
+            s[i] = 0.5f;
         }
     }
 

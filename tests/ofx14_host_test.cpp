@@ -60,7 +60,7 @@
  * and DestroyInstance (see testOverlay()). OFX14_OVERLAYS=1 gives overlays to the full host (the OFX 1.4-only host
  * has them unless OFX14_NOOVERLAYS), OFX14_DRAWSUITE=1 the DrawSuite (a stub that checks the draw context and counts
  * the calls, full host only), and OFX14_GLCTX=1 an offscreen OpenGL context during the overlay actions (macOS: CGL;
- * Linux: EGL, #575), in which a V1 draw must draw pixels (the V1 draws are only tested there).
+ * Linux: EGL, #575), in which a V1 draw must draw pixels (without it, a V1 draw must succeed and make no DrawSuite call).
  *
  * Usage: ofx14_host_test [--full] [--scan] [--only <plug-in identifier>] <work directory>
  *   --full: the same tests in the full host (the default mode of ofx_test_host.h), for comparison. In that mode, a
@@ -616,18 +616,10 @@ testOverlay(OfxPluginEntryPoint* entry,
     const OfxDrawContextHandle drawContext = reinterpret_cast<OfxDrawContextHandle>(&drawContextObject);
     for (const bool withDrawContext : { false, true }) {
         if (withDrawContext && (!gDrawSuite || gOfx14Only)) continue; // (a host without the DrawSuite passes none)
-        // A V1 draw needs a current OpenGL context ("If this is called via kOfxImageEffectPluginPropOverlayInteractV1,
-        // drawing SHOULD use OpenGL", and a V1 host has one): without OFX14_GLCTX, it isn't tested (SupportExt's
-        // PointsInteract::drawPoints() calls glGetDoublev() without checking for one, and crashes:
-        // NatronGitHub/openfx-supportext#325)
-        if (!v2 && !gGLCtx) {
-            static bool skipShown = false;
-            if (!skipShown) {
-                std::printf("SKIP: overlay V1 Draw: no current OpenGL context (OFX14_GLCTX, macOS and Linux; NatronGitHub/openfx-supportext#325)\n");
-                skipShown = true;
-            }
-            continue;
-        }
+        // A V1 draw uses OpenGL ("If this is called via kOfxImageEffectPluginPropOverlayInteractV1, drawing SHOULD use
+        // OpenGL"): without OFX14_GLCTX's context, it must succeed and make no DrawSuite call (SupportExt's overlays make
+        // no OpenGL call without a context, so they draw nothing; there is no framebuffer to check)
+        // (NatronGitHub/openfx-supportext#325; before, PointsInteract::drawPoints() crashed in glGetDoublev())
         PropSet a = interactArgs(inst);
         if (withDrawContext) pSetPointer(PH(&a), kOfxInteractPropDrawContext, 0, drawContext);
         gDrawContext = withDrawContext ? drawContext : nullptr;
@@ -656,7 +648,7 @@ testOverlay(OfxPluginEntryPoint* entry,
             if (pixels) fail("overlay V2 Draw %s: it drew %d pixels with OpenGL", with, pixels);
         } else {
             if (gDrawSuiteCalls) fail("overlay V1 Draw %s: %d DrawSuite calls", with, gDrawSuiteCalls);
-            if (!pixels) fail("overlay V1 Draw %s and an OpenGL context: no pixel drawn", with);
+            if (gGLCtx && !pixels) fail("overlay V1 Draw %s and an OpenGL context: no pixel drawn", with);
         }
     }
     {
