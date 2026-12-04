@@ -1747,7 +1747,13 @@ stream copies from a non-keyframe and VFR MP4 with a one-frame gap (fewer sample
 times); opening a 60 s Matroska with a start time, and a 60 s FLV, also truncated by 7, 377 and
 12345 bytes, must read at most 2 MB (`--max-open-bytes`, `FFmpegFile::getBytesReadAtOpen()`), a 3.5 MB Matroska with
 a start time (cues read at the first seek) at most 1.2 MB, and a 60 s MP4 and a 60 s AVI (indexes of every sample) at
-most 400 kB each ([#342](https://github.com/NatronGitHub/openfx-io/issues/342)), and
+most 400 kB each ([#342](https://github.com/NatronGitHub/openfx-io/issues/342)), a 9 MB Matroska written to a pipe with
+`-t` and a start time of 5 or 10 s (also with AAC audio), without cues, whose duration is a length, must count its 500
+frames from its last clusters, read by hand before the seek that would load the cues (which parses about half of the
+file without them), when its SeekHead lists no cues, and read at most 1/4 of the file at open (about 5 %); a 20 min
+Matroska with a start time and 99 kB of cues must read at most 400 kB (198 kB, as without the walk); with its duration rewritten to 200 s, the end
+read from the last clusters is far from both meanings of the duration and is not used: 4750 frames
+([#570](https://github.com/NatronGitHub/openfx-io/issues/570)), and
 the index of the FLV must not reach its end after the open (`--max-indexed-frame`: an index entry
 near the end, added while reading the last packets, made the seeks decode from near the start); a high
 bit rate FLV without the duration metadata (400 kB per frame), with and without a start time, must
@@ -1779,19 +1785,22 @@ Frame counts and timestamps of the other clips:
   stream ([#353](https://github.com/NatronGitHub/openfx-io/issues/353)), and so must a 1920x1080 MPEG-1 elementary
   stream (only the count and rate), whose duration estimated from the bit rate is wrong;
 - in MPEG-PS and VOB clips whose demuxer packets hold several small pictures and lack a PTS (MPEG-1 and MPEG-2 with
-  B-frames in `-f mpeg`, MPEG-2 with B-frames and 128x96 MPEG-2 without B-frames in `-f vob`), every frame must be right
+  B-frames in `-f mpeg`, MPEG-2 with B-frames and 128x128 MPEG-2 without B-frames in `-f vob`), every frame must be right
   sequentially and after seeks: the parser gave a picture that ends in the next demuxer packet the PTS of that packet,
   and after a seek the first packet read is the end of a picture, so that the frames after it were one frame late or
   early, also with `ffmpeg -ss` ([#436](https://github.com/NatronGitHub/openfx-io/issues/436),
   [#336](https://github.com/NatronGitHub/openfx-io/issues/336),
   [#189](https://github.com/NatronGitHub/openfx-io/issues/189));
-- 240-frame clips (an MPEG-1 PS with B-frames, and MPEG-2 and MPEG-4 Part 2 VOBs without B-frames, whose PTS libavformat
-  interpolates for MPEG-4), long enough for seeks that do not decode from the start of the file, must give the frames
-  that the ffmpeg CLI decodes in order, in every order, with 1 and 8 decoder threads, and seek at most once per request,
-  also for the first request in a newly opened file and for one in the first second. The VOBs are 128x96 without
-  B-frames because the frame count of a 128x128 VOB without B-frames (41 for 40) and of a 240-frame VOB with B-frames
-  (238) is still wrong: its end is read from the last packets, whose timestamps are shifted too
-  ([#336](https://github.com/NatronGitHub/openfx-io/issues/336)). The same for an MPEG-1 PS and a low-delay MPEG-2 PS
+- 240-frame clips (an MPEG-1 PS with B-frames, MPEG-2 VOBs with and without B-frames, and an MPEG-4 Part 2 VOB without
+  B-frames, whose PTS libavformat interpolates for MPEG-4), long enough for seeks that do not decode from the start of
+  the file, must give the frames that the ffmpeg CLI decodes in order, in every order, with 1 and 8 decoder threads, and
+  seek at most once per request, also for the first request in a newly opened file and for one in the first second. The
+  timestamps of the last pictures of the 128x128 VOB without B-frames are one frame late, and those of the 240-frame VOB
+  with B-frames two frames early, with no later PTS to correct them: they counted 41 frames for 40 and 238 for 240, and
+  the last 11 frames of the first one showed the previous picture
+  ([#336](https://github.com/NatronGitHub/openfx-io/issues/336)); the end is read from the timestamps of the demuxer
+  packets, and a run of late timestamps that reaches the end of the file is corrected. The same 128x128 VOB without its
+  ramp frame 35 (a real gap 5 frames before the end) must count 41 frame times (42 before). The same for an MPEG-1 PS and a low-delay MPEG-2 PS
   without B-frames, where the parser gave a picture that ends in the next demuxer packet the timestamps of the next
   picture, so that runs of frames up to the next PTS were one frame late, also in order
   ([#481](https://github.com/NatronGitHub/openfx-io/issues/481)), also at 29.97 fps (MPEG-1, 3003 ticks of 1/90000 s per
@@ -1988,15 +1997,24 @@ decoding every frame in reverse order, with 1 decoder thread, must read at most 
 (`--max-reverse-bytes`): the reader stops at the first predicted frame after the requested one
 (about 29 times the file), rather than at the end of the file (about 49 times). Longer MOVs without a sync-sample table
 (480 frames, 160x120, GOP 12: MPEG-4 Part 2, and H.264 and MPEG-2 with 2 B-frames), decoded in reverse order with 1
-decoder thread, must read at most 100 times the file (`--max-reverse-bytes`; about 49, 62 and 62 times, and 209, 226
-and 266 times before), and every frame must be that of the clean file, in every order, with 1 and 8 decoder threads
+decoder thread, must read at most 25 times the file (`--max-reverse-bytes`; about 6, 4 and 13 times, decoded from the
+intra frame before each request once it is known, [#468](https://github.com/NatronGitHub/openfx-io/issues/468); 49, 62
+and 62 times before, and 209, 226 and 266 times before #440), and every frame must be that of the clean file, in every order, with 1 and 8 decoder threads
 (issue [#440](https://github.com/NatronGitHub/openfx-io/issues/440)). Every sample is in the index as a keyframe, so the reader does not trust that index, and a
 backward request whose seek lands on a P-frame (decoded from a gray frame by the MPEG-4 Part 2 decoder; the H.264 and
 MPEG-2 decoders output nothing until the next intra frame) decodes from twice the keyframe interval seen before it
 (here 2 s, since every packet has the keyframe flag), then 4, 8, ... times, rather than from the start of the file.
 H.264 with a 5 s GOP (`-g 120`, 2 B-frames, 480 frames) in such a MOV needs the 4 s and 8 s retries: the requests 470,
 400, 399, 300, 250 and 239, in a newly opened file, must not decode from the start of the file
-(`--order-no-start-seek`), and every frame must be that of the clean file, in every order. HEVC (GOP 24, B-frames) in such a MOV, with its first packet (the first IDR picture) damaged
+(`--order-no-start-seek`), and every frame must be that of the clean file, in every order; decoding every frame in
+reverse order must read at most 150 times the file (about 74, 238 before,
+[#468](https://github.com/NatronGitHub/openfx-io/issues/468)): a request up to the last frame decoded after an intra
+frame decodes from that intra frame, by a seek to the DTS of its sample. H.264 with x264's intra refresh in such a MOV
+(a single IDR picture, recovery points whose frame_num is 0, after which FFmpeg's H.264 decoder outputs wrong frames
+up to the recovery of the next one): every frame must be that of the clean file, in every order, with 1 and 8 decoder threads (a first request in a
+newly opened file at a recovery point gave another picture), and reverse order must read at most 200 times the file
+(about 124): the frames that the decoder outputs after a recovery point are not used, and a request is decoded from
+the recovery point two before it, once the recovery points were read. HEVC (GOP 24, B-frames) in such a MOV, with its first packet (the first IDR picture) damaged
 (issue [#441](https://github.com/NatronGitHub/openfx-io/issues/441)): frames 1-24 must fail and frames 25-48 must be those of the clean file (as the `ffmpeg` CLI
 decodes them), in every order, with 1 and 8 decoder threads. The decoder restarts at the packet after the damaged one,
 and the next packets, which all have the keyframe flag, must not restart it again before the frame of that restart
@@ -2075,7 +2093,10 @@ order, must read at most 6 times the file. Intra-only codecs that the reader fin
 v210 in MOV, rawvideo, HuffYUV and JPEG-LS in AVI, JPEG 2000 in Matroska and Hap in MOV, 48 frames
 with packets 10-12 and 30 damaged, must give the clean images for the other frames in every order,
 with 1 and 8 threads, and a truncated v210 MOV (faststart, cut in frame 16) must fail from frame 16, as
-ProRes and MJPEG. An MPEG-TS with a continuity counter error (a packet flagged
+ProRes and MJPEG. In the JPEG 2000 clip, a damaged packet that the decoder accepts without flagging its frame must give
+the same image with 1 and 8 threads: the buffers of intra-only decoders are filled with black first, and its undecoded
+area is black instead of what the recycled buffer held
+([#435](https://github.com/NatronGitHub/openfx-io/issues/435)). An MPEG-TS with a continuity counter error (a packet flagged
 as corrupt, but not at the end of the file) must decode every frame, with 1 and 8 threads.
 Matroska and WebM store timestamps in milliseconds: at 24 fps the third frame is at
 83 ms, which `Stream::ptsToFrame()` must round to frame 2 (it used to truncate it to

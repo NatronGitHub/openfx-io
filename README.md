@@ -249,6 +249,22 @@ See the [CI workflow](.github/workflows/ci.yml) for the complete package lists a
   `$MINGW_PREFIX`, as a Windows path for CMake (with [Ninja](https://ninja-build.org)):
   `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")"`.
 
+## Known limitations
+
+### ReadFFmpeg
+
+- **MPEG-PS (VOB) with small pictures and a dropped frame**: when the pictures of an MPEG-PS without B-frames are smaller
+  than its packets, FFmpeg's parser gives some of them the timestamps of the next picture, and the reader corrects such
+  a run of late frames when a later timestamp repeats one, or when the run reaches the end of the file. A run that ends
+  at a real one-frame gap (a frame dropped by the encoder or the capture) has the same timestamps as two real gaps with
+  right frames in between, so it stays one frame late up to the gap. The timestamps of the demuxer packets, which the
+  reader reads at open for the end of the file, would tell them apart, but reading them again for each such run while
+  decoding would cost a second pass over it.
+- **10-bit DNxHD/DNxHR on arm64** (and in FFmpeg builds without assembly) decodes with black vertical streaks in
+  full-scale white areas with FFmpeg 8 and 9: their C 10-bit IDCT, the only one on arm64, does not saturate its row
+  outputs. Natron's [MacPorts FFmpeg port](https://github.com/NatronGitHub/Natron/tree/RB-2.6/tools/MacPorts/multimedia/ffmpeg)
+  carries the fix; other FFmpeg builds show the streaks.
+
 ## IDE projects
 
 The repository has no IDE project files. Generate one from the CMake build instead:

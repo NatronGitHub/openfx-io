@@ -408,6 +408,35 @@ private:
         // are still right, but later backward requests that land after the requested frame (e.g. on a leading picture
         // of an open-GOP keyframe) retry from a number of frames before instead of from the keyframe before
         // (earlierRestartTs()), and decodeForwardIsCheaper() decodes forward within its window without the index.
+        // The intra frames decoded in a stream whose index has every sample (set at open, see FFmpegFile.cpp,
+        // knownIntraRestartTs(), issue #468): the 0-based frame of each one, with the DTS of its packet and the last
+        // frame decoded after it without a seek, and of the current run since the last seek (-1 if none).
+        bool _indexHasEverySample;
+        struct DecodedIntraFrame
+        {
+            int64_t dts;
+            int coveredUntil;
+        };
+        std::map<int, DecodedIntraFrame> _decodedIntraFrames;
+        int _runIntraFrame;
+        std::deque<std::pair<int64_t, int64_t>> _sentPtsDts; // the PTS and DTS of the last packets sent since the last seek
+        // At most that many: a frame is output after the packets of the reordering delay (has_b_frames, at most 16 in
+        // H.264, the size of its DPB) and of the frame threads after its own (an I frame found later is not recorded).
+        static constexpr size_t kSentPacketsKept = 64;
+        // Only while the index is not trusted (knownIntraRestartTs() only uses them then)
+        bool recordsIntraFrames() const { return _indexHasEverySample && !_indexReliable; }
+        // The frames whose packet a parser of the codec flags as a keyframe (an IDR picture or a recovery point,
+        // AVCodecParserContext::key_frame), with the DTS of their packet, recorded as for _decodedIntraFrames (see
+        // recoveryRestartTs() in FFmpegFile.cpp), and the parser
+        std::map<int, int64_t> _recoveryPoints;
+        std::unique_ptr<AVCodecParserContext, void (*)(AVCodecParserContext*)> _keyParser { nullptr, av_parser_close };
+        std::unique_ptr<AVCodecContext, void (*)(AVCodecContext*)> _keyParserContext { nullptr, [](AVCodecContext* c) { avcodec_free_context(&c); } };
+        bool _keyParserTried = false;
+        // After a seek to a recovery point two before the requested frame: the frames before this one are not used
+        // (-1 if none, see checkSeekFrame())
+        int _acceptFromFrame = -1;
+        void noteSentPacket(const AVPacket& pkt);
+        int64_t recoveryRestartTs(int frame, int* acceptFrom) const;
         // The check of the frame of the first packet sent since the last seek (see checkSeekFrame()): a seek may land
         // on a packet that the demuxer flags as a keyframe, but that is not one.
         enum class SeekFrameCheck {
@@ -538,6 +567,8 @@ private:
             , _lastGapPts(AV_NOPTS_VALUE)
             , _rewriteStartPts(AV_NOPTS_VALUE)
             , _indexReliable(false)
+            , _indexHasEverySample(false)
+            , _runIntraFrame(-1)
             , _seekFrameCheck(SeekFrameCheck::eNone)
             , _seekFramePts(AV_NOPTS_VALUE)
             , _seekFrameKey(false)
@@ -833,6 +864,13 @@ private:
             const int64_t pts = pkt.pts;
             const bool key = (pkt.flags & AV_PKT_FLAG_KEY) != 0;
             trackReadPosition(pkt);
+            if (recordsIntraFrames() && (pts != int64_t(AV_NOPTS_VALUE)) && (pkt.dts != int64_t(AV_NOPTS_VALUE))) {
+                if (_sentPtsDts.size() >= kSentPacketsKept) {
+                    _sentPtsDts.pop_front();
+                }
+                _sentPtsDts.emplace_back(pts, pkt.dts);
+                noteSentPacket(pkt);
+            }
             if (_seekFrameCheck == SeekFrameCheck::eAwaitPacket) {
                 // the first packet since the seek, whatever its keyframe flag (see demuxAndDecode())
                 // (not a packet whose frame libavcodec drops: AV_PKT_FLAG_DISCARD, see checkSeekFrame())
@@ -899,6 +937,9 @@ private:
                 av_packet_unref(_pendingPacket);
             }
             _lookahead.clear();
+            _runIntraFrame = -1;
+            _sentPtsDts.clear();
+            _acceptFromFrame = -1;
             _lastDeliveredTs = AV_NOPTS_VALUE;
             _heldFrameIsLast = false;
             _drainedEarly = false;
@@ -1080,6 +1121,11 @@ private:
         // Whether the keyframe of the index at or before ts and the one before it are at most one frame apart: every
         // sample is in the index as a keyframe (e.g. a MOV without a sync-sample table, see FFmpegFile.cpp)
         bool indexKeyframesEveryFrame(int64_t ts) const;
+
+        // The DTS of the decoded intra frame from which the 0-based frame is decoded, or AV_NOPTS_VALUE, and the
+        // bookkeeping of the decoded frames for it (see FFmpegFile.cpp, issue #468)
+        int64_t knownIntraRestartTs(int frame) const;
+        void noteDecodedFrame(const AVFrame* f, int64_t packetPts, int frame);
 
         // See FFmpegFile.cpp: the restart after damage, and the check of the frame of the first packet after a seek
         void settleRestart(const AVFrame* f);
@@ -1309,6 +1355,11 @@ private:
 
     // The end of the movie (in AV_TIME_BASE units) and the largest PTS of the video stream, from the last packets
     bool probeEnd(Stream& stream, int64_t& movieEnd, int64_t& lastVideoPts);
+    // The DTS of the last frame of a stream whose timestamps may shift, from the timestamps of its demuxer packets, for
+    // probeEnd() (issue #336)
+    int64_t shiftedStreamLastDts(const Stream& stream, int64_t size, int64_t window);
+    // The same for probeEnd(), from the last blocks of a Matroska file, read by hand (issue #570)
+    bool walkMatroskaEnd(const Stream& stream, int64_t size, int64_t maxBytes, int64_t& end, int64_t& videoEnd, int64_t& lastVideoPts, bool& cuesAfter, bool& blocksRead);
 
     // Get the video stream duration in frames...
     int64_t getStreamFrames(Stream& stream);

@@ -1472,11 +1472,30 @@ check ramp_mpeg1.m1v "MPEG-1 elementary stream (B-frames)" mpeg1video 24 -c:v mp
 # by ffmpeg -ss (#436, #353); in the VOB with B-frames, sequential frames 13, 28 and 29 showed the next frame (#336), whose
 # PTS the parser gave a frame that ends in the next packet of the demuxer (#189). Every frame must be right, in every order.
 check ramp_mpeg1.mpg "MPEG-PS (MPEG-1 video, B-frames)" mpeg1video 24 -c:v mpeg1video -bf 2 -g 8 -q:v 2 -f mpeg
+# Without B-frames, at 128x128: the end read from the timestamps of the demuxer packets (#336) applies to MPEG-1 too,
+# whose decoder always has a reordering delay (has_b_frames is 1, so it does not tell a stream with B-frames).
+check ramp_mpeg1_128.mpg "MPEG-PS (MPEG-1 video, 128x128, no B-frames, #336)" mpeg1video 24 -c:v mpeg1video -bf 0 -f mpeg
 check ramp_mpeg2.mpg "MPEG-PS (MPEG-2 video, B-frames)" mpeg2video 24 -c:v mpeg2video -bf 2 -g 8 -q:v 2 -f mpeg
 check ramp_mpeg2.vob "VOB (MPEG-2 video, B-frames)" mpeg2video 24 -c:v mpeg2video -bf 2 -g 8 -q:v 2 -f vob
-# (128x96, not 128x128: at 128x128 this VOB counts 41 frames, and a 240-frame VOB with B-frames counts 238, because
-# the end of the file is read from its last packets, whose timestamps are shifted too: still open, see #336.)
-RAMP_SIZE=128x96 check ramp_mpeg2_96.vob "VOB (MPEG-2 video, 128x96, no B-frames)" mpeg2video 24 -c:v mpeg2video -f vob
+# At 128x128 without B-frames, the timestamps of the last 11 pictures of this VOB are one frame late, with no later PTS
+# to correct them: it counted 41 frames (#336), and the end is now read from the timestamps of its demuxer packets
+# (FFmpegFile::shiftedStreamLastDts()).
+check ramp_mpeg2_128.vob "VOB (MPEG-2 video, 128x128, no B-frames, #336)" mpeg2video 24 -c:v mpeg2video -f vob
+# The same VOB without ramp frame 35 (a real one-frame gap, 5 frames before the end): the run of late timestamps that
+# reaches the end of the file is lowered (FFmpegFile::correctHighRun()), as without the gap, so it counts 41 frame times
+# (42 before, #336). (The frames before the gap stay one frame late: a late run that ends at a real gap, rather than at a
+# repeated timestamp, is kept as it is, see correctHighRun(); not checked here.)
+echo "== VOB (MPEG-2 video, 128x128, no B-frames, without ramp frame 35, #336) =="
+if ! have_encoder mpeg2video; then
+    skip "no mpeg2video encoder in the ffmpeg CLI"
+elif ! ffmpeg -y -loglevel error -f lavfi -i "$(ramp 24)" -frames:v "$NFRAMES" -vf "select=not(eq(n\,35))" -fps_mode passthrough \
+    -c:v mpeg2video -f vob "$tmp/ramp_gap.vob"; then
+    echo "FAIL: could not generate ramp_gap.vob"
+    rc=1
+else
+    # shellcheck disable=SC2086
+    "$bin" "$tmp/ramp_gap.vob" --frames 41 --open-only ${FFMPEG_READ_TEST_ARGS:-} || rc=1
+fi
 # check_seek_reference NAME DESCRIPTION ENCODER FFMPEG_OUTPUT_ARGS...
 # 240 frames (10 s at 24 fps) of a slowly changing gray, a few hundred bytes per picture, and the reference: the frames
 # that the ffmpeg CLI decodes in order, renumbered (setpts), in lossless FFV1. Long enough for seeks that do not decode
@@ -1523,7 +1542,6 @@ check_seek_reference() {
     # shellcheck disable=SC2086
     "$bin" "$tmp/$name" --frames "$frames" --order 200,120,60,180,90,10 --order-max-seeks "${SEEK_REFERENCE_MAX_SEEKS:-1}" ${FFMPEG_READ_TEST_ARGS:-} || rc=1
 }
-# (No B-frames and 128x96 for the VOBs: see ramp_mpeg2_96.vob above.)
 check_seek_reference seek_mpeg1.mpg "MPEG-PS (MPEG-1 video, B-frames, 240 frames): every frame after seeks" mpeg1video \
     -c:v mpeg1video -bf 2 -g 8 -q:v 2 -f mpeg
 # MPEG-1 PS and low-delay MPEG-2 PS without B-frames (issue #481): a picture whose end is in the next packet of the
@@ -1583,6 +1601,9 @@ else
 fi
 check_seek_reference seek_mpeg2.vob "VOB (MPEG-2 video, no B-frames, 240 frames): every frame after seeks" mpeg2video \
     -c:v mpeg2video -q:v 2 -f vob
+# With B-frames, the timestamps of the last pictures are two frames early: it counted 238 frames (#336).
+check_seek_reference seek_mpeg2_b.vob "VOB (MPEG-2 video, B-frames, 240 frames, #336): every frame after seeks" mpeg2video \
+    -c:v mpeg2video -bf 2 -q:v 2 -f vob
 # MPEG-4 Part 2 without B-frames: libavformat interpolates the PTS of every packet (no reordering delay), and the
 # timestamps after a seek were counted from the end of a cut picture all the same.
 check_seek_reference seek_mpeg4.vob "VOB (MPEG-4 Part 2, no B-frames, 240 frames): every frame after seeks" mpeg4 \
@@ -2056,8 +2077,9 @@ fi
 # (2 B-frames). Every sample is in the index as a keyframe: a backward request, whose seek lands on a P-frame, decodes
 # from 2 s before, and further back if needed, not from the start of the file (issue #440). The MPEG-4 Part 2 decoder
 # outputs that P-frame (decoded from a gray frame); the H.264 and MPEG-2 decoders output nothing until the next intra
-# frame. Decoding every frame in reverse order must read at most 100 times the file (about 49 for MPEG-4 and 62 for H.264
-# and MPEG-2; 209, 226 and 266 before), and every frame must be that of the clean file, in every order, with 1 and 8
+# frame. Decoding every frame in reverse order must read at most 25 times the file (about 6 for MPEG-4, 4 for H.264 and
+# 13 for MPEG-2, decoded from the intra frame before each request once it is known, issue #468; 49, 62 and 62 before,
+# and 209, 226 and 266 before #440), and every frame must be that of the clean file, in every order, with 1 and 8
 # decoder threads.
 for long in "mpeg4 -c:v mpeg4 -threads 1 -g 12 -bf 0 -q:v 3" "libx264 -c:v libx264 -g 12 -bf 2 -x264-params scenecut=0 -pix_fmt yuv420p" \
     "mpeg2video -c:v mpeg2video -threads 1 -g 12 -bf 2 -q:v 3"; do
@@ -2076,7 +2098,7 @@ for long in "mpeg4 -c:v mpeg4 -threads 1 -g 12 -bf 0 -q:v 3" "libx264 -c:v libx2
     fi
     size=$(wc -c < "$tmp/${encoder}_long_nostss.mov")
     # shellcheck disable=SC2086
-    if ! FFMPEG_READ_TEST_THREADS=1 "$bin" "$tmp/${encoder}_long_nostss.mov" --frames 480 --max-reverse-bytes $((100 * size)) \
+    if ! FFMPEG_READ_TEST_THREADS=1 "$bin" "$tmp/${encoder}_long_nostss.mov" --frames 480 --max-reverse-bytes $((25 * size)) \
         ${FFMPEG_READ_TEST_ARGS:-} >"$tmp/${encoder}_long_nostss.out" 2>&1; then
         grep -E '^ *(FAIL|REVERSE-BYTES|MISMATCH)' "$tmp/${encoder}_long_nostss.out" || echo "FAIL"
         echo "(${encoder}_long_nostss.mov: decoding in reverse order must not decode from the start of the file for each request)"
@@ -2106,6 +2128,17 @@ elif ! ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=160x120:r=24 -frames:v 4
     echo "FAIL: could not generate h264_g120_nostss.mov"
     rc=1
 else
+    # Reverse order (issue #468): a request up to the last frame decoded after an intra frame decodes from that intra
+    # frame (Stream::knownIntraRestartTs()), instead of a seek at the requested frame, which decodes up to the next IDR
+    # picture before it retries: at most 150 times the file (about 74 with FFmpeg 9.0.2; 238 before).
+    size=$(wc -c < "$tmp/h264_g120_nostss.mov")
+    # shellcheck disable=SC2086
+    if ! FFMPEG_READ_TEST_THREADS=1 "$bin" "$tmp/h264_g120_nostss.mov" --frames 480 --max-reverse-bytes $((150 * size)) \
+        ${FFMPEG_READ_TEST_ARGS:-} >"$tmp/h264_g120_reverse.out" 2>&1; then
+        grep -E '^ *(FAIL|REVERSE-BYTES|MISMATCH)' "$tmp/h264_g120_reverse.out" || echo "FAIL"
+        echo "(h264_g120_nostss.mov: reverse order must decode from the intra frame before each request)"
+        rc=1
+    fi
     # shellcheck disable=SC2086
     if ! FFMPEG_READ_TEST_THREADS=1 "$bin" "$tmp/h264_g120_nostss.mov" --frames 480 --order 470,400,399,300,250,239 \
         --order-no-start-seek ${FFMPEG_READ_TEST_ARGS:-} >"$tmp/h264_g120_nostss.out" 2>&1; then
@@ -2119,6 +2152,41 @@ else
             --reference-frames "$(seq -s, 1 480)" ${FFMPEG_READ_TEST_ARGS:-} 2>"$tmp/h264_g120_nostss.err"; then
             grep '^FAIL' "$tmp/h264_g120_nostss.err" || echo "FAIL"
             echo "(h264_g120_nostss.mov, with $threads decoder threads)"
+            rc=1
+        fi
+    done
+fi
+# H.264 with x264's intra refresh (480 frames, a recovery point every 48 frames, a single IDR picture) in a MOV without a
+# sync-sample table (issue #468): with a 4-bit frame_num, every recovery point has frame_num 0, and after a seek to one
+# the H.264 decoder outputs wrong frames as recovered, up to the recovery of the next one (issue #475): the first request
+# of a newly opened file at a recovery point gave another picture (8 reference errors). Such frames are not used
+# (Stream::checkSeekFrame()), and a request is decoded from a recovery point two before it (Stream::recoveryRestartTs(),
+# once the recovery points were read): every frame must be that of the clean file, in every order, with 1 and 8 decoder
+# threads, and reverse order must read at most 200 times the file (about 124; 131 before, with the wrong frames, and 254
+# when every request decoded from the first frame).
+echo "== MOV (H.264, intra refresh, 480 frames, no sync-sample table): every frame after seeks =="
+if ! have_encoder libx264 || ! command -v perl >/dev/null 2>&1; then
+    skip "no libx264 encoder in the ffmpeg CLI, or no perl"
+elif ! ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=160x120:r=24 -frames:v 480 -c:v libx264 -bf 0 -x264-params intra-refresh=1:keyint=48 \
+    -pix_fmt yuv420p -movflags faststart "$tmp/clean_h264_ir.mov" ||
+    ! perl -0777 -pe 's/stss/free/' "$tmp/clean_h264_ir.mov" > "$tmp/h264_ir_nostss.mov"; then
+    echo "FAIL: could not generate h264_ir_nostss.mov"
+    rc=1
+else
+    size=$(wc -c < "$tmp/h264_ir_nostss.mov")
+    # shellcheck disable=SC2086
+    if ! FFMPEG_READ_TEST_THREADS=1 "$bin" "$tmp/h264_ir_nostss.mov" --frames 480 --max-reverse-bytes $((200 * size)) \
+        ${FFMPEG_READ_TEST_ARGS:-} >"$tmp/h264_ir_nostss.out" 2>&1; then
+        grep -E '^ *(FAIL|REVERSE-BYTES|MISMATCH)' "$tmp/h264_ir_nostss.out" || echo "FAIL"
+        echo "(h264_ir_nostss.mov: reverse order)"
+        rc=1
+    fi
+    for threads in 1 8; do
+        # shellcheck disable=SC2086
+        if ! FFMPEG_READ_TEST_THREADS=$threads "$bin" "$tmp/h264_ir_nostss.mov" --reference "$tmp/clean_h264_ir.mov" \
+            --reference-frames "$(seq -s, 1 480)" ${FFMPEG_READ_TEST_ARGS:-} 2>"$tmp/h264_ir_nostss.err"; then
+            grep '^FAIL' "$tmp/h264_ir_nostss.err" || echo "FAIL"
+            echo "(h264_ir_nostss.mov, with $threads decoder threads)"
             rc=1
         fi
     done
@@ -2214,6 +2282,32 @@ for intra in "v210 mov -pix_fmt yuv422p10le" "rawvideo avi" "huffyuv avi -pix_fm
     check_damaged_ref "damaged_$codec.$container" "Intra-only $codec in $container (packets 10-12 and 30 damaged)" "$codec" 48 \
         "if(between(n,10,12)+eq(n,30),1,0)" "1-10,14-30,32-48" ${args:-}
 done
+# The same damaged JPEG 2000 clip (issue #435): its packet 11 is accepted by the decoder after "unsupported marker",
+# without decode_error_flags or AV_FRAME_FLAG_CORRUPT, and its undecoded area kept what the recycled buffer held, so the
+# image depended on the threads. The buffers of intra-only codecs are filled with black before decoding
+# (FFmpegFile.cpp, BlackFilledBuffer()): the sequential frames must be the same images with 1 and 8 decoder threads
+# (their means, printed by --verbose; frames 12 and 13 had a mean of 122.148 with 1 thread and 122.720 with 8, and are
+# now black).
+echo "== Intra-only jpeg2000 in mkv (packets 10-12 and 30 damaged): the same images with 1 and 8 decoder threads (#435) =="
+if ! have_encoder jpeg2000; then
+    skip "no jpeg2000 encoder in the ffmpeg CLI"
+elif [ ! -s "$tmp/damaged_jpeg2000.mkv" ]; then
+    echo "FAIL: no damaged_jpeg2000.mkv (made above)"
+    rc=1
+else
+    for threads in 1 8; do
+        # shellcheck disable=SC2086
+        FFMPEG_READ_TEST_THREADS=$threads "$bin" "$tmp/damaged_jpeg2000.mkv" --frames 48 --verbose ${FFMPEG_READ_TEST_ARGS:-} 2>/dev/null |
+            grep -oE 'frame [0-9]+ sig=[0-9.]+' > "$tmp/jpeg2000_sigs_$threads.txt"
+    done
+    if [ ! -s "$tmp/jpeg2000_sigs_1.txt" ] || ! cmp -s "$tmp/jpeg2000_sigs_1.txt" "$tmp/jpeg2000_sigs_8.txt"; then
+        echo "FAIL: the frames differ between 1 and 8 decoder threads:"
+        diff "$tmp/jpeg2000_sigs_1.txt" "$tmp/jpeg2000_sigs_8.txt" | head -8
+        rc=1
+    else
+        echo "PASS"
+    fi
+fi
 # Truncated intra-only files: the missing frames fail, sequentially and after a seek.
 check_truncated_intra ramp_truncated_prores.mov "MOV (ProRes, faststart, truncated in frame 16)" 16 prores_ks 0 -c:v prores_ks -movflags +faststart
 RAMP_PIX_FMT=yuvj420p check_truncated_intra ramp_truncated_mjpeg.mov "MOV (MJPEG, faststart, truncated in frame 16)" 16 mjpeg 0 -c:v mjpeg -q:v 2 -pix_fmt yuvj420p -movflags +faststart
@@ -2300,6 +2394,82 @@ if have_encoder libx264; then
 else
     echo "== Matroska (one keyframe, and without cues): bytes read at open, and decoding frame 3 =="
     skip "no libx264 encoder in the ffmpeg CLI"
+fi
+# The same Matroska without cues, written to a pipe with -t and a start time (issue #570): the muxer writes the duration
+# as a length (from -t), not as the end of the timeline, and no index reaches the end of the file: the end is read from
+# its last clusters (FFmpegFile::walkMatroskaEnd()), before the seek that would load the cues, which parses the clusters
+# up to the second keyframe without them. It counted 375 frames for 500 with a start time of 5 s, and 250 with 10 s;
+# also with an AAC track. The open must read at most 1/4 of the file (about 5 %, and about half before). With its
+# duration rewritten to 200 s (an 8-byte float, EBML ID 0x4489, in milliseconds), the end read from the last clusters
+# (30 s) is far from both meanings of the duration (the end, 200 s, or a length from the start, 210 s), and is not used:
+# the duration is the end, 4750 frames after the start (a check of the walk, e.g. against a TrackTimestampScale that is
+# not 1); that open seeks to load the cues, and may read up to 3/4 of the file.
+# pipe_mkv NAME OFFSET [FFMPEG_ARGS...]: 20 s of 160x120 noise at 25 fps, with the start time OFFSET, written to a pipe
+pipe_mkv() {
+    local name="$1" offset="$2"
+    shift 2
+    ffmpeg -y -loglevel error -f lavfi -i "nullsrc=s=160x120:r=25,geq=random(1)*255:128:128" "$@" -t 20 -c:v libx264 -preset ultrafast \
+        -crf 10 -g 250 -pix_fmt yuv420p -output_ts_offset "$offset" -f matroska pipe:1 > "$tmp/$name"
+}
+for offset in 5 10 audio far; do
+    start="$offset s"
+    tsoffset="$offset"
+    args=()
+    case "$offset" in
+    audio) start="10 s, AAC audio"; tsoffset=10; args=(-f lavfi -i sine -c:a aac) ;;
+    far) start="10 s, duration rewritten to 200 s"; tsoffset=10 ;;
+    esac
+    desc="Matroska written to a pipe with -t (start time $start, #570)"
+    if ! have_encoder libx264 || { [ "$offset" = audio ] && ! have_encoder aac; }; then
+        echo "== $desc =="
+        skip "no libx264 or aac encoder in the ffmpeg CLI"
+        continue
+    fi
+    if [ "$offset" = far ] && ! command -v perl >/dev/null 2>&1; then
+        echo "== $desc =="
+        skip "no perl"
+        continue
+    fi
+    name="noise_pipe_$offset.mkv"
+    expected=500
+    if ! pipe_mkv "$name" "$tsoffset" ${args[@]+"${args[@]}"}; then
+        echo "== $desc =="
+        echo "FAIL: could not generate $name"
+        rc=1
+        continue
+    fi
+    if [ "$offset" = far ]; then
+        expected=4750
+        if ! perl -e '
+            local $/; open(my $f, "<:raw", $ARGV[0]) or die; my $d = <$f>; close($f);
+            my $i = index($d, "\x44\x89\x88"); die "no 8-byte duration\n" if $i < 0;
+            substr($d, $i + 3, 8) = pack("d>", 200000);
+            open(my $o, ">:raw", $ARGV[0]) or die; print $o $d; close($o);' "$tmp/$name"; then
+            echo "== $desc =="
+            echo "FAIL: could not rewrite the duration of $name"
+            rc=1
+            continue
+        fi
+    fi
+    size=$(wc -c < "$tmp/$name")
+    maxbytes=$((size / 4))
+    [ "$offset" = far ] && maxbytes=$((size * 3 / 4))
+    check_open "$name" "$desc" "$expected" "$maxbytes"
+    rm -f "$tmp/$name"
+done
+# A Matroska with a start time whose Cues (99 kB: 4800 cue points, 20 min with a keyframe every 6 frames) do not fit in
+# the last 64 kB that the reader looks at for them: its SeekHead lists them (FFmpegFile.cpp, MatroskaSeekHeadListsCues()),
+# so the last clusters are not walked, and the open must read at most 400 kB (198 kB measured, as on master).
+echo "== Matroska (H.264, 20 min, start time 10 s, 99 kB of cues): bytes read at open (#570) =="
+if ! have_encoder libx264; then
+    skip "no libx264 encoder in the ffmpeg CLI"
+elif ! ffmpeg -y -loglevel error -f lavfi -i color=c=gray:s=64x64:r=24 -t 1200 -c:v libx264 -preset ultrafast -g 6 -output_ts_offset 10 "$tmp/big_cues.mkv"; then
+    echo "FAIL: could not generate big_cues.mkv"
+    rc=1
+else
+    # shellcheck disable=SC2086
+    "$bin" "$tmp/big_cues.mkv" --frames 28800 --max-open-bytes 400000 --open-only ${FFMPEG_READ_TEST_ARGS:-} || rc=1
+    rm -f "$tmp/big_cues.mkv"
 fi
 # MPEG-TS/PS, whose end is read from the last packets: two programs in a TS (the second starting at 100 s:
 # only the program of the video stream counts), an MPEG-PS whose last reference frame has no PTS (it is
