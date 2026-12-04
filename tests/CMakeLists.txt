@@ -194,7 +194,12 @@ if(_io_t_ffmpeg)
     # (about 290 s on a recent Mac, 2026-11-23, of which about 15 s for the forward-request clips of #311; MS Windows
     # runners are much slower)
     math(EXPR _io_t "${IO_TESTS_TIMEOUT} * 2")
+    # IO_TEST_PAFF_DIR: the field-coded H.264 files of its PAFF checks, made by tests/make_paff_ramp.sh (CI runs it
+    # before ctest); without them, these checks are skipped
+    set(IO_TEST_PAFF_DIR "${B}/paff-assets" CACHE PATH
+        "Directory of the field-coded H.264 test files of test-ffmpeg (bash tests/make_paff_ramp.sh DIR makes them)")
     io_test(test-ffmpeg TIMEOUT ${_io_t} ENV "FFMPEG_READ_TEST_BIN=$<TARGET_FILE:ffmpeg_read_test>"
+            "IO_TEST_PAFF_DIR=${IO_TEST_PAFF_DIR}"
             COMMAND "${IO_BASH}" "${T}/run_ffmpeg_read_test.sh")
     # test-ffmpeg-strict: its strict mode (FFMPEG_READ_TEST_STRICT, #198), with ffmpeg stubs (no clip, a few seconds)
     io_test(test-ffmpeg-strict COMMAND "${IO_BASH}" "${T}/ffmpeg_read_strict_test.sh")

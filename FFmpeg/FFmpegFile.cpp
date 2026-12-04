@@ -1085,6 +1085,135 @@ FFmpegFile::timestampsMayShift(const Stream& stream)
     });
 }
 
+// The pairing of the field packets of a codec that codes the two fields of a frame separately (AV_CODEC_PROP_FIELDS,
+// e.g. H.264 PAFF), whose decoder outputs a pair as one frame. The field packets are told by a parser of the codec
+// (AVCodecParserContext::picture_structure), run on each packet (a complete frame or field): the parser of the demuxer
+// (av_stream_get_parser()) may already have parsed the next packets, which it keeps in a queue (parse_packet(),
+// demux.c:1173-1332 in n9.0.2). A codec without that property (e.g. HEVC, whose parser gives the picture structure of
+// the SEI, hevc/parser.c:72 in n9.0.2) decodes each field as a frame: each of its packets is a frame here.
+// As the decoder does (h264_field_start(), libavcodec/h264_slice.c:1573-1611 in n9.0.2, 1572-1610 in n8.0.1), a field
+// is the second field of the pending one only if it has the other parity and the same frame number, which the parser
+// tells by a field order (AVCodecParserContext::field_order, h264_parser.c:552-561 in n9.0.2, 547-556 in n8.0.1).
+// Otherwise (a frame, or another field) the pending field is unmatched: the decoder does not output it.
+namespace {
+class FieldPairing
+{
+public:
+    explicit FieldPairing(const AVCodecParameters* par)
+        : _parser(nullptr, av_parser_close)
+        , _parserContext(nullptr, [](AVCodecContext* c) { avcodec_free_context(&c); })
+    {
+        const AVCodecDescriptor* desc = avcodec_descriptor_get(par->codec_id);
+        if (!desc || !(desc->props & AV_CODEC_PROP_FIELDS)) {
+            return;
+        }
+        _parser.reset(av_parser_init(par->codec_id));
+        _parserContext.reset(avcodec_alloc_context3(nullptr));
+        if (!_parser || !_parserContext || (avcodec_parameters_to_context(_parserContext.get(), par) < 0)) {
+            _parser.reset();
+        } else {
+            _parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+        }
+    }
+
+    // whether the packets can be fields (the codec codes fields, and has a parser)
+    bool canHaveFields() const { return bool(_parser); }
+
+    // The packet in decoding order after the previous ones given
+    struct Picture
+    {
+        bool field; // a field, not a frame
+        bool startsFrame; // a frame, or a first field
+        bool endsFrame; // a frame, or a second field (a first field followed by a frame or another first field is
+                        // unmatched)
+    };
+    Picture next(const AVPacket& pkt)
+    {
+        int structure = AV_PICTURE_STRUCTURE_FRAME;
+        if (_parser) {
+            uint8_t* out = nullptr;
+            int outSize = 0;
+            av_parser_parse2(_parser.get(), _parserContext.get(), &out, &outSize, pkt.data, pkt.size, AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+            if ((_parser->picture_structure == AV_PICTURE_STRUCTURE_TOP_FIELD) || (_parser->picture_structure == AV_PICTURE_STRUCTURE_BOTTOM_FIELD)) {
+                structure = _parser->picture_structure;
+            }
+        }
+        const bool field = (structure != AV_PICTURE_STRUCTURE_FRAME);
+        const bool pairedOrder = _parser && ((_parser->field_order == AV_FIELD_TT) || (_parser->field_order == AV_FIELD_BB));
+        const bool secondField = pending() && field && (structure != _pendingField) && pairedOrder;
+        const Picture picture { field, !secondField, !field || secondField };
+        _pendingField = (field && !secondField) ? structure : AV_PICTURE_STRUCTURE_UNKNOWN;
+
+        return picture;
+    }
+
+    // whether the last packet given is a first field, not yet paired
+    bool pending() const { return _pendingField != AV_PICTURE_STRUCTURE_UNKNOWN; }
+
+private:
+    std::unique_ptr<AVCodecParserContext, void (*)(AVCodecParserContext*)> _parser;
+    std::unique_ptr<AVCodecContext, void (*)(AVCodecContext*)> _parserContext;
+    // the parity of the pending first field (AV_PICTURE_STRUCTURE_TOP_FIELD or _BOTTOM_FIELD), or
+    // AV_PICTURE_STRUCTURE_UNKNOWN if none
+    int _pendingField = AV_PICTURE_STRUCTURE_UNKNOWN;
+};
+} // namespace
+
+// What the first kFieldScanPackets packets of a stream with timestamps tell (see scanFieldPackets()).
+// - fields: one of them is a field (see FieldPairing), so that the stream is field-coded (Stream::_fieldPackets).
+// - atFrameTimes: every one of them is a field, and they pair (an unmatched field is allowed) with the second field of
+//   each pair one frame time after the first one, within a quarter of a frame (fields at the field rate are half a
+//   frame apart, a millisecond time base rounds by up to a tick). E.g. H.264 PAFF stream-copied to Matroska or MP4
+//   from an elementary stream with -r (issue #336): the decoder outputs one frame for two field packets, i.e. at half
+//   the rate of the timestamps, and ffprobe -count_frames counts these frames. The stream is then read at half the
+//   frame rate, so that its frames are the decoded ones, each at the timestamp of its first field. Fields half a frame
+//   apart (e.g. PAFF in MPEG-TS at the field rate) are not affected.
+// Pairs in decoding order: with B-field pairs, the PTS of the two fields of a frame still follow each other.
+// Not read for a stream that the parser found progressive at open (AV_FIELD_PROGRESSIVE), nor for one without a start
+// time (an elementary stream: see indexUntimedPackets()). A stream whose first field comes after kFieldScanPackets
+// packets is not found field-coded.
+static constexpr int kFieldScanPackets = 16;
+FFmpegFile::FieldScan
+FFmpegFile::scanFieldPackets(const Stream& stream)
+{
+    FieldScan scan;
+    FieldPairing fields(stream._avstream->codecpar);
+    if (!fields.canHaveFields() || (stream._avstream->codecpar->field_order == AV_FIELD_PROGRESSIVE) ||
+        (stream._avstream->start_time == int64_t(AV_NOPTS_VALUE)) || !IsSeekableInput(_context) || (seekToStreamStart(stream) < 0)) {
+        return scan;
+    }
+    const int64_t frameTicks = stream.frameTicks();
+    int64_t firstFieldTs = AV_NOPTS_VALUE; // the timestamp of the pending first field
+    int pairs = 0;
+    bool atFrameTimes = true;
+    int streamPackets = 0;
+    MyAVPacket avPacket;
+    for (int packets = 0; (streamPackets < kFieldScanPackets) && (packets < kMaxOpenScanPackets); ++packets) {
+        if (readPacket(stream, avPacket.pkt()) < 0) {
+            break;
+        }
+        if (avPacket->stream_index == stream._idx) {
+            ++streamPackets;
+            const int64_t ts = (avPacket->pts != int64_t(AV_NOPTS_VALUE)) ? avPacket->pts : avPacket->dts;
+            const FieldPairing::Picture picture = fields.next(*avPacket.pkt());
+            scan.fields = scan.fields || picture.field;
+            if (!picture.field || (ts == int64_t(AV_NOPTS_VALUE))) {
+                atFrameTimes = false;
+            } else if (picture.startsFrame) {
+                firstFieldTs = ts;
+            } else if (atFrameTimes) {
+                // (integers: within a quarter of a frame of one frame time)
+                atFrameTimes = 4 * std::abs((ts - firstFieldTs) - frameTicks) < frameTicks;
+                ++pairs;
+            }
+        }
+        av_packet_unref(avPacket.pkt());
+    }
+    scan.atFrameTimes = atFrameTimes && (pairs >= 2);
+
+    return scan;
+}
+
 // Whether the demuxer read up to the end of the file (a packet read then may be the partial last packet of a truncated
 // file, see demuxAndDecode())
 static bool
@@ -1335,13 +1464,7 @@ FFmpegFile::seekToStreamStart(const Stream& stream)
 // readPacket() gives every packet read the DTS of its rank, found from its position: the frames are then placed as
 // those of packets with a DTS and no PTS (e.g. AVI, see getStreamStartTime()). A raw parser gives a packet the position
 // of the start of its frame (demux.c:1290-1294 in n9.0.2, 1264-1268 in n8.0.1), which is the same after a seek.
-// A packet is a frame, or a field of a codec that codes the two fields of a frame separately (AV_CODEC_PROP_FIELDS, e.g.
-// H.264 PAFF), whose decoder outputs a pair as one frame: the two fields of a frame have the same rank (see the pairing
-// below). The field packets are told by a parser of the codec (AVCodecParserContext::picture_structure), run on each
-// packet (a complete frame or field): the parser of the demuxer (av_stream_get_parser()) may already have parsed the
-// next packets, which it keeps in a queue (parse_packet(), demux.c:1173-1332 in n9.0.2). A codec without that property
-// (e.g. HEVC, whose parser gives the picture structure of the SEI, hevc/parser.c:72 in n9.0.2) decodes each field as a
-// frame.
+// A packet is a frame, or a field (see FieldPairing): the two fields of a frame have the same rank.
 // Not applied if the stream has a start time, a packet has no position, or the first packet has a timestamp (e.g.
 // MPEG-1/2, MPEG-4 Part 2 or MJPEG elementary streams, whose timestamps libavformat computes).
 void
@@ -1357,32 +1480,14 @@ FFmpegFile::indexUntimedPackets(Stream& stream)
     if (seekToStreamStart(stream) < 0) {
         return;
     }
-    // The parser that tells the fields of a frame (none if the codec does not code fields separately)
-    const AVCodecParameters* par = stream._avstream->codecpar;
-    const AVCodecDescriptor* desc = avcodec_descriptor_get(par->codec_id);
-    std::unique_ptr<AVCodecParserContext, void (*)(AVCodecParserContext*)> parser(nullptr, av_parser_close);
-    std::unique_ptr<AVCodecContext, void (*)(AVCodecContext*)> parserContext(nullptr, [](AVCodecContext* c) { avcodec_free_context(&c); });
-    if (desc && (desc->props & AV_CODEC_PROP_FIELDS)) {
-        parser.reset(av_parser_init(par->codec_id));
-        parserContext.reset(avcodec_alloc_context3(nullptr));
-        if (!parser || !parserContext || (avcodec_parameters_to_context(parserContext.get(), par) < 0)) {
-            parser.reset();
-        } else {
-            parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
-        }
-    }
+    FieldPairing fields(stream._avstream->codecpar);
     std::vector<Stream::UntimedPacket> packets; // (strictly increasing positions: readPacket() searches them)
     std::vector<size_t> keyframes; // the packets (indexes in packets) that start the frame of a keyframe
     int64_t frames = 0; // the frames complete so far: the rank of the next one
-    // The parity of the first field of the current frame (AV_PICTURE_STRUCTURE_TOP_FIELD or _BOTTOM_FIELD), or
-    // AV_PICTURE_STRUCTURE_UNKNOWN if none. As the decoder does (h264_field_start(), libavcodec/h264_slice.c:1573-1611 in
-    // n9.0.2, 1572-1610 in n8.0.1), a field is the second field of the pending one only if it has the other parity and
-    // the same frame number, which the parser tells by a field order (AVCodecParserContext::field_order, h264_parser.c:
-    // 552-561 in n9.0.2, 547-556 in n8.0.1). Otherwise (a frame, or another field) the pending field is unmatched, and
-    // not displayed: it is not counted, and has the rank of the next picture. Checked on FATE's CVFI1_Sony_D.jsv
-    // without one field, not in the tests (no sample). Not followed: the decoder displays unmatched fields if several
-    // follow each other (h264_slice.c:1687 in n9.0.2, 1682 in n8.0.1).
-    int pendingField = AV_PICTURE_STRUCTURE_UNKNOWN;
+    // An unmatched field (see FieldPairing) is not displayed: it is not counted, and has the rank of the next picture.
+    // Not followed: the decoder displays unmatched fields if several follow each other (h264_slice.c:1687 in n9.0.2,
+    // 1682 in n8.0.1).
+    bool fieldPackets = false; // (Stream::_fieldPackets)
     MyAVPacket avPacket;
     bool untimed = true;
     while (untimed && (av_read_frame(_context, avPacket.pkt()) >= 0)) {
@@ -1390,34 +1495,14 @@ FFmpegFile::indexUntimedPackets(Stream& stream)
             untimed = (avPacket->pts == int64_t(AV_NOPTS_VALUE)) && (avPacket->dts == int64_t(AV_NOPTS_VALUE)) && (avPacket->pos >= 0) &&
                       (packets.empty() || (avPacket->pos > packets.back().pos));
             if (untimed && (!packets.empty() || (avPacket->flags & AV_PKT_FLAG_KEY))) {
-                int structure = AV_PICTURE_STRUCTURE_FRAME;
-                if (parser) {
-                    uint8_t* out = nullptr;
-                    int outSize = 0;
-                    av_parser_parse2(parser.get(), parserContext.get(), &out, &outSize, avPacket->data, avPacket->size,
-                                     AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
-                    if ((parser->picture_structure == AV_PICTURE_STRUCTURE_TOP_FIELD) ||
-                        (parser->picture_structure == AV_PICTURE_STRUCTURE_BOTTOM_FIELD)) {
-                        structure = parser->picture_structure;
-                    }
-                }
-                const int fieldOrder = parser ? parser->field_order : AV_FIELD_UNKNOWN;
-                const bool pairedOrder = (fieldOrder == AV_FIELD_TT) || (fieldOrder == AV_FIELD_BB);
-                const bool secondField = (pendingField != AV_PICTURE_STRUCTURE_UNKNOWN) && (structure != AV_PICTURE_STRUCTURE_FRAME) &&
-                                         (structure != pendingField) && pairedOrder;
-                const bool startsFrame = !secondField; // (the pending field, if any, is unmatched)
+                const FieldPairing::Picture picture = fields.next(*avPacket.pkt());
+                fieldPackets = fieldPackets || picture.field;
                 // (one index entry per rank: an unmatched field has the rank of the next picture)
-                if (startsFrame && (avPacket->flags & AV_PKT_FLAG_KEY) && (keyframes.empty() || (packets[keyframes.back()].rank < frames))) {
+                if (picture.startsFrame && (avPacket->flags & AV_PKT_FLAG_KEY) && (keyframes.empty() || (packets[keyframes.back()].rank < frames))) {
                     keyframes.push_back(packets.size());
                 }
                 packets.push_back({ avPacket->pos, frames });
-                if (structure == AV_PICTURE_STRUCTURE_FRAME) {
-                    pendingField = AV_PICTURE_STRUCTURE_UNKNOWN;
-                    ++frames;
-                } else if (startsFrame) {
-                    pendingField = structure; // a first field
-                } else {
-                    pendingField = AV_PICTURE_STRUCTURE_UNKNOWN; // the second field of the frame
+                if (picture.endsFrame) {
                     ++frames;
                 }
             }
@@ -1432,6 +1517,7 @@ FFmpegFile::indexUntimedPackets(Stream& stream)
             av_add_index_entry(stream._avstream, packets[i].pos, stream.untimedPacketDts(packets[i].rank), 0, 0, AVINDEX_KEYFRAME);
         }
     }
+    stream._fieldPackets = fieldPackets;
     stream._untimedPackets = std::move(packets);
     stream._untimedFrames = frames;
     stream._seekFallsBackToStart = true;
@@ -2149,6 +2235,13 @@ FFmpegFile::getStreamFrames(Stream& stream)
                 movieEnd += av_rescale_q(stream._startPTS - stream._startDTS, stream._avstream->time_base, AV_TIME_BASE_Q);
             }
         }
+        // In a field-coded stream (Stream::_fieldPackets), the movie may end up to half a frame after its last frame:
+        // its last packet, a second field, starts half a frame after that frame, and may last a frame (e.g. FATE's
+        // CVFI1_Sony_D.jsv copied to Matroska at the field rate ends 17.5 frames after its start, and counted 18
+        // frames for 17). The end is counted half a frame earlier.
+        if (stream._fieldPackets && (movieEnd != int64_t(AV_NOPTS_VALUE))) {
+            movieEnd -= halfFrame;
+        }
         frames = framesUntil(movieEnd);
 
         // The above calculation is not reliable, because it seems in some situations (such as rendering out a mov
@@ -2169,7 +2262,12 @@ FFmpegFile::getStreamFrames(Stream& stream)
         // and n8.0.1): 0.75 MB at the open of a 60 s VP9 IVF, instead of 32 kB.
         if ((streamFrames > 0) && IndexHoldsEverySample(stream._avstream)) {
             if (probe() && (lastVideoPts != int64_t(AV_NOPTS_VALUE))) {
-                frames = (std::max)(frames, int64_t(stream.ptsToFrame(lastVideoPts)) + 1);
+                // In a field-coded stream (Stream::_fieldPackets), the last packet may be a second field, half a frame
+                // after its frame (e.g. 39.5 frames after the first one, which counted 41 frames for 40 in an MP4 copy,
+                // issue #336): its frame is that of its PTS a quarter of a frame earlier, rounded to the nearest (a
+                // first field rounded by its time base is still its own frame).
+                const int64_t lastPts = stream._fieldPackets ? (lastVideoPts - stream.frameTicks() / 4) : lastVideoPts;
+                frames = (std::max)(frames, int64_t(stream.ptsToFrame(lastPts)) + 1);
             }
         }
 #if TRACE_FILE_OPEN
@@ -2576,6 +2674,19 @@ FFmpegFile::FFmpegFile(const string& filename)
         if ((frameRate.num > 0) && (frameRate.den > 0)) {
             stream->_fpsNum = frameRate.num;
             stream->_fpsDen = frameRate.den;
+            const FieldScan scan = scanFieldPackets(*stream);
+            stream->_fieldPackets = scan.fields;
+            if (scan.atFrameTimes) {
+                // One decoded frame for two timestamps: half of av_guess_frame_rate(), the rate of the field
+                // timestamps, not of GuessFrameRate()'s short-movie average (#518), which counts the last packet as
+                // lasting a frame when it lasts a field (a 20-frame field-rate MP4 copy had an average of 2000/41, read
+                // at 24.39 fps instead of 25).
+                const AVRational guessed = av_guess_frame_rate(_context, avstream, nullptr);
+                const AVRational fieldRate = ((guessed.num > 0) && (guessed.den > 0)) ? guessed : frameRate;
+                const AVRational half = av_div_q(fieldRate, AVRational { 2, 1 });
+                stream->_fpsNum = half.num;
+                stream->_fpsDen = half.den;
+            }
 #if TRACE_FILE_OPEN
             std::cout << "      Framerate=" << stream->_fpsNum << "/" << stream->_fpsDen << ", " << double(stream->_fpsNum) / double(stream->_fpsDen) << " fps" << std::endl;
 #endif
@@ -3852,25 +3963,50 @@ FFmpegFile::Stream::settleRestart(const AVFrame* f)
 // - A packet that the demuxer flags with AV_PKT_FLAG_DISCARD (the edit-list pre-roll of a MOV/MP4, mov.c:11680-11681
 //   in FFmpeg 9.0.2) is decoded, but libavcodec drops its frame (libavcodec/decode.c:463-466): such a seek is not
 //   checked (see packetSent()), as before this check existed.
+// In a field-coded stream (_fieldPackets), the picture type of a frame is that of its first field, and the second
+// field of an I frame may be a P field that references the fields before it. Such an I frame is a restart point only if
+// it is a keyframe (AV_FRAME_FLAG_KEY: in H.264 an IDR picture, h264_slice.c:1664, or a recovery point whose
+// recovery_frame_cnt is 0, h264dec.c:880-881 in n9.0.2); another I frame counts as predicted. MPEG-1/2 and VC-1 flag
+// every I picture (mpegvideo_dec.c:376-379 in n9.0.2), so the rule leaves them unchanged. E.g. FATE's CVFI1_Sony_D.jsv
+// copied to MPEG-TS (an I frame every 15 frames, 5 reference frames, a single IDR picture): a request for frame 16 in a
+// newly opened file landed on the I frame 15 (0-based), which the H.264 decoder outputs as an "unmarked random access
+// point" (FRAME_RECOVERED_HEURISTIC, libavcodec/h264_refs.c:815-826 in n9.0.2), and its second field was decoded
+// without its references (#336).
+// The cost: where the index can't be trusted (MPEG-TS, MPEG-PS), a request that lands after the last keyframe before it
+// decodes from that keyframe, in a stream with a single IDR picture from the start of the file. Starting at such an I
+// frame and using the frames from a later one is not exact: an error in its second field propagates through the
+// references, and the decoder only logs it ("Missing reference picture", h264_refs.c:400-406). Landing on it does not
+// make the index untrusted, only a predicted frame does: an index may hold an I frame with a recovery point whose
+// recovery_frame_cnt is not 0, which the parser flags as a keyframe (h264_parser.c:366-369) but the decoder does not.
 FFmpegFile::Stream::SeekFrameVerdict
 FFmpegFile::Stream::checkSeekFrame(const AVFrame* f, int frame, bool decodeAsIntraOnly, Attempt attempt)
 {
+    const auto predicted = [this](const AVFrame* p) {
+        return IsPredictedFrame(p) || (_fieldPackets && !(p->flags & AV_FRAME_FLAG_KEY));
+    };
     if ((_seekFrameCheck == SeekFrameCheck::eAwaitFrame) && (f->pts != AV_NOPTS_VALUE) && (f->pts > _seekFramePts)) {
         _seekFrameCheck = SeekFrameCheck::eNone;
         if (_seekFrameKey && _indexReliable && !decodeAsIntraOnly && !_damageSeen && !_decodingFromStart && (attempt == Attempt::eAtFrame)) {
             _seekLanding = SeekLanding::eHeldBack;
             return SeekFrameVerdict::eStop;
         }
+        // (field-coded: the decoder did not output the frames of the packets before this I frame, e.g. predicted
+        // frames before it outputs an unmarked random access point, which is not a restart point either)
+        if (_fieldPackets && !_decodingFromStart && predicted(f)) {
+            _seekFrameCheck = SeekFrameCheck::eAwaitIntraFrame;
+        }
     }
     if ((_seekFrameCheck == SeekFrameCheck::eAwaitFrame) && (f->pts == _seekFramePts)) {
         _seekFrameCheck = SeekFrameCheck::eNone;
-        if (!_decodingFromStart && IsPredictedFrame(f)) {
+        if (!_decodingFromStart && predicted(f)) {
             _seekFrameCheck = SeekFrameCheck::eAwaitIntraFrame;
-            _indexReliable = false;
+            if (IsPredictedFrame(f)) {
+                _indexReliable = false;
+            }
         }
     }
     if (_seekFrameCheck == SeekFrameCheck::eAwaitIntraFrame) {
-        if (IsPredictedFrame(f)) {
+        if (predicted(f)) {
             const int64_t ts = f->best_effort_timestamp;
             if ((ts != int64_t(AV_NOPTS_VALUE)) && (ptsToFrame(ts) > frame)) {
                 _seekLanding = SeekLanding::ePredicted;
@@ -3895,10 +4031,27 @@ FFmpegFile::Stream::checkSeekFrame(const AVFrame* f, int frame, bool decodeAsInt
 // stream (ffmpeg_dec.c:976); ffplay flushes it after a seek, when the packet serial changes (fftools/ffplay.c:632-637).
 // After damage in a long-GOP stream decoded with frame threads, it is opened again with 1 thread (see
 // demuxAndDecode()).
+// A field-coded stream (Stream::_fieldPackets) decoded with frame threads is also opened again at every flush (issue
+// #498). The H.264 decoder with frame threads decodes a field-coded stream with an unmatched field differently after
+// avcodec_flush_buffers() than when it is newly opened (FFmpeg 9.0.2): it raises its reordering delay ("Increasing
+// reorder buffer to 1"), logs "illegal short term buffer state detected", and outputs the frames one packet later, so
+// that they were one to several frames off after every seek (75 wrong frames in a 40-frame PAFF elementary stream
+// without its 6th packet, none with 1 thread or in a sequential read; the same in Matroska). h264_decode_flush()
+// (libavcodec/h264dec.c:476-499 in n9.0.2) does not reset AVCodecContext::has_b_frames, which only grows
+// (h264_slice.c:1307 and 1329-1332) and is copied between the thread contexts (update_context_from_thread(),
+// pthread_frame.c:359), and the caller cannot reset it in them (update_context_from_user(), pthread_frame.c:461-489,
+// does not copy it), while a newly opened decoder takes it from AVCodecParameters::video_delay: so opening the
+// decoder again is the remedy without patching FFmpeg (upstream report drafted in openfx-io #579). An unmatched field
+// may be anywhere in the stream, so every field-coded stream: opening an 8-thread decoder took about 0.5 to 1 ms per
+// seek (160x128, FFmpeg 9.0.2), against decoding from a keyframe. The ffmpeg CLI, which never flushes the decoder
+// before the end, decodes the stream as a newly opened decoder. Not with slice threads only (e.g. MPEG-2, whose decoder
+// has no frame threads), nor once the decoder has 1 thread (_singleThreaded).
 void
 FFmpegFile::flushDecoder(Stream* stream)
 {
-    if ((stream->_damagedSinceOpen || stream->_restartSingleThread) && stream->_videoCodec) {
+    const bool fieldsWithFrameThreads = stream->_fieldPackets && (stream->_codecContext->active_thread_type & FF_THREAD_FRAME) &&
+                                        !stream->_singleThreaded;
+    if ((stream->_damagedSinceOpen || stream->_restartSingleThread || fieldsWithFrameThreads) && stream->_videoCodec) {
         stream->_restartSingleThread = false;
         AVCodecContext* ctx = avcodec_alloc_context3(nullptr);
         if (ctx && (avcodec_parameters_to_context(ctx, stream->_avstream->codecpar) >= 0)) {

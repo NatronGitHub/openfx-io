@@ -1778,8 +1778,34 @@ Frame counts and timestamps of the other clips:
   ([#492](https://github.com/NatronGitHub/openfx-io/issues/492)), and an H.264 stream with open GOPs cut at its 6th
   packet (216 frames: the decoder does not output the 2 leading B-frames of its first I-frame; it counted 218);
   opening a 15 MB 1920x1080 H.264 elementary stream must read it once, plus what `avformat_find_stream_info()` reads (at
-  most 7/4 of its size; the file was read twice). Field-coded H.264 (two packets per frame, and unpaired fields) is not
-  tested: no encoder of the ffmpeg CLI writes it;
+  most 7/4 of its size; the file was read twice);
+- field-coded H.264 (PAFF, two packets per frame), which no encoder of the ffmpeg CLI writes, from the `paff_ramp.h264`
+  and `paff_ramp_b.h264` test files (I and P fields, and with B fields; see "Field-coded H.264 test files" below; the
+  checks are skipped without them): 40 frames of the gray ramp, in every order (`--reference` against the frames that the ffmpeg CLI
+  decodes), with 1 and 8 decoder threads, as elementary streams (controls, which passed before); without its 6th packet
+  (an unmatched top field followed by another top field: 39 frames), where after each seek the frames were one or two
+  frames off with 8 threads, because the H.264 decoder with frame threads decodes such a stream differently after
+  `avcodec_flush_buffers()` than newly opened (upstream report drafted in
+  [#579](https://github.com/NatronGitHub/openfx-io/issues/579)): the reader opens it again at each seek in a
+  field-coded stream
+  ([#498](https://github.com/NatronGitHub/openfx-io/issues/498)); stream-copied to Matroska, MP4 and MPEG-TS with
+  `-r 25`, where each field packet has its own timestamp, one frame time apart: the reader must give the 40 decoded
+  frames at 12.5 fps, as `ffprobe -count_frames` counts them, not 80 frame times (nor 41 frames in MP4, whose last
+  packet is a second field, [#336](https://github.com/NatronGitHub/openfx-io/issues/336)); copied to Matroska and MP4
+  with `-r 50` (field timestamps 20 ms apart, as in a 50i capture): 40 frames at 25 fps, also cut to their first 40
+  fields (`-frames:v 40`, whose last packets last a frame each, as those of FATE's `CVFI1_Sony_D.jsv`): 20 frames at
+  25 fps (Matroska counted 21 from the end half a frame after the last frame, and the MP4, shorter than 1 s, was read at
+  the average rate of [#518](https://github.com/NatronGitHub/openfx-io/issues/518), 24.39 fps); and the Matroska copy
+  without its 6th packet (the bottom field of frame 2, 0-based): 40 frame times, frame 3 (1-based, as the harness
+  counts: the time of the missing field) showing frame 2 (`--gaps 3`), the same frames in every order with 8 threads
+  (#498); after a seek, only a keyframe of a field-coded stream (an IDR picture, or a recovery point whose
+  recovery_frame_cnt is 0) is a restart point, since the second field of another I frame may reference the fields
+  before it: `paff_iref.h264` (120 frames, a single IDR picture, I frames whose second fields reference the frame
+  before) copied to MPEG-TS must give the frames that the ffmpeg CLI decodes in every order, with 1 and 8 threads (it
+  gave the frames decoded from its I frames: 120 to 206 reference errors; FATE's `CVFI1_Sony_D.jsv` gave a wrong frame
+  16), and, as the cost of the rule, its reverse and random orders must read the clip at most 3 times per request
+  (about twice today). Not tested: B-field pairs in a container with timestamps (the ffmpeg CLI cannot
+  stream-copy the elementary stream with B fields into one: its muxer refuses the generated DTS);
 - MP4 edit lists that do not display the first 1 or 3 frames, and a MOV edit list that does not display the first 2
   (negative timestamps), must not count these frames; in the one that does not display the first 3, and in a MOV
   stream-copied from 0.6 s (`ramp_ss_copy.mov`), the frames of the first GOP, decoded after far frames (`--order`), must
@@ -2047,13 +2073,45 @@ and Gamma 2.2 (422). The timecode of the first frame (`check_timecode`,
 [#206](https://github.com/NatronGitHub/openfx-io/issues/206), the `timecode=` of the info line of `ffmpeg_read_test`,
 `-` if none): MOV (the tmcd track, which the demuxer gives to the video stream), drop-frame MOV at 29.97 fps
 (`00:59:59;28`), Matroska (a TIMECODE tag of the file) and MXF (the file) written by the ffmpeg CLI with `-timecode`
-must give their timecode, and a MOV without one none.
+must give their timecode, and a MOV without one none. The MOV timecode is also read through a harness whose output
+lines end with CR LF, as on the pty of lldb, where `check_info` kept the carriage return in the value, so that the
+timecode checks failed when the harness ran under lldb ([#571](https://github.com/NatronGitHub/openfx-io/issues/571)).
 
 Note on the `frameToPts` fix: the harness shows the reader is frame-accurate
 with and without that fix (a mis-targeted seek is recovered by the forward scan in
 `demuxAndDecode`, which uses the correct `ptsToFrame`). So that bug does not cause
 wrong frames; the fix stands on correctness-of-intent and repairing the
 divide-by-zero guard. No performance claim is made.
+
+#### Field-coded H.264 test files
+
+No encoder of the ffmpeg CLI writes field-coded (PAFF) H.264, so `make_paff_ramp.sh OUTDIR` makes the three files of
+the PAFF checks with the H.264 reference encoder ([JM](https://vcgit.hhi.fraunhofer.de/jvet/JM), fetched with git at a
+pinned commit, which git checks by content, and built with the C compiler): `paff_ramp.h264` (40 frames of the gray
+ramp, I and P fields), `paff_ramp_b.h264` (the same with B fields) and `paff_iref.h264` (120 frames whose I frames'
+second fields reference earlier fields). It takes about a minute, and needs https access to vcgit.hhi.fraunhofer.de.
+test-ffmpeg finds them in `IO_TEST_PAFF_DIR` (ctest sets it to the CMake cache variable of the same name, by default
+`paff-assets` in the tests build directory); without them, the PAFF checks are skipped (a `SKIPPED:` line each, which
+`FFMPEG_READ_TEST_STRICT=1` fails). CI makes them before ctest, cached by the hash of the script (which holds the JM
+commit), and makes them again in weekly and dispatched runs; if that step fails, the other tests still run, and
+test-ffmpeg fails on the skips:
+
+```
+bash tests/make_paff_ramp.sh build/tests/paff-assets
+ctest --test-dir build -R '^test-ffmpeg$'
+```
+
+The structure of the files (field pictures, picture types, reference counts) comes from the encoder's configuration,
+and the checks compare the reader with the frames that the ffmpeg CLI decodes, so they hold on any build of JM (checked
+with files encoded at other quantizers). The script also checks what the checks rely on, whatever the bytes: the ramps
+have 80 packets (two fields per frame), and the I frame 15 of `paff_iref.h264` decodes to another frame from itself
+than in order (its second field references earlier fields, the bug of the restart check), so that each check still
+fails on the bug it guards. JM's mode decisions use floating point: the files are known byte for byte on macOS arm64
+(Apple clang 21, FFmpeg 9.0.2), where the script fails on a SHA-256 that differs by default; elsewhere, and in CI, it
+only reports it (`PAFF_CHECKSUMS=strict` or `report` forces either). FFmpeg FATE's `CVFI1_Sony_D.jsv`, used before to
+reproduce #336 and #498, is an ITU-T H.264.1 conformance bitstream for which we found no licence that allows
+redistributing it ([Natron Maintainer Guide, Tests](https://natron.readthedocs.io/en/rb-2.6/maintainers/guidelines.html#tests):
+such a sample isn't used).
 
 ### 3. `test-oiio` — OpenImageIO format roundtrip (dependency sanity)
 
@@ -2245,6 +2303,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ffmpeg_read_test.cpp`      | Standalone FFmpeg reader-core harness (links `FFmpegFile.cpp`). |
 | `ofx_stubs.cpp`             | Minimal OFX Support stub (`getNumCPUs`) for the reader-core harness. |
 | `run_ffmpeg_read_test.sh`   | Generates known clips and runs the reader harness. |
+| `make_paff_ramp.sh`         | Makes the field-coded H.264 test files of test-ffmpeg with the H.264 reference encoder (JM) (see "Field-coded H.264 test files"). |
 | `run_ffmpeg_leak_test.sh`   | Runs the AddressSanitizer reader harness on one clip with LeakSanitizer on (`test-ffmpeg-leaks-asan`, Linux, #519). |
 | `tsan.supp`                 | ThreadSanitizer suppressions of the `*-tsan` tests (`IO_TESTS_TSAN_SUPPRESSIONS`): races ordered by uninstrumented libraries, each with its reason and what it hides. |
 | `tsan-libs.supp`            | ThreadSanitizer suppressions of the `*-tsan` tests against libraries built with TSan (CI's `linux-tsan`): races inside them that a newer upstream release fixes, each with the upstream fix and what it hides. |
