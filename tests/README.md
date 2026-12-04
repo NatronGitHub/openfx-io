@@ -146,6 +146,7 @@ test-exr-tsan-debug # test-exr and test-reader-hooks, DEBUG builds with ThreadSa
 test-reader-window # ReadOIIO, ReadPFM, ReadPNG: narrow render windows, render scales (1/2, 1/4, 0.75, 1/3, 0.5 x 0.75, 1 x 0.5, 2), rewritten files, ReadOIIO windows at the limits of int (#466, #485), ReadOIIO display window params shown for the formats with a display window (#335), ReadOIIO multi-resolution files read from level 0 at scales below 1 (#563, #566) (ASan, UBSan, guard pages); test-reader-window-multiplane: its 2-part EXR run in a Natron-like host
 test-oiio-layer-menu # ReadOIIO: the output-layer menu rebuilt by a file change while renders and isIdentity run on other threads (#298); the pages of a pyramid or multi-page TIFF are not layers (#563)
 test-oiio-layer-menu-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
+test-oiio-one-channel # ReadOIIO: files of one channel (and of a channel and alpha) by channel name, as the reference host (tests/nuke): A (alpha) is Alpha, R, G or B that color only, any other channel (Y, a grey TIFF, PNG, JPEG or PNM file, Z, mask) grey RGB, rendered as guessed, as RGBA and as Alpha; a one-channel layer next to another layer (Y and Z) read as its layer; test-oiio-one-channel-multiplane: also the Output Layer menu, a layer picked in it (depth.Z: RGB), and a Read restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change), in a Natron-like host
 test-png-corrupt # ReadPNG and WritePNG on libpng errors: corrupt PNG files fail cleanly, with kOfxStatFailed (#494) (ASan, UBSan, no leak)
 test-reader-window-host # the same readers and ReadFFmpeg in a host built on openfx's HostSupport (needs expat, oiiotool, ffmpeg); only without IO_HOSTDEMO_TESTS, which runs io-reader-window instead
 test-ofx14    # every plug-in described, instantiated and rendered in an OFX 1.4-only host (and the full host); half float images that a filter or reader didn't declare fail with kOfxStatFailed and a message (#494); a reversed render window fails or renders nothing (#545)
@@ -2190,7 +2191,7 @@ nanobind, or `BUILD_TESTING=OFF`).
 Not tested: ReadOIIO's RAW support (LibRaw). No RAW file can be generated at test time (no writer makes camera RAW
 files), and real camera RAW or DNG files are much larger than the few KB a test file may take.
 
-### 4b. `tests/nuke` — ReadOIIO and the reference host on multi-resolution files (local only)
+### 4b. `tests/nuke` — ReadOIIO and the reference host on multi-resolution files and one-channel files (local only)
 
 A local pytest, not a ctest test (CI has no reference host), modelled on openfx-misc's
 [tests/nuke](https://github.com/NatronGitHub/openfx-misc/tree/master/tests/nuke) (see its README for signing in). It
@@ -2200,8 +2201,10 @@ TIFF textures, a maketx texture, a multi-page TIFF whose pages halve, MIP-, RIP-
 reads each of them with the reference host's Read node and with ReadOIIO in openfx's hostDemo, at full scale and at
 proxy scales 1/2 and 1/4, and compares the output bounds, the stored level that the pixels come from (each level that
 the test writes has its own blue value), and the pixels ([`nuke/cases.py`](nuke/cases.py) says what the reference
-does, and which differences are known or accepted). A known difference is a strict expected failure whose reason is
-the maintainer's decision; the change that fixes it removes the case's `known` entry.
+does, and which differences are known or accepted). It also reads files of one channel, or of a channel and alpha
+(OpenEXR Y, R, G, B, A, Z and mask, grey TIFF and PNG files, a grey and alpha PNG, OpenEXR Y and A, R and A), and
+compares the output components and all four channels (cases with `"channels"`). A known difference is a strict
+expected failure whose reason is the maintainer's decision; the change that fixes it removes the case's `known` entry.
 
 Not tested here: the layers that ReadOIIO offers (only subimages with their own name or view are layers). hostDemo
 reports a choice param's value, not its options, so the ReadOIIO change
@@ -2272,8 +2275,9 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `exr_read_test.cpp`         | ReadEXR (`test-exr`, `test-exr-tsan`, `test-exr-ubsan`, `test-exr-tsan-debug`, `test-exr-multiplanar`, `-tsan`, `-ubsan`, `bench-exr`): pixels, windows, UINT, luminance/chroma, a truncated file, concurrent renders, layers and views (the same planes as ReadOIIO, `--multiplanar`), and timings. |
 | `reader_window_test.cpp`    | ReadOIIO, ReadPFM and ReadPNG (`test-reader-window`): narrow render windows, windows out of the RoD, render scale 1/2, scales that are not a power of two (#194), PNG offsets near the int limits at scales 1/2 and 1/4, rewritten files, with ASan, UBSan (signed-integer-overflow) and guard pages. |
 | `oiio_layer_menu_test.cpp`  | ReadOIIO's output-layer menu, rebuilt by file changes on the main thread while 4 threads render one instance and call isIdentity, in a Natron-like host (`test-oiio-layer-menu`, `test-oiio-layer-menu-tsan`, #298); the subimages that are layers (#563). |
+| `oiio_one_channel_test.cpp` | ReadOIIO's output components, pixels (as guessed, as RGBA and as Alpha) and Output Layer menu for files of one channel and of a channel and alpha: OpenEXR Y, R, G, B, A, alpha, Z and mask, grey TIFF, 8- and 16-bit PNG, JPEG, PGM and PBM, grey and alpha PNG and OpenEXR, R and A OpenEXR; a one-channel layer next to another layer (OpenEXR Y and Z, R and Z); in a Natron-like host, a layer picked in the Output Layer menu (depth.Z: RGB) and Reads restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change) (`test-oiio-one-channel`, `test-oiio-one-channel-multiplane`). |
 | `png_corrupt_test.cpp`      | ReadPNG and WritePNG on libpng errors (`test-png-corrupt`): corrupt and truncated PNG files, an image too wide for libpng, an oFFs offset out of range, text chunk labels, an 8 TB image, with ASan, UBSan (signed overflow) and a leak check. |
-| `nuke/*.py`, `nuke/pytest.ini` | ReadOIIO and the reference host on multi-resolution files: samples, cases, harness and tests (a local pytest, section 4b). |
+| `nuke/*.py`, `nuke/pytest.ini` | ReadOIIO and the reference host on multi-resolution and one-channel files: samples, cases, harness and tests (a local pytest, section 4b). |
 | `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (ctest `io-reader-window`, or `test-reader-window-host` without `IO_HOSTDEMO_TESTS`). |
 | `oiio_edge_test.cpp`        | OIIOResize and OIIOText with degenerate inputs and images they can't render, OIIOResize's size set before the Source is connected (`test-oiio-edge`). |
 | `oiio_threadpool_test.cpp`  | OpenImageIO's thread pool, started and stopped by the OIIO plug-ins' instances, loads and unloads, also from several threads (`test-oiio-threads`, `test-oiio-threads-tsan`, #118, #250, #256). |

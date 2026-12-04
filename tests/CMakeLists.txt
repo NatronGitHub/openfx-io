@@ -590,6 +590,17 @@ if(TARGET io_tests_ofx)
             "${_io_tsan_env}" COMMAND $<TARGET_FILE:oiio_layer_menu_test_tsan> "${B}/.oiio_layer_menu_tsan")
   endif()
 
+  # test-oiio-one-channel: ReadOIIO's output components and pixels for files of one channel (and of a channel and
+  # alpha, or a one-channel layer and another layer), by channel name, as the reference host reads them (tests/nuke);
+  # -multiplane: also the Output Layer menu, a layer picked in it and a Read restored from an old project, in a
+  # Natron-like host
+  io_test_program(oiio_one_channel_test OFX SOURCES ${T}/oiio_one_channel_test.cpp ${S}/OIIO/ReadOIIO.cpp
+                  ${S}/OIIO/OIIOGlobal.cpp ${_io_reader_srcs})
+  io_test(test-oiio-one-channel DIR "${B}/.oiio_one_channel" ENV "${_io_ocio_env}"
+          COMMAND $<TARGET_FILE:oiio_one_channel_test> "${B}/.oiio_one_channel")
+  io_test(test-oiio-one-channel-multiplane DIR "${B}/.oiio_one_channel_multiplane" ENV "${_io_ocio_env}"
+          COMMAND $<TARGET_FILE:oiio_one_channel_test> "${B}/.oiio_one_channel_multiplane" --multiplane)
+
   # test-png-corrupt: ReadPNG and WritePNG on libpng errors (#235): corrupt PNG files fail cleanly (no crash, no
   # AddressSanitizer report, no leak); an image offset out of range and a huge image (#276, #297). With
   # AddressSanitizer and UBSan's signed-integer-overflow check, which aborts (not on MS Windows)

@@ -520,7 +520,7 @@ main(int argc, char** argv)
         } else {
             std::printf("ok   render of (%d,%d,%d,%d)\n", rod.x1, rod.y1, rod.x2, rod.y2);
             // decoded by LibRaw (OpenImageIO's raw reader) and demosaiced: RGB or RGBA output, where R, G and B differ.
-            // (A TIFF reader reads the CFA as one channel: ReadOIIO then outputs Alpha.)
+            // (A TIFF reader reads the CFA as one grey channel: ReadOIIO then outputs RGB, R = G = B, see below.)
             MyHost::MyImage* img = outputClip->getOutputImage();
             const std::string comps = outputClip->getComponents();
             const int nComps = img->getNComponents();
