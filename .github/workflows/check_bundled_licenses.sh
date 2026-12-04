@@ -5,8 +5,8 @@
 # contain a licence file. The package manager's information (PACKAGE-INFO.txt: pacman, dpkg or rpm; PORT-INFO.txt:
 # MacPorts) doesn't count. Natron's licence texts of the package's component, which collect_bundled_licenses.sh
 # copies for a package without licence files, do, and every file that the info file's "Licence texts (Natron's
-# tools/license/components): <component>: <files>" line names must be there (collect_bundled_licenses.sh doesn't fail
-# when it can't copy one, e.g. a name with a CR from a CRLF checkout of Natron's lists).
+# tools/license/components): <component>: <files>" line names must be there (a second check of the collector's
+# copies).
 # The only exceptions are the packages of NO_LICENCE_FILE_PACKAGES, which install no licence file and whose component
 # Natron's lists don't have: they have only their licence names (the info file) and the generic SPDX texts of these
 # licences (the spdx/ files that the info file's "Licence texts (SPDX):" line lists, which must exist).
@@ -19,9 +19,9 @@ set -euo pipefail
 
 # The packages that install no licence file and whose libraries Natron's tools/license/bundled-libraries.txt doesn't
 # list: MSYS2 (UCRT64) packages, without their mingw-w64-ucrt-x86_64- prefix (checked against MSYS2's ucrt64.files
-# database; the windows job's bundle of run 47166183814, with the script of NATRON_LICENCES_COMMIT), or MacPorts ports
+# database; the windows job's bundle of run 47166183814, with Natron cbeb267c's script), or MacPorts ports
 # (none today). A new one fails the check: add it here only after checking that its licence is in its info file, or
-# better, have its library added to Natron's bundled-libraries.txt and bump NATRON_LICENCES_COMMIT.
+# better, have its library added to Natron's bundled-libraries.txt and bump NATRON_CI_COMMIT.
 NO_LICENCE_FILE_PACKAGES="gmp gnutls libssh lz4 nettle p11-kit ptex rtmpdump"
 
 if [ $# -ne 2 ]; then

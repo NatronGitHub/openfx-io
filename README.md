@@ -310,7 +310,7 @@ Natron unzips each asset into its `Plugins` directory: the zip holds `IO.ofx.bun
 Each testing bundle carries the licences of its libraries in `IO.ofx.bundle/Contents/Resources/Licenses`, where
 `LIBRARIES.txt` gives the package and version of each library. Natron's
 [`collect_bundled_licenses.sh`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/.github/workflows/collect_bundled_licenses.sh)
-collects them, from Natron's checkout at `NATRON_LICENCES_COMMIT` (in `ci.yml`, not RB-2.6's latest), and
+collects them, from Natron's checkout at `NATRON_CI_COMMIT` (in `ci.yml`, not RB-2.6's latest), and
 [`check_bundled_licenses.sh`](.github/workflows/check_bundled_licenses.sh) checks them. A package that has no licence
 file gets Natron's licence texts of its component (Natron's
 [`tools/license/components`](https://github.com/NatronGitHub/Natron/tree/RB-2.6/tools/license/components), as
@@ -328,12 +328,12 @@ gives them), which are not every library's own notice (e.g. FFmpeg's, LibRaw's, 
 - Windows: the licence files (`share/licenses`) and the [`pacman -Qi`](https://man.archlinux.org/man/pacman.8)
   information (`PACKAGE-INFO.txt`) of each [MSYS2](https://www.msys2.org/) or Natron package. Some packages install
   no licence file: MSYS2's ffmpeg and giflib, Natron's FFmpeg, LibRaw and SeExpr, for instance, get Natron's texts of
-  their component; the others (gmp, gnutls, lz4...: `NO_LICENCE_FILE_PACKAGES` in `check_bundled_licenses.sh`) get,
-  in `spdx`, the texts of the SPDX ids that pacman reports (or of the legacy names that map to them, from
-  [SPDX's licence list](https://github.com/spdx/license-list-data)), but not the projects' copyright notices. A
-  component's texts replace those of the licences that the package declares, even when they differ (MSYS2's ffmpeg
-  declares GPL-3.0-or-later, Natron's natron_seexpr-git Apache-2.0, whose text SeExpr's component lacks):
-  [NatronGitHub/Natron#2365](https://github.com/NatronGitHub/Natron/issues/2365);
+  their component, and also, in `spdx`, the texts of the licences that they declare as SPDX ids (`spdx:` in
+  `pacman -Qi`), which can differ from their component's (MSYS2's ffmpeg declares GPL-3.0-or-later); a licence
+  declared by a legacy name (Natron's LibRaw `GPL2`, SeExpr `Apache2`) gets no SPDX text; the others (gmp, gnutls, lz4...:
+  `NO_LICENCE_FILE_PACKAGES` in `check_bundled_licenses.sh`) get, in `spdx`, the texts of the SPDX ids that pacman
+  reports (or of the legacy names that map to them, from
+  [SPDX's licence list](https://github.com/spdx/license-list-data)), but not the projects' copyright notices;
 - macOS (`macos_arm64`): the licence files of each [MacPorts](https://www.macports.org/) port (or its `port info`,
   `PORT-INFO.txt`), and always Natron's texts of its component.
 
