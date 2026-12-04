@@ -270,13 +270,12 @@ on RB-2.6) tests Natron with the plug-ins of the assets of openfx-io's
 
 | Asset | Natron's job | Built by (CI job, artifact) |
 |-------|--------------|-----------------------------|
-| `openfx-io-build-rocky9-testing.zip` | Linux (once it has switched, see below) | `linux-natron` (a `rockylinux/rockylinux:9` container, Natron's Linux SDK), `openfx-io-build-rocky9-testing` |
+| `openfx-io-build-rocky9-testing.zip` | none yet: not on the release; Natron's Linux CI will use it instead of `ubuntu_24` (see below) | `linux-natron` (a `rockylinux/rockylinux:9` container, Natron's Linux SDK), `openfx-io-build-rocky9-testing` |
 | `openfx-io-build-ubuntu_24-testing.zip` | Linux, `ubuntu-24.04` | no longer built (see below) |
 | `openfx-io-build-windows_ucrt64-testing.zip` | Windows, MSYS2 | `windows-natron` (MSYS2 UCRT64, Natron's package repository), `openfx-io-build-windows_ucrt64-testing` |
 
-These bundles are built like Natron's own packages ([#541](https://github.com/NatronGitHub/openfx-io/issues/541)): on
-a standard GitHub runner, with Natron's prebuilt SDK of the platform, and Natron's own scripts at the Natron commit
-`NATRON_CI_COMMIT` of [`ci.yml`](.github/workflows/ci.yml):
+These bundles are built like Natron's own packages: on a standard GitHub runner, with Natron's prebuilt SDK of the
+platform, and Natron's own scripts at the Natron commit `NATRON_CI_COMMIT` of [`ci.yml`](.github/workflows/ci.yml):
 - Linux: [Rocky Linux](https://rockylinux.org) 9 with
   [GCC Toolset](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/developing_c_and_cpp_applications_in_rhel_9/assembly_additional-toolsets-for-development-rhel-9_developing-applications)
   14 and Natron's Linux SDK (the newest `natron-sdk-linux-x86_64-<hash>.tar.zst` on Natron's
@@ -299,10 +298,11 @@ They run on pushes to master, `RB-*` and tags, weekly and on demand, not for pul
 `windows` and `macos` jobs use Ubuntu's, MSYS2's and MacPorts' packages.
 
 openfx-io's CI no longer produces the `ubuntu_24` asset: the plug-ins need OpenColorIO 2.5 and OpenImageIO 2.5.3,
-which Ubuntu 24.04 doesn't have. Natron's Linux CI keeps downloading the last `ubuntu_24` asset (a stale build works,
-since the OFX ABI is stable) until it switches to the `rocky9` one, so the `ubuntu_24` asset stays on the
-`natron_testing` release and must not be deleted until then
-([NatronGitHub/Natron#2223](https://github.com/NatronGitHub/Natron/issues/2223)).
+which Ubuntu 24.04 doesn't have. Natron's Linux CI (its `ci.yml` and `render_soak.yml` on RB-2.6) still downloads the
+last `ubuntu_24` asset (a stale build works, since the OFX ABI is stable), and the `rocky9` asset is not on the
+`natron_testing` release yet. The `ubuntu_24` asset must stay on the release until Natron's Linux CI uses the
+`rocky9` one. The release also holds the older `ubuntu_22` and `windows_latest` assets, which no Natron RB-2.6
+workflow downloads.
 
 Natron unzips each asset into its `Plugins` directory: the zip holds `IO.ofx.bundle` (with its libraries) and a
 `README.txt` at its root.
@@ -345,7 +345,7 @@ run of the commit to test (e.g. master, after a merge that Natron's tests need):
 ```sh
 gh workflow run ci.yml -R NatronGitHub/openfx-io --ref master   # then wait for the run: gh run watch
 run=$(gh run list -R NatronGitHub/openfx-io --workflow ci.yml --event workflow_dispatch --branch master --limit 1 --json databaseId --jq '.[0].databaseId')
-# (rocky9: also before Natron's Linux CI uses it, NatronGitHub/Natron#2223)
+# rocky9 too, so that it is there when Natron's Linux CI switches from ubuntu_24
 for a in rocky9 windows_ucrt64; do
   gh run download "$run" -R NatronGitHub/openfx-io -n "openfx-io-build-$a-testing" -D "$a"
   (cd "$a" && zip -qr "../openfx-io-build-$a-testing.zip" .)
