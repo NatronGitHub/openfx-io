@@ -7,13 +7,12 @@
 # The build type doesn't apply to the test programs: -O0 -g for the tests that link the plug-ins, -O2 -g -Wall for the
 # others, and assert() is enabled (no NDEBUG, no DEBUG).
 #
-# Options (IO_TESTS_WITH_LIBRAW, IO_TESTS_TIMEOUT, IO_TESTS_FUZZ_OPS, IO_TESTS_SANITIZERS, and the tests that
-# IO_TESTS_SANITIZERS adds): see tests/README.md.
+# Options (IO_TESTS_WITH_LIBRAW, IO_TESTS_TIMEOUT, IO_TESTS_SANITIZERS, and the tests that IO_TESTS_SANITIZERS
+# adds): see tests/README.md.
 # bench-exr is not a test: cmake --build <dir> --target bench-exr.
 # tests/nuke is not a ctest test either: a local pytest (tests/README.md, section 4b).
 
 option(IO_TESTS_WITH_LIBRAW "Build ReadOIIO's RAW support in the tests that link it, when the bundle has it" ON)
-set(IO_TESTS_FUZZ_OPS 2000 CACHE STRING "Operations of each short fuzz run of test-ocio-anim")
 option(IO_TESTS_SANITIZERS "Also build and run the ThreadSanitizer, UBSan and ASan variants of the tests" OFF)
 
 set(S "${PROJECT_SOURCE_DIR}")
@@ -527,26 +526,15 @@ if(TARGET io_tests_ofx)
   io_test(test-ocio-v2 ENV "OCIO=${T}/v2.ocio" COMMAND ocio_v2_test "${T}/test.ocio")
   io_test(test-ocio-v2-cascading ENV "OCIO=${T}/v2.ocio" COMMAND ocio_v2_test "${T}/test.ocio" --cascading)
 
-  # test-ocio-anim: the animated colorspaces of GenericOCIO, in a host that animates strings and choices like Natron,
-  # and short fuzz runs of each plug-in, with fixed seeds
-  set(_io_ocio_anim_srcs ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIOPluginBase.cpp ${_io_gl_srcs} ${_io_plugin_srcs})
-  io_test_program(ocio_colorspace_anim_test OFX SOURCES ${T}/ocio_colorspace_anim_test.cpp ${_io_ocio_anim_srcs}
-                  DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
-  # (ocio_anim_fuzz.cpp includes ocio_colorspace_anim_test.cpp)
-  io_test_program(ocio_anim_fuzz OFX SOURCES ${T}/ocio_anim_fuzz.cpp ${_io_ocio_anim_srcs}
-                  DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
-  set(_n ${IO_TESTS_FUZZ_OPS})
-  io_test(test-ocio-anim ENV "${_io_swap_env}" COMMAND ocio_colorspace_anim_test)
-  io_test(test-ocio-anim-fuzz-cs ENV "${_io_swap_env}" COMMAND ocio_anim_fuzz cs ${_n} 1)
-  io_test(test-ocio-anim-fuzz-writer ENV "${_io_swap_env}" COMMAND ocio_anim_fuzz writer ${_n} 2)
-  io_test(test-ocio-anim-fuzz-reader ENV "${_io_swap_env}" COMMAND ocio_anim_fuzz reader ${_n} 3)
-  io_test(test-ocio-anim-not-natron ENV "${_io_swap_env}" OCIO_ANIM_NOT_NATRON=1 COMMAND ocio_colorspace_anim_test)
-  io_test(test-ocio-anim-fuzz-cs-not-natron ENV "${_io_swap_env}" OCIO_ANIM_NOT_NATRON=1 COMMAND ocio_anim_fuzz cs ${_n} 4)
-  io_test(test-ocio-anim-fuzz-cs-near ENV "${_io_swap_env}" FUZZ_NEAR=1 COMMAND ocio_anim_fuzz cs ${_n} 5)
-  # (seeds that found bugs in the review)
-  io_test(test-ocio-anim-fuzz-reader-near-32 ENV "${_io_swap_env}" FUZZ_NEAR=1 COMMAND ocio_anim_fuzz reader 20000 32)
-  io_test(test-ocio-anim-fuzz-cs-near-77 ENV "${_io_swap_env}" FUZZ_NEAR=1 COMMAND ocio_anim_fuzz cs 50000 77)
-  io_test(test-ocio-anim-fuzz-cs-near-102 ENV "${_io_swap_env}" FUZZ_NEAR=1 COMMAND ocio_anim_fuzz cs 50000 102)
+  # test-ocio-static-params: the colorspace params of GenericOCIO and the like don't animate (#544): the descriptors,
+  # the keys of a project saved when they animated, the menus, Swap Colorspaces and expressions, in a host that
+  # animates strings and choices like Natron (and in another host)
+  io_test_program(ocio_static_params_test OFX SOURCES ${T}/ocio_static_params_test.cpp ${S}/OCIO/OCIOColorSpace.cpp
+                  ${S}/OCIO/OCIODisplay.cpp ${S}/OCIO/OCIOLookTransform.cpp ${S}/OCIO/OCIOPluginBase.cpp ${_io_gl_srcs}
+                  ${_io_plugin_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
+  io_test(test-ocio-static-params ENV "${_io_swap_env}" COMMAND ocio_static_params_test)
+  io_test(test-ocio-static-params-not-natron ENV "${_io_swap_env}" OCIO_STATIC_NOT_NATRON=1
+          COMMAND ocio_static_params_test)
 
   # test-oiio-threads: OpenImageIO's thread pool is stopped when the last OIIO plug-in is unloaded, not the first one
   io_test_program(oiio_threadpool_test OFX SOURCES ${T}/oiio_threadpool_test.cpp ${_io_plugin_srcs} ${S}/OIIO/OIIOResize.cpp

@@ -1056,10 +1056,6 @@ inline std::string fileContents(const std::string& path)
 
 // ------------------------------------------------------------------ checks
 int gFailures = 0; // the number of failed checks: the test program fails if it is not 0
-// Optional hooks (ocio_anim_fuzz): gQuiet: don't print the checks that pass; gOnFail: if set, called with the message
-// of a failed check, which is not printed
-bool gQuiet = false;
-std::function<void(const char*)> gOnFail;
 
 // the printf format checks of the compiler (-Wformat) for a function whose argument fmtIndex is a printf format, and
 // whose variable arguments start at argIndex (MinGW: the format of its C runtime)
@@ -1075,9 +1071,6 @@ std::function<void(const char*)> gOnFail;
 // std::string overload), and counts a failure in gFailures.
 IO_TEST_PRINTF_FORMAT(2, 3) inline void check(bool cond, const char* fmt, ...)
 {
-    if (cond && gQuiet) {
-        return;
-    }
     va_list a, b;
     va_start(a, fmt);
     va_copy(b, a);
@@ -1087,10 +1080,6 @@ IO_TEST_PRINTF_FORMAT(2, 3) inline void check(bool cond, const char* fmt, ...)
     va_end(b);
     if (!cond) {
         ++gFailures;
-        if (gOnFail) {
-            gOnFail(buf.data());
-            return;
-        }
     }
     std::printf("  %s: %s\n", cond ? "PASS" : "FAIL", buf.data());
 }

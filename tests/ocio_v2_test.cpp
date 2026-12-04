@@ -10,7 +10,7 @@
  *    colorspace it names. A user edit of the Input Colorspace (its string param or its menu) that makes the view
  *    unavailable gives it the default view of the colorspace, as a change of display does; a change that is not a
  *    user edit keeps it (the View string param is then shown), and it still renders: the rules only filter the menu.
- *    The menu's entries are those of its last rebuild, also at another time where the (animated) Input Colorspace
+ *    The menu's entries are those of its last rebuild, also at another time where the Input Colorspace (driven by an expression)
  *    differs: choosing an entry sets the view it shows. With no view for the colorspace (the display studio), the
  *    menu is empty and the view string param is shown. With an Input Colorspace that the config doesn't have (e.g.
  *    a project from another config), the instance is created and the menu has all the views of the display (OCIO's
@@ -315,15 +315,15 @@ testDisplay(const OCIO::ConstConfigRcPtr& config,
     check(ok(in.editString(kConfigFile, v2.substr(0, v2.rfind('/') + 1) + "./" + v2.substr(v2.rfind('/') + 1))), "OCIODisplay: set the OCIO config file param to v2.ocio, by another path");
     checkViews(in, "video, after a change of config", { "Video", "Always" }, "Film", false);
 
-    // an animated input colorspace: scene_linear before frame 5, video from frame 5; the menu is rebuilt at frame 10
-    // ([Video, Always]), and the user chooses its first entry at frame 0, where the input is scene_linear (whose
-    // first view is Film): the view is the one the menu shows
+    // an input colorspace that varies (it doesn't animate, #544, but may have an expression): scene_linear before
+    // frame 5, video from frame 5; the menu is rebuilt at frame 10 ([Video, Always]), and the user chooses its first
+    // entry at frame 0, where the input is scene_linear (whose first view is Film): the view is the one the menu shows
     ParamRec& input = param(in.ctx, kInputSpace);
     input.stringAtTime = [](double t) { return std::string((t < 5.) ? "scene_linear" : "video"); };
-    check(ok(instanceChanged(in.p, in.inst, kInputSpace, kOfxChangePluginEdited, kOfxTypeParameter, 10.)), "OCIODisplay: the animated Input Colorspace changes at frame 10");
-    check(options(in.ctx, kViewChoice) == std::vector<std::string> { "Video", "Always" }, "OCIODisplay, animated input: the View menu of frame 10 is %s", join(options(in.ctx, kViewChoice)).c_str());
-    check(ok(in.editChoice(kViewChoice, "Video", 0.)), "OCIODisplay, animated input: choose the view Video in the menu at frame 0");
-    check(stringValue(in.ctx, kView) == "Video", "OCIODisplay, animated input: the view is the chosen entry, Video (%s)", stringValue(in.ctx, kView).c_str());
+    check(ok(instanceChanged(in.p, in.inst, kInputSpace, kOfxChangePluginEdited, kOfxTypeParameter, 10.)), "OCIODisplay: the varying Input Colorspace changes at frame 10");
+    check(options(in.ctx, kViewChoice) == std::vector<std::string> { "Video", "Always" }, "OCIODisplay, varying input: the View menu of frame 10 is %s", join(options(in.ctx, kViewChoice)).c_str());
+    check(ok(in.editChoice(kViewChoice, "Video", 0.)), "OCIODisplay, varying input: choose the view Video in the menu at frame 0");
+    check(stringValue(in.ctx, kView) == "Video", "OCIODisplay, varying input: the view is the chosen entry, Video (%s)", stringValue(in.ctx, kView).c_str());
     input.stringAtTime = nullptr;
     check(ok(in.editString(kInputSpace, "linear", kOfxChangePluginEdited)), "OCIODisplay: the plug-in sets the Input Colorspace to linear");
 

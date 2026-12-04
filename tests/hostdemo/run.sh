@@ -15,8 +15,8 @@
 # PFM), and a loose one for JPEG and MOV.
 # ReadEXR and ReadOIIO also read EXR files that oiiotool writes with various data and display windows: ReadEXR's images
 # must be the same as ReadOIIO's, with the expected bounds (see below).
-# OCIOColorSpace swaps animated colorspaces: check_report.py checks its parameters' keys and values, and its images,
-# in hostDemo's --report file (see below).
+# OCIOColorSpace swaps colorspaces: check_report.py checks its parameters' keys and values, and its images, in
+# hostDemo's --report file (see below).
 # A test fails on any load, describe, instance or render error (hostDemo's exit status), on a crash, on an error
 # message of the plug-in (OfxMessageError, OfxMessageFatal), on a timeout, if an output frame of hostDemo is missing,
 # if a writer's file is missing or empty, or if a reader's images differ from its writer's. A reader whose input file
@@ -348,24 +348,22 @@ WRITTEN=""
 COMPARE_WITH=""
 CHECK=""
 run OCIOColorSpace    $P.OCIOColorSpace    filter
-# OCIOColorSpace's Swap Colorspaces button, with an animated colorspace (#128), in a config where xN is N times the
-# reference (so that x1 -> x2 halves the 0.25 input). The input colorspace menu (ocioInputSpaceIndex) has keys, x2 at
-# t=0 and x4 at t=1; the output colorspace is x1 (the default, scene_linear). After a swap at t=0, the output menu has
-# the input's keys and the input one is x1, without keys. hostDemo doesn't animate strings
-# (kOfxParamHostPropSupportsStringAnimation=0): the colorspace string params, which the render uses, get the values at
-# the time of the swap, so that the output one is x2 (the input's value at t=0, not x4, that of the last edit) and
-# every render is x1 -> x2. Swapping again at t=1 moves the keys back to the input menu, and its string is x4, the
-# value at t=1.
+# OCIOColorSpace's Swap Colorspaces button, in a config where xN is N times the reference (so that x1 -> x2 halves the
+# 0.25 input). The input colorspace menu (ocioInputSpaceIndex) is x2, the output colorspace x1 (the default,
+# scene_linear). After a swap, the colorspace string params, which the render uses, are swapped, and the menus show
+# them; swapping again swaps them back. The colorspace params don't animate (#544): hostDemo refuses their keys, and
+# they have none.
 cp "$SRC/tests/swap.ocio" "$FILES/swap.ocio"
-SWAP="-d float -i Source=solid:0.25,0.25,0.25,1 -s ocioInputSpaceIndex@0=1 -s ocioInputSpaceIndex@1=3"
+SWAP="-d float -i Source=solid:0.25,0.25,0.25,1 -s ocioInputSpaceIndex=1"
 SWAPOCIO=$(native "$FILES/swap.ocio")
 # shellcheck disable=SC2086
-OCIO=$SWAPOCIO CHECK="keys:ocioInputSpaceIndex=[] keys:ocioOutputSpaceIndex=[[0,1],[1,3]]
-    value:ocioInputSpace=scene_linear value:ocioOutputSpace=x2 mean@0=0.125,0.125,0.125,1 mean@1=0.125,0.125,0.125,1" \
+OCIO=$SWAPOCIO CHECK="keys:ocioInputSpaceIndex=[] keys:ocioOutputSpaceIndex=[] value:ocioInputSpaceIndex=0
+    value:ocioOutputSpaceIndex=1 value:ocioInputSpace=scene_linear value:ocioOutputSpace=x2 mean@0=0.125,0.125,0.125,1
+    mean@1=0.125,0.125,0.125,1" \
     run OCIOColorSpace-swap0  $P.OCIOColorSpace filter "$FILES/swap.ocio" -- $SWAP -s ocioSwapColorspaces@0
 # shellcheck disable=SC2086
-OCIO=$SWAPOCIO CHECK="keys:ocioInputSpaceIndex=[[0,1],[1,3]] keys:ocioOutputSpaceIndex=[]
-    value:ocioInputSpace=x4 value:ocioOutputSpace=scene_linear mean@0=1,1,1,1 mean@1=1,1,1,1" \
+OCIO=$SWAPOCIO CHECK="keys:ocioInputSpaceIndex=[] keys:ocioOutputSpaceIndex=[] value:ocioInputSpace=x2
+    value:ocioOutputSpace=scene_linear mean@0=0.5,0.5,0.5,1 mean@1=0.5,0.5,0.5,1" \
     run OCIOColorSpace-swap01 $P.OCIOColorSpace filter "$FILES/swap.ocio" -- $SWAP -s ocioSwapColorspaces@0 \
     -s ocioSwapColorspaces@1
 run OCIODisplay       $P.OCIODisplay       filter

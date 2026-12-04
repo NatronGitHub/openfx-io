@@ -2492,7 +2492,7 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
         // params afterwards (restoreStateFromParams())
         return;
     }
-    // (GenericOCIO may set keys on the colorspace params, e.g. from changedFilename())
+    // (caches hasExpressionKeys(), see GenericOCIO::InstanceChanged)
     GenericOCIO::InstanceChanged ocioInstanceChanged(_ocio.get());
     bool colorspaceSetByUser = false;
 #endif
@@ -2677,16 +2677,13 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
 #ifdef OFX_IO_USING_OCIO
     } else if (_ocio->isUserInputColorspaceEdit(args, paramName)) {
         // set the inputSpaceSet param to true https://github.com/MrKepzie/Natron/issues/1492
-        // (not when GenericOCIO deletes a key, which Natron reports as a user edit)
         colorspaceSetByUser = true;
 #endif
     }
 
 #ifdef OFX_IO_USING_OCIO
     _ocio->changedParam(args, paramName);
-    // (after GenericOCIO handled the edit: Natron reports the change of a param before setValue() returns, and after
-    // loading a project, the first instance changed action that GenericOCIO gets gives the menus the keys of the
-    // strings, which would undo the edit of a menu)
+    // (after GenericOCIO handled the edit: Natron reports the change of a param before setValue() returns)
     if (colorspaceSetByUser) {
         _inputSpaceSet->setValue(true);
     }

@@ -18,8 +18,8 @@ cmake --build build --target ofx_render_test          # one test program
 The test programs are compiled with their own flags (`-O0 -g` for those that link the plug-ins, `-O2 -g -Wall` for
 the others, and `assert()` enabled), whatever the build type. Each ctest test is one run of a program, and a group
 of runs shares a name prefix (`test-<name>`, plus a suffix for each further run: `test-ofx-entrypoints` and
-`test-ofx-actions` are `test-ofx`; `test-ocio-anim`, `test-ocio-anim-not-natron` and the `test-ocio-anim-fuzz-*`
-runs are `test-ocio-anim`; `test-ofx14`, `test-ofx14-11`, `test-ofx14-gl`, `test-ofx14-resolve`, `test-ofx14-full`,
+`test-ofx-actions` are `test-ofx`; `test-ocio-static-params` and `test-ocio-static-params-not-natron` are
+`test-ocio-static-params`; `test-ofx14`, `test-ofx14-11`, `test-ofx14-gl`, `test-ofx14-resolve`, `test-ofx14-full`,
 `test-ofx14-11-setvalue`, `test-ofx14-full-setvalue`, `test-ofx14-full-setvalue-create`, `test-ofx14-full-overlays`,
 `test-ofx14-overlays-glctx` and `test-ofx14-full-overlays-glctx` (macOS, and Linux with `OpenGL::EGL`), `test-ofx14-scale075` and
 `test-ofx14-scale05` are `test-ofx14`; `test-ofx14-scan` and `test-ofx14-scan-full` are `test-ofx14-scan`; `test-ofx14-rowbytes` and `test-ofx14-rowbytes-full` are `test-ofx14-rowbytes`;
@@ -30,7 +30,6 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
 
 * `IO_TESTS_WITH_LIBRAW` (ON): the tests that link ReadOIIO also build its RAW support, when the bundle has it;
 * `IO_TESTS_TIMEOUT` (1800): the time limit of each test, in seconds (`test-ffmpeg`: twice as much);
-* `IO_TESTS_FUZZ_OPS` (2000): the operations of each short fuzz run of `test-ocio-anim`;
 * `IO_TESTS_SANITIZERS` (OFF): also `test-ofx14-scan-asan` (and `-full`), `test-exr-tsan`, `test-exr-ubsan`,
   `test-exr-multiplanar-tsan`, `test-exr-multiplanar-ubsan`, `test-writer-input-connect-ubsan-debug`, `test-oiio-layer-menu-tsan`, `test-oiio-threads-tsan`,
   `test-ocio-processor-cache-tsan` (and `-renders-tsan`), `test-exr-tsan-debug`, `test-reader-hooks-tsan-debug`,
@@ -132,7 +131,7 @@ test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: con
 test-ocio-processor-cache-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-ocio-v2 # OCIO 2 features (tests/v2.ocio): OCIODisplay's View menu follows the viewing rules, a view transform renders, named transforms in OCIOColorSpace's menus; the Display menu follows a new config (#354)
 test-ocio-v2-cascading # the same program, in a host with cascading menus: the named transforms' entries are family/name (#354)
-test-ocio-anim # GenericOCIO's animated colorspaces, in a Natron-like host (menus, keys, Swap, undo)
+test-ocio-static-params # the OCIO colorspace params and the like don't animate: descriptors, keys of an old project, menus, Swap (#544)
 test-runscript # RunScript: stderr line splitting (all systems); on MS Windows, quoting, program/batch/shebang launch, abort, a sorted environment block, WSL's bash.exe skipped or rejected, also through an alias of the system directory, which a Unix-style name skips in the PATH too, stderr that is not UTF-8 read in the OEM code page, the private directory removed with what the script wrote in it (not a junction's target), stale private directories of dead processes removed (only those), and the Windows PowerShell 5.1 option allowlist checked with the real powershell.exe (#131); on POSIX, an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), InstanceChanged and getRegionsOfInterest at scales 0.75 and 0.5 succeed (#194), and a script that can only be written in part (RLIMIT_FSIZE of 64 bytes) fails the render instead of running
 test-oiio-threads # OIIO's thread pool is stopped by the last OIIO instance's destruction and the last OIIO plug-in's unload
 test-oiio-threads-tsan # the same with ThreadSanitizer (instances counted from several threads)
@@ -1015,87 +1014,53 @@ shared views and named transforms, whose transforms are scales.
   OCIO's ColorSpaceTransform does (forward as the input, inverted as the output; the other side is then ignored);
   OCIODisplay's input menu has none. Regression: a named transform typed in the string param stays (v2.ocio has no
   `default` role, for which `canonicalizeColorSpace()` took any name that is not a colorspace).
-- The View menu's entries are those of its last rebuild: with an animated Input Colorspace, choosing an entry at
-  another time sets the view that the entry shows. With no view for the colorspace (the display `studio`), the menu
-  is empty and the View string param is shown; with an Input Colorspace that the config lacks, the instance is
-  created and the menu has all the views.
+- The View menu's entries are those of its last rebuild: with an Input Colorspace that varies (an expression: it
+  doesn't animate, #544), choosing an entry at another time sets the view that the entry shows. With no view for the
+  colorspace (the display `studio`), the menu is empty and the View string param is shown; with an Input Colorspace
+  that the config lacks, the instance is created and the menu has all the views.
 - Regression: after a change of the OCIO config file param, OCIODisplay's Display and View menus are those of the new
   config (`test.ocio`, the program's argument), and a display that the new config lacks gets its default display;
   before, the Display menu kept the displays of the old config. With no valid config, the string params are shown.
 - `test-ocio-v2-cascading` runs the named-transform menu check in a host with cascading menus
   (`kNatronOfxParamPropChoiceCascading`): an entry is `family/name`.
 
-### 1e. `test-ocio-anim` — GenericOCIO's animated colorspaces (#128)
+### 1e. `test-ocio-static-params` — the OCIO colorspace params don't animate (#544)
 
-`ocio_colorspace_anim_test.cpp` drives `OCIOColorSpace`, `WriteOIIO` and `ReadOIIO`
-(linked with the reader/writer plug-ins of the tests and the OpenGL sources of `ocio_cdl_test`) with `ofx_test_host.h`,
-whose parameter suite it replaces with one that animates string and choice params like
-Natron, and declares `kNatronOfxHostIsNatron` (GenericOCIO then builds the menus of each
-instance):
+`ocio_static_params_test.cpp` drives `OCIOColorSpace`, `OCIODisplay`, `OCIOLookTransform`, `WriteOIIO`, `ReadOIIO`,
+`WriteFFmpeg` and `ReadFFmpeg` (linked with the reader/writer plug-ins of the tests and the OpenGL sources of
+`ocio_cdl_test`) with `ofx_test_host.h`, whose parameter suite it replaces with one that animates string and choice
+params like Natron, and declares `kNatronOfxHostIsNatron`:
 
-* held values and all the keyframe functions, with keys at their exact times; only the OFX key
-  list reports the first of the keys less than 1e-6 apart, as Natron's does; a param with an
-  expression reports keys at 0 and 1; string params are read at `floor(t + 0.5)`, and their keys set at any time
-  (including fractional times);
-* a plug-in's `paramSetValue` on a param with keys sets a key at the current time; the
-  plug-in's changes re-enter `kOfxActionInstanceChanged` before they return, only if they
-  change the param (`paramDeleteKey` and `paramDeleteAllKeys` as a user edit);
-* the user's key edits (set, delete in the curve editor, move in the curve editor or the
-  dope sheet, paste, remove animation, restore default) are reported at the times Natron
-  uses;
-* the plug-in's edit blocks are undone as Natron's `MultipleKnobEditsUndoCommand` does (added
-  keys are removed, changed keys are set back, deleted keys are not restored);
-* loading a project restores the params before `kOfxActionCreateInstance`, and the test
-  checks that the plug-in sets no key outside of an instance changed action.
+* held values; a param with an expression reports keys at 0 and 1; string params are read at `floor(t + 0.5)`;
+* a param that doesn't animate keeps the keys of a project saved when it animated, and follows them: the plug-in's
+  `paramSetValue` only sets its static value, as in Natron (`Node::loadKnob()` clones the saved curves before
+  `kOfxActionCreateInstance`);
+* the plug-in's changes re-enter `kOfxActionInstanceChanged` before they return, once the instance is created.
 
-The config is `swap.ocio` (`OCIO=swap.ocio`), where xN is N times the reference, so that the
-renders tell the colorspaces apart. The test checks the keys of the colorspace string params
-(rendered and saved) and of their menus (which must have the same keys), the renders, and the
-number of instance changed actions of each user action (no loop, no redundant changes):
+The config is `swap.ocio` (`OCIO=swap.ocio`), where xN is N times the reference, so that the renders tell the
+colorspaces apart. The test checks:
 
-* keying the input menu, edits at a key or between keys, deleting keys, moving and pasting
-  keys, removing the animation and restoring the default value;
-* the state after loading a project (the strings have keys, the menus have none), then edits
-  of the menu (including Set Key, where the menu shows the colorspace at time 0) or of
-  another param, and a string key deleted where its colorspace is not canonical;
-* Swap Colorspaces with only one side keyed, twice, with both sides keyed, with neither side
-  keyed, after loading a project, and their undo;
-* a string param with an expression; hosts that animate choices but not strings (like
-  hostDemo), or strings but not choices; an instance without a config;
-* WriteOIIO and ReadOIIO: loading a project with keyed colorspaces (no key set in
-  createInstance), a file name with a colorspace on a keyed colorspace (not guessed), a menu
-  edit after the colorspace was guessed by createInstance, and a key deleted by the plug-in
-  (which doesn't mark the colorspace as set by the user);
-* real keys at times 0 and 1 (Natron reads string params at `floor(t + 0.5)`), and a menu with
-  an expression (e.g. that of Link to).
+* the descriptors: the colorspace params and their menus, the OCIO config file, the context variables, OCIODisplay's
+  Display and View (and their menus) and OCIOLookTransform's Look and Look Combination have
+  `kOfxParamPropAnimates` 0 (and OCIODisplay's Gain still animates);
+* a new instance deletes no key; a menu edit sets the string param, and a string edit sets the menu;
+* loading a project saved when these params animated (keys on the colorspaces, one at a fractional time, on the
+  context variables, on OCIODisplay's View and its menu, on OCIOLookTransform's Look and Look Combination, and on
+  WriteOIIO's and ReadOIIO's colorspaces): each param gets the value of its first key and has no keys, and only
+  the params that had keys are changed (OCIOColorSpace's renders follow; `swap.ocio` has no looks, so
+  OCIOLookTransform is not rendered); ReadOIIO doesn't take that for a user edit of its colorspace, and WriteOIIO
+  then guesses the output colorspace from a new file name, unless the user set it;
+* Swap Colorspaces swaps the string params in one edit block (and does nothing for equal colorspaces);
+* a host that refuses `paramDeleteAllKeys` during `kOfxActionCreateInstance` (an error status, or no function): the
+  instance is still created, and the params keep their keys (best effort, ofxParam.h's V1.4 note);
+* a string param with an expression (as in a duplicated node; during a Natron project load, expressions are restored
+  after `kOfxActionCreateInstance`) keeps its keys, the menu shows the expression's value, and neither a menu edit
+  nor Swap Colorspaces sets it; a menu with an expression (e.g. that of Link to) sets the string param;
+* a host that doesn't animate strings (like hostDemo), and an instance without a config;
+* the plug-ins never set a key.
 
-`ocio_anim_fuzz.cpp` (which includes `ocio_colorspace_anim_test.cpp`) applies random user
-actions (menu and string edits, key deletions and moves, paste, Remove animation, Restore
-default, Swap, undo and redo of the plug-in's edit blocks, which Natron merges, project
-save/load, file names, expressions, time changes) to OCIOColorSpace, WriteOIIO or ReadOIIO,
-and checks after each one that the menus have the keys and values of the strings, that no key
-is set outside of an instance changed action, that there is no loop, that the renders follow
-the strings, that ops that add no key add none, and that undoing a swap of keyed sides
-restores them. `test-ocio-anim` runs 2000 operations on each plug-in with fixed seeds
-(`-DIO_TESTS_FUZZ_OPS=n` for more), a run with `FUZZ_NEAR=1` (keys and times near frames), and the seeds
-that found bugs in the review (`FUZZ_NEAR=1`: reader 32, and cs 77 and 102 with 50000 operations).
-`FUZZ_STRICT_A=1` doesn't skip params taken for expressions because of a hidden key next to
-keys at 0 and 1; `FUZZ_NO_EXPR=1` sets no expression; `OCIO_ANIM_NO_ROUND=1` doesn't round the time of the string
-params to a frame; `OCIO_ANIM_NO_MERGE=1` doesn't merge the consecutive edit blocks of the undo (as Natron does);
-`FUZZ_TRACE=1` also prints the instance changed actions and the key times of the last operation of a repro. The reader
-renders the files that the fuzzer writes (a constant image, `out_xN.exr` in the colorspace `xN`); run
-`ocio_anim_fuzz cs|writer|reader <ops> <seed>` directly for
-others. By default, the host models Natron 2.6, with NatronGitHub/Natron#1291;
-`OCIO_ANIM_NATRON_EXACT=1` models the string keys of Natron before 2.6, without it, which hold
-the index of their string (NatronGitHub/Natron#1290: some invariants then fail, e.g. the undo
-of a swap);
-`OCIO_ANIM_EDIT_BLOCK_BUG=1` models NatronGitHub/Natron#1335 (Natron without its fix,
-NatronGitHub/Natron#1341), which ends
-an edit block when the instance changed action of its first change returns (so that undoing a
-swap only undoes its first change); `ocio_anim_fuzz scenario 0 0` with `SCEN=main` or
-`SCEN=exact` prints some repros. `OCIO_ANIM_NOT_NATRON=1` models another host than Natron (no
-`kNatronOfxHostIsNatron`, string params read at the given time): `test-ocio-anim` also
-runs the test and a fuzz run so.
+`test-ocio-static-params-not-natron` (`OCIO_STATIC_NOT_NATRON=1`) runs it in another host than Natron (no
+`kNatronOfxHostIsNatron`: OCIODisplay has no menus; string params read at the given time).
 
 ### 1f. `test-oiio-threads` — OpenImageIO's thread pool, shared by the OIIO plug-ins (#118, #250, #256)
 
@@ -2287,8 +2252,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (`test-reader-window-host`, ctest `io-reader-window`). |
 | `oiio_edge_test.cpp`        | OIIOResize and OIIOText with degenerate inputs and images they can't render, OIIOResize's size set before the Source is connected (`test-oiio-edge`). |
 | `oiio_threadpool_test.cpp`  | OpenImageIO's thread pool, started and stopped by the OIIO plug-ins' instances, loads and unloads, also from several threads (`test-oiio-threads`, `test-oiio-threads-tsan`, #118, #250, #256). |
-| `ocio_colorspace_anim_test.cpp` | GenericOCIO's animated colorspaces (OCIOColorSpace, WriteOIIO, ReadOIIO) and Swap Colorspaces, with a Natron-like animated param suite. |
-| `ocio_anim_fuzz.cpp`        | Random user actions on the same host, checking invariants (`test-ocio-anim`). |
+| `ocio_static_params_test.cpp` | The OCIO colorspace params and the like don't animate (#544): descriptors, keys of an old project, menus, Swap Colorspaces, with a Natron-like param suite (`test-ocio-static-params`). |
 | `ofx14_host_test.cpp`       | Every plug-in in an OFX 1.4-only host, and in the full host (`test-ofx14`, `test-ofx14-rowbytes`). |
 | `runscript_output_test.cpp` | RunScript's stderr line splitting (`test-runscript`, all systems). |
 | `runscript_render_test.cpp` | RunScript's render: an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), a short write of the script file (RLIMIT_FSIZE of 64 bytes) fails the render with "cannot write the script" instead of running the truncated script, and a script file that can't be created (RLIMIT_NOFILE) with "cannot create the script file" (`test-runscript`, POSIX only). |
@@ -2298,7 +2262,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ofx14_names.h`             | The names defined by the OFX 1.4 headers, for the OFX 1.4-only mode of `ofx_test_host.h`. |
 | `oiio_layers_test.cpp`      | ReadOIIO's EXR channel name -> view/layer mapping (OpenEXR and Nuke multi-view layouts), on in-memory `ImageSpec`s, also with a `multiView` that is a float[5] (#557). |
 | `test.ocio`                 | Minimal OpenColorIO config for the render test (GenericOCIO needs `$OCIO`). |
-| `swap.ocio`                 | OpenColorIO config where xN is N times the reference (`test-ocio-anim`, `hostdemo/run.sh`). |
+| `swap.ocio`                 | OpenColorIO config where xN is N times the reference (`test-ocio-static-params`, `hostdemo/run.sh`). |
 | `ofx_entrypoints_test.cpp`  | OFX C-ABI enumeration/identity unit test. |
 | `ffmpeg_read_test.cpp`      | Standalone FFmpeg reader-core harness (links `FFmpegFile.cpp`). |
 | `ofx_stubs.cpp`             | Minimal OFX Support stub (`getNumCPUs`) for the reader-core harness. |

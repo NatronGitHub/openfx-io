@@ -69,7 +69,7 @@ typedef OCIO_SHARED_PTR<OpenGLBuilder> OpenGLBuilderRcPtr;
 NAMESPACE_OFX_ENTER
 NAMESPACE_OFX_IO_ENTER
 
-// The scoped enums used as bitmasks (GenericOCIO's FixColorspace and StringKeys) opt in to operator| and has() with
+// The scoped enums used as bitmasks (GenericOCIO's FixColorspace) opt in to operator| and has() with
 // template <> struct IsFlagEnum<E> : std::true_type {};
 template <class E>
 struct IsFlagEnum : std::false_type {};
@@ -220,11 +220,21 @@ public:
     // update the choice menus (and their state) from the string params, at time
     void refreshInputAndOutputState(double time);
 
-    // While an object of this class exists, the effect is in an instance changed action (where OFX 1.4 allows
-    // setting keys, see paramSetValueAtTime in ofxParam.h): GenericOCIO may then set keys on the colorspace params.
-    // changedParam() and swapColorspaces() create one; an effect that calls refreshInputAndOutputState(),
-    // setInputColorspace() or setOutputColorspace() from its own changedParam() must create one there too (outside of
-    // an instance changed action, e.g. in createInstance, GenericOCIO only sets values).
+#ifdef OFX_IO_USING_OCIO
+    // The colorspace params, the context variables, OCIODisplay's Display and View and OCIOLookTransform's Look and
+    // Look Combination don't animate (#544: e.g. OCIODisplay's View menu, built for the input colorspace at the time
+    // of the last edit, would not follow an animated input colorspace). A project saved when they animated may still
+    // give them keys (see GenericOCIO.cpp): from the constructor of the effect (kOfxActionCreateInstance, where a
+    // plug-in may set params), give such a param (if not NULL) the value of its first key, and delete its keys (best
+    // effort: a host that refuses keeps them; a param with an expression is not changed).
+    static void removeSavedKeys(OFX::StringParam* p);
+    static void removeSavedKeys(OFX::ChoiceParam* p);
+#endif
+
+    // While an object of this class exists, the effect is in an instance changed action: hasExpressionKeys() is then
+    // cached (see Side). changedParam() and swapColorspaces() create one; an effect that calls
+    // refreshInputAndOutputState(), setInputColorspace() or setOutputColorspace() from its own changedParam() should
+    // create one there too.
     class InstanceChanged {
     public:
         explicit InstanceChanged(GenericOCIO* ocio)
@@ -244,8 +254,7 @@ public:
     };
 
     // true while GenericOCIO sets the colorspace params: an instance changed action of one of them (Natron reports a
-    // change of a param by a plug-in before the plug-in's call returns, a deleted key as a user edit) is then not a
-    // user edit
+    // change of a param by a plug-in before the plug-in's call returns) is then not a user edit
     bool isSettingColorspaces() const
     {
 #ifdef OFX_IO_USING_OCIO
@@ -257,7 +266,7 @@ public:
 
 #ifdef OFX_IO_USING_OCIO
     // true if args is a user edit of the input (or output) colorspace param or of its menu, not a change that
-    // GenericOCIO makes (see isSettingColorspaces(): e.g. Natron reports a key that GenericOCIO deletes as a user edit)
+    // GenericOCIO makes (see isSettingColorspaces())
     bool isUserInputColorspaceEdit(const OFX::InstanceChangedArgs& args, const std::string& paramName) const;
     bool isUserOutputColorspaceEdit(const OFX::InstanceChangedArgs& args, const std::string& paramName) const;
 #endif
@@ -281,15 +290,11 @@ private:
     void fixColorspaceAtTime(Side& side, double time, FixColorspace what);
     // the side of a colorspace param (its string param or its menu), or NULL
     Side* sideOfParam(const std::string& paramName, bool* isChoice);
-    // update the state and value (or keys) of the menu of a side from its string param
+    // update the state and value of the menu of a side from its string param
     void colorspaceCheck(Side& side, double time);
     // hasExpressionKeys() of the string param or the menu of a side, cached in an instance changed action
     bool strHasExpression(Side& side);
     bool choiceHasExpression(Side& side);
-    // true if the menu of a side has the same keys as its string param (see GenericOCIO.cpp)
-    bool choiceMirrorsString(Side& side);
-    // give the menus the keys of the string params
-    void syncChoicesFromStrings();
     // set the string param of a side from its menu, after a user edit of the menu at time
     void changedChoice(Side& side, double time);
     // the entries of the colorspace menus, from the config on the main thread (mainConfig())
@@ -298,8 +303,8 @@ private:
 
 #ifdef OFX_IO_USING_OCIO
     // While an object of this class exists, GenericOCIO sets the colorspace params, and changedParam() ignores the
-    // instance changed actions of these params: in Natron, setting, or deleting keys of, a param re-enters
-    // changedParam() before it returns.
+    // instance changed actions of these params: in Natron, setting a param re-enters changedParam() before it
+    // returns.
     class SettingColorspaces {
     public:
         explicit SettingColorspaces(GenericOCIO* ocio)
@@ -332,22 +337,15 @@ private:
 #ifdef OFX_OCIO_CHOICE
     bool _choiceIsOk; //< true if the choice menu contains the right entries
     std::string _choiceFileName; //< the name of the OCIO config file that was used for the choice menu
-    // The colorspace params of a side (input or output): its string param, which is rendered and saved, and its menu.
-    // The menus are not saved: after loading a project, they have no keys, even if the strings have keys, and they
-    // show the value set outside of an instance changed action (initialIndex): the string's colorspace at time 0, set
-    // by the constructor, or the one guessed from the file name by a writer's createInstance. They get the strings'
-    // keys at the first instance changed action that GenericOCIO gets, the only action where a plug-in may set keys
-    // (_choiceAnimSynced, not saved either). Until then, a menu key with the value initialIndex (e.g. Set Key on the
-    // menu) is not an edit (see changedChoice()).
+    // The colorspace params of a side (input or output): its string param, which is rendered and saved, and its menu,
+    // which is not saved, shows the string param and edits it.
     struct Side {
         OFX::StringParam* str; //< NULL if the effect doesn't have this side
         OFX::ChoiceParam* choice; //< its menu
-        int initialIndex;
         std::optional<bool> strExpression; //< hasExpressionKeys(str), if known in this instance changed action
         std::optional<bool> choiceExpression; //< hasExpressionKeys(choice), likewise
     };
     Side _sides[2]; //< input, output
-    bool _choiceAnimSynced;
 #endif
     // the OCIO Context params (kOCIOParamContextKey1... and kOCIOParamContextValue1...), NULL if the effect doesn't
     // have them

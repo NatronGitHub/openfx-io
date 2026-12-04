@@ -310,6 +310,8 @@ OCIOLookTransformPlugin::OCIOLookTransformPlugin(OfxImageEffectHandle handle)
     _singleLook = fetchBooleanParam(kParamSingleLook);
     _lookCombination = fetchStringParam(kParamLookCombination);
     assert(_lookChoice && _lookAppend && _singleLook && _lookCombination);
+    GenericOCIO::removeSavedKeys(_lookChoice); // (#544)
+    GenericOCIO::removeSavedKeys(_lookCombination);
     _direction = fetchChoiceParam(kParamDirection);
     assert(_direction);
     _mix = fetchDoubleParam(kParamMix);
@@ -988,7 +990,7 @@ OCIOLookTransformPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         } else {
             // param->setEnabled(false); // done in constructor
         }
-        param->setAnimates(true);
+        param->setAnimates(false); // (a look of the config, like the colorspaces, #544)
         if (page) {
             page->addChild(*param);
         }
@@ -1008,6 +1010,7 @@ OCIOLookTransformPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         StringParamDescriptor* param = desc.defineStringParam(kParamLookCombination);
         param->setLabel(kParamLookCombinationLabel);
         param->setHint(kParamLookCombinationHint);
+        param->setAnimates(false);
         if (page) {
             page->addChild(*param);
         }
