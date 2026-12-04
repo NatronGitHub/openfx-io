@@ -115,6 +115,9 @@ struct Clip {
     int rows = 0;
     bool connected = false;
     bool noImage = false;     // clipGetImage fails with kOfxStatFailed ("assume black and transparent")
+    // the clips that hold the image and RoD of other views in the plane suite V2 (owned by the test), by view; a view
+    // that is not there has those of this clip
+    std::map<int, Clip*> views;
 };
 
 struct Effect {
@@ -676,9 +679,16 @@ OfxStatus dsDrawText(OfxDrawContextHandle c, const char* text, const OfxPointD* 
 OfxDrawSuiteV1 gDrawSuiteV1 = { dsGetColour, dsSetColour, dsSetLineWidth, dsSetLineStipple, dsDraw, dsDrawText };
 
 // ------------------------------------------------------------------ FnOfx multi-plane suite v2
-OfxStatus fnClipGetImagePlaneV2(OfxImageClipHandle c, OfxTime t, int, const char*, const OfxRectD*, OfxPropertySetHandle* out)
-{ return ieClipGetImage(c, t, nullptr, out); }
-OfxStatus fnClipGetRoDV2(OfxImageClipHandle c, OfxTime t, int, OfxRectD* b) { return ieClipGetRoD(c, t, b); }
+// the clip that holds the image and RoD of the view (Clip::views)
+inline OfxImageClipHandle viewClip(OfxImageClipHandle c, int view)
+{
+    const Clip* clip = reinterpret_cast<Clip*>(c);
+    const auto it = clip->views.find(view);
+    return (it == clip->views.end()) ? c : reinterpret_cast<OfxImageClipHandle>(it->second);
+}
+OfxStatus fnClipGetImagePlaneV2(OfxImageClipHandle c, OfxTime t, int view, const char*, const OfxRectD*, OfxPropertySetHandle* out)
+{ return ieClipGetImage(viewClip(c, view), t, nullptr, out); }
+OfxStatus fnClipGetRoDV2(OfxImageClipHandle c, OfxTime t, int view, OfxRectD* b) { return ieClipGetRoD(viewClip(c, view), t, b); }
 // the views of the project: getViewCount returns gViewCount (1 or 2), and getViewName the name of a view in
 // gViewNames, "main" for an index out of it. Tests that set other names (e.g. { "left", "right" }) restore them.
 int gViewCount = 1;

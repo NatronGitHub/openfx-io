@@ -260,10 +260,10 @@ GenericWriterPlugin::GenericWriterPlugin(OfxImageEffectHandle handle,
         _lastFrame->setIsSecretAndDisabled(true);
     }
     FormatTypeEnum outputFormat = (FormatTypeEnum)_outputFormatType->getValue();
-    if (_clipToRoD) {
+    {
         string filename;
         _fileParam->getValue(filename);
-        _clipToRoD->setIsSecretAndDisabled(outputFormat != eFormatTypeProject || !displayWindowSupportedByFormat(filename));
+        refreshClipToRoDVisibility(filename);
     }
     if ((outputFormat == eFormatTypeInput) || (outputFormat == eFormatTypeProject)) {
         _outputFormat->setIsSecretAndDisabled(true);
@@ -1120,6 +1120,29 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
     }
     assert(!viewNames.empty());
 
+    // The window of each view. args.renderWindow is that of the render view, but in "All" mode the render of view 0
+    // writes every view, and the RoD of a view (with Clip To RoD, the RoD of its input) is that of the view: "get the
+    // rod on the given clip at the given time for the given view" (the plane suite V2, clipGetRegionOfDefinition in
+    // nuke/fnOfxExtensions.h; without it, Clip::getRegionOfDefinition(t, view) gives the RoD of the clip, the same for
+    // every view). A part per view holds the window of its view, and a part that holds all the views the union of
+    // their windows (#593). A view with an empty or infinite RoD gets the render window, as before.
+    map<int, OfxRectI> viewWindows;
+    OfxRectI allViewsWindow = args.renderWindow;
+    for (map<int, string>::const_iterator view = viewNames.begin(); view != viewNames.end(); ++view) {
+        OfxRectI window = args.renderWindow;
+        if (view->first != args.renderView) {
+            OfxRectD rod;
+            getOutputRoD(time, view->first, &rod, 0);
+            OfxRectI rodPixel;
+            Coords::toPixelEnclosing(rod, args.renderScale, pixelAspectRatio, &rodPixel);
+            if (!Coords::rectIsEmpty(rodPixel) && !Coords::rectIsInfinite(rod)) {
+                window = rodPixel;
+            }
+        }
+        viewWindows[view->first] = window;
+        Coords::rectBoundingBox(allViewsWindow, window, &allViewsWindow);
+    }
+
     // This controls how we split into parts
     LayerViewsPartsEnum partsSplit = getPartsSplittingPreference();
 
@@ -1219,6 +1242,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
             std::list<string> actualPlanes;
 
             for (map<int, string>::const_iterator view = viewNames.begin(); view != viewNames.end(); ++view) {
+                const OfxRectI& viewWindow = viewWindows.at(view->first);
                 // The first view determines the planes that could be fetched. Other views just attempt to fetch the exact same planes.
                 const std::list<string>* planesToFetch = 0;
                 if (view == viewNames.begin()) {
@@ -1230,7 +1254,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                 for (std::list<string>::const_iterator plane = planesToFetch->begin(); plane != planesToFetch->end(); ++plane) {
                     const Image* srcImg; // owned by dataHolder, no need to delete
                     ImageData data;
-                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, args.renderWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
+                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, viewWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
                     if (!data.srcPixelData) {
                         continue;
                     }
@@ -1252,11 +1276,11 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                 }
                 persistentErrorAndThrow(*this, "Failed to fetch input layers");
             }
-            const int tmpRowBytes = packedRowBytes(args.renderWindow, nChannels);
-            float* tmpMemPtr = allocatePacked(&dataHolder, args.renderWindow, tmpRowBytes);
+            const int tmpRowBytes = packedRowBytes(allViewsWindow, nChannels);
+            float* tmpMemPtr = allocatePacked(&dataHolder, allViewsWindow, tmpRowBytes);
 
             /// Set to 0 everywhere since the render window might be bigger than the src img bounds
-            std::memset(tmpMemPtr, 0, (size_t)(args.renderWindow.y2 - args.renderWindow.y1) * (size_t)tmpRowBytes);
+            std::memset(tmpMemPtr, 0, (size_t)(allViewsWindow.y2 - allViewsWindow.y1) * (size_t)tmpRowBytes);
 
             int interleaveIndex = 0;
             for (std::list<ImageData>::iterator it = planesData.begin(); it != planesData.end(); ++it) {
@@ -1265,7 +1289,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                 int dstNComps = doAnyPacking ? packingMapping.size() : it->pixelComponentsCount;
                 int dstNCompsStartIndex = 0; // fetchPlaneConvertAndCopy() packed the selected channels at the start of each pixel (#90)
                 OfxRectI intersection;
-                if (Coords::rectIntersection(args.renderWindow, it->bounds, &intersection)) {
+                if (Coords::rectIntersection(allViewsWindow, it->bounds, &intersection)) {
                     assert((/*dstPixelComponentStartIndex=*/interleaveIndex + /*desiredSrcNComps=*/dstNComps) <= /*dstPixelComponentCount=*/nChannels);
                     interleavePixelBuffers(intersection,
                                            args.renderScale,
@@ -1277,7 +1301,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                                            dstNComps, // desiredSrcNComps
                                            eBitDepthFloat,
                                            it->rowBytes,
-                                           args.renderWindow, // dstBounds
+                                           allViewsWindow, // dstBounds
                                            ePixelComponentNone, // dstPixelComponents
                                            interleaveIndex, // dstPixelComponentStartIndex
                                            nChannels, // dstPixelComponentCount
@@ -1290,7 +1314,12 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
             if (abort()) { // don't write over the file if the render was aborted
                 return;
             }
-            beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, actualPlanes, packingRequired, packingMapping, args.renderWindow);
+            // (the part holds every view in the union of their windows)
+            map<int, OfxRectI> allViewsWindows;
+            for (map<int, string>::const_iterator view = viewNames.begin(); view != viewNames.end(); ++view) {
+                allViewsWindows[view->first] = allViewsWindow;
+            }
+            beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, actualPlanes, packingRequired, packingMapping, allViewsWindows);
             encodePart(encodeData.getData(), filename, tmpMemPtr, nChannels, 0, tmpRowBytes);
 
             break;
@@ -1304,6 +1333,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
 
             int partIndex = 0;
             for (map<int, string>::const_iterator view = viewNames.begin(); view != viewNames.end(); ++view) {
+                const OfxRectI& viewWindow = viewWindows.at(view->first);
                 // The first view determines the planes that could be fetched. Other views just attempt to fetch the exact same planes.
                 const std::list<string>* planesToFetch = 0;
                 if (view == viewNames.begin()) {
@@ -1319,7 +1349,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                 for (std::list<string>::const_iterator plane = planesToFetch->begin(); plane != planesToFetch->end(); ++plane) {
                     const Image* srcImg; // owned by dataHolder, no need to delete
                     ImageData data;
-                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, args.renderWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
+                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, viewWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
                     if (!data.srcPixelData) {
                         continue;
                     }
@@ -1341,11 +1371,11 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                     }
                     persistentErrorAndThrow(*this, "Failed to fetch input layers");
                 }
-                const int tmpRowBytes = packedRowBytes(args.renderWindow, nChannels);
-                float* tmpMemPtr = allocatePacked(&dataHolder, args.renderWindow, tmpRowBytes);
+                const int tmpRowBytes = packedRowBytes(viewWindow, nChannels);
+                float* tmpMemPtr = allocatePacked(&dataHolder, viewWindow, tmpRowBytes);
 
                 /// Set to 0 everywhere since the render window might be bigger than the src img bounds
-                std::memset(tmpMemPtr, 0, (size_t)(args.renderWindow.y2 - args.renderWindow.y1) * (size_t)tmpRowBytes);
+                std::memset(tmpMemPtr, 0, (size_t)(viewWindow.y2 - viewWindow.y1) * (size_t)tmpRowBytes);
 
                 int interleaveIndex = 0;
                 for (std::list<ImageData>::iterator it = planesData.begin(); it != planesData.end(); ++it) {
@@ -1354,7 +1384,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                     OfxRectI intersection;
                     int dstNComps = doAnyPacking ? packingMapping.size() : it->pixelComponentsCount;
                     int dstNCompsStartIndex = 0; // fetchPlaneConvertAndCopy() packed the selected channels at the start of each pixel (#90)
-                    if (Coords::rectIntersection(args.renderWindow, it->bounds, &intersection)) {
+                    if (Coords::rectIntersection(viewWindow, it->bounds, &intersection)) {
                         assert((/*dstPixelComponentStartIndex=*/interleaveIndex + /*desiredSrcNComps=*/dstNComps) <= /*dstPixelComponentCount=*/nChannels);
                         interleavePixelBuffers(intersection,
                                                args.renderScale,
@@ -1366,7 +1396,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                                                dstNComps, // desiredSrcNComps
                                                eBitDepthFloat,
                                                it->rowBytes,
-                                               args.renderWindow,
+                                               viewWindow,
                                                ePixelComponentNone, // dstPixelComponents
                                                interleaveIndex, // dstPixelComponentStartIndex
                                                nChannels, // dstPixelComponentCount
@@ -1380,7 +1410,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                     if (abort()) { // don't write over the file if the render was aborted
                         return;
                     }
-                    beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, actualPlanes, packingRequired, packingMapping, args.renderWindow);
+                    beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, actualPlanes, packingRequired, packingMapping, viewWindows);
                 }
 
                 encodePart(encodeData.getData(), filename, tmpMemPtr, nChannels, partIndex, tmpRowBytes);
@@ -1399,6 +1429,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
 
             int partIndex = 0;
             for (map<int, string>::const_iterator view = viewNames.begin(); view != viewNames.end(); ++view) {
+                const OfxRectI& viewWindow = viewWindows.at(view->first);
                 InputImagesHolder dataHolder; // owns all srcImg and the temporary buffers
                 vector<ImageData> datas;
 
@@ -1413,7 +1444,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                 for (std::list<string>::const_iterator plane = planesToFetch->begin(); plane != planesToFetch->end(); ++plane) {
                     const Image* srcImg; // owned by dataHolder, no need to delete
                     ImageData data;
-                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, args.renderWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
+                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, viewWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
                     if (!data.srcPixelData) {
                         continue;
                     }
@@ -1427,7 +1458,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                     if (abort()) { // don't write over the file if the render was aborted
                         return;
                     }
-                    beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, actualPlanes, packingRequired, packingMapping, args.renderWindow);
+                    beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, actualPlanes, packingRequired, packingMapping, viewWindows);
                 }
                 for (vector<ImageData>::iterator it = datas.begin(); it != datas.end(); ++it) {
                     encodePart(encodeData.getData(), filename, it->srcPixelData, it->pixelComponentsCount, partIndex, it->rowBytes);
@@ -2121,6 +2152,17 @@ GenericWriterPlugin::getSelectedOutputFormat(OfxTime time,
     *par = validPixelAspectRatio(*par);
 } // getSelectedOutputFormat
 
+// Clip To RoD is shown in a file format that holds a display window, with any format type: the same rule when the
+// instance is created (which showed it only with the project format, until the file name was set) and when the format
+// type or the file changes.
+void
+GenericWriterPlugin::refreshClipToRoDVisibility(const string& filename)
+{
+    if (_clipToRoD) {
+        _clipToRoD->setIsSecretAndDisabled(!displayWindowSupportedByFormat(filename));
+    }
+}
+
 void
 GenericWriterPlugin::getOutputRoD(OfxTime time,
                                   int view,
@@ -2184,7 +2226,19 @@ GenericWriterPlugin::getRegionsOfInterest(const OFX::RegionsOfInterestArguments&
     _fileParam->getValueAtTime(time, filename);
     if (!keepsExistingFile(filename)) { // as in renderFile()
         // set the RoI, since the default is the full input RoD
-        rois.setRegionOfInterest(*_inputClip, args.regionOfInterest);
+        OfxRectD roi = args.regionOfInterest;
+        if (gHostIsMultiView && (getViewToRender() == kGenericWriterViewAll) && (args.view == 0)) {
+            // the render of view 0 fetches every view, each in its own window (renderFile(), #593)
+            const int nViews = getViewCount();
+            for (int v = 1; v < nViews; ++v) {
+                OfxRectD rod;
+                getOutputRoD(time, v, &rod, 0);
+                if (!Coords::rectIsInfinite(rod)) { // (as in renderFile())
+                    Coords::rectBoundingBox(roi, rod, &roi);
+                }
+            }
+        }
+        rois.setRegionOfInterest(*_inputClip, roi);
     } else {
         // file exists, do not ask for anything on input
         const OfxRectD emptyRoI = { 0., 0., 0., 0. };
@@ -2217,7 +2271,7 @@ GenericWriterPlugin::beginEncodeParts(void* /*user_data*/,
                                       const std::list<string>& /*planes*/,
                                       const bool /*packingRequired*/,
                                       const vector<int>& /*packingMapping*/,
-                                      const OfxRectI& /*bounds*/)
+                                      const map<int, OfxRectI>& /*viewsBounds*/)
 {
     /// Does nothing
 }
@@ -2466,9 +2520,7 @@ GenericWriterPlugin::outputFileChanged(InstanceChangeReason reason,
     _ocio->refreshInputAndOutputState(0);
 #endif
 
-    if (_clipToRoD) {
-        _clipToRoD->setIsSecretAndDisabled(!displayWindowSupportedByFormat(filename));
-    }
+    refreshClipToRoDVisibility(filename);
 
     if (reason == eChangeUserEdit) {
         // mark that most parameters should not be set automagically if the filename is changed
@@ -2530,10 +2582,10 @@ GenericWriterPlugin::changedParam(const InstanceChangedArgs& args,
         _inputPremultSet->setValue(true);
     } else if (paramName == kParamFormatType) {
         FormatTypeEnum type = (FormatTypeEnum)_outputFormatType->getValue();
-        if (_clipToRoD) {
+        {
             string filename;
             _fileParam->getValue(filename);
-            _clipToRoD->setIsSecretAndDisabled(!displayWindowSupportedByFormat(filename));
+            refreshClipToRoDVisibility(filename);
         }
         if ((type == eFormatTypeInput) || (type == eFormatTypeProject)) {
             _outputFormat->setIsSecretAndDisabled(true);

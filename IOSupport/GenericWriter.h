@@ -206,6 +206,8 @@ namespace IO {
 
         /**
          * @brief When writing multiple planes, should allocate data that are shared amongst all planes
+         * viewsBounds holds the data window of each view of viewsToRender (pixel coordinates): a part of a view covers
+         * the window of its view, and with eLayerViewsSinglePart, every view has the union of the windows (#593).
          **/
         virtual void beginEncodeParts(void* user_data,
                                       const std::string& filename,
@@ -216,7 +218,7 @@ namespace IO {
                                       const std::list<std::string>& planes,
                                       const bool packingRequired,
                                       const std::vector<int>& packingMapping,
-                                      const OfxRectI& bounds);
+                                      const std::map<int, OfxRectI>& viewsBounds);
         virtual void endEncodeParts(void* /*user_data*/) { }
 
         // Writes part planeIndex of the file begun by beginEncodeParts(); pixelData has the same layout as in encode()
@@ -470,6 +472,9 @@ namespace IO {
         virtual void clearAnyCache() { }
 
         void getOutputRoD(OfxTime time, int view, OfxRectD* rod, double* par);
+
+        // Shows Clip To RoD in a file format that holds a display window, with any format type
+        void refreshClipToRoDVisibility(const std::string& filename);
 
         /**
          * @brief Does the given filename support alpha channel.

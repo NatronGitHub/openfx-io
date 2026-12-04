@@ -455,7 +455,10 @@ private:
             packingMapping[i] = pixelDataNCompsStartIndex + i;
         }
 
-        beginEncodeParts(data.getData(), filename, time, pixelAspectRatio, eLayerViewsSinglePart, viewsToRender, comps, false, packingMapping, bounds);
+        map<int, OfxRectI> viewsBounds;
+        viewsBounds[0] = bounds;
+
+        beginEncodeParts(data.getData(), filename, time, pixelAspectRatio, eLayerViewsSinglePart, viewsToRender, comps, false, packingMapping, viewsBounds);
         encodePart(data.getData(), filename, pixelData, pixelDataNComps, 0, rowBytes);
         endEncodeParts(data.getData());
     }
@@ -470,7 +473,8 @@ private:
                                   const std::list<string>& planes,
                                   const bool packingRequired,
                                   const vector<int>& packingMapping,
-                                  const OfxRectI& bounds) OVERRIDE FINAL;
+                                  const map<int, OfxRectI>& viewsBounds) OVERRIDE FINAL;
+    int setPartWindows(const ImageOutput& output, const OfxRectI& display, const OfxRectI& bounds, ImageSpec& spec);
 
     void endEncodeParts(void* user_data) OVERRIDE FINAL;
 
@@ -1623,8 +1627,9 @@ struct WriteOIIOEncodePlanesData {
     bool makeTexture = false;
     ImageBufAlgo::MakeTextureMode textureMode = ImageBufAlgo::MakeTxTexture;
     string textureWrapModes = kWrapModeBlack "," kWrapModeBlack; // the "wrapmodes" attribute of a texture (make_texture()'s default)
-    // the columns at the left of the image that are not written, for a format that holds no negative origin (#81)
-    int cropX = 0;
+    // the columns at the left of the image of each part (specs) that are not written, for a format that holds no
+    // negative origin (#81)
+    vector<int> cropX;
 };
 
 void*
@@ -1643,6 +1648,107 @@ WriteOIIOPlugin::destroyEncodePlanesUserData(void* data)
     delete d;
 }
 
+// Sets the data window (bounds), the display window and the tiles of the spec of a part, and returns the columns at the
+// left of bounds that are not written (WriteOIIOEncodePlanesData::cropX). With a part per view, each view has its own
+// bounds (#593), and every part has the same display window.
+//
+// The data and display windows, for the formats that hold them (#81: they were set only for the formats that
+// OpenImageIO writes with tiles, and a DPX or RLA file written with Clip To RoD, which GenericWriter shows when
+// the format holds a display window, displayWindowSupportedByFormat(), had neither its origin nor its display
+// window). One rule for every output format (#558):
+// 1. the display window is the output format with Clip To RoD, else the data window (the union of the bounds of the
+//    views, see beginEncodeParts()); y is flipped in the display window (as ReadOIIO's specWindows() reads it back):
+//    the file's y is display.y1 + display.y2 - y;
+// 2. a format that holds no negative origin also stores no display window origin (OpenImageIO has no query for
+//    the latter, but its writers that hold negative origins, OpenEXR and RLA, are those that store full_x and
+//    full_y; DPX stores only the data window offset and the display window size, OpenImageIO 3.2.3
+//    dpxoutput.cpp:352-355, and TIFF and IFF no display window): both windows move so that the display window is
+//    at (0,0), which keeps the image at its place in the display window;
+// 3. what is still at negative coordinates there is out of the display window, and is cropped.
+// Without Clip To RoD, the data window of a single view is the display window, which 2. only moves; with Clip To RoD
+// and an output format at (0,0), 3. only crops.
+int
+WriteOIIOPlugin::setPartWindows(const ImageOutput& output,
+                                const OfxRectI& display,
+                                const OfxRectI& bounds,
+                                ImageSpec& spec)
+{
+    // (the windows of ImageSpec's constructor, for the formats that hold none)
+    spec.x = spec.y = spec.full_x = spec.full_y = 0;
+    spec.width = spec.full_width = bounds.x2 - bounds.x1;
+    spec.height = spec.full_height = bounds.y2 - bounds.y1;
+    int partCropX = 0;
+    if (output.supports("origin") || output.supports("displaywindow")) {
+        // (in 64 bits: a window may end near INT_MAX, and the flip and the move sum two coordinates)
+        std::int64_t x = bounds.x1;
+        std::int64_t y = (std::int64_t)display.y1 + display.y2 - bounds.y2;
+        std::int64_t fullX = display.x1;
+        std::int64_t fullY = display.y1;
+        if (!output.supports("negativeorigin")) {
+            x -= fullX;
+            y -= fullY;
+            fullX = 0;
+            fullY = 0;
+            if ((x < 0) || (y < 0)) {
+                // Crop the data window to x >= 0 and y >= 0: the rows at the top are left out by the smaller height,
+                // and the columns at the left by the returned cropX (see encodePart()).
+                const std::int64_t cropX = (std::max)((std::int64_t)0, -x);
+                const std::int64_t cropY = (std::max)((std::int64_t)0, -y);
+                if ((cropX >= spec.width) || (cropY >= spec.height)) {
+                    // (see the hint of Clip To RoD; the alternative would be a black 1x1 image at (0,0))
+                    persistentErrorAndThrow(*this, string(output.format_name()) + " cannot hold negative coordinates, and the image is all left of or above the format");
+                }
+                partCropX = (int)cropX;
+                x += cropX;
+                spec.width -= (int)cropX;
+                y += cropY;
+                spec.height -= (int)cropY;
+            }
+        }
+        const std::int64_t fullWidth = (std::int64_t)display.x2 - display.x1;
+        const std::int64_t fullHeight = (std::int64_t)display.y2 - display.y1;
+        for (std::int64_t v : { x, y, x + spec.width, y + spec.height, fullX, fullY, fullWidth, fullHeight }) {
+            if ((v < INT_MIN) || (v > INT_MAX)) {
+                persistentErrorAndThrow(*this, string(output.format_name()) + ": the data or display window is out of the range of int");
+            }
+        }
+        spec.x = (int)x;
+        spec.y = (int)y;
+        spec.full_x = (int)fullX;
+        spec.full_y = (int)fullY;
+        spec.full_width = (int)fullWidth;
+        spec.full_height = (int)fullHeight;
+    }
+    if (output.supports("tiles")) {
+        int tileSize_i;
+        _tileSize->getValue(tileSize_i);
+        EParamTileSize tileSizeE = (EParamTileSize)tileSize_i;
+        switch (tileSizeE) {
+        case eParamTileSize64:
+            spec.tile_width = (std::min)(64, spec.full_width);
+            spec.tile_height = (std::min)(64, spec.full_height);
+            break;
+        case eParamTileSize128:
+            spec.tile_width = (std::min)(128, spec.full_width);
+            spec.tile_height = (std::min)(128, spec.full_height);
+            break;
+        case eParamTileSize256:
+            spec.tile_width = (std::min)(256, spec.full_width);
+            spec.tile_height = (std::min)(256, spec.full_height);
+            break;
+        case eParamTileSize512:
+            spec.tile_width = (std::min)(512, spec.full_width);
+            spec.tile_height = (std::min)(512, spec.full_height);
+            break;
+        case eParamTileSizeScanLineBased:
+        default:
+            break;
+        }
+    }
+
+    return partCropX;
+} // WriteOIIOPlugin::setPartWindows
+
 void
 WriteOIIOPlugin::beginEncodeParts(void* user_data,
                                   const string& filename,
@@ -1653,11 +1759,12 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
                                   const std::list<string>& planes,
                                   const bool packingRequired,
                                   const vector<int>& packingMapping,
-                                  const OfxRectI& bounds)
+                                  const map<int, OfxRectI>& viewsBounds)
 {
     assert((packingRequired && planes.size() == 1) || !packingRequired);
 
     assert(!viewsToRender.empty());
+    assert(viewsBounds.size() == viewsToRender.size());
     assert(user_data);
     WriteOIIOEncodePlanesData* data = (WriteOIIOEncodePlanesData*)user_data;
     data->filename = filename;
@@ -1738,8 +1845,28 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         break;
     } // switch
 
-    // Base spec with a stub nChannels
-    ImageSpec spec(bounds.x2 - bounds.x1, bounds.y2 - bounds.y1, 4, oiioBitDepth);
+    // Base spec with a stub nChannels and size (setPartWindows() below sets the windows of each part)
+    const OfxRectI& firstBounds = viewsBounds.begin()->second;
+    ImageSpec spec(firstBounds.x2 - firstBounds.x1, firstBounds.y2 - firstBounds.y1, 4, oiioBitDepth);
+    // The display window of every part (setPartWindows()): OpenEXR refuses a multi-part file whose parts have different
+    // display windows, a shared attribute (MultiPartOutputFile, overrideSharedAttributes false by default, OpenEXR
+    // ImfMultiPartOutputFile.h). With Clip To RoD, the bounds are the input RoDs and the display window is the format
+    // selected by the user; else it is the union of the bounds of the views (their formats: with Format Input in a host
+    // without the clip format, each view's format is its own RoD).
+    OfxRectI display = firstBounds;
+    for (map<int, OfxRectI>::const_iterator it = viewsBounds.begin(); it != viewsBounds.end(); ++it) {
+        Coords::rectBoundingBox(display, it->second, &display);
+    }
+    {
+        bool clipToRoD = false;
+        if (_clipToRoD && !_clipToRoD->getIsSecret()) {
+            _clipToRoD->getValue(clipToRoD);
+        }
+        if (clipToRoD) {
+            double formatPar;
+            getSelectedOutputFormat(time, viewsToRender.begin()->first, &display, &formatPar);
+        }
+    }
     {
         // the Metadata param (#81; it can't give the names that the other params set below, kMetadataPluginNames)
         string metadata;
@@ -1936,102 +2063,11 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         spec.attribute("PixelAspectRatio", pixelAspectRatio);
     }
 
-    // The data and display windows, for the formats that hold them (#81: they were set only for the formats that
-    // OpenImageIO writes with tiles, and a DPX or RLA file written with Clip To RoD, which GenericWriter shows when
-    // the format holds a display window, displayWindowSupportedByFormat(), had neither its origin nor its display
-    // window). One rule for every output format (#558):
-    // 1. the display window is the output format with Clip To RoD, else the data window (the bounds); y is flipped in
-    //    the display window (as ReadOIIO's specWindows() reads it back): the file's y is display.y1 + display.y2 - y;
-    // 2. a format that holds no negative origin also stores no display window origin (OpenImageIO has no query for
-    //    the latter, but its writers that hold negative origins, OpenEXR and RLA, are those that store full_x and
-    //    full_y; DPX stores only the data window offset and the display window size, OpenImageIO 3.2.3
-    //    dpxoutput.cpp:352-355, and TIFF and IFF no display window): both windows move so that the display window is
-    //    at (0,0), which keeps the image at its place in the display window;
-    // 3. what is still at negative coordinates there is out of the display window, and is cropped.
-    // Without Clip To RoD, the data window is the display window, which 2. only moves; with Clip To RoD and an output
-    // format at (0,0), 3. only crops.
-    if (data->output->supports("origin") || data->output->supports("displaywindow")) {
-        bool clipToRoD = false;
-        if (_clipToRoD && !_clipToRoD->getIsSecret()) {
-            _clipToRoD->getValue(clipToRoD);
-        }
-        OfxRectI display = bounds;
-        if (clipToRoD) {
-            // The bounds were set to the input RoD; the display window is the format selected by the user
-            double formatPar;
-            getSelectedOutputFormat(time, viewsToRender.empty() ? 0 : viewsToRender.begin()->first, &display, &formatPar);
-        }
-        // (in 64 bits: a window may end near INT_MAX, and the flip and the move sum two coordinates)
-        std::int64_t x = bounds.x1;
-        std::int64_t y = (std::int64_t)display.y1 + display.y2 - bounds.y2;
-        std::int64_t fullX = display.x1;
-        std::int64_t fullY = display.y1;
-        if (!data->output->supports("negativeorigin")) {
-            x -= fullX;
-            y -= fullY;
-            fullX = 0;
-            fullY = 0;
-            if ((x < 0) || (y < 0)) {
-                // Crop the data window to x >= 0 and y >= 0: the rows at the top are left out by the smaller height,
-                // and the columns at the left by data->cropX (see encodePart()).
-                const std::int64_t cropX = (std::max)((std::int64_t)0, -x);
-                const std::int64_t cropY = (std::max)((std::int64_t)0, -y);
-                if ((cropX >= spec.width) || (cropY >= spec.height)) {
-                    // (see the hint of Clip To RoD; the alternative would be a black 1x1 image at (0,0))
-                    persistentErrorAndThrow(*this, string(data->output->format_name()) + " cannot hold negative coordinates, and the image is all left of or above the format");
-                }
-                data->cropX = (int)cropX;
-                x += cropX;
-                spec.width -= (int)cropX;
-                y += cropY;
-                spec.height -= (int)cropY;
-            }
-        }
-        const std::int64_t fullWidth = (std::int64_t)display.x2 - display.x1;
-        const std::int64_t fullHeight = (std::int64_t)display.y2 - display.y1;
-        for (std::int64_t v : { x, y, x + spec.width, y + spec.height, fullX, fullY, fullWidth, fullHeight }) {
-            if ((v < INT_MIN) || (v > INT_MAX)) {
-                persistentErrorAndThrow(*this, string(data->output->format_name()) + ": the data or display window is out of the range of int");
-            }
-        }
-        spec.x = (int)x;
-        spec.y = (int)y;
-        spec.full_x = (int)fullX;
-        spec.full_y = (int)fullY;
-        spec.full_width = (int)fullWidth;
-        spec.full_height = (int)fullHeight;
-    }
-    if (data->output->supports("tiles")) {
-        int tileSize_i;
-        _tileSize->getValue(tileSize_i);
-        EParamTileSize tileSizeE = (EParamTileSize)tileSize_i;
-        switch (tileSizeE) {
-        case eParamTileSize64:
-            spec.tile_width = (std::min)(64, spec.full_width);
-            spec.tile_height = (std::min)(64, spec.full_height);
-            break;
-        case eParamTileSize128:
-            spec.tile_width = (std::min)(128, spec.full_width);
-            spec.tile_height = (std::min)(128, spec.full_height);
-            break;
-        case eParamTileSize256:
-            spec.tile_width = (std::min)(256, spec.full_width);
-            spec.tile_height = (std::min)(256, spec.full_height);
-            break;
-        case eParamTileSize512:
-            spec.tile_width = (std::min)(512, spec.full_width);
-            spec.tile_height = (std::min)(512, spec.full_height);
-            break;
-        case eParamTileSizeScanLineBased:
-        default:
-            break;
-        }
-    }
-
     assert(!planes.empty());
     switch (partsSplitting) {
     case eLayerViewsSinglePart: {
         data->specs.resize(1);
+        data->cropX.resize(1);
 
         ImageSpec partSpec = spec;
         TypeDesc tv(TypeDesc::STRING, viewsToRender.size());
@@ -2107,11 +2143,14 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
 
         partSpec.nchannels = channels.size();
         partSpec.channelnames = channels;
+        // (every view has the union of the windows)
+        data->cropX[0] = setPartWindows(*data->output, display, viewsBounds.at(viewsToRender.begin()->first), partSpec);
         data->specs[0] = partSpec;
         break;
     }
     case eLayerViewsSplitViews: {
         data->specs.resize(viewsToRender.size());
+        data->cropX.resize(viewsToRender.size());
 
         int specIndex = 0;
         for (map<int, string>::const_iterator view = viewsToRender.begin(); view != viewsToRender.end(); ++view) {
@@ -2172,6 +2211,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             partSpec.nchannels = channels.size();
             partSpec.channelnames = channels;
 
+            data->cropX[specIndex] = setPartWindows(*data->output, display, viewsBounds.at(view->first), partSpec);
             data->specs[specIndex] = partSpec;
             ++specIndex;
         } //  for (std::size_t v = 0; v < viewsToRender.size(); ++v) {
@@ -2179,6 +2219,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     }
     case eLayerViewsSplitViewsLayers: {
         data->specs.resize(viewsToRender.size() * planes.size());
+        data->cropX.resize(viewsToRender.size() * planes.size());
 
         int specIndex = 0;
         for (map<int, string>::const_iterator view = viewsToRender.begin(); view != viewsToRender.end(); ++view) {
@@ -2237,6 +2278,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
                 if (viewsToRender.size() > 1) {
                     partSpec.attribute("view", view->second);
                 }
+                data->cropX[specIndex] = setPartWindows(*data->output, display, viewsBounds.at(view->first), partSpec);
                 data->specs[specIndex] = partSpec;
 
                 ++specIndex;
@@ -2359,9 +2401,9 @@ WriteOIIOPlugin::encodePart(void* user_data,
     assert(user_data);
     WriteOIIOEncodePlanesData* data = (WriteOIIOEncodePlanesData*)user_data;
     const ImageSpec& spec = data->specs[planeIndex];
-    // (invert y; the rows above spec.height and the columns left of data->cropX are not written, see beginEncodeParts())
+    // (invert y; the rows above spec.height and the columns left of data->cropX are not written, see setPartWindows())
     const char* firstRow = (const char*)pixelData + (ptrdiff_t)(spec.height - 1) * (ptrdiff_t)rowBytes
-        + (ptrdiff_t)data->cropX * (ptrdiff_t)(sizeof(float) * pixelDataNComps);
+        + (ptrdiff_t)data->cropX[planeIndex] * (ptrdiff_t)(sizeof(float) * pixelDataNComps);
     if (data->makeTexture) {
         assert(planeIndex == 0);
         ImageSpec srcSpec(spec.width, spec.height, spec.nchannels, TypeDesc::FLOAT);
@@ -2611,7 +2653,7 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
                                                                     kSupportsXY,
                                                                     kSupportsAlpha,
                                                                     "scene_linear", "scene_linear", true);
-    // GenericWriter's Clip To RoD, in the formats that hold no negative coordinates (#81, see beginEncodeParts())
+    // GenericWriter's Clip To RoD, in the formats that hold no negative coordinates (#81, see setPartWindows())
     if (ParamDescriptor* clipToRoD = desc.getParamDescriptor(kParamClipToRoD)) {
         clipToRoD->setHint(clipToRoD->getPropertySet().propGetString(kOfxParamPropHint)
                            + "\nIn a format that holds no negative coordinates (e.g. DPX), the part of the image left of or "
