@@ -29,7 +29,8 @@ file extension name. Use the library's generic API instead:
 
 Add a format- or codec-specific case only when no generic solution exists (e.g. profile menus such as ProRes and
 DNxHD, bitstream constraints that an encoder doesn't enforce, or quality lists that OIIO can't query), and say why in
-a comment. The existing cases are listed in [#335](https://github.com/NatronGitHub/openfx-io/issues/335).
+a comment. Older code still has such cases without a reason (e.g. the MXF, MPEG-TS and MPEG codec lists of
+`codecCompatible()` in [`FFmpeg/WriteFFmpeg.cpp`](FFmpeg/WriteFFmpeg.cpp)): don't add to them or copy them.
 
 ## FFmpeg code
 
@@ -44,9 +45,8 @@ The tests are in [`tests/`](tests); [tests/README.md](tests/README.md) says how 
 
 To add a test, declare it in [`tests/CMakeLists.txt`](tests/CMakeLists.txt) (`io_test_program()` for the program,
 `io_test()` for the ctest test, or `io_render_test()` for a mode of `ofx_render_test`), and describe it in [tests/README.md](tests/README.md), which lists every test and
-its options. The tests will be split into `functional/`, `regression/` and `common/`, as the guide's [Tests][tests]
-section asks ([#499](https://github.com/NatronGitHub/openfx-io/issues/499)); until that lands, new tests go in
-`tests/` as now.
+its options. The guide's [Tests][tests] section asks for separate `functional/` and `regression/` directories (shared
+harness code at the root or in `common/`); openfx-io's tests are not split yet, so new tests go in `tests/`.
 
 ## Plug-in versions
 
