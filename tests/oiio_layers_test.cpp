@@ -9,6 +9,10 @@
  * And a single-part image whose multiView attribute is not an array of strings (#557): a float[5], which another
  * application or a hand-edited header can write in an EXR file (OpenEXR's floatvector). getLayers() must ignore it,
  * as for a file without views: it read the floats as ustrings, and crashed.
+ *
+ * And which subimages of a file ReadOIIO reads (getSpecsFromImageInput(), #563), from an ImageInput whose subimages have
+ * given names and views: the first, and a later one only if it has an oiio:subimagename or a view (a repeated name too),
+ * with each one's index in the file.
  */
 #include "../OIIO/ReadOIIO.cpp"
 
@@ -91,6 +95,67 @@ checkMultiViewNotStrings()
     }
 }
 
+// #563: an ImageInput whose subimages have the given (oiio:subimagename, view) pairs (empty: none), for
+// getSpecsFromImageInput()
+class FakeSubimagesInput : public ImageInput {
+public:
+    explicit FakeSubimagesInput(const vector<pair<string, string>>& subimages)
+        : _subimages(subimages)
+    {
+    }
+    const char* format_name() const override { return "fake"; }
+    bool open(const std::string& /*name*/, ImageSpec& newspec) override
+    {
+        const bool ok = seek_subimage(0, 0);
+        newspec = m_spec;
+        return ok;
+    }
+    bool close() override { return true; }
+    int current_subimage() const override { return _current; }
+    bool seek_subimage(int subimage, int miplevel) override
+    {
+        if ((subimage < 0) || (subimage >= (int)_subimages.size()) || (miplevel != 0)) {
+            return false;
+        }
+        _current = subimage;
+        m_spec = ImageSpec(8, 8, 3, TypeDesc::HALF);
+        if (!_subimages[subimage].first.empty()) {
+            m_spec.attribute("oiio:subimagename", _subimages[subimage].first);
+        }
+        if (!_subimages[subimage].second.empty()) {
+            m_spec.attribute("view", _subimages[subimage].second);
+        }
+        return true;
+    }
+    bool read_native_scanline(int /*subimage*/, int /*miplevel*/, int /*y*/, int /*z*/, void* /*data*/) override { return false; }
+
+private:
+    vector<pair<string, string>> _subimages;
+    int _current = 0;
+};
+
+// #563: the subimages that ReadOIIO reads from a file whose subimages have the (oiio:subimagename, view) pairs
+// subimages, as their indexes in the file (getSpecsFromImageInput(), which decodePlane() uses to read the subimage of a
+// layer): the first, and every later one with a name or a view
+static void
+checkLayerSubimages(const char* name, const vector<pair<string, string>>& subimages, const vector<int>& expected)
+{
+    FakeSubimagesInput in(subimages);
+    vector<ImageSpec> kept;
+    vector<int> indexes;
+    getSpecsFromImageInput(in, &kept, &indexes);
+    if ((indexes == expected) && (kept.size() == expected.size())) {
+        std::printf("  ok   %s\n", name);
+    } else {
+        string got;
+        for (int k : indexes) {
+            got += (got.empty() ? "" : ",") + std::to_string(k);
+        }
+        std::printf("  FAIL %s: subimages %s kept (%zu specs), expected %zu\n", name, got.c_str(), kept.size(), expected.size());
+        ++failures;
+    }
+}
+
 int
 main()
 {
@@ -129,6 +194,11 @@ main()
           { "R", "G", "B", "right.depth.Z" }, {},
           "Main/Color:0,1,2 Main/right.depth:3 ");
     checkMultiViewNotStrings();
+    checkLayerSubimages("pages without names (a pyramid or multi-page TIFF, an ICO file)", { { "", "" }, { "", "" }, { "", "" } }, { 0 });
+    checkLayerSubimages("named parts (OpenEXR)", { { "rgba", "" }, { "aov", "" }, { "depth", "" } }, { 0, 1, 2 });
+    checkLayerSubimages("an unnamed first subimage, then named layers (PSD)", { { "", "" }, { "bg", "" }, { "fg", "" } }, { 0, 1, 2 });
+    checkLayerSubimages("views of one part name", { { "rgba", "left" }, { "rgba", "right" } }, { 0, 1 });
+    checkLayerSubimages("a repeated name (a layer), and an unnamed page between named ones", { { "a", "" }, { "", "" }, { "b", "" }, { "a", "" }, { "c", "" } }, { 0, 2, 3, 4 });
     std::printf(failures ? "SOME LAYER TESTS FAILED\n" : "ALL LAYER TESTS PASSED\n");
     return failures ? 1 : 0;
 }

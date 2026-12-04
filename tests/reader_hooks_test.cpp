@@ -15,8 +15,6 @@
  *    support render scale (decode() always reads full-resolution pixels), so that
  *    GenericReader halves the image once per level (scalePixelData, buildMipMapLevel).
  *    Before the fix, level 2 or more dereferenced a null temporary buffer.
- *  - getMipmapLevel() (#72): a reader whose tiled file has MIP levels 1 and 2 gets the render scale of the level and
- *    windows in its coordinates; the output is the level, halved beyond the last level; not asked for an untiled file.
  *  - refreshFrameBounds() (#163) is only called when the part of the render window in the host's RoD is out of the
  *    frame bounds, not for a render window larger than an up-to-date RoD (e.g. a display window); also for a RoD one
  *    pixel larger than frame bounds at 1920 pixels, and near INT_MAX and INT_MIN (#532).
@@ -31,10 +29,12 @@
  *
  * And that a render into an output image without pixel data (a NULL kOfxImagePropData, #278), or with a render window
  * that is not in the output image (past it, or reversed: x1 > x2 or y1 > y2, #545), fails with an error message, without
- * calling decode().
+ * calling decode(); and that an empty render window (x1 == x2 or y1 == y2) renders without calling decode() (#568).
  *
- * And, near the limits of an int (#184), the render window rounded to 64x64 tiles for frame bounds near INT_MIN, and the
- * sequence frame of Loop, Bounce and Hold for a frame range of 4e9 frames and times out of the range of int.
+ * And the render window rounded to the file's tiles, on a grid that starts at the left edge and at the top (or bottom)
+ * edge of frame bounds that are not at (0, 0) (#564); and, near the limits of an int (#184), the render window rounded
+ * to 64x64 tiles for frame bounds near INT_MIN, and the sequence frame of Loop, Bounce and Hold for a frame range of
+ * 4e9 frames and times out of the range of int.
  *
  * And getClipPreferences() for an image sequence whose starting time is not its first frame
  * (issue #147): the PAR must be read from the first file of the sequence, looked up at the
@@ -145,10 +145,7 @@ struct MipmapContent {
     std::function<float(int x, int y, int c)> value;
     int tileWidth = 0; // the tile size that getFrameBounds() returns (0: no tiles)
     int tileHeight = 0;
-    // MIP levels (#72): the levels 1 to fileLevels that getMipmapLevel() reports, the frame bounds at that level
-    // (bounds must be on multiples of 2^fileLevels); levelValue gives their pixels, at (i, j) from the top left
-    unsigned int fileLevels = 0;
-    std::function<float(unsigned int level, int i, int j, int c)> levelValue;
+    bool tilesBottomUp = false; // isTileOrientationTopDown() returns false (the tiles start at the bottom edge)
 };
 MipmapContent gMipmapContent; // read by the mipmap test reader instances
 
@@ -190,8 +187,6 @@ public:
     std::vector<std::pair<std::string, double>> frameBoundsCalls;
     // refreshFrameBounds() calls
     int refreshCalls = 0;
-    // getMipmapLevel() calls
-    int mipmapLevelCalls = 0;
     // called from decode(), after recording
     std::function<void()> onDecode;
     // decode() throws (after recording and onDecode)
@@ -263,24 +258,6 @@ private:
 
             return;
         }
-        if (_content && (renderScale.x < 1.)) {
-            // a MIP level (#72, getMipmapLevel()): its pixels in the render window, black elsewhere
-            const unsigned int level = getLevelFromScale(renderScale.x);
-            const OfxRectI lb = levelBounds(level);
-            OfxRectI window;
-            if (clipToFile(renderWindow, lb, pixelData, bounds, pixelComponentCount, eBitDepthFloat, rowBytes, &window)) {
-                for (int y = window.y1; y < window.y2; ++y) {
-                    float* pix = (float*)((char*)pixelData + (ptrdiff_t)(y - bounds.y1) * rowBytes) + (ptrdiff_t)(window.x1 - bounds.x1) * pixelComponentCount;
-                    for (int x = window.x1; x < window.x2; ++x, pix += pixelComponentCount) {
-                        for (int c = 0; c < pixelComponentCount; ++c) {
-                            pix[c] = _content->levelValue(level, x - lb.x1, lb.y2 - 1 - y, c);
-                        }
-                    }
-                }
-            }
-
-            return;
-        }
         if (_content) {
             // a reader that doesn't support render scale: whatever the render scale, the render
             // window and the pixels are at full resolution, and GenericReader downscales them
@@ -346,21 +323,13 @@ private:
         return true;
     }
 
+    virtual bool isTileOrientationTopDown() const OVERRIDE FINAL { return !(_content && _content->tilesBottomUp); }
+
     virtual bool refreshFrameBounds(const std::string& /*filename*/, OfxTime /*time*/, int /*view*/) OVERRIDE FINAL
     {
         ++refreshCalls;
 
         return false;
-    }
-
-    // the data window of the MIP level `level` (see MipmapContent::fileLevels)
-    OfxRectI levelBounds(unsigned int level) const { return Coords::downscalePowerOfTwoSmallestEnclosing(_content->bounds, level); }
-
-    virtual unsigned int getMipmapLevel(const std::string& /*filename*/, OfxTime /*time*/, int /*view*/, const OfxRectI& /*frameBounds*/, unsigned int level) OVERRIDE FINAL
-    {
-        ++mipmapLevelCalls;
-
-        return (_content && (_content->fileLevels > 0)) ? (std::min)(level, _content->fileLevels) : 0;
     }
 
     virtual bool guessParamsFromFilename(const std::string& /*filename*/, std::string* colorspace, PreMultiplicationEnum* filePremult, PixelComponentEnum* components, int* componentCount) OVERRIDE FINAL
@@ -1785,10 +1754,10 @@ testTilesNearIntLimits(OfxPlugin* pTiles, const std::string& still)
             const OfxRectI window = { 2, frame.y1 + 10, 6, frame.y1 + 20 };
             r.plugin->records.clear();
             const OfxStatus st = r.renderWithRoD(frame, window, window);
-            // in the inverted Y (frameHeight - y), the window is rounded to the tiles (64 rows) and to the frame
-            // bounds: y1 to -2147483600 (the frame's y1), y2 to frameHeight - 2^31 = -2147483548. The x of the window
-            // is the frame's (as before #184 for top-down tiles: min(ceil(x1)) and max(floor(x2)) of the frame bounds).
-            const OfxRectI expected = { 0, -2147483600, 8, -2147483548 };
+            // the tiles (64 rows) start at the top edge of the frame (#564): the window, 80 to 90 rows below it, is
+            // rounded to the rows 64 to 128 below it, in the frame bounds: y1 to -2147483600 (the frame's y1), y2 to
+            // frame.y2 - 64 = -2147483564. The tiles are wider than the frame: x is the frame's.
+            const OfxRectI expected = { 0, -2147483600, 8, -2147483564 };
             const OfxRectI got = r.plugin->records.empty() ? OfxRectI { 0, 0, 0, 0 } : r.plugin->records.back().renderWindow;
             check(ok(st) && (r.plugin->records.size() == 1) && (got.x1 == expected.x1) && (got.y1 == expected.y1) && (got.x2 == expected.x2) && (got.y2 == expected.y2),
                   "render = %d, decode() window (%d, %d)-(%d, %d) (expected (%d, %d)-(%d, %d))", st, got.x1, got.y1, got.x2, got.y2,
@@ -1804,6 +1773,65 @@ testTilesNearIntLimits(OfxPlugin* pTiles, const std::string& still)
             check(ok(st) && (wrong == 0), "the window's pixels: %d wrong values", wrong);
         }
     }
+    gMipmapContent.tileWidth = gMipmapContent.tileHeight = 0;
+}
+
+// #564: the render window that GenericReader decodes into its buffer is rounded outwards to the file's tiles, on a grid
+// that starts at the left edge of the frame bounds, and at their top edge (top-down tiles, the default of
+// isTileOrientationTopDown(), as ReadOIIO's) or bottom edge, in the frame bounds. The grid started at x = 0 and at
+// y = frameHeight, and top-down tiles were rounded to the whole width of the frame (min and max swapped): the pixels
+// were right, but the whole width was decoded.
+void
+testTilesGrid(OfxPlugin* pTiles, const std::string& still)
+{
+    std::printf("==== the render window rounded to the tiles of frame bounds that are not at (0, 0) (#564) ====\n");
+    // 64x60, 16x16 tiles: 60 rows is not a multiple of 16, so the grids from the top and from the bottom differ
+    const OfxRectI frame = { 10, 7, 74, 67 };
+    const OfxRectI window = { 30, 40, 34, 44 };
+    gMipmapContent.bounds = frame;
+    gMipmapContent.value = [](int x, int y, int c) -> float { return (c == 3) ? 1.f : (float)(x + 100 * y + 10000 * c); };
+    gMipmapContent.tileWidth = gMipmapContent.tileHeight = 16;
+    const struct {
+        const char* what;
+        bool bottomUp;
+        OfxRectI expected;
+    } cases[] = {
+        // x: 20 to 24 pixels from the left edge, rounded to 16 to 32: 26 to 42; y: 23 to 27 rows below the top edge
+        // (67), rounded to 16 to 32: 35 to 51
+        { "top-down tiles", false, { 26, 35, 42, 51 } },
+        // y: 33 to 37 rows above the bottom edge (7), rounded to 32 to 48: 39 to 55
+        { "bottom-up tiles", true, { 26, 39, 42, 55 } },
+    };
+    for (const auto& c : cases) {
+        gMipmapContent.tilesBottomUp = c.bottomUp;
+        Reader r;
+        if (!r.create(pTiles, still)) {
+            ++gFailures;
+
+            continue;
+        }
+        // an UnPreMultiplied file: GenericReader decodes into its buffer (to premultiply it), whose window is
+        // rounded to the tiles (alpha is 1)
+        setParamInt(r.ctx, "filePremult", 2); // UnPreMultiplied
+        setParamInt(r.ctx, "outputPremult", 1); // PreMultiplied
+        r.plugin->records.clear();
+        const OfxStatus st = r.renderWithRoD(frame, window, window);
+        const OfxRectI& e = c.expected;
+        const OfxRectI got = r.plugin->records.empty() ? OfxRectI { 0, 0, 0, 0 } : r.plugin->records.back().renderWindow;
+        check(ok(st) && (r.plugin->records.size() == 1) && (got.x1 == e.x1) && (got.y1 == e.y1) && (got.x2 == e.x2) && (got.y2 == e.y2),
+              "%s: render = %d, decode() window (%d, %d)-(%d, %d) (expected (%d, %d)-(%d, %d))", c.what, st, got.x1, got.y1, got.x2, got.y2,
+              e.x1, e.y1, e.x2, e.y2);
+        int wrong = 0;
+        for (int y = window.y1; y < window.y2; ++y) {
+            for (int x = window.x1; x < window.x2; ++x) {
+                for (int k = 0; k < 4; ++k) {
+                    wrong += (r.outputPixel(window, x, y, k) != gMipmapContent.value(x, y, k)) ? 1 : 0;
+                }
+            }
+        }
+        check(ok(st) && (wrong == 0), "%s: the window's pixels: %d wrong values", c.what, wrong);
+    }
+    gMipmapContent.tilesBottomUp = false;
     gMipmapContent.tileWidth = gMipmapContent.tileHeight = 0;
 }
 
@@ -2120,6 +2148,36 @@ testRenderWindowNotInImage(OfxPlugin* pTiles, const std::string& still)
     r.plugin->throwInDecode = false;
 }
 
+// 9. An empty render window (#568): x1 == x2 or y1 == y2, in the output image (valid: "Regions are x1 <= x < x2",
+// ofxCore.h:988-990, an empty set). There is nothing to write: render() succeeds without calling decode(), which got
+// the empty window (at scale 1, to write it into the output image; at scale 1/2, into GenericReader's buffer, a
+// zero-size allocation), and which the readers were not tested with.
+void
+testEmptyRenderWindow(OfxPlugin* pDefault, const std::string& still)
+{
+    std::printf("==== an empty render window (#568) ====\n");
+    const OfxRectI frame = { 0, 0, kWidth, kHeight };
+    for (unsigned int level : { 0u, 1u }) {
+        // (in the image, kWidth x kHeight at the level: x1 and y1 in [0, size), x2 and y2 in (0, size])
+        const int w = kWidth >> level, h = kHeight >> level;
+        const OfxRectI windows[] = { { w / 2, 0, w / 2, h }, { 0, h / 2, w, h / 2 }, { 1, 1, 1, 1 } };
+        for (const OfxRectI& win : windows) {
+            Reader r;
+            if (!r.create(pDefault, still)) {
+                ++gFailures;
+
+                return;
+            }
+            r.plugin->records.clear();
+            OfxRectD rod;
+            OfxRectI bounds;
+            const OfxStatus st = (level == 0) ? r.renderWithRoD(frame, frame, win) : r.renderAtScale(1., level, win, 0.f, &rod, &bounds);
+            check(ok(st) && r.plugin->records.empty(), "scale 1/%d, render window %d,%d,%d,%d: render = %d, decode() called %zu time(s) (expected 0)",
+                  1 << level, win.x1, win.y1, win.x2, win.y2, st, r.plugin->records.size());
+        }
+    }
+}
+
 // 3. downscaling by GenericReader for a reader that doesn't support render scale (issue #104)
 
 // floor(a / 2^l) and ceil(a / 2^l)
@@ -2356,84 +2414,6 @@ testMipmap(OfxPlugin* pMipmap, const std::string& still)
     }
 }
 
-// The MIP level hook (#72): a reader whose file has MIP levels 1 and 2 (GenericReaderPlugin::getMipmapLevel()), at
-// render scales 1/2, 1/4 and 1/8. decode() gets the render scale of the level (1/2, 1/4, then 1/4 again) and a window
-// in its pixel coordinates; the output is the level's pixels, halved once at scale 1/8 with GenericReader's 2x2 box.
-// Also for a render window of the bottom right pixel only, and at scale 1 (level 0). The hook is called only for a
-// file that getFrameBounds() reports tiled: without tiles, the same reader is not asked, and level 0 is halved.
-void
-testMipmapLevels(OfxPlugin* pMipmap, const std::string& still)
-{
-    std::printf("==== render scale 1/2, 1/4, 1/8 with a reader that reads MIP levels (#72) ====\n");
-    const float kFill = -7.f;
-    // frame bounds on multiples of 4 (the levels are exact), at the origin and off it
-    const OfxRectI frames[] = { { 0, 0, 16, 8 }, { 4, 4, 20, 12 } };
-    for (const bool tiled : { true, false }) {
-        for (const OfxRectI& frame : frames) {
-            gMipmapContent.bounds = frame;
-            gMipmapContent.value = [](int x, int y, int c) -> float { return (c == 3) ? 1.f : (float)(x + 2 * y + c); };
-            gMipmapContent.fileLevels = 2;
-            gMipmapContent.levelValue = [](unsigned int level, int i, int j, int c) -> float {
-                return (c == 3) ? 1.f : (float)(100 * level + i + 10 * j + 0.5 * c);
-            };
-            gMipmapContent.tileWidth = gMipmapContent.tileHeight = tiled ? 4 : 0;
-            for (unsigned int level = 0; level <= 3; ++level) {
-                const unsigned int m = tiled ? (std::min)(level, 2u) : 0; // the level read
-                // the expected image: level m, halved level - m times
-                const OfxRectI lb = Coords::downscalePowerOfTwoSmallestEnclosing(frame, m);
-                MipmapContent levelContent;
-                levelContent.bounds = lb;
-                levelContent.value = [m, lb](int x, int y, int c) -> float {
-                    return (m == 0) ? gMipmapContent.value(x, y, c) : gMipmapContent.levelValue(m, x - lb.x1, lb.y2 - 1 - y, c);
-                };
-                const RefImage ref = referencePyramid(levelContent, level - m)[level - m];
-                const OfxRectI ob = Coords::downscalePowerOfTwoSmallestEnclosing(frame, level);
-                for (const OfxRectI& rw : { ob, OfxRectI { ob.x2 - 1, ob.y1, ob.x2, ob.y1 + 1 } }) {
-                    char what[256];
-                    std::snprintf(what, sizeof(what), "%s, scale 1/%d, frame (%d,%d)-(%d,%d), render window (%d,%d)-(%d,%d)", tiled ? "tiled" : "not tiled",
-                                  1 << level, frame.x1, frame.y1, frame.x2, frame.y2, rw.x1, rw.y1, rw.x2, rw.y2);
-                    Reader r;
-                    if (!r.create(pMipmap, still)) {
-                        ++gFailures;
-                        continue;
-                    }
-                    OfxRectD rod = { 0., 0., 0., 0. };
-                    OfxRectI bounds = { 0, 0, 0, 0 };
-                    std::fflush(stdout); // in case it crashes
-                    const OfxStatus st = r.renderAtScale(1., level, rw, kFill, &rod, &bounds);
-                    check(ok(st), "%s: render = %d", what, st);
-                    if (!ok(st)) {
-                        continue;
-                    }
-                    check(rod.x1 == frame.x1 && rod.y1 == frame.y1 && rod.x2 == frame.x2 && rod.y2 == frame.y2,
-                          "%s: the RoD (%g,%g)-(%g,%g) is the full-resolution frame bounds", what, rod.x1, rod.y1, rod.x2, rod.y2);
-                    check((r.plugin->mipmapLevelCalls > 0) == (tiled && (level > 0)), "%s: getMipmapLevel() called %d times", what, r.plugin->mipmapLevelCalls);
-                    const double s = 1. / (1 << m);
-                    const bool decodeOk = (r.plugin->records.size() == 1) && (r.plugin->records[0].renderScale.x == s) && (r.plugin->records[0].renderScale.y == s);
-                    check(decodeOk, "%s: decode() called once, at the scale of level %u", what, m);
-                    int bad = 0;
-                    for (int y = bounds.y1; y < bounds.y2; ++y) {
-                        for (int x = bounds.x1; x < bounds.x2; ++x) {
-                            const bool inside = rw.x1 <= x && x < rw.x2 && rw.y1 <= y && y < rw.y2;
-                            for (int c = 0; c < 4; ++c) {
-                                const float v = r.outputPixel(bounds, x, y, c);
-                                const double expected = inside ? ref.v[ref.index(x, y, c)] : kFill;
-                                if (!closeEnough(v, expected) && (++bad <= 3)) {
-                                    std::printf("    (%d,%d) channel %d: %g, expected %g\n", x, y, c, v, expected);
-                                }
-                            }
-                        }
-                    }
-                    check(bad == 0, "%s: the pixels of level %u%s, the window only (%d mismatches)", what, m, (m < level) ? ", halved" : "", bad);
-                }
-            }
-        }
-    }
-    gMipmapContent.fileLevels = 0;
-    gMipmapContent.levelValue = nullptr;
-    gMipmapContent.tileWidth = gMipmapContent.tileHeight = 0;
-}
-
 } // namespace
 
 int
@@ -2487,16 +2467,17 @@ main(int argc, char** argv)
     testDecodePlane(pMultiPlanar, still, video);
     testOpaquePlanes(pMultiPlanar, still);
     testMipmap(pMipmap, still);
-    testMipmapLevels(pMipmap, still);
     testRefreshFrameBounds(pTiles, still);
     testRefreshFrameBoundsPar(pTiles, prefix);
     testRefreshFrameBoundsIntLimits(pTiles, still);
+    testTilesGrid(pTiles, still);
     testTilesNearIntLimits(pTiles, still);
     testSequenceTimeIntLimits(pDefault, video);
     testClipToFileHelper();
     testOpaqueClip(pClip, still);
     testNullPixelData(pDefault, still);
     testRenderWindowNotInImage(pTiles, still);
+    testEmptyRenderWindow(pDefault, still);
 
     pDefault->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     pFrameVarying->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);

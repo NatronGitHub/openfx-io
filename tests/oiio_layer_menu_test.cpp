@@ -30,6 +30,11 @@
  * isIdentity() read the menu without its lock: the assert on the menu's size in decodePlane() may fail, and
  * ThreadSanitizer (ctest test-oiio-layer-menu-tsan) reports the data race.
  *
+ * And which subimages are layers (#563): a subimage after the first is a layer only if it has an oiio:subimagename or
+ * a view. A pyramid TIFF (4 pages that halve) and a multi-page TIFF (3 pages of the same size), whose pages have no
+ * names, have one layer, their first page (tests/nuke); each page was a layer (Part1.Color...). A 2-part OpenEXR file
+ * with named parts has both.
+ *
  * Usage: oiio_layer_menu_test <scratch dir>   (needs $OCIO, see tests/CMakeLists.txt)
  * Exit status: 0 = all checks passed.
  */
@@ -42,6 +47,7 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -105,6 +111,36 @@ nLayerOptions(Effect& ctx)
     pGetDimension(PH(ctx.params.at("outputLayer").props), kOfxParamPropChoiceOption, &n);
 
     return n;
+}
+
+// a file of RGB subimages of the given sizes, named by names (if not empty); false if it can't be written
+bool
+writeSubimages(const std::string& path, const std::vector<std::pair<int, int>>& sizes, const std::vector<std::string>& names = { })
+{
+    std::vector<OIIO::ImageSpec> specs;
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        OIIO::ImageSpec spec(sizes[i].first, sizes[i].second, 3, OIIO::TypeDesc::FLOAT);
+        if (!names.empty()) {
+            spec.attribute("oiio:subimagename", names[i]);
+            if (i > 0) {
+                spec.channelnames = { names[i] + ".R", names[i] + ".G", names[i] + ".B" };
+            }
+        }
+        specs.push_back(spec);
+    }
+    auto out = OIIO::ImageOutput::create(path);
+    bool written = out && out->supports("multiimage") && out->open(path, (int)specs.size(), specs.data());
+    for (std::size_t i = 0; written && (i < specs.size()); ++i) {
+        const std::vector<float> pix((size_t)specs[i].width * specs[i].height * 3, 0.5f);
+        written = ((i == 0) || out->open(path, specs[i], OIIO::ImageOutput::AppendSubimage)) && out->write_image(OIIO::TypeDesc::FLOAT, pix.data());
+    }
+    if (!out || !out->close() || !written) {
+        std::printf("  cannot write %s: %s\n", path.c_str(), out ? out->geterror().c_str() : OIIO::geterror().c_str());
+
+        return false;
+    }
+
+    return true;
 }
 
 } // namespace
@@ -284,6 +320,31 @@ main(int argc,
             }
             check(wrongIdentities == 0 && wrongMenus == 0, "diffuse layer: %d isIdentity, %d menus rebuilt (%d not an identity on the diffuse plane, %d wrong menus)",
                   (int)identities, rebuilds - before, (int)wrongIdentities, wrongMenus);
+
+            std::printf("==== ReadOIIO: subimages that are layers, and pages that are not (#563) ====\n");
+            const struct {
+                const char* what;
+                std::string path;
+                std::vector<std::pair<int, int>> sizes;
+                std::vector<std::string> names;
+                int layers;
+            } files[] = {
+                { "a pyramid TIFF (4 pages that halve, no names)", dir + "/pyramid.tif", { { 64, 48 }, { 32, 24 }, { 16, 12 }, { 8, 6 } }, { }, 1 },
+                { "a multi-page TIFF (3 pages of the same size, no names)", dir + "/pages.tif", { { 32, 32 }, { 32, 32 }, { 32, 32 } }, { }, 1 },
+                { "a 2-part OpenEXR file (parts rgba and aov)", dir + "/parts.exr", { { 32, 32 }, { 32, 32 } }, { "rgba", "aov" }, 2 },
+            };
+            for (const auto& f : files) {
+                if (!writeSubimages(f.path, f.sizes, f.names)) {
+                    check(false, "%s: write it", f.what);
+                    continue;
+                }
+                {
+                    HostWrite lock;
+                    fileParam.ov.s = { f.path };
+                }
+                const bool changed = ok(instanceChanged(p, inst, kOfxImageEffectFileParamName));
+                check(changed && (nLayerOptions(ctx) == f.layers), "%s: %d layer(s) in the menu (expected %d)", f.what, nLayerOptions(ctx), f.layers);
+            }
         }
         if (created) {
             p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
