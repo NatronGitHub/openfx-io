@@ -1,4 +1,6 @@
-"""The multi-resolution sample files of the parity tests (cases.py).
+"""The sample files of the parity tests (cases.py).
+
+The multi-resolution files:
 
 They are written at test time, with OpenImageIO's Python module and, for
 some, maketx or exrmaketiled, so that no binary file is committed. Every
@@ -187,6 +189,35 @@ def _exrmaketiled(size, level_mode):
     return write
 
 
+CHANNELS_SIZE = (16, 8)
+
+
+def _channels(names, alpha=None, depth=None):
+    """A file of one channel, or of a channel and alpha, named names.
+
+    The first channel is a ramp in x, (x + 0.5) / width; the alpha channel
+    (if alpha is its value) is constant. 16-bit striped TIFF, 8-bit PNG and
+    PNM, half float OpenEXR (by the extension), unless depth is given.
+    """
+    def write(path):
+        width, height = CHANNELS_SIZE
+        ext = os.path.splitext(path)[1]
+        fmt = depth or {".tif": "uint16", ".exr": "half"}.get(ext, "uint8")
+        spec = oiio.ImageSpec(width, height, len(names), fmt)
+        spec.channelnames = tuple(names)
+        spec.alpha_channel = len(names) - 1 if alpha is not None else -1
+        img = np.zeros((height, width, len(names)), np.float32)
+        img[..., 0] = (np.arange(width, dtype=np.float32) + .5) / width
+        if alpha is not None:
+            img[..., -1] = alpha
+        out = oiio.ImageOutput.create(path)
+        if (out is None or not out.open(path, spec)
+                or not out.write_image(img) or not out.close()):
+            raise RuntimeError("%s: %s" % (path, out.geterror() if out
+                                           else oiio.geterror()))
+    return write
+
+
 # name -> (writer(path), the tool it needs or None, description)
 SAMPLES = {
     "pyramid.tif": (_pyramid(EVEN), None,
@@ -216,6 +247,22 @@ SAMPLES = {
                                     display=(0, 0) + EVEN), None,
                            "the same, its data window at 7,9 (odd, from the"
                            " top left)"),
+    # one channel, or a channel and alpha (cases.py: "channels")
+    "one_Y.exr": (_channels(["Y"]), None, "OpenEXR, Y (luminance)"),
+    "one_R.exr": (_channels(["R"]), None, "OpenEXR, R"),
+    "one_G.exr": (_channels(["G"]), None, "OpenEXR, G"),
+    "one_B.exr": (_channels(["B"]), None, "OpenEXR, B"),
+    "one_A.exr": (_channels(["A"]), None, "OpenEXR, A"),
+    "one_Z.exr": (_channels(["Z"]), None, "OpenEXR, Z (depth)"),
+    "one_mask.exr": (_channels(["mask"]), None, "OpenEXR, a channel mask"),
+    "grey.tif": (_channels(["Y"]), None, "grey 16-bit striped TIFF"),
+    "grey.png": (_channels(["Y"]), None, "grey 8-bit PNG"),
+    "grey16.png": (_channels(["Y"], depth="uint16"), None, "grey 16-bit PNG"),
+    "greyA.png": (_channels(["Y", "A"], alpha=1.), None,
+                  "grey and alpha 8-bit PNG (opaque: the reference doesn't"
+                  " premultiply a PNG file, ReadOIIO does)"),
+    "YA.exr": (_channels(["Y", "A"], alpha=.5), None, "OpenEXR, Y and A"),
+    "RA.exr": (_channels(["R", "A"], alpha=.5), None, "OpenEXR, R and A"),
 }
 
 

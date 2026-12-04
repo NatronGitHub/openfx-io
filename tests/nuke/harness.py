@@ -110,11 +110,15 @@ class Image:
     """An RGBA float image and its bounds, in pixels from the bottom left.
 
     `pixels` is an array of rows from the bottom, (y2 - y1, x2 - x1, 4).
+    `comps` is the components of the image ("RGBA", "RGB" or "Alpha"): of
+    ReadOIIO's output, or those that the reference's Read node channels map
+    to (reference_components()).
     """
 
-    def __init__(self, bounds, pixels):
+    def __init__(self, bounds, pixels, comps=None):
         self.bounds = tuple(int(v) for v in bounds)
         self.pixels = pixels
+        self.comps = comps
 
     def at(self, x, y):
         """The RGBA pixel at (x, y), 0 outside the bounds."""
@@ -150,10 +154,13 @@ def read_exr(path):
 
 
 # The script of the reference, run as `<host> --nc --safe -t script FILE
-# OUTDIR SCALE...`: a Read node of FILE, made as the user would (createNode,
-# then the file as typed), raw (no colour conversion), written to OpenEXR
-# at each scale by a Write node. ref.json gets, at each scale, the Read
-# node's channels, format and bounding box, and the image file.
+# OUTDIR [--not-raw] SCALE...`: a Read node of FILE, made as the user would
+# (createNode, then the file as typed), raw (no colour conversion; with
+# --not-raw, its default colour space, linear for an OpenEXR file: its raw
+# mode also leaves a luminance channel in red only, where the default mode
+# makes it grey), written to OpenEXR at each scale by a Write node. ref.json
+# gets, at each scale, the Read node's channels, format and bounding box, and
+# the image file.
 REFERENCE_SCRIPT = """\
 import json
 import os
@@ -162,6 +169,9 @@ import sys
 import nuke
 
 path, outdir, scales = sys.argv[1], sys.argv[2], sys.argv[3:]
+raw = scales[:1] != ["--not-raw"]
+if not raw:
+    scales = scales[1:]
 root = nuke.root()
 read = nuke.createNode("Read", inpanel=False)
 read["file"].fromUserText(path)
@@ -177,7 +187,7 @@ def state(node):
 
 result = {"knobs": {k: v.toScript() for k, v in read.knobs().items()},
           "default": state(read), "renders": {}}
-read["raw"].setValue(True)
+read["raw"].setValue(raw)
 write = nuke.nodes.Write(inputs=[read])
 write["file_type"].setValue("exr")
 write["raw"].setValue(True)
@@ -230,8 +240,8 @@ def check_reference(reference, work):
                              log))
 
 
-def run_reference(reference, path, case_dir):
-    """Reads path with the reference at every scale.
+def run_reference(reference, path, case_dir, raw=True):
+    """Reads path with the reference at every scale (raw: REFERENCE_SCRIPT).
 
     Returns:
         The ref.json dict, with each render's "image" (an Image, or None).
@@ -245,6 +255,7 @@ def run_reference(reference, path, case_dir):
     log = os.path.join(case_dir, "ref.log")
     status = run_command(wrapped([reference] + REFERENCE_ARGS
                                  + [script, path, case_dir]
+                                 + ([] if raw else ["--not-raw"])
                                  + ["%g" % s for s in SCALES]),
                          log, REFERENCE_TIMEOUT, cwd=case_dir)
     if status != 0 or not os.path.exists(result_path):
@@ -258,8 +269,12 @@ def run_reference(reference, path, case_dir):
     return result
 
 
-def run_reader(hostdemo, plugin_path, path, scale, case_dir):
+def run_reader(hostdemo, plugin_path, path, scale, case_dir,
+               all_components=False):
     """Reads path with ReadOIIO in hostDemo at a render scale.
+
+    all_components: the host supports RGB and Alpha images too, so that the
+    output has ReadOIIO's own components (else hostDemo maps them to RGBA).
 
     Returns:
         Its Image, or None if it rendered nothing.
@@ -273,7 +288,8 @@ def run_reader(hostdemo, plugin_path, path, scale, case_dir):
         "-p", READER, "-c", "general", "-d", "float", "--format", "pfm",
         "--frames", "0", "--scale", "%g" % scale,
         "--report", name + ".json", "-o", name,
-        "-s", "filename=%s" % path])
+        "-s", "filename=%s" % path]
+        + (["--components", "rgba,rgb,alpha"] if all_components else []))
     env = dict(os.environ, OFX_PLUGIN_PATH=plugin_path, OCIO=TEST_OCIO)
     log = os.path.join(case_dir, name + ".log")
     status = run_command(command, log, HOSTDEMO_TIMEOUT, cwd=case_dir,
@@ -291,11 +307,29 @@ def run_reader(hostdemo, plugin_path, path, scale, case_dir):
     x1, y1, x2, y2 = output["bounds"]
     color = read_pfm(os.path.join(case_dir, output["files"][0]))
     pixels = np.zeros((y2 - y1, x2 - x1, 4), np.float32)
-    pixels[..., :3] = color[..., :3]
+    if output.get("comps") == "Alpha":
+        # (an Alpha image is one "Pf" file: alpha, no color)
+        pixels[..., 3] = color[..., 0]
+    else:
+        pixels[..., :3] = color[..., :3]
     if len(output["files"]) > 1:
         pixels[..., 3] = read_pfm(os.path.join(
             case_dir, output["files"][1]))[..., 0]
-    return Image((x1, y1, x2, y2), pixels)
+    return Image((x1, y1, x2, y2), pixels, output.get("comps"))
+
+
+def reference_components(ref):
+    """The OFX components of the reference's Read node, from its channels.
+
+    The channels of the rgba layer that it has: alpha only is "Alpha", red,
+    green or blue (some or all) and alpha "RGBA", red, green or blue without
+    alpha "RGB"; None if it has none of them (e.g. depth.Z only).
+    """
+    channels = set(ref["default"]["channels"])
+    color = channels & {"rgba.red", "rgba.green", "rgba.blue"}
+    if not color:
+        return "Alpha" if "rgba.alpha" in channels else None
+    return "RGBA" if "rgba.alpha" in channels else "RGB"
 
 
 def intersection(a, b):
@@ -401,7 +435,9 @@ def run_case(reference, hostdemo, plugin_path, case, work):
         path = samples.write_sample(case["sample"], work)
     except (OSError, RuntimeError, subprocess.SubprocessError) as ex:
         raise CaseError("cannot write %s: %s" % (case["sample"], ex)) from ex
-    ofx = {s: run_reader(hostdemo, plugin_path, path, s, case_dir)
+    ofx = {s: run_reader(hostdemo, plugin_path, path, s, case_dir,
+                         all_components=case.get("channels", False))
            for s in SCALES}
-    ref = run_reference(reference, path, case_dir)
+    ref = run_reference(reference, path, case_dir,
+                        raw=case.get("raw", True))
     return ref, ofx

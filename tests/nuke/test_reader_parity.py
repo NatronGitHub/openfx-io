@@ -6,7 +6,11 @@ must read a file as the tests/nuke reference does:
   a size that doesn't halve exactly: an accepted difference, cases.py);
 - level: the same stored level (samples.py: blue = level / 8), for the
   samples with these markers;
-- pixels: the same red, green and alpha where both images are defined
+- components (the "channels" cases, at scale 1): ReadOIIO's output
+  components are those of the reference's channels (Alpha for alpha only,
+  RGB for colour channels, RGBA for colour and alpha);
+- pixels: the same red, green and alpha (all four channels for the
+  "channels" cases) where both images are defined
   (for a data window smaller than the display window, at proxy scales: in
   the interior of the scaled data window);
 - edge (the same windows, at proxy scales): the outer row and column of
@@ -30,6 +34,8 @@ import samples  # noqa: E402
 def _checks(case, scale):
     """The checks of a case at a scale."""
     checks = ["bounds", "pixels"]
+    if case.get("channels") and scale == 1.:
+        checks.append("components")
     if case.get("markers"):
         checks.append("level")
     if case.get("window") and scale != 1.:
@@ -106,6 +112,11 @@ def test_parity(case, scale, check, renderer):
             % (ref_level, ofx_level))
     elif check == "edge":
         _check_edge(ref, scale, ofx_image)
+    elif check == "components":
+        expected = harness.reference_components(ref)
+        assert ofx_image.comps == expected, (
+            "components: reference %r (channels %r), ReadOIIO %r"
+            % (expected, ref["default"]["channels"], ofx_image.comps))
     else:
         region = None
         if case.get("window") and scale != 1.:
@@ -113,7 +124,10 @@ def test_parity(case, scale, check, renderer):
             # difference (cases.py)
             x1, y1, x2, y2 = harness.scaled_data_window(ref, scale)
             region = (x1 + 1, y1 + 1, x2 - 1, y2 - 1)
-        worst, where = harness.compare_images(ref_image, ofx_image, "rga",
-                                              region)
+        # (the samples of several channels have blue markers, compared by the
+        # "level" check; the channels cases compare all four)
+        worst, where = harness.compare_images(
+            ref_image, ofx_image, "rgba" if case.get("channels") else "rga",
+            region)
         assert worst <= case["tolerance"], (
             "max diff %.3g > %.3g at %s" % (worst, case["tolerance"], where))

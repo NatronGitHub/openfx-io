@@ -23,6 +23,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cctype> // std::isdigit
 #include <climits>
 #include <cmath>
@@ -453,8 +454,10 @@ private:
 
     static void getLayers(const vector<ImageSpec>& subimages, ViewsLayersMap* layersMap, LayersUnionVect* layersUnion);
 
-    // builds the layers menu and updates _outputLayerMenu, to be called from restoreState
-    void buildOutputLayerMenu(const vector<ImageSpec>& subimages);
+    // builds the layers menu and updates _outputLayerMenu, to be called from restoreState; returns whether the saved
+    // Output Layer was "Color.Alpha", which is no longer an option because the file's Color layer is one channel that
+    // is not alpha (see restoreStateFromParams())
+    bool buildOutputLayerMenu(const vector<ImageSpec>& subimages);
 
     // retrieve the config used to open the file
     void getConfig(ImageSpec* config) const;
@@ -488,6 +491,9 @@ private:
     // fails with a message, and the host aborts it and renders again (ofxThreadSafety.rst).
     IOMutex _outputLayerMenuMutex;
     LayersUnionVect _outputLayerMenu;
+
+    // restoreStateFromParams() was called: its first call is the one from createInstance, with the saved params
+    bool _stateRestored = false;
 };
 
 ReadOIIOPlugin::ReadOIIOPlugin(OfxImageEffectHandle handle,
@@ -536,6 +542,101 @@ ReadOIIOPlugin::~ReadOIIOPlugin()
 {
 }
 
+// What the color plane gets from a layer of one channel, by the name of the channel (as getImageLayers() writes it:
+// "R", "G", "B", "A", "Z", or the name in the file), as the reference host reads a file of one channel (tests/nuke):
+// a channel is never alpha only because it is alone. A channel named A (or alpha), or the file's alpha channel
+// (ImageSpec::alpha_channel), is Alpha. R, G or B is that color, the other two 0. Any other channel is grey, its value
+// in R, G and B: Y (luminance; OpenImageIO also names Y the only channel of a grey TIFF, PNG, JPEG or PNM file, which
+// the reference reads into red only, but a maintainer decision of 2026-12-04 keeps grey for any Y), I, and a channel
+// of another layer (Z, a mask), which is data that the user wants to see. (ReadOIIO 2.0, in Natron 2.5.0, made every
+// layer of one channel Alpha.)
+enum SingleChannelEnum {
+    eSingleChannelAlpha,
+    eSingleChannelRed,
+    eSingleChannelGreen,
+    eSingleChannelBlue,
+    eSingleChannelGrey,
+};
+
+static SingleChannelEnum
+singleChannelKind(const string& channelName,
+                  bool isFileAlpha)
+{
+    if (isFileAlpha || (channelName == "A")) {
+        return eSingleChannelAlpha;
+    } else if (channelName == "R") {
+        return eSingleChannelRed;
+    } else if (channelName == "G") {
+        return eSingleChannelGreen;
+    } else if (channelName == "B") {
+        return eSingleChannelBlue;
+    }
+
+    return eSingleChannelGrey;
+}
+
+// R, G and B (decodePlane()'s channel indexes: a channel's index + kXChannelFirst, or 0 for the constant 0) of a
+// color plane whose only color channel is `channel` (its index + kXChannelFirst), of the given kind: an Alpha channel
+// has no color (0, 0, 0)
+static std::array<int, 3>
+singleChannelRGB(SingleChannelEnum kind,
+                 int channel)
+{
+    return { ((kind == eSingleChannelGrey) || (kind == eSingleChannelRed)) ? channel : 0,
+             ((kind == eSingleChannelGrey) || (kind == eSingleChannelGreen)) ? channel : 0,
+             ((kind == eSingleChannelGrey) || (kind == eSingleChannelBlue)) ? channel : 0 };
+}
+
+// The kind of channel i of a layer (singleChannelKind()); subimages: the specs of the file (their alpha_channel), or
+// null to decide by the name only
+static SingleChannelEnum
+layerChannelKind(const LayerChannelIndexes& layer,
+                 std::size_t i,
+                 const vector<ImageSpec>* subimages)
+{
+    assert(i < layer.channelNames.size() && i < layer.channelIndexes.size());
+    const bool isFileAlpha = subimages && (layer.subImageIdx >= 0) && (layer.subImageIdx < (int)subimages->size())
+        && ((*subimages)[layer.subImageIdx].alpha_channel == layer.channelIndexes[i]);
+
+    return singleChannelKind(layer.channelNames[i], isFileAlpha);
+}
+
+// The index in a layer of two channels of its alpha channel, if the other one is not alpha (grey and alpha, e.g. Y
+// and A of a PNG or TIFF file, or a color and alpha: R and A), else -1
+static int
+colorAndAlphaIndex(const LayerChannelIndexes& layer,
+                   const vector<ImageSpec>* subimages)
+{
+    if (layer.channelNames.size() != 2) {
+        return -1;
+    }
+    const bool alpha0 = (layerChannelKind(layer, 0, subimages) == eSingleChannelAlpha);
+    const bool alpha1 = (layerChannelKind(layer, 1, subimages) == eSingleChannelAlpha);
+
+    return (alpha0 == alpha1) ? -1 : (alpha1 ? 1 : 0);
+}
+
+// The output components of a layer, from its channels: one alpha channel is Alpha, one other channel RGB
+// (singleChannelKind()), a color or grey channel and alpha RGBA, two other channels XY, three channels RGB, and four
+// or more RGBA. subimages: as in layerChannelKind().
+static PixelComponentEnum
+layerComponents(const LayerChannelIndexes& layer,
+                const vector<ImageSpec>* subimages)
+{
+    switch (layer.channelNames.size()) {
+    case 0:
+        return ePixelComponentNone;
+    case 1:
+        return (layerChannelKind(layer, 0, subimages) == eSingleChannelAlpha) ? ePixelComponentAlpha : ePixelComponentRGB;
+    case 2:
+        return (colorAndAlphaIndex(layer, subimages) >= 0) ? ePixelComponentRGBA : ePixelComponentXY;
+    case 3:
+        return ePixelComponentRGB;
+    default:
+        return ePixelComponentRGBA;
+    }
+}
+
 void
 ReadOIIOPlugin::changedParam(const InstanceChangedArgs& args,
                              const string& paramName)
@@ -566,18 +667,12 @@ ReadOIIOPlugin::changedParam(const InstanceChangedArgs& args,
             // (on the main thread, which is the only one that writes _outputLayerMenu: no lock)
             for (LayersUnionVect::iterator it = _outputLayerMenu.begin(); it != _outputLayerMenu.end(); ++it) {
                 if (it->second.choiceOption == optionName) {
-                    PixelComponentEnum comps;
-                    switch (it->second.layer.channelNames.size()) {
-                    case 1:
-                        comps = ePixelComponentAlpha;
-                        break;
-                    case 3:
-                        comps = ePixelComponentRGB;
-                        break;
-                    case 4:
-                    default:
+                    // (by the channel names: the specs are not read here; OpenImageIO names A the alpha channel of a
+                    // file of one channel)
+                    PixelComponentEnum comps = layerComponents(it->second.layer, nullptr);
+                    if ((comps == ePixelComponentNone) || (comps == ePixelComponentXY)) {
+                        // (as before: two channels, if not color and alpha, are output as RGBA)
                         comps = ePixelComponentRGBA;
-                        break;
                     }
                     setOutputComponents(comps);
                     break;
@@ -685,7 +780,7 @@ ReadOIIOPlugin::getLayers(const vector<ImageSpec>& subimages,
     getImageLayers(parts, layersMap, layersUnion);
 }
 
-void
+bool
 ReadOIIOPlugin::buildOutputLayerMenu(const vector<ImageSpec>& subimages)
 {
     assert(gHostSupportsMultiPlane && gHostSupportsDynamicChoices);
@@ -715,17 +810,15 @@ ReadOIIOPlugin::buildOutputLayerMenu(const vector<ImageSpec>& subimages)
         const string& layerName = _outputLayerMenu[i].first;
         string choice;
         if (layerName == kReaderColorLayer) {
-            switch (_outputLayerMenu[i].second.layer.channelNames.size()) {
-            case 1:
+            if (layerComponents(_outputLayerMenu[i].second.layer, &subimages) == ePixelComponentAlpha) {
+                // (the only option name that is not the channels: in the projects of Natron 2.5.0, it was the option of
+                // every Color layer of one channel, which now gets the option of its channel, e.g. Color.Y)
                 choice = kReaderColorLayer ".Alpha";
-                break;
-            default: {
+            } else {
                 choice.append(kReaderColorLayer ".");
                 for (std::size_t j = 0; j < _outputLayerMenu[i].second.layer.channelNames.size(); ++j) {
                     choice.append(_outputLayerMenu[i].second.layer.channelNames[j]);
                 }
-                break;
-            }
             }
         } else if ((_outputLayerMenu[i].second.layer.channelNames.size() == 1) && (layerName == _outputLayerMenu[i].second.layer.channelNames[0])) {
             // Depth.Depth for instance
@@ -787,10 +880,18 @@ ReadOIIOPlugin::buildOutputLayerMenu(const vector<ImageSpec>& subimages)
         if (foundOption != -1) {
             _outputLayer->setValue(foundOption);
         } else {
+            // (ReadOIIO 2.0, in Natron 2.5.0, named every Color layer of one channel "Color.Alpha": that option is
+            // now Color.Y, Color.R...)
+            const bool colorAlphaGone = (valueStr == kReaderColorLayer ".Alpha") && (_outputLayerMenu[0].first == kReaderColorLayer)
+                && (_outputLayerMenu[0].second.layer.channelNames.size() == 1);
             _outputLayer->setValue(0);
             _outputLayerString->setValue(options[0]);
+
+            return colorAlphaGone;
         }
     }
+
+    return false;
 } // buildOutputLayerMenu
 
 // Whether ReadOIIO reads a later subimage `spec` of a file, after the first (#563): only if it has an oiio:subimagename
@@ -889,6 +990,8 @@ void
 ReadOIIOPlugin::restoreStateFromParams()
 {
     GenericReaderPlugin::restoreStateFromParams();
+    const bool fromCreateInstance = !_stateRestored;
+    _stateRestored = true;
 
     /// http://openfx.sourceforge.net/Documentation/1.3/ofxProgrammingReference.html#SettingParams
     /// The Create instance action is in the list of actions where you can set param values
@@ -907,7 +1010,17 @@ ReadOIIOPlugin::restoreStateFromParams()
 
     // (the layer params only exist if the host supports dynamic choices and multi-plane effects)
     if (gHostSupportsDynamicChoices && gHostSupportsMultiPlane) {
-        buildOutputLayerMenu(subimages);
+        const bool colorAlphaGone = buildOutputLayerMenu(subimages);
+        if (fromCreateInstance && colorAlphaGone && (getOutputComponents() == ePixelComponentAlpha)) {
+            // A Read of a project saved by ReadOIIO 2.0 (Natron 2.5.0), whose file is one channel that is not alpha
+            // (a grey file, an OpenEXR Y, R, G or B; not a lone Z or mask, whose option, e.g. depth.Z, is unchanged):
+            // it was guessed Alpha, with Output Layer "Color.Alpha". It now outputs RGB, as a new Read of the file
+            // does, else a host that maps Alpha to (0, 0, 0, a) in a color input shows it black. Only when the project
+            // is restored: after a file change, Output Components are the user's choice. A host that loads the saved
+            // values again after createInstance undoes this (Natron's Read node,
+            // https://github.com/NatronGitHub/Natron/issues/2407).
+            setOutputComponents(ePixelComponentRGB);
+        }
     }
 
     // Only support tiles if tile size is set
@@ -1248,49 +1361,23 @@ ReadOIIOPlugin::guessParamsFromFilename(const string& filename,
     if (layersUnion.empty()) {
         *components = ePixelComponentNone;
     } else {
-        const vector<string>& channels = layersUnion[0].second.layer.channelNames;
-        switch (channels.size()) {
-        case 0:
-            *components = ePixelComponentNone;
-            *componentCount = 0;
-            break;
-        case 1:
-            *components = ePixelComponentAlpha;
+        *components = layerComponents(layersUnion[0].second.layer, &subimages);
+        switch (*components) {
+        case ePixelComponentAlpha:
             *componentCount = 1;
             break;
-        case 3:
-            *components = ePixelComponentRGB;
+        case ePixelComponentXY:
+            *componentCount = 2;
+            break;
+        case ePixelComponentRGB:
             *componentCount = 3;
             break;
-        case 4:
-            *components = ePixelComponentRGBA;
+        case ePixelComponentRGBA:
+            // (also a grey or color channel and alpha, and a layer of more than four channels)
             *componentCount = 4;
             break;
-        case 2: {
-            // in OIIO, PNG with alpha are stored with as a 2-channel image
-            bool hasI = false;
-            bool hasA = false;
-            for (std::size_t i = 0; i < channels.size(); ++i) {
-                // luminance may be I or Y
-                if ((channels[i] == "I") || (channels[i] == "i") || (channels[i] == "Y") || (channels[i] == "y")) {
-                    hasI = true;
-                }
-                if ((channels[i] == "A") || (channels[i] == "a")) {
-                    hasA = true;
-                }
-            }
-            if (hasI && hasA) {
-                *components = ePixelComponentRGBA;
-                *componentCount = 4;
-            } else {
-                *components = ePixelComponentXY;
-                *componentCount = 2;
-            }
-            break;
-        }
         default:
-            *components = ePixelComponentRGBA;
-            *componentCount = 4;
+            *componentCount = 0;
             break;
         }
         //*componentCount = subimages[0].nchannels;
@@ -1551,49 +1638,55 @@ ReadOIIOPlugin::getOIIOChannelIndexesFromLayerName(const string& filename,
     const vector<int>& layerChannels = foundView->second[foundLayer].second.channelIndexes;
     subImageIndex = foundView->second[foundLayer].second.subImageIdx;
 
-    // Some pngs are 2-channel intensity + alpha
-    bool isIA = (layerChannels.size() == 2 && (foundView->second[foundLayer].second.channelNames[0] == "I" || foundView->second[foundLayer].second.channelNames[0] == "Y") && foundView->second[foundLayer].second.channelNames[1] == "A");
+    const LayerChannelIndexes& layer = foundView->second[foundLayer].second;
+    // A layer of one channel, or of a grey or color channel and alpha (e.g. Y and A of a PNG or TIFF file): its color
+    // channels by the name of the channel (singleChannelKind()), and its alpha
+    const int alphaIndex = colorAndAlphaIndex(layer, &subimages);
+    const int colorIndex = (alphaIndex >= 0) ? 1 - alphaIndex : ((layerChannels.size() == 1) ? 0 : -1);
+    std::array<int, 3> singleRGB = { 0, 0, 0 };
+    int singleAlpha = (alphaIndex >= 0) ? layerChannels[alphaIndex] + kXChannelFirst : 1;
+    if (colorIndex >= 0) {
+        const SingleChannelEnum kind = layerChannelKind(layer, colorIndex, &subimages);
+        singleRGB = singleChannelRGB(kind, layerChannels[colorIndex] + kXChannelFirst);
+        if (kind == eSingleChannelAlpha) {
+            // (one channel, alpha: no color)
+            singleAlpha = layerChannels[colorIndex] + kXChannelFirst;
+        }
+    }
 
     switch (pixelComponents) {
     case ePixelComponentRGBA:
         numChannels = 4;
         channels.resize(numChannels);
-        if (isIA) {
+        if (colorIndex >= 0) {
+            channels[0] = singleRGB[0];
+            channels[1] = singleRGB[1];
+            channels[2] = singleRGB[2];
+            channels[3] = singleAlpha;
+        } else if (layerChannels.size() == 2) {
             channels[0] = layerChannels[0] + kXChannelFirst;
-            channels[1] = layerChannels[0] + kXChannelFirst;
-            channels[2] = layerChannels[0] + kXChannelFirst;
-            channels[3] = layerChannels[1] + kXChannelFirst;
+            channels[1] = layerChannels[1] + kXChannelFirst;
+            channels[2] = 0;
+            channels[3] = 1;
+        } else if (layerChannels.size() == 3) {
+            channels[0] = layerChannels[0] + kXChannelFirst;
+            channels[1] = layerChannels[1] + kXChannelFirst;
+            channels[2] = layerChannels[2] + kXChannelFirst;
+            channels[3] = 1;
         } else {
-            if (layerChannels.size() == 1) {
-                channels[0] = layerChannels[0] + kXChannelFirst;
-                channels[1] = layerChannels[0] + kXChannelFirst;
-                channels[2] = layerChannels[0] + kXChannelFirst;
-                channels[3] = 1;
-            } else if (layerChannels.size() == 2) {
-                channels[0] = layerChannels[0] + kXChannelFirst;
-                channels[1] = layerChannels[1] + kXChannelFirst;
-                channels[2] = 0;
-                channels[3] = 1;
-            } else if (layerChannels.size() == 3) {
-                channels[0] = layerChannels[0] + kXChannelFirst;
-                channels[1] = layerChannels[1] + kXChannelFirst;
-                channels[2] = layerChannels[2] + kXChannelFirst;
-                channels[3] = 1;
-            } else {
-                channels[0] = layerChannels[0] + kXChannelFirst;
-                channels[1] = layerChannels[1] + kXChannelFirst;
-                channels[2] = layerChannels[2] + kXChannelFirst;
-                channels[3] = layerChannels[3] + kXChannelFirst;
-            }
+            channels[0] = layerChannels[0] + kXChannelFirst;
+            channels[1] = layerChannels[1] + kXChannelFirst;
+            channels[2] = layerChannels[2] + kXChannelFirst;
+            channels[3] = layerChannels[3] + kXChannelFirst;
         }
         break;
     case ePixelComponentRGB:
         numChannels = 3;
         channels.resize(numChannels);
-        if (layerChannels.size() == 1) {
-            channels[0] = layerChannels[0] + kXChannelFirst;
-            channels[1] = layerChannels[0] + kXChannelFirst;
-            channels[2] = layerChannels[0] + kXChannelFirst;
+        if (colorIndex >= 0) {
+            channels[0] = singleRGB[0];
+            channels[1] = singleRGB[1];
+            channels[2] = singleRGB[2];
         } else if (layerChannels.size() == 2) {
             channels[0] = layerChannels[0] + kXChannelFirst;
             channels[1] = layerChannels[1] + kXChannelFirst;
@@ -1623,11 +1716,7 @@ ReadOIIOPlugin::getOIIOChannelIndexesFromLayerName(const string& filename,
         if (layerChannels.size() == 1) {
             channels[0] = layerChannels[0] + kXChannelFirst;
         } else if (layerChannels.size() == 2) {
-            if (isIA) {
-                channels[0] = layerChannels[1] + kXChannelFirst;
-            } else {
-                channels[0] = layerChannels[0] + kXChannelFirst;
-            }
+            channels[0] = layerChannels[(alphaIndex >= 0) ? alphaIndex : 0] + kXChannelFirst;
         } else if (layerChannels.size() == 3) {
             channels[0] = 1;
         } else if (layerChannels.size() == 4) {
@@ -1968,17 +2057,34 @@ ReadOIIOPlugin::decodePlane(const string& filename,
 
     int subImageIndex = 0;
     if (pixelComponents != ePixelComponentCustom) {
-        if (!_outputLayer) { // host is not multilayer nor anything, just use basic indexes
+        // A host without the Output Layer menu reads the first layer, whose components guessParamsFromFilename()
+        // guessed. If its color is one channel (one channel, or one channel and alpha), it is decoded by that layer's
+        // mapping, as in a host with the menu: the other channels of the subimage are other layers (Y and Z, R and Z).
+        string firstSingleChannelLayer;
+        if (!_outputLayer) {
+            ViewsLayersMap layersMap;
+            LayersUnionVect layersUnion;
+            getLayers(subimages, &layersMap, &layersUnion);
+            if (!layersUnion.empty()) {
+                const LayerChannelIndexes& first = layersUnion[0].second.layer;
+                if ((first.channelNames.size() == 1) || (colorAndAlphaIndex(first, &subimages) >= 0)) {
+                    firstSingleChannelLayer = layersUnion[0].first;
+                }
+            }
+        }
+        if (!firstSingleChannelLayer.empty()) {
+            getOIIOChannelIndexesFromLayerName(filename, view, firstSingleChannelLayer, pixelComponents, subimages, channels, numChannels, subImageIndex);
+        } else if (!_outputLayer) { // host is not multilayer nor anything, just use basic indexes
             // The indexes in channels are those of the file's channels + kXChannelFirst, or 0 and 1 for the
-            // constants 0 and 1: the first channels of the first subimage are R, G, B (or one grey channel), and
-            // alpha is the file's alpha channel, if any.
+            // constants 0 and 1: the first channels of the first subimage are R, G, B, and alpha is the file's alpha
+            // channel, if any.
             const ImageSpec& spec = subimages[0];
             const int nc = spec.nchannels;
             const int alpha = (spec.alpha_channel >= 0 && spec.alpha_channel < nc) ? spec.alpha_channel : -1;
             const int nColor = (alpha >= 0 && alpha < 3) ? alpha : (std::min)(nc, 3); // the color channels before alpha
             int rgb[3];
             for (int c = 0; c < 3; ++c) {
-                // grey: R = G = B
+                // (one color channel, which is not in the first layer: grey, R = G = B)
                 rgb[c] = (nColor == 1) ? kXChannelFirst : ((c < nColor) ? c + kXChannelFirst : 0);
             }
             const int a = (alpha >= 0) ? alpha + kXChannelFirst : 1;
@@ -2008,7 +2114,7 @@ ReadOIIOPlugin::decodePlane(const string& filename,
             case ePixelComponentAlpha:
                 numChannels = 1;
                 channels.resize(numChannels);
-                // a single-channel file is an alpha image
+                // the alpha of a file without alpha is 1 (a file of one channel is read above, by its layer)
                 channels[0] = (alpha >= 0) ? a : ((nc == 1) ? kXChannelFirst : 1);
                 break;
             default:

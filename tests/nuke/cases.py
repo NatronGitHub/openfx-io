@@ -30,7 +30,29 @@ sides. Its fields:
   black outside the scaled data window;
 - "known": {(check, scale): reason} for a known difference, a strict
   expected failure whose reason gives the maintainer's decision and what
-  ReadOIIO does (none left: ReadOIIO reads level 0 only, openfx-io#578).
+  ReadOIIO does (none left for the multi-resolution files: ReadOIIO reads
+  level 0 only, openfx-io#578);
+- "channels": a file of one channel, or of a channel and alpha: the
+  "components" check, all four channels compared, and hostDemo supports
+  RGB and Alpha outputs (else it maps them to RGBA);
+- "raw": False: the reference reads the file in its default colour space
+  (linear for OpenEXR) instead of raw, as a user does: in raw mode it
+  leaves an OpenEXR Y channel in red only.
+
+What the reference does with one channel (measured, raw mode in brackets
+where it differs): A or alpha is alpha only; R, G or B is that channel
+only; an OpenEXR Y is grey, R = G = B (red only); Y and A is grey and
+alpha (red and alpha); R and A is red and alpha; the grey channel of a
+TIFF, PNG or JPEG file is red only, also with a grey and alpha PNG (red and
+alpha), and a single TIFF sample with ExtraSamples (OpenImageIO ignores
+ExtraSamples there too, and names the channel Y); Z is depth.Z and another
+name (mask, L) other.<name>, with no rgba channel. It can't read PGM or PBM
+files ("no plugin named pgmReader"). ReadOIIO, which has no raw mode
+(its colour conversion doesn't move channels), follows the default mode,
+and decides by the channel name only (never the format): A or alpha is
+Alpha, R, G or B RGB with that colour only, any other channel grey RGB,
+also Y in every format (the "known" GREY and OTHER differences below),
+a channel and alpha RGBA.
 
 What the reference does (measured on these samples, no proxy file):
 - it reads the first page of a TIFF file and the first level of an OpenEXR
@@ -76,12 +98,30 @@ Not tested here (measured once, see the PR):
   and it doesn't see them (ReadOIIO reads page 0, as the reference does);
 - ICO and tiled 32-bit float TIFF files: the reference can't read them;
 - PSD: it is a layers case (above), not a multi-resolution one;
+- PGM and PBM: the reference can't read them (test-oiio-one-channel reads
+  them with ReadOIIO);
 - GIF: OpenImageIO may be built without a GIF reader (MacPorts' is), and an
   animated GIF's frames are frames in time for the reference, not levels.
 """
 
 TIFF = 2.5e-3
 EXACT = 1e-6
+ALL_SCALES = (1., .5, .25)
+GREY = ("decision 2026-12-04: a channel that OpenImageIO names Y is grey, "
+        "R = G = B, in every format (also the only channel of a grey TIFF or "
+        "PNG file); the reference reads a grey TIFF, PNG or JPEG file into "
+        "red only, G and B 0")
+OTHER = ("decision 2026-12-04: a channel of another layer (depth.Z, "
+         "other.mask) is grey RGB, never Alpha: ReadOIIO must output a color "
+         "plane; the reference has no rgba channel then, and its Write writes "
+         "nothing")
+
+
+def _known(reason, checks):
+    """The "known" entries of the checks, at every scale."""
+    return {(check, scale): reason for check in checks for scale in ALL_SCALES
+            if check != "components" or scale == 1.}
+
 
 CASES = [
     {"name": "pyramid", "sample": "pyramid.tif", "tolerance": TIFF,
@@ -113,4 +153,37 @@ CASES = [
     {"name": "mip_window_7_9", "sample": "mip_window_7_9.exr",
      "tolerance": EXACT, "markers": True, "window": True,
      "rounded_out": (.25,)},
+    # files of one channel, or of a channel and alpha ("channels")
+    {"name": "one_Y", "sample": "one_Y.exr", "tolerance": EXACT,
+     "channels": True, "raw": False},
+    {"name": "one_R", "sample": "one_R.exr", "tolerance": EXACT,
+     "channels": True, "raw": False},
+    {"name": "one_G", "sample": "one_G.exr", "tolerance": EXACT,
+     "channels": True, "raw": False},
+    {"name": "one_B", "sample": "one_B.exr", "tolerance": EXACT,
+     "channels": True, "raw": False},
+    {"name": "one_A", "sample": "one_A.exr", "tolerance": EXACT,
+     "channels": True, "raw": False},
+    {"name": "one_Z", "sample": "one_Z.exr", "tolerance": EXACT,
+     "channels": True, "raw": False,
+     "known": _known(OTHER, ("bounds", "components", "pixels"))},
+    {"name": "one_mask", "sample": "one_mask.exr", "tolerance": EXACT,
+     "channels": True, "raw": False,
+     "known": _known(OTHER, ("bounds", "components", "pixels"))},
+    {"name": "grey_tif", "sample": "grey.tif", "tolerance": EXACT,
+     "channels": True,
+     "known": _known(GREY, ("pixels",))},
+    {"name": "grey_png", "sample": "grey.png", "tolerance": EXACT,
+     "channels": True,
+     "known": _known(GREY, ("pixels",))},
+    {"name": "grey16_png", "sample": "grey16.png", "tolerance": EXACT,
+     "channels": True,
+     "known": _known(GREY, ("pixels",))},
+    {"name": "greyA_png", "sample": "greyA.png", "tolerance": EXACT,
+     "channels": True,
+     "known": _known(GREY, ("pixels",))},
+    {"name": "YA", "sample": "YA.exr", "tolerance": EXACT, "channels": True,
+     "raw": False},
+    {"name": "RA", "sample": "RA.exr", "tolerance": EXACT, "channels": True,
+     "raw": False},
 ]
