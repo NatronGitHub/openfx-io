@@ -500,6 +500,7 @@ private:
     virtual void onOutputFileChanged(const string& newFile, bool setColorSpace) OVERRIDE FINAL;
 
     virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
+    virtual void checkChoiceParams(std::optional<double> time) OVERRIDE FINAL;
 
     virtual void beginEncode(const string& filename, const OfxRectI& rodPixel, float pixelAspectRatio, const BeginSequenceRenderArguments& args) OVERRIDE FINAL;
     virtual void endEncode(const EndSequenceRenderArguments& args) OVERRIDE FINAL;
@@ -575,6 +576,17 @@ WritePNGPlugin::changedParam(const InstanceChangedArgs& args,
         _icc.changedParam(args, paramName, true); // (#82)
         GenericWriterPlugin::changedParam(args, paramName);
     }
+}
+
+void
+WritePNGPlugin::checkChoiceParams(std::optional<double> time)
+{
+    // (read as encode() reads them)
+    if (time) {
+        checkChoiceValue(*this, *_bitdepth, _bitdepth->getValueAtTime(*time));
+    }
+    checkChoiceValue(*this, *_compression, _compression->getValue());
+    GenericWriterPlugin::checkChoiceParams(time);
 }
 
 void
@@ -740,7 +752,8 @@ WritePNGPlugin::encode(const string& filename,
         break;
     }
 
-    PNGBitDepthEnum pngDepth = (PNGBitDepthEnum)_bitdepth->getValueAtTime(time);
+    PNGBitDepthEnum pngDepth = ePNGBitDepthUByte; // (checkChoiceParams() checked the value, read the same way)
+    (void)ofxsChoiceToEnum(_bitdepth->getValueAtTime(time), ePNGBitDepthUShort, &pngDepth);
     string ocioColorspace;
 #ifdef OFX_IO_USING_OCIO
     _ocio->getOutputColorspace(ocioColorspace);
@@ -836,7 +849,8 @@ WritePNGPlugin::onOutputFileChanged(const string& /*filename*/,
                                     bool setColorSpace)
 {
     if (setColorSpace) {
-        PNGBitDepthEnum bitdepth = (PNGBitDepthEnum)_bitdepth->getValue();
+        PNGBitDepthEnum bitdepth = ePNGBitDepthUByte; // (the default, for a value out of range)
+        (void)ofxsChoiceToEnum(_bitdepth->getValue(), ePNGBitDepthUShort, &bitdepth);
 #ifdef OFX_IO_USING_OCIO
         switch (bitdepth) {
         case ePNGBitDepthUByte: {

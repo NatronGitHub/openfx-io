@@ -259,7 +259,8 @@ GenericWriterPlugin::GenericWriterPlugin(OfxImageEffectHandle handle,
         _firstFrame->setIsSecretAndDisabled(true);
         _lastFrame->setIsSecretAndDisabled(true);
     }
-    FormatTypeEnum outputFormat = (FormatTypeEnum)_outputFormatType->getValue();
+    FormatTypeEnum outputFormat = eFormatTypeProject; // (the default, for a value out of range)
+    (void)ofxsChoiceToEnum(_outputFormatType->getValue(), eFormatTypeFixed, &outputFormat);
     {
         string filename;
         _fileParam->getValue(filename);
@@ -868,6 +869,30 @@ hasPersistentError(OfxStatus status)
 }
 } // namespace
 
+PixelComponentEnum
+GenericWriterPlugin::outputComponentsOption(int index) const
+{
+    assert( !_outputComponentsTable.empty() );
+    if ( (index < 0) || ( index >= static_cast<int>( _outputComponentsTable.size() ) ) ) {
+        return _outputComponentsTable.back(); // (the default option)
+    }
+
+    return _outputComponentsTable[index];
+}
+
+void
+GenericWriterPlugin::checkChoiceParams(std::optional<double> time)
+{
+    checkChoiceValue(*this, *_outputFormatType, _outputFormatType->getValue());
+    if (time) {
+        checkChoiceValue(*this, *_premult, _premult->getValueAtTime(*time)); // (renderFile())
+    }
+    // (a hidden Output Components, e.g. WriteFFmpeg's, selects nothing: getClipPreferences() ignores it)
+    if ( !_outputComponents->getIsSecret() ) {
+        checkChoiceValue(*this, *_outputComponents, _outputComponents->getValue());
+    }
+}
+
 void
 GenericWriterPlugin::render(const RenderArguments& args)
 {
@@ -951,6 +976,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
             persistentErrorAndThrow(*this, string("Unsupported file extension: ") + ext);
         }
     }
+    checkChoiceParams(time);
 
     // If "Overwrite" is not checked, and the image file already exists, render does nothing (and outputs a black
     // image). A movie: beginSequenceRender failed instead (#470).
@@ -969,9 +995,8 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
     getOutputRoD(time, args.renderView, 0, &pixelAspectRatio);
 
     /// This is automatically the same generally as inputClip premultiplication but can differ is the user changed it.
-    int userPremult_i;
-    _premult->getValueAtTime(time, userPremult_i);
-    PreMultiplicationEnum userPremult = (PreMultiplicationEnum)userPremult_i;
+    PreMultiplicationEnum userPremult = eImagePreMultiplied;
+    (void)ofxsChoiceToEnum(_premult->getValueAtTime(time), eImageUnPreMultiplied, &userPremult); // (checked above)
 
     /// This is what the plug-in expects to be passed to the encode function.
     PreMultiplicationEnum pluginExpectedPremult = getExpectedInputPremultiplication();
@@ -1859,6 +1884,7 @@ GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& arg
         if (!checkExtension(ext)) {
             persistentErrorAndThrow(*this, string("Unsupported file extension: ") + ext);
         }
+        checkChoiceParams(std::nullopt);
 
         // A movie holds all the frames of one sequence render: one at a time on an instance, and an overlapping one
         // must fail before it changes the state of the active one (_sequenceView...). Released by the
@@ -2098,7 +2124,8 @@ GenericWriterPlugin::getSelectedOutputFormat(OfxTime time,
                                              OfxRectI* format,
                                              double* par)
 {
-    FormatTypeEnum formatType = (FormatTypeEnum)_outputFormatType->getValue();
+    FormatTypeEnum formatType = eFormatTypeProject; // (the default, for a value out of range: checkChoiceParams())
+    (void)ofxsChoiceToEnum(_outputFormatType->getValue(), eFormatTypeFixed, &formatType);
 
     switch (formatType) {
     case eFormatTypeInput: {
@@ -2339,8 +2366,9 @@ GenericWriterPlugin::getTimeDomain(OfxRangeD& range)
     if (choice == 0) {
         /// let the default be applied
         return false;
-    } else if (choice == 1) {
-        // (without the TimeLine suite and an input, the default applies)
+    } else if (choice != 2) {
+        // 1, the time line bounds (also the default, for a value out of range); without the TimeLine suite and an
+        // input, the default applies
         return getTimeLineBounds(&range.min, &range.max);
     } else {
         int first;
@@ -2581,7 +2609,8 @@ GenericWriterPlugin::changedParam(const InstanceChangedArgs& args,
         // ocioOutputSpaceSet keeps the output colorspace).
         _inputPremultSet->setValue(true);
     } else if (paramName == kParamFormatType) {
-        FormatTypeEnum type = (FormatTypeEnum)_outputFormatType->getValue();
+        FormatTypeEnum type = eFormatTypeProject; // (the default, for a value out of range)
+        (void)ofxsChoiceToEnum(_outputFormatType->getValue(), eFormatTypeFixed, &type);
         {
             string filename;
             _fileParam->getValue(filename);
@@ -2594,14 +2623,16 @@ GenericWriterPlugin::changedParam(const InstanceChangedArgs& args,
         }
     } else if (paramName == kParamOutputFormat) {
         // the host does not handle the format itself, do it ourselves
-        int format_i;
-        _outputFormat->getValue(format_i);
-        int w = 0, h = 0;
-        double par = -1;
-        getFormatResolution((EParamFormat)format_i, &w, &h, &par);
-        assert(par != -1);
-        _outputFormatPar->setValue(par);
-        _outputFormatSize->setValue(w, h);
+        // (a value out of range sets nothing: the Fixed format keeps its size and PAR)
+        EParamFormat format;
+        if (ofxsChoiceToEnum(_outputFormat->getValue(), static_cast<EParamFormat>(eParamFormatCount - 1), &format)) {
+            int w = 0, h = 0;
+            double par = -1;
+            getFormatResolution(format, &w, &h, &par);
+            assert(par != -1);
+            _outputFormatPar->setValue(par);
+            _outputFormatSize->setValue(w, h);
+        }
     } else if ((paramName == kParamClipInfo) && (args.reason == eChangeUserEdit)) {
         string msg;
         msg += "Input: ";
@@ -2687,10 +2718,7 @@ GenericWriterPlugin::changedClip(const InstanceChangedArgs& args,
 void
 GenericWriterPlugin::refreshRGBAParamsFromOutputComponents()
 {
-    int index;
-    _outputComponents->getValue(index);
-    assert(index >= 0 && index < (int)_outputComponentsTable.size());
-    PixelComponentEnum comps = _outputComponentsTable[index];
+    const PixelComponentEnum comps = outputComponentsOption(_outputComponents->getValue());
 
     vector<string> checkboxesLabels;
     if (comps == ePixelComponentAlpha) {
@@ -2732,10 +2760,7 @@ GenericWriterPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
     // after the plane menus are rebuilt, and before Output Components is read (#536)
     refreshOutputComponentsVisibility();
     if (!_outputComponents->getIsSecret()) {
-        int index;
-        _outputComponents->getValue(index);
-        assert(index >= 0 && index < (int)_outputComponentsTable.size());
-        PixelComponentEnum comps = _outputComponentsTable[index];
+        const PixelComponentEnum comps = outputComponentsOption(_outputComponents->getValue());
 
         if (!gHostIsNatronVersion3OrGreater) {
             refreshRGBAParamsFromOutputComponents();

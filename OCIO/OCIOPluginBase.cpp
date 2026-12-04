@@ -160,6 +160,10 @@ OCIOPluginBase::getPremultAndPremultChannelAtTime(double time, bool& premult, in
 {
     _premult->getValueAtTime(time, premult);
     _premultChannel->getValueAtTime(time, premultChannel);
+    if (premult) {
+        // (the render reads this component of each pixel: a value out of range fails it)
+        checkChoiceValue(*this, *_premultChannel, premultChannel);
+    }
 }
 
 bool

@@ -445,9 +445,14 @@ OCIOFileTransformPlugin::getProcessor(OfxTime time)
     string cccid;
     _cccid->getValueAtTime(time, cccid);
     const int version = _version->getValueAtTime(time);
-    const OCIO::TransformDirection direction = (_direction->getValueAtTime(time) == 0) ? OCIO::TRANSFORM_DIR_FORWARD : OCIO::TRANSFORM_DIR_INVERSE;
+    // (the render fails on a Choice value out of range, rather than apply another option)
+    const int direction_i = _direction->getValueAtTime(time);
+    checkChoiceValue(*this, *_direction, direction_i);
+    const int interpolation_i = _interpolation->getValueAtTime(time);
+    checkChoiceValue(*this, *_interpolation, interpolation_i);
+    const OCIO::TransformDirection direction = (direction_i == 0) ? OCIO::TRANSFORM_DIR_FORWARD : OCIO::TRANSFORM_DIR_INVERSE;
     OCIO::Interpolation interpolation;
-    switch (_interpolation->getValueAtTime(time)) {
+    switch (interpolation_i) {
     case 0:
         interpolation = OCIO::INTERP_NEAREST;
         break;
@@ -461,8 +466,10 @@ OCIOFileTransformPlugin::getProcessor(OfxTime time)
         interpolation = OCIO::INTERP_BEST;
         break;
     default:
-        // Should never happen
-        persistentErrorAndThrow(*this, "OCIO Interpolation value out of bounds");
+        // (never: checked above)
+        assert(false);
+        interpolation = OCIO::INTERP_LINEAR;
+        break;
     }
 
     return processorOrFail([&] {

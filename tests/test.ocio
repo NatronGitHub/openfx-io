@@ -25,6 +25,9 @@ displays:
     - !<View> {name: Raw, colorspace: raw}
 active_displays: [none]
 active_views: [Raw]
+# an identity look, for OCIOLookTransform's Look menu (test-ofx14-choices checks its values out of range)
+looks:
+  - !<Look> {name: identity, process_space: linear, transform: !<MatrixTransform> {}}
 colorspaces:
   - !<ColorSpace> {name: raw, family: raw, bitdepth: 32f, isdata: true}
   - !<ColorSpace> {name: linear, family: linear, bitdepth: 32f, isdata: false}

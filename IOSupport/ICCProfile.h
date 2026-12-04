@@ -199,7 +199,8 @@ public:
     std::string warning();
 
     // The profile to embed at time: null for None; for the others, the profile, or the render fails with a
-    // persistent message that says why (kOfxStatFailed). Thread-safe: on any render thread.
+    // persistent message that says why (kOfxStatFailed), as for an ICC Profile value out of range.
+    // Thread-safe: on any render thread.
     ICCProfilePtr getProfile(double time);
 
 private:

@@ -202,6 +202,11 @@ private:
                        BitDepthEnum dstPixelDepth,
                        int dstRowBytes);
 
+    // the Type and Format options, or their defaults (the first options) for a value out of range (render() fails on
+    // it)
+    ResizeTypeEnum typeOption() const;
+    EParamFormat formatOption() const;
+
     // do not need to delete these, the ImageEffect is managing them for us
     Clip* _dstClip;
     Clip* _srcClip;
@@ -241,10 +246,7 @@ OIIOResizePlugin::OIIOResizePlugin(OfxImageEffectHandle handle)
 
     assert(_type && _format && _filter && _size && _scale && _preservePAR);
 
-    int type_i;
-    _type->getValue(type_i);
-    ResizeTypeEnum type = (ResizeTypeEnum)type_i;
-    switch (type) {
+    switch ( typeOption() ) {
     case eResizeTypeFormat:
         // specific output format
         _size->setIsSecretAndDisabled(true);
@@ -275,10 +277,37 @@ OIIOResizePlugin::~OIIOResizePlugin()
 {
 }
 
+ResizeTypeEnum
+OIIOResizePlugin::typeOption() const
+{
+    ResizeTypeEnum type = eResizeTypeFormat;
+    (void)ofxsChoiceToEnum(_type->getValue(), eResizeTypeScale, &type);
+
+    return type;
+}
+
+EParamFormat
+OIIOResizePlugin::formatOption() const
+{
+    EParamFormat format = eParamFormatPCVideo;
+    (void)ofxsChoiceToEnum(_format->getValue(), static_cast<EParamFormat>(eParamFormatCount - 1), &format);
+
+    return format;
+}
+
 /* Override the render */
 void
 OIIOResizePlugin::render(const RenderArguments& args)
 {
+    // the Choice params that select what is rendered: a value out of range fails rather than render another option
+    // (read with getValue(), as the render, its RoD and its clip preferences read them; the Format only for the Format
+    // Type)
+    const int type_i = _type->getValue();
+    OFX::IO::checkChoiceValue(*this, *_type, type_i);
+    if (type_i == eResizeTypeFormat) {
+        OFX::IO::checkChoiceValue(*this, *_format, _format->getValue());
+    }
+    OFX::IO::checkChoiceValue(*this, *_filter, _filter->getValue());
     std::unique_ptr<Image> dst(_dstClip->fetchImage(args.time));
     if (!dst.get()) {
         throwSuiteStatusException(kOfxStatFailed);
@@ -562,18 +591,13 @@ OIIOResizePlugin::isIdentity(const IsIdentityArguments& args,
                              ,
                              int& /*view*/, std::string& /*plane*/)
 {
-    int type_i;
-    _type->getValue(type_i);
-    ResizeTypeEnum type = (ResizeTypeEnum)type_i;
-    switch (type) {
+    switch ( typeOption() ) {
     case eResizeTypeFormat: {
         OfxRectD srcRoD = _srcClip->getRegionOfDefinition(args.time);
         double srcPAR = _srcClip->getPixelAspectRatio();
-        int index;
-        _format->getValue(index);
         double par = 1.;
         int w = 0, h = 0;
-        getFormatResolution((EParamFormat)index, &w, &h, &par);
+        getFormatResolution(formatOption(), &w, &h, &par);
         if (srcPAR != par) {
             return false;
         }
@@ -640,10 +664,7 @@ OIIOResizePlugin::changedParam(const InstanceChangedArgs& args,
         _srcClipChanged->setValue(true);
     }
     if (paramName == kParamType) {
-        int type_i;
-        _type->getValue(type_i);
-        ResizeTypeEnum type = (ResizeTypeEnum)type_i;
-        switch (type) {
+        switch ( typeOption() ) {
         case eResizeTypeFormat:
             // specific output format
             _size->setIsSecretAndDisabled(true);
@@ -707,18 +728,12 @@ bool
 OIIOResizePlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
                                         OfxRectD& rod)
 {
-    int type_i;
-
-    _type->getValue(type_i);
-    ResizeTypeEnum type = (ResizeTypeEnum)type_i;
-    switch (type) {
+    switch ( typeOption() ) {
     case eResizeTypeFormat: {
         // specific output format
-        int index;
-        _format->getValue(index);
         double par = 1.;
         int w = 0, h = 0;
-        getFormatResolution((EParamFormat)index, &w, &h, &par);
+        getFormatResolution(formatOption(), &w, &h, &par);
         OfxRectI rodPixel;
         rodPixel.x1 = rodPixel.y1 = 0;
         rodPixel.x2 = w;
@@ -803,14 +818,12 @@ OIIOResizePlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
     double par = 1.;
     int w = 0, h = 0;
     bool setFormat = false;
-    ResizeTypeEnum type = (ResizeTypeEnum)_type->getValue();
+    ResizeTypeEnum type = typeOption();
 
     switch (type) {
     case eResizeTypeFormat: {
         // specific output format
-        int index;
-        _format->getValue(index);
-        getFormatResolution((EParamFormat)index, &w, &h, &par);
+        getFormatResolution(formatOption(), &w, &h, &par);
         clipPreferences.setPixelAspectRatio(*_dstClip, par);
         setFormat = true;
         break;

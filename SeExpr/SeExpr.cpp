@@ -645,6 +645,13 @@ private:
     PixelComponentEnum getOutputComponents(double time) const;
 
 private:
+    // the components of the Output Components option index, or of its default (the first option) for a value out of
+    // range (render() fails on it)
+    PixelComponentEnum outputComponentsOption(int index) const;
+    // the Region of Definition option (a RegionOfDefinitionEnum, or eRegionOfDefinitionOptionCustom plus the index of
+    // an input), or its default (Union) for a value out of range (render() fails on it)
+    int boundingBoxOption(int value) const;
+
     const bool _simple;
     Clip* _srcClip[kSourceClipCount];
     Clip* _maskClip;
@@ -679,11 +686,27 @@ private:
 PixelComponentEnum
 SeExprPlugin::getOutputComponents(double time) const
 {
-    int outputComponents_i;
+    return outputComponentsOption( _outputComponents->getValueAtTime(time) );
+}
 
-    _outputComponents->getValueAtTime(time, outputComponents_i);
+PixelComponentEnum
+SeExprPlugin::outputComponentsOption(int index) const
+{
+    if ( (index < 0) || ( index >= _outputComponents->getNOptions() ) ) {
+        return gOutputComponentsMap[0];
+    }
 
-    return gOutputComponentsMap[outputComponents_i];
+    return gOutputComponentsMap[index];
+}
+
+int
+SeExprPlugin::boundingBoxOption(int value) const
+{
+    if ( (value < 0) || ( value >= _boundingBox->getNOptions() ) ) {
+        return eRegionOfDefinitionOptionUnion;
+    }
+
+    return value;
 }
 
 class OFXSeExpression;
@@ -3846,9 +3869,17 @@ SeExprPlugin::render(const RenderArguments& args)
 
     assert(dstComponents == ePixelComponentRGB || dstComponents == ePixelComponentRGBA || dstComponents == ePixelComponentAlpha);
 
-    int outputComponents_i;
-    _outputComponents->getValueAtTime(args.time, outputComponents_i);
-    PixelComponentEnum outputComponents = gOutputComponentsMap[outputComponents_i];
+    // the Choice params that select what is rendered (the Region of Definition is the host's RoD): a value out of
+    // range fails rather than render another option
+    // (read at the render's time, as getOutputComponents() and getRegionOfDefinition() read them; the Format is used,
+    // and visible, only for the Format Region of Definition, which doesn't animate)
+    OFX::IO::checkChoiceValue(*this, *_outputComponents, _outputComponents->getValueAtTime(args.time));
+    const int boundingBox_i = _boundingBox->getValueAtTime(args.time);
+    OFX::IO::checkChoiceValue(*this, *_boundingBox, boundingBox_i);
+    if (boundingBox_i == eRegionOfDefinitionOptionFormat) {
+        OFX::IO::checkChoiceValue(*this, *_format, _format->getValueAtTime(args.time));
+    }
+    PixelComponentEnum outputComponents = getOutputComponents(args.time);
     if (dstComponents != outputComponents) {
         // (the render failures post a message and return kOfxStatFailed: the OFX spec lists no other code for them,
         // #494)
@@ -3987,9 +4018,7 @@ SeExprPlugin::changedParam(const InstanceChangedArgs& args,
             clearPersistentMessage();
         }
     } else if ((paramName == kParamRegionOfDefinition) && (args.reason == eChangeUserEdit)) {
-        int boundingBox_i;
-        _boundingBox->getValue(boundingBox_i);
-        RegionOfDefinitionEnum boundingBox = (RegionOfDefinitionEnum)boundingBox_i;
+        const int boundingBox = boundingBoxOption( _boundingBox->getValue() );
         bool hasFormat = (boundingBox == eRegionOfDefinitionOptionFormat);
         bool hasSize = (boundingBox == eRegionOfDefinitionOptionSize);
 
@@ -4119,20 +4148,18 @@ SeExprPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
 {
 
     double par = 0.;
-    int boundingBox_i;
-    _boundingBox->getValue(boundingBox_i);
-    RegionOfDefinitionEnum boundingBox = (RegionOfDefinitionEnum)boundingBox_i;
-    switch (boundingBox) {
+    switch ( boundingBoxOption( _boundingBox->getValue() ) ) {
     case eRegionOfDefinitionOptionSize: {
         // size
         break;
     }
     case eRegionOfDefinitionOptionFormat: {
-        // format
-        int index;
-        _format->getValue(index);
-        int w, h;
-        getFormatResolution((EParamFormat)index, &w, &h, &par);
+        // format (no PAR for a value out of range)
+        EParamFormat format;
+        if ( ofxsChoiceToEnum(_format->getValue(), static_cast<EParamFormat>(eParamFormatCount - 1), &format) ) {
+            int w, h;
+            getFormatResolution(format, &w, &h, &par);
+        }
         break;
     }
     case eRegionOfDefinitionOptionProject: {
@@ -4159,9 +4186,7 @@ SeExprPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
     clipPreferences.setOutputHasContinuousSamples(true);
 
     // this action has no time: the current value (timeLineGetTime() would be 0 in a host without the timeline suite)
-    int outputComponents_i;
-    _outputComponents->getValue(outputComponents_i);
-    PixelComponentEnum outputComponents = gOutputComponentsMap[outputComponents_i];
+    PixelComponentEnum outputComponents = outputComponentsOption( _outputComponents->getValue() );
     if (outputComponents == ePixelComponentRGB) {
         clipPreferences.setOutputPremultiplication(eImageOpaque);
     }
@@ -4448,10 +4473,8 @@ SeExprPlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
     }
 
     bool rodSet = false;
-    int boundingBox_i;
-    _boundingBox->getValueAtTime(time, boundingBox_i);
-    RegionOfDefinitionEnum boundingBox = (RegionOfDefinitionEnum)boundingBox_i;
-    switch (boundingBox) {
+    const int boundingBox_i = boundingBoxOption( _boundingBox->getValueAtTime(time) );
+    switch (boundingBox_i) {
     case eRegionOfDefinitionOptionUnion: {
         // union of inputs
         for (int i = 0; i < kSourceClipCount; ++i) {
@@ -4496,17 +4519,18 @@ SeExprPlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
     case eRegionOfDefinitionOptionFormat: {
         // format
 
-        int format_i;
-        _format->getValueAtTime(time, format_i);
-        double par = -1;
-        int w = 0, h = 0;
-        getFormatResolution((EParamFormat)format_i, &w, &h, &par);
-        assert(par != -1);
-        rod.x1 = rod.y1 = 0;
-        rod.x2 = w;
-        rod.y2 = h;
-
-        rodSet = true;
+        // (the project, below, for a value out of range: render() fails on it)
+        EParamFormat format;
+        if ( ofxsChoiceToEnum(_format->getValueAtTime(time), static_cast<EParamFormat>(eParamFormatCount - 1), &format) ) {
+            double par = -1;
+            int w = 0, h = 0;
+            getFormatResolution(format, &w, &h, &par);
+            assert(par != -1);
+            rod.x1 = rod.y1 = 0;
+            rod.x2 = w;
+            rod.y2 = h;
+            rodSet = true;
+        }
         break;
     }
     case eRegionOfDefinitionOptionProject: {
@@ -4579,10 +4603,9 @@ SeExprInteract::SeExprInteract(OfxInteractHandle handle,
 void
 SeExprInteract::aboutToCheckInteractivity(OfxTime /*time*/)
 {
-    int type_i;
-
-    _boundingBox->getValue(type_i);
-    _bboxType = (RegionOfDefinitionEnum)type_i;
+    // (only compared with eRegionOfDefinitionOptionSize: any other value, in range or not, has no interaction)
+    const int type_i = _boundingBox->getValue();
+    _bboxType = (type_i == eRegionOfDefinitionOptionSize) ? eRegionOfDefinitionOptionSize : eRegionOfDefinitionOptionUnion;
 }
 
 bool
@@ -4627,8 +4650,7 @@ SeExprInteract::draw(const DrawArgs& args)
     int boundingBox_i;
 
     _boundingBox->getValue(boundingBox_i);
-    RegionOfDefinitionEnum boundingBox = (RegionOfDefinitionEnum)boundingBox_i;
-    if (boundingBox != eRegionOfDefinitionOptionSize) {
+    if (boundingBox_i != eRegionOfDefinitionOptionSize) {
         return false;
     }
 
@@ -4641,8 +4663,7 @@ SeExprInteract::penMotion(const PenArgs& args)
     int boundingBox_i;
 
     _boundingBox->getValue(boundingBox_i);
-    RegionOfDefinitionEnum boundingBox = (RegionOfDefinitionEnum)boundingBox_i;
-    if (boundingBox != eRegionOfDefinitionOptionSize) {
+    if (boundingBox_i != eRegionOfDefinitionOptionSize) {
         return false;
     }
 
@@ -4655,8 +4676,7 @@ SeExprInteract::penDown(const PenArgs& args)
     int boundingBox_i;
 
     _boundingBox->getValue(boundingBox_i);
-    RegionOfDefinitionEnum boundingBox = (RegionOfDefinitionEnum)boundingBox_i;
-    if (boundingBox != eRegionOfDefinitionOptionSize) {
+    if (boundingBox_i != eRegionOfDefinitionOptionSize) {
         return false;
     }
 
@@ -4669,8 +4689,7 @@ SeExprInteract::penUp(const PenArgs& args)
     int boundingBox_i;
 
     _boundingBox->getValue(boundingBox_i);
-    RegionOfDefinitionEnum boundingBox = (RegionOfDefinitionEnum)boundingBox_i;
-    if (boundingBox != eRegionOfDefinitionOptionSize) {
+    if (boundingBox_i != eRegionOfDefinitionOptionSize) {
         // the bounding box changed during the drag (if any): abandon it, as GeneratorInteract does
         abandonDrag();
 
@@ -4692,8 +4711,7 @@ SeExprInteract::keyDown(const KeyArgs& args)
     int boundingBox_i;
 
     _boundingBox->getValue(boundingBox_i);
-    RegionOfDefinitionEnum boundingBox = (RegionOfDefinitionEnum)boundingBox_i;
-    if (boundingBox != eRegionOfDefinitionOptionSize) {
+    if (boundingBox_i != eRegionOfDefinitionOptionSize) {
         return false;
     }
 
@@ -4706,8 +4724,7 @@ SeExprInteract::keyUp(const KeyArgs& args)
     int boundingBox_i;
 
     _boundingBox->getValue(boundingBox_i);
-    RegionOfDefinitionEnum boundingBox = (RegionOfDefinitionEnum)boundingBox_i;
-    if (boundingBox != eRegionOfDefinitionOptionSize) {
+    if (boundingBox_i != eRegionOfDefinitionOptionSize) {
         return false;
     }
 

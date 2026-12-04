@@ -33,6 +33,7 @@
 #else
 #define DBG(x) (void)0
 #endif
+#include <algorithm> // std::min(), std::max()
 #include <cerrno>
 #include <cstdlib> // mkostemp (glibc)
 #include <memory>
@@ -291,6 +292,13 @@ public:
 private:
     void updateVisibility(void);
 
+    // the number of arguments, clamped to the range of its param, 0 to kRunScriptPluginArgumentsCount (a project or a
+    // script can set any int), for the actions other than the render, which fails on a value out of the range
+    int paramCount() const
+    {
+        return (std::max)( 0, (std::min)(_param_count->getValue(), kRunScriptPluginArgumentsCount) );
+    }
+
 private:
     Clip* _srcClip[kRunScriptPluginSourceClipCount];
     Clip* _dstClip;
@@ -356,6 +364,17 @@ RunScriptPlugin::render(const RenderArguments& args)
     _validate->getValue(validated);
     if (!validated) {
         OFX::IO::persistentErrorAndThrow(*this, "Validate the script before rendering/running.");
+    }
+    // the arguments of the script, checked before it runs: a Number of Parameters out of its range, or a Type out of
+    // its options (a project or a script can set any int), fails rather than run the script with other arguments
+    const int param_count = _param_count->getValue();
+    if ( (param_count < 0) || (param_count > kRunScriptPluginArgumentsCount) ) {
+        std::ostringstream ss;
+        ss << kParamCountLabel << ": the value " << param_count << " is out of its range (0 to " << kRunScriptPluginArgumentsCount << ").";
+        OFX::IO::persistentErrorAndThrow(*this, ss.str());
+    }
+    for (int i = 0; i < param_count; ++i) {
+        OFX::IO::checkChoiceValue(*this, *_type[i], _type[i]->getValue());
     }
 
     // fetch images corresponding to all connected inputs,
@@ -430,9 +449,6 @@ RunScriptPlugin::render(const RenderArguments& args)
     vector<string> argv;
     argv.push_back(scriptname);
 #endif // RUNSCRIPT_WIN32
-
-    int param_count;
-    _param_count->getValue(param_count);
 
     char name[256];
     for (int i = 0; i < param_count; ++i) {
@@ -598,8 +614,7 @@ RunScriptPlugin::changedParam(const InstanceChangedArgs& args,
 
     // (any render scale: this action only updates the params, and fetches no image, #194)
 
-    int param_count;
-    _param_count->getValue(param_count);
+    const int param_count = paramCount();
 
     if (paramName == kParamCount) {
         // update the parameters visibility
@@ -629,19 +644,18 @@ RunScriptPlugin::changedParam(const InstanceChangedArgs& args,
             if ((paramName == _type[i]->getName()) && (args.reason == eChangeUserEdit)) {
                 int t_int;
                 _type[i]->getValue(t_int);
-                ERunScriptPluginParamType t = (ERunScriptPluginParamType)t_int;
-                _filename[i]->setIsSecretAndDisabled(t != eRunScriptPluginParamTypeFilename);
-                _string[i]->setIsSecretAndDisabled(t != eRunScriptPluginParamTypeString);
-                _double[i]->setIsSecretAndDisabled(t != eRunScriptPluginParamTypeDouble);
-                _int[i]->setIsSecretAndDisabled(t != eRunScriptPluginParamTypeInteger);
+                // (compared as an int: a value out of range shows none of them)
+                _filename[i]->setIsSecretAndDisabled(t_int != eRunScriptPluginParamTypeFilename);
+                _string[i]->setIsSecretAndDisabled(t_int != eRunScriptPluginParamTypeString);
+                _double[i]->setIsSecretAndDisabled(t_int != eRunScriptPluginParamTypeDouble);
+                _int[i]->setIsSecretAndDisabled(t_int != eRunScriptPluginParamTypeInteger);
             }
         }
     }
 
     for (int i = 0; i < param_count; ++i) {
-        int t_int;
-        _type[i]->getValue(t_int);
-        ERunScriptPluginParamType t = (ERunScriptPluginParamType)t_int;
+        ERunScriptPluginParamType t = eRunScriptPluginParamTypeFilename; // (a value out of range: the default)
+        (void)ofxsChoiceToEnum(_type[i]->getValue(), eRunScriptPluginParamTypeInteger, &t);
         ValueParam* p = NULL;
         switch (t) {
         case eRunScriptPluginParamTypeFilename: {
@@ -688,9 +702,7 @@ RunScriptPlugin::updateVisibility(void)
     // Due to a bug in Nuke, all visibility changes have to be done after instance creation.
     // It is not possible in Nuke to show a parameter that was set as secret/hidden in describeInContext()
 
-    int param_count;
-
-    _param_count->getValue(param_count);
+    const int param_count = paramCount();
 
     bool validated;
     _validate->getValue(validated);
@@ -708,11 +720,11 @@ RunScriptPlugin::updateVisibility(void)
             _type[i]->setIsSecret(false);
             int t_int;
             _type[i]->getValue(t_int);
-            ERunScriptPluginParamType t = (ERunScriptPluginParamType)t_int;
-            _filename[i]->setIsSecret(t != eRunScriptPluginParamTypeFilename);
-            _string[i]->setIsSecret(t != eRunScriptPluginParamTypeString);
-            _double[i]->setIsSecret(t != eRunScriptPluginParamTypeDouble);
-            _int[i]->setIsSecret(t != eRunScriptPluginParamTypeInteger);
+            // (compared as an int: a value out of range shows none of them)
+            _filename[i]->setIsSecret(t_int != eRunScriptPluginParamTypeFilename);
+            _string[i]->setIsSecret(t_int != eRunScriptPluginParamTypeString);
+            _double[i]->setIsSecret(t_int != eRunScriptPluginParamTypeDouble);
+            _int[i]->setIsSecret(t_int != eRunScriptPluginParamTypeInteger);
         }
         _type[i]->setEnabled(!validated);
         _type[i]->setEvaluateOnChange(validated);

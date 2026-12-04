@@ -54,6 +54,8 @@
  * rows, top-down rows (a negative kOfxImagePropRowBytes) and padded top-down rows. Each render must give the same
  * output image (or the same file, for a writer) as the packed one, and leave the padding of the rows untouched.
  * `ctest -R test-ofx14-rowbytes` runs it with AddressSanitizer and UBSan's pointer-overflow check.
+ * OFX14_CHOICES=1: after its render, each plug-in gets each of its Choice params out of range in turn (see
+ * testChoiceRange()); `ctest -R test-ofx14-choices` runs it in the full host, with the same sanitizers.
  *
  * The overlays (#201): each entry of a plug-in's overlay interact (V1, and V2 in a host with the DrawSuite) gets
  * Describe, and on the instance CreateInstance, Draw (without and with a draw context), the pen, key and focus actions,
@@ -151,6 +153,13 @@ struct Spec {
                                                               // >= 0, the output must be the input (identity)
     std::vector<std::pair<std::string, std::string>> strings; // param values (a "@" is the work directory)
     std::vector<std::pair<std::string, int>> ints;
+    // OFX14_CHOICES: Choice params whose out-of-range values must fail the render even when they are hidden (a param
+    // that the render uses while another param selects it, e.g. SeNoise's Voronoi Type with an animated Noise Type)
+    std::vector<std::string> mustFailChoices = {};
+    // OFX14_CHOICES: int params set out of their range, each in turn, whose render must fail with an error
+    std::vector<std::pair<std::string, int>> badInts = {};
+    // Choice params set to the option with this label (its index may depend on the build)
+    std::vector<std::pair<std::string, std::string>> choices = {};
 };
 
 std::string gWork;
@@ -173,6 +182,7 @@ struct Variant {
     bool noMultiRes = false;          // OFX14_NOMULTIRES
     bool noOverlays = false;          // OFX14_NOOVERLAYS
     bool rowLayouts = false;          // OFX14_ROWBYTES: render in every RowLayout (see the top of this file)
+    bool choices = false;             // OFX14_CHOICES: every Choice param out of its range (see testChoiceRange())
 };
 Variant gVariant;
 
@@ -193,6 +203,7 @@ readVariant()
     v.noMultiRes = std::getenv("OFX14_NOMULTIRES") != nullptr;
     v.noOverlays = std::getenv("OFX14_NOOVERLAYS") != nullptr;
     v.rowLayouts = std::getenv("OFX14_ROWBYTES") != nullptr;
+    v.choices = std::getenv("OFX14_CHOICES") != nullptr;
     return v;
 }
 
@@ -711,6 +722,22 @@ applySpecValues(Effect* ctx, const Spec& s)
     for (const auto& ip : s.ints) {
         setOverrideInt(ctx, ip.first.c_str(), ip.second);
     }
+    for (const auto& cp : s.choices) {
+        const auto it = ctx->params.find(cp.first);
+        int index = -1;
+        if (it != ctx->params.end()) {
+            const auto opt = it->second.props->props.find(kOfxParamPropChoiceOption);
+            if (opt != it->second.props->props.end()) {
+                const auto o = std::find(opt->second.s.begin(), opt->second.s.end(), cp.second);
+                index = (o != opt->second.s.end()) ? (int)(o - opt->second.s.begin()) : -1;
+            }
+        }
+        if (index < 0) {
+            fail("no option \"%s\" in the Choice param %s", cp.second.c_str(), cp.first.c_str());
+            continue;
+        }
+        setOverrideInt(ctx, cp.first.c_str(), index);
+    }
 }
 
 // The params of a context descriptor must not depend on the host's defaults (see the comment at the top).
@@ -880,6 +907,181 @@ writtenContents(const std::string& file)
 {
     static const std::regex dateTime("[0-9]{4}:[0-9]{2}:[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}");
     return std::regex_replace(fileContents(file), dateTime, "0000:00:00 00:00:00");
+}
+
+// The visible Choice params whose out-of-range values may render (OFX14_CHOICES), each with the reason: they select
+// nothing that the render renders or writes, so the plug-ins use their default option. Every other visible Choice
+// param must fail the render with an error (WritePNG's Bit Depth crashed): its option selects what is rendered or
+// written, and no other option may be rendered or written in its place. The hidden ones are not used (e.g.
+// WriteFFmpeg's DNxHD Codec Profile with the default codec), and may render. An empty plug-in is any plug-in.
+struct ChoiceMayRender {
+    const char* plugin;
+    const char* param;
+    const char* reason;
+};
+const ChoiceMayRender kChoiceMayRender[] = {
+    { "", "ocioInputSpaceIndex", "the colorspace menu mirrors its string param, which the render uses" },
+    { "", "ocioOutputSpaceIndex", "the colorspace menu mirrors its string param, which the render uses" },
+    { "", "frameRange", "the writer's time domain: falls back to the time line" },
+    { "", "frameMode", "the reader's Starting Time or Time Offset param, which the render uses, is shown" },
+    { "fr.inria.openfx.ReadOIIO", "rawOutputColor", "a fixed menu that applies only to raw files: its default" },
+    { "fr.inria.openfx.ReadOIIO", "rawUseCameraMatrix", "a fixed menu that applies only to raw files: its default" },
+    { "fr.inria.openfx.ReadOIIO", "rawHighlightMode", "a fixed menu that applies only to raw files: its default" },
+    { "fr.inria.openfx.ReadOIIO", "rawDemosaic", "depends on the LibRaw build, applies only to raw files: AHD" },
+    { "net.sf.openfx.SeGrain", "grainPresets", "sets the other params, which the render uses" },
+};
+
+// OFX14_CHOICES: a Choice param out of the range of its options. A project or a script can hold any int, and a host
+// need not check it (ofxParam.h, kOfxParamTypeChoice, doesn't ask it to). Each Choice param of the instance in turn
+// gets -1, its number of options and INT_MAX, then an InstanceChanged on it, GetClipPreferences,
+// GetRegionOfDefinition, IsIdentity and a sequence render of one frame. No action may crash (the test runs with
+// AddressSanitizer). Each action succeeds (the actions other than the render use a valid option) or fails with
+// kOfxStatFailed and an error message; the render of a visible param must fail so, unless it is in kChoiceMayRender.
+// Then the param is restored, and the render must succeed again (a writer writes its file again, for the readers).
+void
+testChoiceRange(OfxPlugin* p,
+                Effect& inst,
+                Effect& ctx,
+                const Spec& s,
+                const std::string& file,
+                double t,
+                const int rod[4],
+                Clip* out,
+                const std::string& outComps)
+{
+    // (an OFX 1.1 host has no Message suite V2: no persistent message can be posted there)
+    const bool persistentMessages = !gOfx14Only || (gOfxLevel >= 12) || gKeepMessageSuiteV2;
+    std::string msgs;
+    (void)errorMessages(&msgs);
+    // a failed action must have posted an error; returns whether it rendered
+    auto check = [&](const char* what, const std::string& name, int v, OfxStatus st, bool mustFail) {
+        std::string error;
+        const bool posted = errorMessages(&error);
+        if (ok(st) && !mustFail) {
+            return true;
+        }
+        if ((st == kOfxStatFailed) && (posted || !persistentMessages)) {
+            std::printf("  %s = %d: %s kOfxStatFailed, %s\n", name.c_str(), v, what, error.c_str());
+        } else {
+            fail("%s = %d: %s = %d (expected %skOfxStatFailed = %d and an error message), error: %s", name.c_str(), v, what, st,
+                 mustFail ? "" : "success or ", kOfxStatFailed, posted ? error.c_str() : "(none)");
+        }
+        return false;
+    };
+    auto render = [&](bool* begun) {
+        PropSet sa = sequenceArgs(t);
+        OfxStatus st = p->mainEntry(kOfxImageEffectActionBeginSequenceRender, EH(inst), PH(&sa), nullptr);
+        *begun = ok(st);
+        if (*begun) {
+            setupImage(out, rod, outComps);
+            PropSet a = makeRenderInArgs(t, kW, kH);
+            int win[4] = { rod[0], rod[1], rod[2], rod[3] };
+            pSetIntN(PH(&a), kOfxImageEffectPropRenderWindow, 4, win);
+            st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+            PropSet ea = sequenceArgs(t);
+            (void)p->mainEntry(kOfxImageEffectActionEndSequenceRender, EH(inst), PH(&ea), nullptr);
+        }
+        return st;
+    };
+    std::vector<std::string> choices;
+    for (const auto& kv : ctx.params) {
+        if (kv.second.type == kOfxParamTypeChoice) choices.push_back(kv.first);
+    }
+    int nTested = 0;
+    for (const std::string& name : choices) {
+        const PropSet& props = *ctx.params[name].props;
+        const auto opt = props.props.find(kOfxParamPropChoiceOption);
+        const int nOptions = (opt == props.props.end()) ? 0 : (int)opt->second.s.size();
+        bool mayRender = false;
+        for (const ChoiceMayRender& m : kChoiceMayRender) {
+            mayRender = mayRender || ((!*m.plugin || !std::strcmp(m.plugin, p->pluginIdentifier)) && (name == m.param));
+        }
+        // (the plug-in may set other params in InstanceChanged, e.g. WriteFFmpeg's from its Codec: all are restored)
+        const std::map<std::string, ParamRec> saved = ctx.params;
+        for (const int v : { -1, nOptions, INT_MAX }) {
+            setOverrideInt(&ctx, name.c_str(), v);
+            std::fflush(stdout); // in case it crashes
+            OfxStatus st = instanceChanged(p, inst, name.c_str(), OfxPointD { gRS, gRS }, kOfxChangeUserEdited, kOfxTypeParameter, t);
+            check("InstanceChanged", name, v, st, false);
+            // (the plug-in may have set the param, e.g. to a valid option: set it again)
+            setOverrideInt(&ctx, name.c_str(), v);
+            {
+                PropSet o;
+                st = p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&o));
+                check("GetClipPreferences", name, v, st, false);
+            }
+            {
+                PropSet a = timeArgs(t);
+                PropSet o;
+                st = p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(inst), PH(&a), PH(&o));
+                check("GetRegionOfDefinition", name, v, st, false);
+            }
+            {
+                PropSet a = timeArgs(t);
+                pSetString(PH(&a), kOfxImageEffectPropFieldToRender, 0, kOfxImageFieldNone);
+                int win[4] = { rod[0], rod[1], rod[2], rod[3] };
+                pSetIntN(PH(&a), kOfxImageEffectPropRenderWindow, 4, win);
+                PropSet o;
+                st = p->mainEntry(kOfxImageEffectActionIsIdentity, EH(inst), PH(&a), PH(&o));
+                check("IsIdentity", name, v, st, false);
+            }
+            // (visible as the render sees it: after InstanceChanged)
+            const auto secretIt = props.props.find(kOfxParamPropSecret);
+            const bool hidden = (secretIt != props.props.end()) && !secretIt->second.i.empty() && secretIt->second.i[0];
+            const bool mustFail = (!hidden && !mayRender)
+                || (std::find(s.mustFailChoices.begin(), s.mustFailChoices.end(), name) != s.mustFailChoices.end());
+            bool begun = false;
+            st = render(&begun);
+            if (check(begun ? "Render" : "BeginSequenceRender", name, v, st, mustFail)) {
+                std::printf("  %s = %d: rendered (%s)\n", name.c_str(), v, hidden ? "hidden" : "kChoiceMayRender");
+            }
+        }
+        // (in place, param by param: a param handle is the address of its ParamRec in ctx.params, and assigning the
+        // whole map may move the values to other nodes, as in testOverlay())
+        for (const auto& kv : saved) {
+            ctx.params[kv.first] = kv.second;
+        }
+        (void)instanceChanged(p, inst, name.c_str(), OfxPointD { gRS, gRS }, kOfxChangeUserEdited, kOfxTypeParameter, t);
+        (void)errorMessages(&msgs);
+        msgs.clear();
+        ++nTested;
+    }
+    // (a renamed param would leave a stale entry)
+    for (const ChoiceMayRender& m : kChoiceMayRender) {
+        if (*m.plugin && !std::strcmp(m.plugin, p->pluginIdentifier) && !ctx.params.count(m.param)) {
+            fail("kChoiceMayRender: no Choice param %s", m.param);
+        }
+    }
+    for (const std::string& name : s.mustFailChoices) {
+        if (!ctx.params.count(name)) {
+            fail("mustFailChoices: no Choice param %s", name.c_str());
+        }
+    }
+    // the int params out of their range (a project or a script can set any int)
+    for (const auto& bi : s.badInts) {
+        if (!ctx.params.count(bi.first)) {
+            fail("badInts: no param %s", bi.first.c_str());
+            continue;
+        }
+        const ParamRec saved = ctx.params[bi.first];
+        setOverrideInt(&ctx, bi.first.c_str(), bi.second);
+        std::fflush(stdout); // in case it crashes
+        bool begun = false;
+        const OfxStatus st = render(&begun);
+        check(begun ? "Render" : "BeginSequenceRender", bi.first, bi.second, st, true);
+        ctx.params[bi.first] = saved;
+    }
+    // the restored params render again
+    bool begun = false;
+    const OfxStatus st = render(&begun);
+    std::string error;
+    if (!ok(st) || errorMessages(&error)) {
+        fail("after the Choice params were restored: %s = %d, error: %s", begun ? "Render" : "BeginSequenceRender", st, error.c_str());
+    }
+    if ((s.kind == eWriter) && (fileSize(file) <= 0)) {
+        fail("after the Choice params were restored: did not write %s", file.c_str());
+    }
+    std::printf("  %d Choice params out of range\n", nTested);
 }
 
 // Run the tests of one plug-in.
@@ -1441,6 +1643,10 @@ testPlugin(OfxPlugin* p,
         }
     }
 
+    if (gVariant.choices) {
+        testChoiceRange(p, inst, ctx, s, file, t, rod, out, outComps);
+    }
+
     st = p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
     if (!ok(st)) fail("DestroyInstance = %d", st);
     st = p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
@@ -1603,6 +1809,14 @@ main(int argc,
         { "net.sf.openfx.SeNoise", eFilter, "", kNone, {}, {} },
         { "fr.inria.openfx.RunScript", eFilter, "", kNone, {}, { { "validate", 1 } } },
     };
+    if (gVariant.choices) {
+        // RunScript with an argument, whose Type (a Choice param) is then visible and used
+        filters.push_back({ "fr.inria.openfx.RunScript", eFilter, "", kNone, {}, { { "paramCount", 1 }, { "validate", 1 } }, {},
+                            { { "paramCount", 11 }, { "paramCount", -1 } } });
+        // SeNoise with the Voronoi Noise Type (found by its label: its index depends on SENOISE_PERLIN), whose Voronoi
+        // Type is then used by the render, and checked there whatever its visibility
+        filters.push_back({ "net.sf.openfx.SeNoise", eFilter, "", kNone, {}, {}, { "voronoiType" }, {}, { { "noiseType", "Voronoi" } } });
+    }
 
     if (gVariant.rowLayouts) {
         // the writers again, with the same input and output colour spaces, and an unpremultiplied or opaque input:

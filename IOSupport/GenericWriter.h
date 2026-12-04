@@ -492,6 +492,21 @@ namespace IO {
 
         void refreshRGBAParamsFromOutputComponents();
 
+        // the components of the Output Components option index, or its default, the last option, for an index that is
+        // not one of its options (a project or a script can set any int)
+        OFX::PixelComponentEnum outputComponentsOption(int index) const;
+
+        /**
+         * @brief Fails the render or beginSequenceRender with an error (checkChoiceValue()) if a Choice param that
+         * selects what is written has a value that is not one of its options, as a project or a script can set: no
+         * other option is written in its place. The other actions use a default option (ofxsChoiceToEnum()).
+         * Each param is read as its use reads it: the render's time is time; beginSequenceRender passes none, and
+         * checks the params that are read with getValue() (those of beginEncode(), e.g. WriteFFmpeg's), not at a time
+         * (its frame range may be any double, #184). A writer that overrides it checks its own Choice params, then
+         * calls this one.
+         **/
+        virtual void checkChoiceParams(std::optional<double> time);
+
     private:
         void copyPixelData(const OfxRectI& renderWindow,
                            const OfxPointD& renderScale,

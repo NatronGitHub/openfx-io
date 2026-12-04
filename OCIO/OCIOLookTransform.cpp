@@ -493,13 +493,16 @@ OCIOLookTransformPlugin::getProcessor(OfxTime time,
     string inputSpace;
     _ocio->getInputColorspaceAtTime(time, inputSpace);
     string look;
+    // (the render fails on a Choice value out of range, rather than apply another option)
     if (singleLook) {
-        int lookChoice_i = _lookChoice->getValueAtTime(time);
+        const int lookChoice_i = _lookChoice->getValueAtTime(time);
+        checkChoiceValue(*this, *_lookChoice, lookChoice_i);
         look = config->getLookNameByIndex(lookChoice_i);
     } else {
         look = lookCombination;
     }
-    int directioni = _direction->getValueAtTime(time);
+    const int directioni = _direction->getValueAtTime(time);
+    checkChoiceValue(*this, *_direction, directioni);
     string outputSpace;
     _ocio->getOutputColorspaceAtTime(time, outputSpace);
     return processorOrFail([&] {

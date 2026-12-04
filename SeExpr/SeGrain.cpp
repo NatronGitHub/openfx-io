@@ -430,7 +430,7 @@ public:
 
         int preset;
         _presets->getValue(preset);
-        if (preset >= NUMPRESETS) {
+        if ((preset < 0) || (preset >= NUMPRESETS)) {
             _sublabel->setValue("");
         } else {
             _sublabel->setValue(gPresets[preset].label);
@@ -678,7 +678,7 @@ SeGrainPlugin::changedParam(const InstanceChangedArgs& args,
     if ((paramName == kParamPresets) && (args.reason == eChangeUserEdit)) {
         int preset;
         _presets->getValueAtTime(time, preset);
-        if (preset >= NUMPRESETS) {
+        if ((preset < 0) || (preset >= NUMPRESETS)) {
             _sublabel->setValue("");
         } else {
             _sublabel->setValue(gPresets[preset].label);

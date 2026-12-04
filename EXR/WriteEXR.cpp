@@ -22,6 +22,7 @@
  * Writes a an output image using the OpenEXR library.
  */
 
+#include <iterator> // std::size()
 #include <memory>
 
 #include "ofxsFileOpen.h"
@@ -155,6 +156,7 @@ private:
     virtual PreMultiplicationEnum getExpectedInputPremultiplication() const OVERRIDE FINAL { return eImagePreMultiplied; }
 
     virtual void onOutputFileChanged(const string& newFile, bool setColorSpace) OVERRIDE FINAL;
+    virtual void checkChoiceParams(std::optional<double> time) OVERRIDE FINAL;
 
     /**
      * @brief Does the given filename support alpha channel.
@@ -184,6 +186,15 @@ WriteEXRPlugin::~WriteEXRPlugin()
 // }
 
 void
+WriteEXRPlugin::checkChoiceParams(std::optional<double> time)
+{
+    // (read as encode() reads them)
+    checkChoiceValue(*this, *_compression, _compression->getValue());
+    checkChoiceValue(*this, *_bitDepth, _bitDepth->getValue());
+    GenericWriterPlugin::checkChoiceParams(time);
+}
+
+void
 WriteEXRPlugin::encode(const string& filename,
                        const OfxTime /*time*/,
                        const string& /*viewName*/,
@@ -209,14 +220,19 @@ WriteEXRPlugin::encode(const string& filename,
         OFX::remove_utf8(filename.c_str());
     }
 
+    // (checkChoiceParams() checked the values, read the same way; the defaults are for an edit since, on another
+    // thread)
+    int compressionIndex = _compression->getValue();
+    if ( (compressionIndex < 0) || ( compressionIndex >= static_cast<int>( std::size(Exr::compressionNames) ) ) ) {
+        compressionIndex = 0;
+    }
+    int depthIndex = _bitDepth->getValue();
+    if ( (depthIndex < 0) || ( depthIndex >= static_cast<int>( std::size(Exr::depthNames) ) ) ) {
+        depthIndex = 0;
+    }
+
     try {
-        int compressionIndex;
-        _compression->getValue(compressionIndex);
-
         Imf_::Compression compression(Exr::stringToCompression(Exr::compressionNames[compressionIndex]));
-
-        int depthIndex;
-        _bitDepth->getValue(depthIndex);
 
         int depth = Exr::depthNameToInt(Exr::depthNames[depthIndex]);
         Imath::Box2i exrDataW;
