@@ -159,6 +159,14 @@
  *       the render must fail with an error that names the file, the process must survive (OpenImageIO's JPEG writer
  *       can exit it), and the same instance must then write a file that OpenImageIO reads back, without the limit
  *
+ *   WriteOIIO, views of different sizes (issue #593), with the option --writeoiio-views-rod (only this test):
+ *     - a 2-view EXR, Views "All", view 0 16x8 at (0,0) and view 1 24x12 at (5,-2) (each with a 1-pixel border), Parts
+ *       "Split Views,Layers", "Split Views" and "Single Part", with Clip To RoD, and with Format "Input": each part of
+ *       a view has the RoD of its view as its data window, a single part the union of the RoDs, every part the same
+ *       display window, and each view its pixels
+ *     - Clip To RoD is shown in a format that holds a display window, with any format type, also after the format
+ *       type or the file changes, and in an instance created with an empty file name, then given an EXR file name
+ *
  *   WriteOIIO, the files that OpenImageIO writes by name (issue #362), with the option --writeoiio-files (only this
  *   test):
  *     - a 2-view EXR, with Parts "Split Views" and "Split Views,Layers" (multi-part: OpenImageIO's multi-part EXR
@@ -3113,12 +3121,13 @@ public:
     }
 
     // the render at time t of the render window win (e.g. the output RoD, which is the input RoD of a writer with Clip
-    // To RoD, as Natron asks it)
-    OfxStatus render(double t, const OfxRectI& win)
+    // To RoD, as Natron asks it), for the view
+    OfxStatus render(double t, const OfxRectI& win, int view = 0)
     {
         PropSet a = makeRenderInArgs(t, _W, _H);
         const int w[4] = { win.x1, win.y1, win.x2, win.y2 };
         pSetIntN(PH(&a), kOfxImageEffectPropRenderWindow, 4, w);
+        pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, view);
         return _p->mainEntry(kOfxImageEffectActionRender, EH(_inst), PH(&a), nullptr);
     }
 
@@ -3956,6 +3965,196 @@ bool paramIsSecret(WriterSession& s, const char* name)
     const auto it = ctx.params.find(name);
     int secret = 1;
     return (it == ctx.params.end()) || (pGetInt(PH(it->second.props), kOfxParamPropSecret, 0, &secret) != kOfxStatOK) || secret;
+}
+
+// #593: GenericWriter shows Clip To RoD in a file format that holds a display window (WriteOIIO: EXR, not PNG), with
+// any format type, as Natron 2.5.0 did once the file name was set: also when the instance is created, and after the
+// user changes the format type or the file. The instance creation showed it only with the project format.
+int testWriterClipToRoDVisibility(const std::string& outFile)
+{
+    std::printf("==== WriteOIIO: Clip To RoD is shown in a format with a display window, with any Format Type (issue #593) ====\n");
+    const std::string exr = outFile + ".i593vis.exr", exr2 = outFile + ".i593vis2.exr", png = outFile + ".i593vis.png";
+    const ScopedRemove removeFiles { exr, exr2, png };
+    int failures = 0;
+    const Expect expect { failures };
+    {
+        WriterSession s;
+        if (s.create(exr, 32, 16, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) return 1;
+        expect(!paramIsSecret(s, "clipToRoD"), "EXR, Project Format (the default): shown");
+        s.setInt("formatType", 0); // Input Format
+        expect(ok(s.instanceChanged(kOfxTypeParameter, "formatType")) && !paramIsSecret(s, "clipToRoD"), "EXR, Format Type changed to Input Format: shown");
+        s.setFilename(exr2);
+        expect(ok(s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName)) && !paramIsSecret(s, "clipToRoD"), "EXR, Input Format, the file changed: shown");
+        s.setInt("formatType", 2); // Fixed Format
+        expect(ok(s.instanceChanged(kOfxTypeParameter, "formatType")) && !paramIsSecret(s, "clipToRoD"), "EXR, Format Type changed to Fixed Format: shown");
+        s.setFilename(png);
+        expect(ok(s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName)) && paramIsSecret(s, "clipToRoD"), "PNG (no display window), Fixed Format: hidden");
+        s.setInt("formatType", 1); // Project Format
+        expect(ok(s.instanceChanged(kOfxTypeParameter, "formatType")) && paramIsSecret(s, "clipToRoD"), "PNG, Format Type changed to Project Format: hidden");
+    }
+    {
+        // a node created with an empty file name (as in Natron), then given an EXR file name
+        WriterSession s;
+        if (s.create(std::string(), 32, 16, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) return failures + 1;
+        expect(paramIsSecret(s, "clipToRoD"), "empty file name: hidden");
+        s.setFilename(exr);
+        expect(ok(s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName)) && !paramIsSecret(s, "clipToRoD"), "empty file name, then an EXR file: shown");
+    }
+    return failures;
+}
+
+// #593: WriteOIIO, an EXR file of two views of different sizes and origins, with Views "All" (the default): view 0 is
+// 16x8 at (0,0) and view 1 24x12 at (5,-2), each with a black, transparent 1-pixel border (as a Crop gives in Natron),
+// so their RoDs are (-1,-1)-(17,9) and (4,-3)-(30,11), and neither contains the other. The render of view 0 writes both
+// views, and each view has its own RoD, which the plane suite V2 gives for each view ("get the rod on the given clip at
+// the given time for the given view", nuke/fnOfxExtensions.h). With Clip To RoD and the project format (32x16):
+// - with a part per view (Parts "Split Views,Layers" and "Split Views"), each part has the RoD of its view as its data
+//   window;
+// - with "Single Part", the part has the union of the RoDs, and each view is black out of its own.
+// GenericWriter wrote every view in the window of view 0, and view 1 was cropped. With Format "Input" and without Clip
+// To RoD, in a host without the clip format, such as this one, the format of each view is its own RoD: the parts keep
+// their own data windows, but share one display window, the union (OpenEXR refuses the parts of a multi-part file whose
+// display windows differ).
+int testWriteOIIOViewsRoD(const std::string& outFile)
+{
+    std::printf("==== WriteOIIO EXR, Views All: each view has its own RoD (issue #593) ====\n");
+    setMultiPlanarHost();
+    const ViewCountGuard viewCount(2);
+    struct View {
+        int x, y, w, h; // the image in the border (the RoD is one pixel larger on each side)
+        float value;    // its R, G and B
+        OfxRectI rod() const { return OfxRectI { x - 1, y - 1, x + w + 1, y + h + 1 }; }
+        bool inImage(int px, int py) const { return (px >= x) && (px < x + w) && (py >= y) && (py < y + h); }
+    };
+    const View views[2] = { { 0, 0, 16, 8, 0.25f }, { 5, -2, 24, 12, 0.75f } };
+    const OfxRectI unionRoD = { -1, -3, 30, 11 };
+    const OfxRectI project = { 0, 0, 32, 16 }; // the project format
+    // the image and RoD of view v in clip c
+    auto setupView = [](Clip* c, const View& v) {
+        const OfxRectI r = v.rod();
+        const int w = r.x2 - r.x1, h = r.y2 - r.y1;
+        setupClipImage(c, w, h, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        float* px = reinterpret_cast<float*>(c->buffer.data());
+        for (int j = 0; j < h; ++j) {
+            for (int i = 0; i < w; ++i) {
+                const bool in = v.inImage(r.x1 + i, r.y1 + j);
+                float* p = px + ((size_t)j * w + i) * 4;
+                p[0] = p[1] = p[2] = in ? v.value : 0.f;
+                p[3] = in ? 1.f : 0.f;
+            }
+        }
+        const int bounds[4] = { r.x1, r.y1, r.x2, r.y2 };
+        pSetIntN(PH(&c->image), kOfxImagePropBounds, 4, bounds);
+        pSetIntN(PH(&c->image), kOfxImagePropRegionOfDefinition, 4, bounds);
+        const double rod[4] = { (double)r.x1, (double)r.y1, (double)r.x2, (double)r.y2 };
+        pSetDoubleN(PH(&c->props), kOfxImageEffectPropRegionOfDefinition, 4, rod);
+    };
+    struct Case {
+        const char* label;
+        int parts;        // the index of the Parts option: 0 "Single Part", 1 "Split Views", 2 "Split Views,Layers"
+        bool inputFormat; // Format "Input" without Clip To RoD, else "Project Format" with Clip To RoD
+    };
+    const Case cases[] = {
+        { "Split Views,Layers, Clip To RoD", 2, false },
+        { "Split Views, Clip To RoD", 1, false },
+        { "Single Part, Clip To RoD", 0, false },
+        { "Split Views, Format Input", 1, true },
+        { "Single Part, Format Input", 0, true },
+    };
+    int failures = 0;
+    for (const Case& c : cases) {
+        const std::string file = outFile + ".i593.exr";
+        const ScopedRemove removeFile { file };
+        Clip view1; // the image and RoD of view 1 (declared before the session, which points to it)
+        view1.name = kOfxImageEffectSimpleSourceClipName;
+        view1.connected = true;
+        setupView(&view1, views[1]);
+        WriterParams wp;
+        wp.ints.emplace_back("partSplitting", c.parts);
+        WriterSession s;
+        if (s.create(file, project.x2, project.y2, 1, wp, "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+        s.setProject(OfxPointD { (double)project.x2, (double)project.y2 }, OfxPointD { 0., 0. }, 1.);
+        if (paramIsSecret(s, "clipToRoD")) { std::printf("  FAIL: %s: the Clip To RoD param is not visible\n", c.label); ++failures; continue; }
+        s.setInt("formatType", c.inputFormat ? 0 : 1); // Input Format, Project Format
+        s.setInt("clipToRoD", c.inputFormat ? 0 : 1);
+        setupView(&s.source(), views[0]);
+        s.source().views[1] = &view1;
+        (void)s.clipPreferences();
+        // as Natron renders: each view in its own RoD, view 0 first (it writes the file), then view 1 (nothing to do)
+        const OfxStatus st = s.begin(1);
+        const OfxStatus r0 = ok(st) ? s.render(1., views[0].rod(), 0) : st;
+        const OfxStatus r1 = ok(r0) ? s.render(1., views[1].rod(), 1) : r0;
+        const OfxStatus est = ok(st) ? s.end(1) : st;
+        if (!ok(r0) || !ok(r1) || !ok(est)) { std::printf("  FAIL: %s: the render: \"%s\"\n", c.label, persistentError().c_str()); ++failures; continue; }
+
+        auto in = OIIO::ImageInput::open(file);
+        if (!in) { std::printf("  FAIL: %s: cannot read back %s: %s\n", c.label, file.c_str(), OIIO::geterror().c_str()); ++failures; continue; }
+        const OfxRectI& display = c.inputFormat ? unionRoD : project;
+        // the parts of the file: in each, the views (channels 4k to 4k+3) and its data window
+        struct Part {
+            std::vector<int> views;
+            OfxRectI window;
+        };
+        const std::vector<Part> parts = c.parts ? std::vector<Part> { { { 0 }, views[0].rod() }, { { 1 }, views[1].rod() } }
+                                                : std::vector<Part> { { { 0, 1 }, unionRoD } };
+        int n = 0;
+        for (; in->seek_subimage(n, 0); ++n) {
+            if (n >= (int)parts.size()) continue;
+            const OIIO::ImageSpec& spec = in->spec();
+            const OfxRectI& w = parts[n].window;
+            // the data window, y down in the display window (WriteOIIOPlugin::setPartWindows())
+            const int x1 = w.x1, y1 = display.y1 + display.y2 - w.y2;
+            const std::string view = spec.get_string_attribute("view");
+            std::printf("  %s: subimage %d, view \"%s\": data window %dx%d at (%d,%d), display window %dx%d at (%d,%d), %d channels\n", c.label, n,
+                        view.c_str(), spec.width, spec.height, spec.x, spec.y, spec.full_width, spec.full_height,
+                        spec.full_x, spec.full_y, spec.nchannels);
+            if ((spec.width != w.x2 - w.x1) || (spec.height != w.y2 - w.y1) || (spec.x != x1) || (spec.y != y1)
+                || (spec.full_x != display.x1) || (spec.full_y != display.y1) || (spec.full_width != display.x2 - display.x1)
+                || (spec.full_height != display.y2 - display.y1) || (spec.nchannels != 4 * (int)parts[n].views.size())) {
+                std::printf("  FAIL: %s: subimage %d: expected the data window %dx%d at (%d,%d), the display window %dx%d at (%d,%d), and %d channels\n",
+                            c.label, n, w.x2 - w.x1, w.y2 - w.y1, x1, y1, display.x2 - display.x1, display.y2 - display.y1, display.x1, display.y1,
+                            4 * (int)parts[n].views.size());
+                ++failures;
+                continue;
+            }
+            std::vector<float> px((size_t)spec.width * spec.height * spec.nchannels);
+            if (!in->read_image(n, 0, 0, spec.nchannels, OIIO::TypeDesc::FLOAT, px.data())) {
+                std::printf("  FAIL: %s: subimage %d can not be read: %s\n", c.label, n, in->geterror().c_str());
+                ++failures;
+                continue;
+            }
+            // each view of the part: R is one value (not 0) in the image of the view, and 0 everywhere else (its
+            // border, and out of its RoD)
+            for (std::size_t k = 0; k < parts[n].views.size(); ++k) {
+                const View& v = views[parts[n].views[k]];
+                int wrong = 0;
+                float value = -1.f;
+                for (int j = 0; j < spec.height; ++j) {
+                    for (int i = 0; i < spec.width; ++i) {
+                        const int ox = spec.x + i, oy = display.y1 + display.y2 - 1 - (spec.y + j); // (OFX, y up)
+                        const float r = px[((size_t)j * spec.width + i) * spec.nchannels + 4 * k];
+                        if (!v.inImage(ox, oy)) {
+                            wrong += (r != 0.f) ? 1 : 0;
+                        } else if (value < 0.f) {
+                            value = r;
+                            wrong += (r == 0.f) ? 1 : 0;
+                        } else {
+                            wrong += (r != value) ? 1 : 0;
+                        }
+                    }
+                }
+                if (wrong || (value <= 0.f)) {
+                    std::printf("  FAIL: %s: subimage %d, view %d: %d pixels differ from one value in its %dx%d image at (%d,%d) and 0 elsewhere\n",
+                                c.label, n, parts[n].views[k], wrong, v.w, v.h, v.x, v.y);
+                    ++failures;
+                }
+            }
+        }
+        (void)in->geterror(); // seek_subimage() past the last one sets an error
+        if (n != (int)parts.size()) { std::printf("  FAIL: %s: %d subimages instead of %d\n", c.label, n, (int)parts.size()); ++failures; }
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
 }
 
 // #81: WriteOIIO's Texture Format in every format that OpenImageIO writes tiled and MIP-mapped (ImageOutput::supports()
@@ -9434,6 +9633,8 @@ main(int argc, char** argv)
         } else if (mode == "--writeoiio-windows-metadata") {
             failures = testWriteOIIOClipToRoDWindows(outFile) + testWriteOIIONegativeFormatOffset(outFile) + testWriteOIIOFormatOffsetWindows(outFile)
                 + testWriteOIIOMetadata(outFile) + testWriteOIIOMetadataTimecode(outFile);
+        } else if (mode == "--writeoiio-views-rod") {
+            failures = testWriteOIIOViewsRoD(outFile) + testWriterClipToRoDVisibility(outFile);
         } else if (mode == "--writeoiio-files") {
             failures = testWriteOIIOFiles(outFile) + testWriteOIIOEXRZstd(outFile) + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
                 + testWriteOIIOTextures(outFile) + testWriteOIIOInteropColorSpace(outFile);

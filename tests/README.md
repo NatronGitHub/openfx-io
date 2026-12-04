@@ -92,6 +92,7 @@ test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd warning (#171); PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
+test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; Clip To RoD shown in a format with a display window, any Format Type (#593)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
@@ -520,6 +521,20 @@ has a jpegxl plug-in (else a `SKIPPED:` line): the Quality param must be visible
 quality, 100, must be lossless (the same pixels as a 16-bit TIFF file of the same image); quality 50 must be lossy,
 and smaller with OpenImageIO 3.0.12, 3.1.7 or later, which map the quality to a JPEG XL distance as libjxl does
 (OpenImageIO [#4933](https://github.com/AcademySoftwareFoundation/OpenImageIO/pull/4933)).
+
+`test-writeoiio-views-rod` (issue #593) runs `ofx_render_test OUT --writeoiio-views-rod`: WriteOIIO writes a 2-view
+EXR with Views "All", whose view 0 is 16x8 at (0,0) and view 1 24x12 at (5,-2), each with a black, transparent 1-pixel
+border (as a Crop gives in Natron), so that each view has its own RoD and neither RoD contains the other (the test
+host's plane suite V2 gives the image and RoD of each view). The render of view 0 writes both views. With Clip To RoD
+and the project format, Parts "Split Views,Layers" and "Split Views" must give each part the RoD of its view as its data
+window, and "Single Part" the union of the RoDs (8 channels). With Format "Input" and without Clip To RoD, the format of
+each view is its own RoD (the test host has no clip format): "Split Views" and "Single Part" must keep those data
+windows, and every part must have one display window, the union (OpenEXR refuses a multi-part file whose parts have
+different display windows). In each view, R must hold one value in the image of the view and 0 everywhere else.
+GenericWriter wrote every view in the RoD of view 0, and the part of view 1 was cropped.
+It then checks that Clip To RoD is shown in a format that holds a display window (EXR, not PNG), with any Format Type,
+also after the Format Type or the file changes, and in a node created with an empty file name and then given an EXR
+file name: the instance creation showed it only with the project format.
 
 `test-writeoiio-windows-metadata` (issue #81) runs `ofx_render_test OUT --writeoiio-windows-metadata`. WriteOIIO writes a
 48x32 frame to DPX, RLA and EXR files, with Clip To RoD (shown for the formats that OpenImageIO writes with a display

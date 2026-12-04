@@ -353,6 +353,10 @@ if(TARGET io_tests_ofx)
   # zstd; a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
   # lossless; EXR and TIFF textures with their Wrap Mode (#81); a Display P3 PNG has its cICP chunk (#82)
   io_render_test(test-writeoiio-files --writeoiio-files OUT "${B}/.render_out.i362")
+  # test-writeoiio-views-rod (#593): WriteOIIO, a 2-view EXR whose views have different RoDs, with Views "All": each
+  # part of a view has the RoD of its view as its data window, a single part their union, and every part one display
+  # window
+  io_render_test(test-writeoiio-views-rod --writeoiio-views-rod OUT "${B}/.render_out.i593")
   # test-writeoiio-windows-metadata (#81, #558): WriteOIIO, Clip To RoD writes the data and display windows in DPX
   # and RLA (not only in the tiled formats) and EXR, cropped to x >= 0, y >= 0 in DPX; a TIFF of a format at a
   # negative offset moved to (0,0); a project format not at (0,0), with Clip To RoD: the windows of the format at
