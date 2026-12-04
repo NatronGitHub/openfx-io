@@ -19,7 +19,7 @@ The test programs are compiled with their own flags (`-O0 -g` for those that lin
 the others, and `assert()` enabled), whatever the build type. Each ctest test is one run of a program, and a group
 of runs shares a name prefix (`test-<name>`, plus a suffix for each further run: `test-ofx-entrypoints` and
 `test-ofx-actions` are `test-ofx`; `test-ocio-static-params` and `test-ocio-static-params-not-natron` are
-`test-ocio-static-params`; `test-ofx14`, `test-ofx14-11`, `test-ofx14-gl`, `test-ofx14-resolve`, `test-ofx14-full`,
+`test-ocio-static-params`; `test-ofx14`, `test-ofx14-11`, `test-ofx14-gl`, `test-ofx14-resolve`, `test-ofx14-full`, `test-ofx14-no-ocio`,
 `test-ofx14-11-setvalue`, `test-ofx14-full-setvalue`, `test-ofx14-full-setvalue-create`, `test-ofx14-full-overlays`,
 `test-ofx14-overlays-glctx` and `test-ofx14-full-overlays-glctx` (macOS, and Linux with `OpenGL::EGL`), `test-ofx14-scale075` and
 `test-ofx14-scale05` are `test-ofx14`; `test-ofx14-scan` and `test-ofx14-scan-full` are `test-ofx14-scan`; `test-ofx14-rowbytes` and `test-ofx14-rowbytes-full` are `test-ofx14-rowbytes`;
@@ -152,7 +152,7 @@ test-ofx14    # every plug-in described, instantiated and rendered in an OFX 1.4
 test-ofx14-scan # the same after a plug-in scan (Load, Describe, then Unload of every plug-in, openfx #174)
 test-ofx14-scan-asan # the same, built with AddressSanitizer
 test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow check (#456)
-test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545)
+test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
 
@@ -1248,6 +1248,10 @@ overlays (and, on macOS and Linux, twice with an OpenGL context), and twice more
   (`param=value,...`, set in the main instance of each plug-in that has the param; the run fails if none has it), a
   colorspace menu index that doesn't match the colorspace string (as when a project with a non-default colorspace is
   loaded: the menus are not saved), so `GenericOCIO` sets the menu during `kOfxActionCreateInstance`;
+* no OCIO config (`test-ofx14-no-ocio`, the OFX 1.4-only host with `$OCIO` empty, a config that fails to load):
+  no action of any plug-in may crash, and the run must reach its `Result:` line; the OCIO plug-ins and the colour
+  conversions of the readers and writers fail their renders with an error there, as they should, so the run's failures
+  and exit status are not checked. OCIOLookTransform's Append dereferenced the NULL config (it now does nothing then);
 * the overlays ([#201](https://github.com/NatronGitHub/openfx-io/issues/201)): in every host, each entry of a
   plug-in's overlay interact (V1, and V2 in a host with the DrawSuite) is described, and on the instance it gets
   Draw (V2 without a draw context, and with one where the host has the DrawSuite; V1 with an OpenGL context, see
@@ -1268,10 +1272,10 @@ overlays (and, on macOS and Linux, twice with an OpenGL context), and twice more
   ([#575](https://github.com/NatronGitHub/openfx-io/issues/575)), EGL on Mesa's llvmpipe (`LIBGL_ALWAYS_SOFTWARE=1`)
   with a pbuffer, on Mesa's surfaceless platform (no display server). The Linux tests are added only if CMake finds
   `OpenGL::EGL` (Ubuntu: `libegl-dev`, `libegl-mesa0` and `libgl1-mesa-dri`, as CI's Linux job installs); MS Windows has none.
-  Without that context, the V1 draws are not tested: a V1 host has a current OpenGL context, and SupportExt's
-  `PointsInteract::drawPoints()` (OIIOText's overlay) crashes in `glGetDoublev()` without one
-  ([NatronGitHub/openfx-supportext#325](https://github.com/NatronGitHub/openfx-supportext/issues/325)): the other runs
-  print one `SKIP` line for them.
+  Without that context, a V1 draw must succeed and make no DrawSuite call. It draws nothing, since SupportExt's
+  overlays check for a current OpenGL context before any OpenGL call
+  ([NatronGitHub/openfx-supportext#325](https://github.com/NatronGitHub/openfx-supportext/issues/325); before,
+  `PointsInteract::drawPoints()`, OIIOText's overlay, crashed in `glGetDoublev()`).
   The host's unset int param properties have the spec's defaults (`gDefaultUnsetProps`): an unset
   `kOfxParamPropEnabled` is 1, as are `kOfxParamPropEvaluateOnChange`, `kOfxParamPropAnimates`,
   `kOfxParamPropCanUndo`, `kOfxParamPropPersistant`, `kOfxParamPropGroupOpen` and
@@ -1587,6 +1591,16 @@ with the SeExpr of the CMake build), in the Filter context:
   value at another time (70), have their value at the render time (10, then 20), even when the variable is only
   read at one pixel (`x == 3 && y == 3 ? color1 : 0`): it was not initialized on its first evaluation. The RoD
   (Region of Definition "Size") has the animated `bottomLeft` and `size` at the requested time.
+* **edge sampling**: `cpixel()` with Impulse (its default) takes the source pixel that contains the
+  position, and a position within 1e-9 pixel of a pixel edge is on the edge (SupportExt's `ofxsNearestPixel()`,
+  [NatronGitHub/openfx-misc#492](https://github.com/NatronGitHub/openfx-misc/issues/492)): on a source whose red is
+  the column, `x + 0.5 - 1e-12` at pixel 3 gives column 4 (it gave 3), and `x + 0.5 - 1e-6` still gives 3.
+* **interp**: `cpixel(1, frame, x + 0.25, y, N)` on a source whose red depends only on the column gives, for N = 0
+  to 8, the value of the filter of SeExpr's help (impulse, bilinear, cubic, Keys, Simon, Rifman, Mitchell, Parzen,
+  notch; SupportExt's 1D filters are the reference), and notch above 8. Before, N was cast to SupportExt's
+  `FilterEnum`, where 1 is Box (black in SeExpr) and 2 to 8 are the filters documented one lower (9 and above gave
+  notch, as now). A negative value, or one that is not bounded (`1e300`, `1e400`, `sqrt(-1)`), gives impulse, and
+  `1e99` notch.
 * **render window**: a window past the 8x8 output image, across its right edge, or reversed fails with
   `kOfxStatFailed` and a message ([#545](https://github.com/NatronGitHub/openfx-io/issues/545): SeExpr's processor
   wrote the window without checking it, out of the image's buffer); a window in the image renders.

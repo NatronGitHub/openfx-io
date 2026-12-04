@@ -845,6 +845,10 @@ OCIOLookTransformPlugin::changedParam(const InstanceChangedArgs& args,
     if (paramName == kParamLookAppend) {
         AutoSetAndRestoreThreadLocale locale;
         OCIO::ConstConfigRcPtr config = _ocio->getConfig();
+        if (!config) {
+            // no OCIO config (no $OCIO, or it failed to load): no look to append (it crashed)
+            return;
+        }
         string lookCombination;
         int lookChoice;
         _lookCombination->getValueAtTime(args.time, lookCombination);

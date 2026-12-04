@@ -764,6 +764,12 @@ if(TARGET io_tests_ofx)
     io_test(test-ofx14-resolve DIR "${B}/.ofx14-resolve" ENV "${_io_ocio_env}" OFX14_GL=1 OFX14_HOSTNAME=DaVinciResolve
             COMMAND ${_p} "${B}/.ofx14-resolve")
     io_test(test-ofx14-full DIR "${B}/.ofx14full" ENV "${_io_ocio_env}" COMMAND ${_p} --full "${B}/.ofx14full")
+    # test-ofx14-no-ocio: every plug-in with no OCIO config ($OCIO empty, a config that fails to load; MS Windows deletes
+    # the variable): no action may crash (OCIOLookTransform's Append dereferenced the NULL config). The OCIO plug-ins and
+    # the readers' and writers' colour conversions then fail their renders with an error, as they should, so only the
+    # end of the run is checked (its "Result:" line, which a crash never prints), not the exit status.
+    io_test(test-ofx14-no-ocio DIR "${B}/.ofx14-no-ocio" ENV "OCIO=" COMMAND ${_p} "${B}/.ofx14-no-ocio")
+    set_tests_properties(test-ofx14-no-ocio PROPERTIES PASS_REGULAR_EXPRESSION "Result: failures=[0-9]+")
     # the overlays (#201): in the full host with overlays and the DrawSuite (a stub that checks the draw context and
     # counts the calls), each entry of each overlay (V1, and V2 where the plug-in has one) gets Draw without and with a
     # draw context, the pen, key and focus actions: V2 draws with the DrawSuite only, V1 never with it; on macOS and

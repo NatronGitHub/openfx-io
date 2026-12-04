@@ -824,6 +824,9 @@ if(BUILD_TESTING)
       target_link_libraries(io_reader_window PRIVATE OfxHost)
       # the C++ standard of OfxHost (C++17, cmake/OpenFXLocal.cmake), not the compiler's default (gnu++20 with GCC 16)
       set_target_properties(io_reader_window PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+      # an 8 MB main-thread stack on MS Windows, as Natron.exe and openfx's HostSupport hosts
+      # (NatronGitHub/openfx#469): the readers render on the main thread
+      ofx_host_stack(io_reader_window)
       get_filename_component(_io_installed_dir "${_io_installed_bundle}" DIRECTORY)
       add_test(NAME io-reader-window
                COMMAND "${IO_BASH}" "${PROJECT_SOURCE_DIR}/tests/hostdemo/reader_window.sh" "$<TARGET_FILE:io_reader_window>"

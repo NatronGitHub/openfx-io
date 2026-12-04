@@ -27,6 +27,7 @@
 #include <climits> // INT_MAX
 #include <cctype>
 #include <cstring> // strcmp
+#include <iterator> // std::size
 #include <map>
 #include <memory>
 #include <limits>
@@ -288,7 +289,9 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 // version 1: initial version
 // version 2: $scale replaced with $scalex, $scaley; added $par, $cx, $cy; getPixel replaced by cpixel/apixel
 // version 2.1: no half float images (render() could not render them); cpixel()/apixel() arguments that are infinite
-//   or beyond 1e100 give black (#489)
+//   or beyond 1e100 give black (#489); their interp numbers select the filters of the help (1 was Box, which gave
+//   black; 2 to 8 gave the filter documented one lower); impulse takes a position within 1e-9 pixel of a pixel edge
+//   as on the edge (NatronGitHub/openfx-misc#492)
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -314,6 +317,15 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //   frame is used as is.
 // - An input index or a filter that is not bounded is the first input, or the impulse filter.
 #define kSeExprMaxArg 1e9
+// The filters of cpixel() and apixel()'s interp argument, in the order of the help ("0: impulse", "1: bilinear"...,
+// "8: notch"): SupportExt's FilterEnum has Box after Impulse, and its numbers are not the help's (interp = 1 was Box,
+// which gave black, and 2 to 8 gave the filter documented one lower; 9 and above gave notch, as now).
+constexpr FilterEnum kInterpFilters[] = {
+    eFilterImpulse, eFilterBilinear, eFilterCubic, eFilterKeys, eFilterSimon,
+    eFilterRifman, eFilterMitchell, eFilterParzen, eFilterNotch,
+};
+constexpr int kInterpLast = (int)std::size(kInterpFilters) - 1; // the last number of the help
+static_assert((kInterpLast == 8) && (kInterpFilters[kInterpLast] == eFilterNotch), "the help's interp list: 0 to 8 notch");
 constexpr double kSeExprValueLimit = 1e100;
 
 // Is |v| at most kSeExprValueLimit? The bits of a double without its sign, as an unsigned integer, are in the order of
@@ -997,15 +1009,15 @@ private:
         FilterEnum interp = eFilterImpulse;
         if (node->nargs() == 5) {
             node->child(4)->eval(v);
-            // rounded and clamped to 0..eFilterNotch (without converting a value out of the range of int to int; impulse
-            // if it is not bounded)
+            // the filters of the help (kInterpFilters), by number: rounded and clamped to 0..8 (without converting a
+            // value out of the range of int to int; impulse if it is not bounded)
             const double interpArg = v[0];
             // compared once rounded, as before #176
             const double r = valueIsBounded(interpArg) ? SeExpr::round(interpArg) : 0.;
-            if ((0. <= r) && (r <= (double)eFilterNotch)) {
-                interp = (FilterEnum)(int)r;
-            } else if (r > (double)eFilterNotch) {
-                interp = eFilterNotch;
+            if ((0. <= r) && (r <= (double)kInterpLast)) {
+                interp = kInterpFilters[(int)r];
+            } else if (r > (double)kInterpLast) {
+                interp = kInterpFilters[kInterpLast];
             }
         }
         double frameClamped = frameArg;
