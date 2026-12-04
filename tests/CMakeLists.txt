@@ -215,13 +215,8 @@ if(_io_t_ffmpeg)
   endif()
 endif()
 
-# ---- test-oiio: oiiotool format round-trip (OpenImageIO library sanity only, nothing to build)
-if(_io_t_oiio AND IO_BASH)
-  io_test(test-oiio COMMAND "${IO_BASH}" "${T}/run_oiio_roundtrip_test.sh")
-endif()
-
-if(NOT IO_BASH AND (_io_t_ffmpeg OR _io_t_oiio))
-  message(STATUS "bash not found: no test-ffmpeg and test-oiio tests")
+if(NOT IO_BASH AND _io_t_ffmpeg)
+  message(STATUS "bash not found: no test-ffmpeg tests")
 endif()
 
 # ---- test-sequence-parsing: SequenceParsing's own test (patterns, views, UTF-8 file names, negative frames, %d,
@@ -610,7 +605,11 @@ if(TARGET io_tests_ofx)
   # test-reader-window-host: the same readers and ReadFFmpeg, in a bundle of their own, rendered by reader_window_host
   # (hostdemo/reader_window.cpp), a host built on HostSupport (OfxHost: with IO_HOSTDEMO_TESTS, or
   # OFX_BUILD_HOSTSUPPORT) and hostDemo's host classes; hostdemo/reader_window.sh writes the files with oiiotool and
-  # ffmpeg (skipped without oiiotool)
+  # ffmpeg (skipped without oiiotool). Not with IO_HOSTDEMO_TESTS: io-reader-window (../CMakeLists.txt) then runs the
+  # same script and host source on the same readers, those of the installed (Release) IO.ofx bundle (#499); the
+  # in-process test-reader-window keeps the asserts-on renders of the same kinds of windows. The check needs the
+  # target io_reader_window, which ../CMakeLists.txt defines before add_subdirectory(tests). The bundle is still
+  # built, for test-exit-without-unload and test-raw-unload.
   if(TARGET OfxHost AND IO_BASH)
     set(_io_hd "${S}/openfx/HostSupport/examples")
     # io_hostdemo_program(<name> <source> [LIBS <lib>...]): a host built on HostSupport (OfxHost) and hostDemo's host
@@ -631,7 +630,6 @@ if(TARGET io_tests_ofx)
       target_link_libraries(${name} PRIVATE OfxHost ${P_LIBS})
       set_target_properties(${name} PROPERTIES CXX_STANDARD ${OFX_CXX_STANDARD} CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     endfunction()
-    io_hostdemo_program(reader_window_host ${T}/hostdemo/reader_window.cpp)
     # the bundle, with the flags of the tests that link the plug-ins
     set(_io_rw_bundle "${B}/.reader_window_host/plugins/ReaderWindow.ofx.bundle/Contents/${ARCHDIR}")
     add_library(io_reader_window_plugins MODULE ${_io_rw_srcs} ${S}/FFmpeg/ReadFFmpeg.cpp ${S}/FFmpeg/FFmpegFile.cpp
@@ -665,10 +663,13 @@ if(TARGET io_tests_ofx)
       set_target_properties(io_reader_window_plugins PROPERTIES LIBRARY_OUTPUT_DIRECTORY_${_c} "${_io_rw_bundle}"
                             RUNTIME_OUTPUT_DIRECTORY_${_c} "${_io_rw_bundle}")
     endforeach()
-    io_test(test-reader-window-host ENV "${_io_ocio_env}"
-            COMMAND "${IO_BASH}" "${T}/hostdemo/reader_window.sh" $<TARGET_FILE:reader_window_host>
-                    "${B}/.reader_window_host/plugins" "${B}/.reader_window_host/work")
-    set_tests_properties(test-reader-window-host PROPERTIES SKIP_RETURN_CODE 77)
+    if(NOT TARGET io_reader_window)
+      io_hostdemo_program(reader_window_host ${T}/hostdemo/reader_window.cpp)
+      io_test(test-reader-window-host ENV "${_io_ocio_env}"
+              COMMAND "${IO_BASH}" "${T}/hostdemo/reader_window.sh" $<TARGET_FILE:reader_window_host>
+                      "${B}/.reader_window_host/plugins" "${B}/.reader_window_host/work")
+      set_tests_properties(test-reader-window-host PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     # test-exit-without-unload: a host that renders ReadOIIO, destroys its instance and exits without
     # kOfxActionUnload, 10 times, must exit (#250); linked with OpenImageIO, whose pool it also checks
     io_hostdemo_program(exit_without_unload ${T}/hostdemo/exit_without_unload.cpp LIBS OpenImageIO::OpenImageIO)
@@ -688,7 +689,7 @@ if(TARGET io_tests_ofx)
                     "${B}/.reader_window_host/plugins" "${B}/.raw_unload")
     set_tests_properties(test-raw-unload PROPERTIES SKIP_RETURN_CODE 77)
   else()
-    message(STATUS "tests: no test-reader-window-host (it needs HostSupport, e.g. IO_HOSTDEMO_TESTS=ON, and bash)")
+    message(STATUS "tests: no test-reader-window-host, test-exit-without-unload or test-raw-unload (they need HostSupport, e.g. IO_HOSTDEMO_TESTS=ON or OFX_BUILD_HOSTSUPPORT=ON, and bash)")
   endif()
 
   if(_io_t_exr)

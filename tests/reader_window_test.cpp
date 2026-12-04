@@ -887,11 +887,27 @@ testFileRenders(OfxPlugin* p,
     return ref;
 }
 
+// The filePremult values that testScales() renders f with, at each of its scales (1/2 included).
+std::vector<int>
+scaleFilePremults(const File& f)
+{
+    std::vector<int> filePremults = { (f.nchannels == 4) ? 1 : 0 };
+    if (f.nchannels == 4) {
+        filePremults.push_back(2);
+    }
+
+    return filePremults;
+}
+
+// leaveHalfScaleToTestScales: only for testFileAndScales(), which then calls testScales(): the renders at scale 1/2
+// with the filePremult values of testScales() are left to it, since it makes the same renders (testFileRenders()) and
+// also checks their values (#499).
 void
 testFile(OfxPlugin* p,
          const std::string& dir,
          const char* name,
-         const File& f)
+         const File& f,
+         bool leaveHalfScaleToTestScales = false)
 {
     const std::string path = dir + "/" + name + extension(f.kind);
     if (!writeFile(path, f)) {
@@ -904,8 +920,12 @@ testFile(OfxPlugin* p,
     // PreMultiplied RGBA files), and into GenericReader's buffer, which it then premultiplies (UnPreMultiplied
     // files). At scale 1/2, decode() always writes in the buffer.
     const int filePremults[2] = { (f.nchannels == 4) ? 2 : 0, (f.nchannels == 4) ? 1 : 2 };
+    const std::vector<int> scaled = leaveHalfScaleToTestScales ? scaleFilePremults(f) : std::vector<int>();
     for (int filePremult : filePremults) {
         for (double scale : { 1., 0.5 }) {
+            if ((scale == 0.5) && (std::find(scaled.begin(), scaled.end(), filePremult) != scaled.end())) {
+                continue;
+            }
             const std::string title = strprintf("%s %s, filePremult %d, scale %g", f.plugin + 16, name, filePremult, scale);
             if (!selected(title)) {
                 continue;
@@ -945,11 +965,7 @@ testScales(OfxPlugin* p,
     const bool isOIIO = !std::strcmp(f.plugin, "fr.inria.openfx.ReadOIIO");
     const OfxRectI bounds = f.frameBounds();
     const OfxPointD scales[] = { { 0.5, 0.5 }, { 0.75, 0.75 }, { 1. / 3, 1. / 3 }, { 0.5, 0.75 }, { 1., 0.5 }, { 2., 2. } };
-    std::vector<int> filePremults = { (f.nchannels == 4) ? 1 : 0 };
-    if (f.nchannels == 4) {
-        filePremults.push_back(2);
-    }
-    for (int filePremult : filePremults) {
+    for (int filePremult : scaleFilePremults(f)) {
         for (const OfxPointD& scale : scales) {
             const std::string title = strprintf("%s %s, filePremult %d, scale %s", f.plugin + 16, (std::string("scales-") + name).c_str(), filePremult,
                                                 scaleName(scale).c_str());
@@ -986,6 +1002,18 @@ testScales(OfxPlugin* p,
             check(bad == 0, "the render at scale %s is the file's image, scaled (%d wrong values)", scaleName(scale).c_str(), bad);
         }
     }
+}
+
+// testFile() and testScales() of one file: its renders at scale 1, at 1/2 (in testScales() for its filePremult
+// values, in testFile() for the others) and at the scales of testScales().
+void
+testFileAndScales(OfxPlugin* p,
+                  const std::string& dir,
+                  const char* name,
+                  const File& f)
+{
+    testFile(p, dir, name, f, true);
+    testScales(p, dir, name, f);
 }
 
 #ifdef HAVE_PNG
@@ -2218,10 +2246,11 @@ main(int argc,
     const File exr = { "fr.inria.openfx.ReadOIIO", eEXR, 80, 60, 4, 7, 5, 51, 41 };
     const File exrTiled = { "fr.inria.openfx.ReadOIIO", eEXRTiled, 80, 60, 3, 9, 6, 53, 39 };
     const File pfmRGB = { "fr.inria.openfx.ReadPFM", ePFM, 61, 47, 3, 0, 0, 0, 0 };
-    testFile(oiio, dir, "rgb", tiffRGB);
+    // testFileAndScales(): also at render scales that are not a power of two, or not the same in x and y (#194)
+    testFileAndScales(oiio, dir, "rgb", tiffRGB);
     testFile(oiio, dir, "rgba", tiffRGBA);
-    testFile(oiio, dir, "datawindow", exr);
-    testFile(oiio, dir, "datawindow-tiled", exrTiled);
+    testFileAndScales(oiio, dir, "datawindow", exr);
+    testFileAndScales(oiio, dir, "datawindow-tiled", exrTiled);
     // a tiled data window that ends near INT_MAX (#466)
     testTiledNearIntMax(oiio, dir);
     // data windows that end past INT_MAX (#485)
@@ -2234,7 +2263,7 @@ main(int argc,
     const File exrOverscan = { "fr.inria.openfx.ReadOIIO", eEXR, 80, 60, 4, -6, -4, 95, 70 };
     testFile(oiio, dir, "grey", tiffGrey);
     testFile(oiio, dir, "overscan", exrOverscan);
-    testFile(pfm, dir, "rgb", pfmRGB);
+    testFileAndScales(pfm, dir, "rgb", pfmRGB);
     // a grey PFM ("Pf"), read as RGBA
     const File pfmGrey = { "fr.inria.openfx.ReadPFM", ePFM, 61, 47, 1, 0, 0, 0, 0 };
     testFile(pfm, dir, "grey", pfmGrey);
@@ -2249,7 +2278,7 @@ main(int argc,
     const File pngRGBA = { "fr.inria.openfx.ReadPNG", ePNG, 61, 47, 4, 0, 0, 0, 0 };
     testFile(png, dir, "rgb", pngRGB);
     testRGBAlpha(png, dir, "rgb", pngRGB);
-    testFile(png, dir, "rgba", pngRGBA);
+    testFileAndScales(png, dir, "rgba", pngRGBA);
     // read row by row, only down to the window, unless interlaced (read whole)
     const File pngGrey16 = { "fr.inria.openfx.ReadPNG", ePNG, 61, 47, 1, 0, 0, 0, 0, 16 };
     const File pngRGBA16 = { "fr.inria.openfx.ReadPNG", ePNG, 61, 47, 4, 0, 0, 0, 0, 16 };
@@ -2263,16 +2292,8 @@ main(int argc,
     testLargeOffsets(png, dir, pngRGBA);
 #endif
 
-    // render scales that are not a power of two, or not the same in x and y (#194)
-    testScales(oiio, dir, "rgb", tiffRGB);
-    testScales(oiio, dir, "datawindow", exr);
-    testScales(oiio, dir, "datawindow-tiled", exrTiled);
-    testScales(pfm, dir, "rgb", pfmRGB);
     // multi-resolution files, at scales 1/2, 1/4 and 1/8: level 0, downscaled
     testMultiResolution(oiio, dir);
-#ifdef HAVE_PNG
-    testScales(png, dir, "rgba", pngRGBA);
-#endif
 
     // files rewritten: smaller, then larger
     const File tiffSmall = { "fr.inria.openfx.ReadOIIO", eTIFF, 23, 19, 3, 0, 0, 0, 0 };

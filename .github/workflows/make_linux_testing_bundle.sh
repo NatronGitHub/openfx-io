@@ -5,7 +5,7 @@
 #
 # Run from the source directory, after the CMake build (build/CMakeCache.txt gives linuxCheckBundle.sh), with the
 # OFX_ABI_* limits of linuxCheckBundle.sh and DESKTOP_LIBS_RE in the environment, and with natron-licences (at the
-# root of the source directory), the checkout of Natron's collect_bundled_licenses.sh (NATRON_LICENCES_COMMIT in
+# root of the source directory), the checkout of Natron's collect_bundled_licenses.sh (NATRON_CI_COMMIT in
 # ci.yml); NATRON_SDK_HOME: Natron's Linux SDK (/opt/Natron-sdk), if the libraries come from it. <binary directory>
 # is <dir>/IO.ofx.bundle/Contents/Linux-x86-64.
 # Writes IO.manifest and bundle-sources.txt in the current directory.

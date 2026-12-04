@@ -35,7 +35,8 @@ on:
     - cron: '17 3 * * 6' # weekly, Saturdays 03:17 UTC: every job, with the extra variants
   push:
     branches: [master, 'RB-*']
-    tags: ['*']
+    # not natron_testing: the rolling release tag of the testing bundles, created or moved when they are published
+    tags: ['*', '!natron_testing']
     paths-ignore:
       - LICENSE
       - README.md
@@ -70,22 +71,17 @@ env:
   # The hostDemo tests (io-hostdemo, tests/hostdemo/*.sh) fail, instead of skipping, if the bundle is not installed
   # or lacks a plug-in, or if oiiotool is missing
   IO_HOSTDEMO_STRICT: 1
-  # The Natron commit (RB-2.6) whose scripts the natron_testing jobs use (natron-sdks, linux-natron, windows-natron,
-  # macos-natron): sdk_release.sh, which finds and downloads Natron's prebuilt SDKs, install_natron_pacman_repo.sh (and
-  # the package repository version it pins), macos_sdk.sh and tools/tart/check-minos.sh. A sparse checkout of that one
-  # commit, not copies that drift. (The Linux SDK found on 2026-12-01, natron-sdk-linux-x86_64-d876563c84032c77, was
-  # built at this commit.)
-  NATRON_CI_COMMIT: 1c41314e576606271eeeb536e3c6517a18573791
-  # The Natron commit (RB-2.6) of the licence collection of every testing bundle (linux, windows, linux-natron,
-  # windows-natron, macos-natron): Natron's collect_bundled_licenses.sh
-  # (https://github.com/NatronGitHub/Natron/pull/2333; openfx-arena is to use it too) and the lists and texts it reads
-  # (tools/license: bundled-libraries.txt, components/), checked out at that commit into natron-licences. Its own pin,
-  # so that a newer script doesn't move the SDKs and the package repository of NATRON_CI_COMMIT; the two may be the
-  # same commit. The lists are pinned, but natron-sdks takes the newest SDKs: a library that a newer SDK adds and
-  # bundled-libraries.txt doesn't list fails linux-natron (-s) until Natron's list has it and this pin is bumped. To
-  # bump when https://github.com/NatronGitHub/Natron/issues/2365 is fixed (CRs in the lists, a failed copy of a
-  # component text that isn't reported, component texts that replace a package's own licence).
-  NATRON_LICENCES_COMMIT: cbeb267c4ea6479cb14af048b6efa589e842f5bd
+  # The Natron commit (RB-2.6) whose scripts the natron_testing jobs and the licence collection use (natron-sdks,
+  # linux-natron, windows-natron, macos-natron, and the licences of every testing bundle): sdk_release.sh, which finds
+  # and downloads Natron's prebuilt SDKs, install_natron_pacman_repo.sh (and the package repository version it pins,
+  # tools/MINGW-packages/windows_pacman_repo_version.txt), macos_sdk.sh, tools/tart/check-minos.sh, and
+  # collect_bundled_licenses.sh (https://github.com/NatronGitHub/Natron/pull/2333) with the lists and texts it reads
+  # (tools/license: bundled-libraries.txt, components/), checked out into natron-ci and natron-licences. A sparse
+  # checkout of that one commit, not copies that drift. It has the licence collection's fixes of
+  # https://github.com/NatronGitHub/Natron/issues/2365 (https://github.com/NatronGitHub/Natron/pull/2367). The lists
+  # are pinned, but natron-sdks takes the newest SDKs: a library that a newer SDK adds and bundled-libraries.txt
+  # doesn't list fails linux-natron (-s) until Natron's list has it and this pin is bumped.
+  NATRON_CI_COMMIT: c0aa1356aab16e39f381c71692592d037176cd56
 
   # SeExpr 2.11 is built (by seexpr211_build.sh) with the patches of Natron's SDKs, at this Natron commit, in this
   # order: those of the MacPorts seexpr211 port (tools/MacPorts/graphics/seexpr211/Portfile) on macOS, and the same ones
@@ -140,14 +136,14 @@ jobs:
         shell: bash -eo pipefail {0}
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
       - name: Checkout Natron's licence collection
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: NatronGitHub/Natron
-          ref: ${{ env.NATRON_LICENCES_COMMIT }}
+          ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-licences
           persist-credentials: false
           # collect_bundled_licenses.sh reads ../../tools/license
@@ -191,7 +187,7 @@ jobs:
           fi
       - name: Cache SeExpr
         id: cache-seexpr
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: SeExprBuild
           key: seexpr-2.11-ubuntu-26.04-LinuxSDK-${{ hashFiles('.github/workflows/seexpr211_build.sh') }}-${{ env.NATRON_SEEXPR_COMMIT }}-${{ env.NATRON_SEEXPR_PATCHES }}-${{ env.SEEXPR_CMAKE_ARGS }}
@@ -254,7 +250,7 @@ jobs:
           # installs build-debug-install/Bundle/IO.ofx.bundle, for io-load-installed (#309)
           cmake --install build-debug
       - name: Cache the field-coded H.264 test files
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: paff-assets
           # (tests/make_paff_ramp.sh holds the JM commit)
@@ -278,7 +274,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Upload the hostDemo test outputs
         if: failure()
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: openfx-io-hostdemo-ubuntu_26
           path: |
@@ -324,7 +320,7 @@ jobs:
         run: .github/workflows/check_testing_bundle.sh TestingBundle/IO.ofx.bundle ubuntu:26.04 build/io_verify_plugin_loads
       - name: Upload testing artifacts
         if: env.UPLOAD_BUNDLES == 'true'
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: openfx-io-build-ubuntu_26-testing
           path: TestingBundle
@@ -350,7 +346,7 @@ jobs:
         shell: bash -eo pipefail {0}
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
       - name: Install Ubuntu system packages
@@ -427,7 +423,7 @@ jobs:
         shell: bash -eo pipefail {0}
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
       - name: Install Ubuntu system packages
@@ -453,7 +449,7 @@ jobs:
           echo "key=tsan-libs-ubuntu-26.04-gcc$(gcc -dumpfullversion)-$(sha256sum <<< "$deps" | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - name: Restore the TSan libraries
         id: cache-tsan-libs
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6.1.0
         with:
           path: TSanLibs
           key: ${{ steps.tsan-libs-key.outputs.key }}-${{ hashFiles('.github/workflows/tsan_libs_build.sh') }}-${{ env.TSAN_LIBS_VERSIONS }}-${{ env.TSAN_LIBS_FLAGS }}
@@ -462,7 +458,7 @@ jobs:
         run: CMAKE_BUILD_PARALLEL_LEVEL=4 .github/workflows/tsan_libs_build.sh "$GITHUB_WORKSPACE/TSanLibs"
       - name: Save the TSan libraries
         if: steps.cache-tsan-libs.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6.1.0
         with:
           path: TSanLibs
           key: ${{ steps.cache-tsan-libs.outputs.cache-primary-key }}
@@ -535,7 +531,7 @@ jobs:
         shell: bash -eo pipefail {0}
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
       - name: Install MacPorts
@@ -553,7 +549,7 @@ jobs:
           echo "X265_CACHE_KEY=x265-${v}+highdepth-darwin_$(uname -r | cut -d. -f1)" >> "$GITHUB_ENV"
       - name: Restore x265 +highdepth
         id: cache-x265
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6.1.0
         with:
           path: x265-archive
           # the MacPorts version (its archive format and paths), the port's version and revision, the archive
@@ -601,7 +597,7 @@ jobs:
       - name: Save x265 +highdepth
         # right after the build, so that a later failure of the job doesn't lose it
         if: steps.cache-x265.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6.1.0
         with:
           path: x265-archive
           key: ${{ steps.cache-x265.outputs.cache-primary-key }}
@@ -623,7 +619,7 @@ jobs:
         run: sudo mkdir -p "$SEEXPR_HOME" && sudo chown "$USER" "$SEEXPR_HOME"
       - name: Cache SeExpr
         id: cache-seexpr
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ env.SEEXPR_HOME }}
           key: seexpr-2.11-macos-15-arm64-${{ env.MACOSX_DEPLOYMENT_TARGET }}-MacPorts-${{ hashFiles('.github/workflows/seexpr211_build.sh') }}-${{ env.NATRON_SEEXPR_COMMIT }}-${{ env.NATRON_SEEXPR_PATCHES }}-${{ env.SEEXPR_CMAKE_ARGS }}
@@ -662,7 +658,7 @@ jobs:
           ln -sf "/opt/local/bin/ffmpeg${FFMPEG_BIN_SUFFIX}" "$RUNNER_TEMP/ffbin/ffmpeg"
           ln -sf "/opt/local/bin/ffprobe${FFMPEG_BIN_SUFFIX}" "$RUNNER_TEMP/ffbin/ffprobe"
       - name: Cache the field-coded H.264 test files
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: paff-assets
           # (tests/make_paff_ramp.sh holds the JM commit)
@@ -689,7 +685,7 @@ jobs:
           ctest --test-dir build --output-on-failure
       - name: Upload the hostDemo test outputs
         if: failure()
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: openfx-io-hostdemo-macos_15
           path: |
@@ -722,7 +718,7 @@ jobs:
           fi
       - name: Upload artifacts
         if: env.UPLOAD_BUNDLES == 'true'
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: openfx-io-build-macos_15-release
           path: Bundle
@@ -749,14 +745,14 @@ jobs:
         shell: msys2 {0}
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
       - name: Checkout Natron's licence collection
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: NatronGitHub/Natron
-          ref: ${{ env.NATRON_LICENCES_COMMIT }}
+          ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-licences
           persist-credentials: false
           # collect_bundled_licenses.sh reads ../../tools/license
@@ -766,7 +762,7 @@ jobs:
             tools/license/components
           sparse-checkout-cone-mode: false
       - name: Install MSYS2 UCRT64 packages
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@v2.34.0
         with:
           msystem: UCRT64
           update: true
@@ -800,7 +796,7 @@ jobs:
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$ffpc"
           cmake --build build-debug -j4
       - name: Cache the field-coded H.264 test files
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: paff-assets
           # (tests/make_paff_ramp.sh holds the JM commit)
@@ -820,14 +816,14 @@ jobs:
             if [ -d "$b/tests" ]; then rm -rf "$b/tests/paff-assets"; cp -R paff-assets "$b/tests/paff-assets"; fi
           done
       - name: Tests
-        # the tests of tests/ (tests/CMakeLists.txt; test-ffmpeg and test-oiio are bash scripts, which call MSYS2's
-        # ffmpeg and oiiotool), io-load, io-icons, and io-hostdemo (on the installed bundle; a bash script), run by
-        # ctest. The DLLs are found in $MINGW_PREFIX/bin, on PATH.
+        # the tests of tests/ (tests/CMakeLists.txt; test-ffmpeg is a bash script, which calls MSYS2's ffmpeg), io-load,
+        # io-icons, io-hostdemo and io-reader-window (on the installed bundle; bash scripts, which call MSYS2's ffmpeg and
+        # oiiotool), run by ctest. The DLLs are found in $MINGW_PREFIX/bin, on PATH.
         run: |
           ctest --test-dir build --output-on-failure
       - name: Upload the hostDemo test outputs
         if: failure()
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: openfx-io-hostdemo-windows_ucrt64
           path: |
@@ -861,11 +857,6 @@ jobs:
           # The licences of the bundled DLLs (their MSYS2 packages' share/licenses files and pacman -Qi, and for the
           # packages that have no licence file, Natron's or SPDX's texts), in Contents/Resources/Licenses (Natron's
           # collect_bundled_licenses.sh; -s: a missing licence fails)
-          # (Natron's lists are text=auto in its .gitattributes: with a CRLF checkout, the script would lose component
-          # texts without a warning, https://github.com/NatronGitHub/Natron/issues/2365)
-          if grep -rlI $'\r' natron-licences/tools/license; then
-            echo "::error::Natron's licence lists above were checked out with CRLF line ends"; exit 1
-          fi
           bash natron-licences/.github/workflows/collect_bundled_licenses.sh -s -f bundle-sources.txt windows \
             TestingBundle/IO.ofx.bundle
           # Use the newest installed Windows SDK's mt.exe (the SDK version on the runner changes over time).
@@ -885,7 +876,7 @@ jobs:
             TestingBundle/IO.ofx.bundle/Contents/Resources/Licenses
       - name: Upload testing artifacts
         if: env.UPLOAD_BUNDLES == 'true'
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           # (not openfx-io-build-windows_ucrt64-testing, the artifact of windows-natron)
           name: openfx-io-build-windows_ucrt64-msys2-testing
@@ -916,7 +907,7 @@ jobs:
         shell: bash -eo pipefail {0}
     steps:
       - name: Checkout Natron's sdk_release.sh
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: NatronGitHub/Natron
           ref: ${{ env.NATRON_CI_COMMIT }}
@@ -981,14 +972,14 @@ jobs:
           dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo
           dnf -y install gh --repo gh-cli
       - name: Checkout branch
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
       - name: Checkout Natron's licence collection
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: NatronGitHub/Natron
-          ref: ${{ env.NATRON_LICENCES_COMMIT }}
+          ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-licences
           persist-credentials: false
           # collect_bundled_licenses.sh reads ../../tools/license
@@ -998,7 +989,7 @@ jobs:
             tools/license/components
           sparse-checkout-cone-mode: false
       - name: Checkout Natron's scripts
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: NatronGitHub/Natron
           ref: ${{ env.NATRON_CI_COMMIT }}
@@ -1179,7 +1170,7 @@ jobs:
           bash tests/hostdemo/run.sh "$hd" TestingBundle/IO.ofx.bundle "$vp" "$PWD/hostdemo-testing"
       - name: Upload the hostDemo test outputs
         if: failure()
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: openfx-io-hostdemo-rocky9-testing
           path: hostdemo-testing/out
@@ -1187,7 +1178,7 @@ jobs:
       - name: Upload testing artifacts
         # also on the weekly run, for rocky9-clean
         if: env.UPLOAD_BUNDLES == 'true' || github.event_name == 'schedule'
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           # the name of the natron_testing asset (with .zip)
           name: openfx-io-build-rocky9-testing
@@ -1199,7 +1190,7 @@ jobs:
           retention-days: ${{ env.UPLOAD_BUNDLES == 'true' && 90 || 1 }}
       - name: Upload the load checker (for rocky9-clean)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: io-verify-plugin-loads-rocky9
           path: verify/io_verify_plugin_loads
@@ -1222,18 +1213,18 @@ jobs:
         shell: bash -eo pipefail {0}
     steps:
       - name: Checkout check_testing_bundle.sh
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: .github/workflows/check_testing_bundle.sh
           sparse-checkout-cone-mode: false
       - name: Download the rocky9 testing bundle
-        uses: actions/download-artifact@v4.1.7
+        uses: actions/download-artifact@v8.0.2
         with:
           name: openfx-io-build-rocky9-testing
           path: TestingBundle
       - name: Download the load checker
-        uses: actions/download-artifact@v4.1.7
+        uses: actions/download-artifact@v8.0.2
         with:
           name: io-verify-plugin-loads-rocky9
           path: verify
@@ -1260,14 +1251,14 @@ jobs:
         shell: msys2 {0}
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
       - name: Checkout Natron's licence collection
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: NatronGitHub/Natron
-          ref: ${{ env.NATRON_LICENCES_COMMIT }}
+          ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-licences
           persist-credentials: false
           # collect_bundled_licenses.sh reads ../../tools/license
@@ -1277,7 +1268,7 @@ jobs:
             tools/license/components
           sparse-checkout-cone-mode: false
       - name: Checkout Natron's scripts
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: NatronGitHub/Natron
           ref: ${{ env.NATRON_CI_COMMIT }}
@@ -1289,7 +1280,7 @@ jobs:
             tools/MINGW-packages/windows_pacman_repo_version.txt
           sparse-checkout-cone-mode: false
       - name: Install MSYS2 UCRT64 packages
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@v2.34.0
         with:
           msystem: UCRT64
           update: true
@@ -1358,11 +1349,6 @@ jobs:
           # The licences of the bundled DLLs (their packages' share/licenses files and pacman -Qi, and for the packages
           # that have no licence file, Natron's or SPDX's texts), in Contents/Resources/Licenses (Natron's
           # collect_bundled_licenses.sh; -s: a missing licence fails)
-          # (Natron's lists are text=auto in its .gitattributes: with a CRLF checkout, the script would lose component
-          # texts without a warning, https://github.com/NatronGitHub/Natron/issues/2365)
-          if grep -rlI $'\r' natron-licences/tools/license; then
-            echo "::error::Natron's licence lists above were checked out with CRLF line ends"; exit 1
-          fi
           bash natron-licences/.github/workflows/collect_bundled_licenses.sh -s -f bundle-sources.txt windows \
             TestingBundle/IO.ofx.bundle
           # Use the newest installed Windows SDK's mt.exe (the SDK version on the runner changes over time).
@@ -1382,7 +1368,7 @@ jobs:
             TestingBundle/IO.ofx.bundle/Contents/Resources/Licenses
       - name: Upload testing artifacts
         if: env.UPLOAD_BUNDLES == 'true'
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           # the name of the natron_testing asset that Natron's CI downloads (with .zip)
           name: openfx-io-build-windows_ucrt64-testing
@@ -1411,14 +1397,14 @@ jobs:
         shell: bash -eo pipefail {0}
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
       - name: Checkout Natron's licence collection
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: NatronGitHub/Natron
-          ref: ${{ env.NATRON_LICENCES_COMMIT }}
+          ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-licences
           persist-credentials: false
           # collect_bundled_licenses.sh reads ../../tools/license
@@ -1428,7 +1414,7 @@ jobs:
             tools/license/components
           sparse-checkout-cone-mode: false
       - name: Checkout Natron's scripts
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: NatronGitHub/Natron
           ref: ${{ env.NATRON_CI_COMMIT }}
@@ -1523,14 +1509,14 @@ jobs:
           build/io_verify_plugin_loads TestingBundle/IO.ofx.bundle/Contents/MacOS/IO.ofx
       - name: Upload the hostDemo test outputs
         if: failure()
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: openfx-io-hostdemo-macos_arm64-testing
           path: hostdemo-testing/out
           if-no-files-found: ignore
       - name: Upload testing artifacts
         if: env.UPLOAD_BUNDLES == 'true'
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: openfx-io-build-macos_arm64-testing
           path: TestingBundle

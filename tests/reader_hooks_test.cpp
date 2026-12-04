@@ -39,7 +39,7 @@
  * And getClipPreferences() for an image sequence whose starting time is not its first frame
  * (issue #147): the PAR must be read from the first file of the sequence, looked up at the
  * first frame of the sequence (not at the host time of that frame). A file with a PAR of 0
- * gives an output PAR of 1. getLevelFromScale() and upscalePowerOfTwo() (IOUtility.h) are
+ * gives an output PAR of 1. getLevelFromScale() (IOUtility.h) is
  * checked for degenerate inputs that gave NaN.
  *
  * And that startingTime and timeOffset stay consistent (issue #154): timeOffset = startingTime - firstFrame, the time
@@ -865,24 +865,16 @@ testClipPreferencesPar0(OfxPlugin* pDefault, const std::string& prefix)
 }
 
 // 1d. IOUtility.h: getLevelFromScale() for an invalid scale (0 or less: std::log() gave -inf or NaN, converted to
-// int), and upscalePowerOfTwo() for an OfxRectD (it raised the coordinates to the power of the level, which was NaN
-// for a negative coordinate).
+// int).
 void
 testIOUtility()
 {
-    std::printf("==== IOUtility: getLevelFromScale(), upscalePowerOfTwo(OfxRectD), floatToInt() ====\n");
+    std::printf("==== IOUtility: getLevelFromScale(), floatToInt() ====\n");
     const struct { double s; unsigned int level; } levels[] = { { 1., 0 }, { 0.5, 1 }, { 0.25, 2 }, { 0.125, 3 }, { 0.3, 2 }, { 2., 0 }, { 0., 0 }, { -0.5, 0 } };
     for (const auto& l : levels) {
         const unsigned int level = getLevelFromScale(l.s);
         check(level == l.level, "getLevelFromScale(%g) = %u (expected %u)", l.s, level, l.level);
     }
-    const OfxRectD r = { -3., -1.5, 5., 7. };
-    const OfxRectD r1 = upscalePowerOfTwo(r, 1.);
-    check(r1.x1 == -6. && r1.y1 == -3. && r1.x2 == 10. && r1.y2 == 14., "upscalePowerOfTwo(r, 1) = %g,%g,%g,%g (expected -6,-3,10,14)", r1.x1, r1.y1, r1.x2, r1.y2);
-    const OfxRectD r3 = upscalePowerOfTwo(r, 3.);
-    check(r3.x1 == -24. && r3.y1 == -12. && r3.x2 == 40. && r3.y2 == 56., "upscalePowerOfTwo(r, 3) = %g,%g,%g,%g (expected -24,-12,40,56)", r3.x1, r3.y1, r3.x2, r3.y2);
-    const OfxRectD r0 = upscalePowerOfTwo(r, 0.);
-    check(r0.x1 == r.x1 && r0.y1 == r.y1 && r0.x2 == r.x2 && r0.y2 == r.y2, "upscalePowerOfTwo(r, 0) = r");
 
     // floatToInt() (WriteFFmpeg's 8 and 16 bit conversions): a NaN pixel gives 0, without converting NaN to int
     // (undefined behaviour, found by -fsanitize=float-cast-overflow); the other values are unchanged. The NaN is
@@ -1131,10 +1123,10 @@ testUnreadableFrame(OfxPlugin* pDefault, const std::string& prefix)
 #ifdef _WIN32
     (void)pDefault;
     (void)prefix;
-    std::printf("  (not run on MS Windows: chmod 000 doesn't make a file unreadable)\n");
+    std::printf("  SKIP: an unreadable frame (#414): chmod 000 doesn't make a file unreadable on MS Windows\n");
 #else
     if (::geteuid() == 0) {
-        std::printf("  (not run as root, who can read a file with mode 000)\n");
+        std::printf("  SKIP: an unreadable frame (#414): running as root, which can read a file with mode 000\n");
 
         return;
     }

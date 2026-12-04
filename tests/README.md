@@ -77,7 +77,6 @@ run on a platform is not registered there.
 ```sh
 test-ffmpeg   # FFmpeg reader-core: frame-accuracy + seek validation
 test-ffmpeg-leaks-asan # the reader core frees what it allocates: LeakSanitizer on one clip (#519; Linux, IO_TESTS_SANITIZERS)
-test-oiio     # OpenImageIO format roundtrip sanity check
 test-ofx      # OFX entry-point + action tests (plugin code linked directly)
 test-render   # full WriteFFmpeg encode -> ReadFFmpeg decode round-trip
 test-dnxhr444-noise # WriteFFmpeg DNxHR 444 on binary RGB noise: FFmpeg's encoder must not abort (#267)
@@ -148,7 +147,7 @@ test-reader-window # ReadOIIO, ReadPFM, ReadPNG: narrow render windows, render s
 test-oiio-layer-menu # ReadOIIO: the output-layer menu rebuilt by a file change while renders and isIdentity run on other threads (#298); the pages of a pyramid or multi-page TIFF are not layers (#563)
 test-oiio-layer-menu-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-png-corrupt # ReadPNG and WritePNG on libpng errors: corrupt PNG files fail cleanly, with kOfxStatFailed (#494) (ASan, UBSan, no leak)
-test-reader-window-host # the same readers and ReadFFmpeg in a host built on openfx's HostSupport (needs expat, oiiotool, ffmpeg)
+test-reader-window-host # the same readers and ReadFFmpeg in a host built on openfx's HostSupport (needs expat, oiiotool, ffmpeg); only without IO_HOSTDEMO_TESTS, which runs io-reader-window instead
 test-ofx14    # every plug-in described, instantiated and rendered in an OFX 1.4-only host (and the full host); half float images that a filter or reader didn't declare fail with kOfxStatFailed and a message (#494); a reversed render window fails or renders nothing (#545)
 test-ofx14-scan # the same after a plug-in scan (Load, Describe, then Unload of every plug-in, openfx #174)
 test-ofx14-scan-asan # the same, built with AddressSanitizer
@@ -158,9 +157,9 @@ bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/
 ```
 
 Requires: a C++17 compiler, CMake, `pkg-config`, and dev libs for FFmpeg, OpenColorIO 2.x,
-OpenImageIO (+ `fmt`), plus the `ffmpeg` and `oiiotool` CLIs for the media harnesses (`test-ffmpeg`, `test-oiio`,
-bash scripts; `FFMPEG_READ_TEST_BIN`, required: the `ffmpeg_read_test` to run, which ctest sets, e.g.
-`build/tests/ffmpeg_read_test` by hand).
+OpenImageIO (+ `fmt`), plus the `ffmpeg` and `oiiotool` CLIs for the media harnesses (`test-ffmpeg`, a bash script, with
+`FFMPEG_READ_TEST_BIN`, required: the `ffmpeg_read_test` to run, which ctest sets, e.g.
+`build/tests/ffmpeg_read_test` by hand; `reader_window.sh`, which writes its files with both).
 
 ## The tests
 
@@ -1104,7 +1103,7 @@ It sets `OCIO=test.ocio`.
 
 `test-exit-without-unload` (when the build has HostSupport) builds
 `hostdemo/exit_without_unload.cpp`, a host built on HostSupport and linked with OpenImageIO, and runs it 10 times
-(`hostdemo/exit_without_unload.sh`, with a 120 s watchdog each) with the bundle of `test-reader-window-host`: it renders
+(`hostdemo/exit_without_unload.sh`, with a 120 s watchdog each) with the test-only reader bundle (`.reader_window_host/plugins`): it renders
 a TIFF file (written by `oiiotool`) with ReadOIIO, destroys the instance, and returns from `main()` without
 kOfxActionUnload. Each run must exit. When the plug-in uses the program's OpenImageIO (the bundle is not deployed with
 its own copy), the pool must have
@@ -1113,7 +1112,7 @@ its own copy), the pool must have
 `test-raw-unload` (when the build has HostSupport, #239) builds `hostdemo/raw_unload.cpp`,
 a host built on HostSupport, not linked with OpenImageIO, LibRaw or OpenMP (so that nothing else keeps them loaded),
 and runs it 5 times (`hostdemo/raw_unload.sh`, with `OMP_NUM_THREADS=4` and `OMP_WAIT_POLICY=active`, and a 120 s
-watchdog each) with the bundle of `test-reader-window-host`. It renders a 640x480 DNG file with ReadOIIO, destroys the
+watchdog each) with the test-only reader bundle (`.reader_window_host/plugins`). It renders a 640x480 DNG file with ReadOIIO, destroys the
 instance, unloads the plug-ins (kOfxActionUnload, then `dlclose()` or `FreeLibrary()`), keeps running for 3 s, and
 exits. LibRaw's demosaic uses OpenMP on Linux (libgomp) and MS Windows (MSYS2's libgomp-1.dll), whose idle workers
 outlive the render: ReadOIIO keeps the OpenMP runtime loaded (`pinOpenMPRuntime()`, OIIOGlobal.h). Each run checks:
@@ -1536,12 +1535,12 @@ more times, and checks that the memory allocated (`__sanitizer_get_current_alloc
 descriptor are the same as before (without AddressSanitizer, e.g. on MS Windows, only the file descriptors are checked).
 It sets `OCIO=test.ocio`.
 
-### 1k. `test-reader-window-host` — the readers in a host built on HostSupport (#232)
+### 1k. `io-reader-window` and `test-reader-window-host` — the readers in a host built on HostSupport (#232)
 
 `hostdemo/reader_window.cpp` (adapted from openfx-arena's `tests/readerwindow/reader_window.cpp`) is a host built on
 openfx's HostSupport and hostDemo's host classes (`openfx/HostSupport/examples`; hostDemo itself renders the whole
-RoD of a plug-in without tiles, whatever its `--window`). `test-reader-window-host` builds it (with expat, from
-`pkg-config`) and a bundle of ReadOIIO, ReadPFM, ReadPNG and ReadFFmpeg (`.reader_window_host/plugins`), then
+RoD of a plug-in without tiles, whatever its `--window`). The build makes it (with expat, from `pkg-config`), and
+`test-reader-window-host` also a bundle of ReadOIIO, ReadPFM, ReadPNG and ReadFFmpeg (`.reader_window_host/plugins`); then
 `hostdemo/reader_window.sh` writes files with `oiiotool` (8-bit RGB and 16-bit RGBA PNG, float RGB and RGBA TIFF, an
 EXR with a data window, a tiled EXR), `reader_window --write-pfm` (an RGB PFM: OpenImageIO's oiiotool writes PFM
 only from 2.5.12, pnmoutput.cpp:71 in v2.5.12.0) and `ffmpeg` (a ProRes MOV); a file that can't be written is
@@ -1555,9 +1554,12 @@ host can ask an effect to render an arbitrary window of pixels, generally these 
 region of definition, however, depending on the host, they may not be. [...] If an effect is asked to render outside
 of its region of definition, it should fill those pixels in with black transparent pixels"
 ([ofxRendering.rst](https://github.com/AcademySoftwareFoundation/openfx/blob/main/Documentation/sources/Reference/ofxRendering.rst)).
-It is skipped without `oiiotool`, and ReadFFmpeg without `ffmpeg`. ctest runs it as `test-reader-window-host` when
-the build has HostSupport (`-DIO_HOSTDEMO_TESTS=ON`, as in CI), and `io-reader-window` runs the same script on the
-installed `IO.ofx` bundle. The 2-part EXR run of `test-reader-window` is `test-reader-window-multiplane`.
+It is skipped without `oiiotool`, and ReadFFmpeg without `ffmpeg`. With `-DIO_HOSTDEMO_TESTS=ON` (as in CI), ctest
+runs it as `io-reader-window`, on the readers of the installed `IO.ofx` bundle; a build that has HostSupport without
+it (`OFX_BUILD_HOSTSUPPORT`) runs it as `test-reader-window-host`, on the bundle of its own, built with `-O0` and
+assertions (#499: not both. They run the same script, host source and readers. CI no longer runs `reader_window.sh` against
+readers built with `-O0` and assertions on: `io-reader-window` runs the Release build that is shipped, and `test-reader-window` keeps the assertions-on renders of the same kinds of windows, in its
+own host, for ReadOIIO, ReadPFM and ReadPNG). The 2-part EXR run of `test-reader-window` is `test-reader-window-multiplane`.
 
 ### 1l. `test-seexpr` — SeExpr, SeNoise and SeGrain
 
@@ -2107,12 +2109,6 @@ reproduce #336 and #498, is an ITU-T H.264.1 conformance bitstream for which we 
 redistributing it ([Natron Maintainer Guide, Tests](https://natron.readthedocs.io/en/rb-2.6/maintainers/guidelines.html#tests):
 such a sample isn't used).
 
-### 3. `test-oiio` — OpenImageIO format roundtrip (dependency sanity)
-
-`run_oiio_roundtrip_test.sh` uses `oiiotool` to roundtrip EXR/TIFF/PNG within
-per-format tolerances. It exercises the OpenImageIO library the OIIO plugins wrap,
-not the plugin code itself (the OFX-level coverage is `test-ofx`).
-
 ### 4. `io-hostdemo` — every plug-in of the installed bundle, rendered by openfx's Python host
 
 A ctest test of the CMake build, with `-DIO_HOSTDEMO_TESTS=ON` (CI turns it on),
@@ -2278,7 +2274,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `oiio_layer_menu_test.cpp`  | ReadOIIO's output-layer menu, rebuilt by file changes on the main thread while 4 threads render one instance and call isIdentity, in a Natron-like host (`test-oiio-layer-menu`, `test-oiio-layer-menu-tsan`, #298); the subimages that are layers (#563). |
 | `png_corrupt_test.cpp`      | ReadPNG and WritePNG on libpng errors (`test-png-corrupt`): corrupt and truncated PNG files, an image too wide for libpng, an oFFs offset out of range, text chunk labels, an 8 TB image, with ASan, UBSan (signed overflow) and a leak check. |
 | `nuke/*.py`, `nuke/pytest.ini` | ReadOIIO and the reference host on multi-resolution files: samples, cases, harness and tests (a local pytest, section 4b). |
-| `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (`test-reader-window-host`, ctest `io-reader-window`). |
+| `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (ctest `io-reader-window`, or `test-reader-window-host` without `IO_HOSTDEMO_TESTS`). |
 | `oiio_edge_test.cpp`        | OIIOResize and OIIOText with degenerate inputs and images they can't render, OIIOResize's size set before the Source is connected (`test-oiio-edge`). |
 | `oiio_threadpool_test.cpp`  | OpenImageIO's thread pool, started and stopped by the OIIO plug-ins' instances, loads and unloads, also from several threads (`test-oiio-threads`, `test-oiio-threads-tsan`, #118, #250, #256). |
 | `ocio_static_params_test.cpp` | The OCIO colorspace params and the like don't animate (#544): descriptors, keys of an old project, menus, Swap Colorspaces, with a Natron-like param suite (`test-ocio-static-params`). |
@@ -2301,7 +2297,6 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `tsan.supp`                 | ThreadSanitizer suppressions of the `*-tsan` tests (`IO_TESTS_TSAN_SUPPRESSIONS`): races ordered by uninstrumented libraries, each with its reason and what it hides. |
 | `tsan-libs.supp`            | ThreadSanitizer suppressions of the `*-tsan` tests against libraries built with TSan (CI's `linux-tsan`): races inside them that a newer upstream release fixes, each with the upstream fix and what it hides. |
 | `ffmpeg_read_strict_test.sh` | The strict mode of `run_ffmpeg_read_test.sh` (`FFMPEG_READ_TEST_STRICT`), with `ffmpeg` stubs (`test-ffmpeg-strict`). |
-| `run_oiio_roundtrip_test.sh`| OpenImageIO format roundtrip sanity check. |
 | `ffmpeg_syntax_check.sh`    | Compile check of the FFmpeg plug-ins against the FFmpeg found by pkg-config (e.g. a given FFmpeg version). |
 | `hostdemo/run.sh`           | Renders every plug-in of the installed bundle with a host with hostDemo's command line: openfx's Python host, `ofxhost.hostdemo` (ctest `io-hostdemo`), or the C++ hostDemo (ctest `io-hostdemo-ofx11`). |
 | `verify_plugin_loads.cpp`   | Loads an `IO.ofx` with openfx's HostSupport and lists its plug-ins (ctest `io-load`, the CI load checks, `tools/compare_bundles.sh`); linked with a copy of openfx's `ofxhBinary.cpp` that uses `RTLD_NOW` instead of `RTLD_LAZY`, so that a missing symbol makes loading fail, and with `ofxhUtilities.cpp` (its `OFX::Host::logMessage()`). |

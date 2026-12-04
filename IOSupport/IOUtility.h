@@ -180,27 +180,6 @@ upscalePowerOfTwo(const OfxRectI& r,
     return ret;
 }
 
-/**
- * @brief Upscales the bounds assuming this rectangle is the Nth level of mipmap
- **/
-inline OfxRectD
-upscalePowerOfTwo(const OfxRectD& r,
-                  double thisLevel)
-{
-    if (thisLevel == 0) {
-        return r;
-    }
-    OfxRectD ret;
-    // multiply by 2^thisLevel (std::pow(r.x1, thisLevel) was NaN for a negative coordinate and a non-integer level)
-    const double scale = std::pow(2., thisLevel);
-    ret.x1 = r.x1 * scale;
-    ret.x2 = r.x2 * scale;
-    ret.y1 = r.y1 * scale;
-    ret.y2 = r.y2 * scale;
-
-    return ret;
-}
-
 inline bool
 isRectNull(const OfxRectI& r)
 {

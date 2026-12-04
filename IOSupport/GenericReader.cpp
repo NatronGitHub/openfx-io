@@ -1449,12 +1449,6 @@ GenericReaderPlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& ar
     rod.y1 = bounds.y1;
     rod.y2 = bounds.y2;
 
-    //    if (getFilenameAtSequenceTimeRet == eGetFileNameReturnedProxy) {
-    //        ///upscale the proxy RoD to be in canonical coords.
-    //        unsigned int mipmapLvl = getLevelFromScale(args.renderScale.x);
-    //        rod = upscalePowerOfTwo(rod, (double)mipmapLvl);
-    //    }
-
     return true;
 } // GenericReaderPlugin::getRegionOfDefinition
 

@@ -7214,7 +7214,7 @@ int testPixelFormatCoding()
     for (const Case& c : cases) {
         const AVPixelFormat f = av_get_pix_fmt(c.name);
         if (f == AV_PIX_FMT_NONE) {
-            std::printf("  (no pixel format %s)\n", c.name);
+            std::printf("  SKIP: pixel format %s: not in this FFmpeg\n", c.name);
             continue;
         }
         const PixelCodingEnum coding = OFX::FFmpeg::pixelFormatCoding(f);
