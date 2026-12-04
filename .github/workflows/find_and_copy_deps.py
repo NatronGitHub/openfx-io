@@ -1,15 +1,15 @@
 """Copy the libraries that a binary needs, found by ldd, into a directory (the CI testing bundles).
 
-Usage: find_and_copy_deps.py [--json=FILE] [--manifest=FILE] <target_binary> <output_directory> [search_directories]
+Usage: find_and_copy_deps.py [--sources=FILE] [--manifest=FILE] <target_binary> <output_directory> [search_directories]
 
 The libraries are looked up in the search directories (and in the directory of the library that needs them), not
 where ldd found them; the system libraries (_LINUX_SYSTEM_LIB_PREFIXES, and Windows' own DLLs) are not copied.
---json writes each binary's dependencies and where each was copied from (for copy_bundled_licenses.sh); --manifest
-writes a Windows side-by-side assembly manifest that lists the copied DLLs.
+--sources writes a "<library> <path it was copied from>" line per copied library (the -f file of Natron's
+collect_bundled_licenses.sh, which collects their licences); --manifest writes a Windows side-by-side assembly manifest
+that lists the copied DLLs.
 """
 
 import argparse
-import json
 import os.path
 import re
 import shutil
@@ -165,18 +165,18 @@ def get_deps_for_binary(binary_path, search_directories):
     return ret
 
 
-def get_all_deps_for_binary(binary_key_name, json_dict):
-    """Returns the set of the direct and indirect dependencies of binary_key_name (None if it is not in json_dict)."""
-    if binary_key_name not in json_dict["binary_deps"]:
+def get_all_deps_for_binary(binary_key_name, deps_dict):
+    """Returns the set of the direct and indirect dependencies of binary_key_name (None if it is not in deps_dict)."""
+    if binary_key_name not in deps_dict["binary_deps"]:
         return None
 
     ret = set()
-    deps_list = json_dict["binary_deps"][binary_key_name].copy()
+    deps_list = deps_dict["binary_deps"][binary_key_name].copy()
     while len(deps_list) > 0:
         dep = deps_list.pop()
         if dep not in ret:
             ret.add(dep)
-            deps_list += json_dict["binary_deps"][dep]
+            deps_list += deps_dict["binary_deps"][dep]
     return ret
 
 
@@ -185,7 +185,7 @@ def main():
                     prog='find_and_copy_deps',
                     description='Finds all the library dependencies of a executable \
                     or shared library and copies them to a specified directory.')
-    parser.add_argument('--json')
+    parser.add_argument('--sources')
     parser.add_argument('--manifest')
     parser.add_argument('target_binary')
     parser.add_argument('output_directory')
@@ -257,21 +257,22 @@ def main():
 
             binary_deps[x] = sorted(deps_for_this_library)
 
-        json_dict = {
+        deps_dict = {
             "binary_deps": binary_deps,
             "binary_locations": binary_name_to_location_map,
         }
 
-        full_deps_list = sorted(get_all_deps_for_binary(binary_key_name, json_dict))
+        full_deps_list = sorted(get_all_deps_for_binary(binary_key_name, deps_dict))
 
         for x in full_deps_list:
             src = binary_name_to_location_map[x]
             print(f"{x} : {src}")
             shutil.copy(src, output_directory)
 
-        if cmd_line_args.json:
-            with open(cmd_line_args.json, "w", encoding='UTF-8') as write_file:
-                json.dump(json_dict, write_file, sort_keys=True, indent=2)
+        if cmd_line_args.sources:
+            with open(cmd_line_args.sources, "w", encoding='UTF-8') as write_file:
+                for x in full_deps_list:
+                    write_file.write(f"{x} {binary_name_to_location_map[x]}\n")
 
         if cmd_line_args.manifest:
             # Creates a manifest that can be used with a command like the one below to

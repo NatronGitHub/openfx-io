@@ -4,12 +4,16 @@
 #   make_linux_testing_bundle.sh <binary directory of the bundle> <search directories...>
 #
 # Run from the source directory, after the CMake build (build/CMakeCache.txt gives linuxCheckBundle.sh), with the
-# OFX_ABI_* limits of linuxCheckBundle.sh and DESKTOP_LIBS_RE in the environment. <binary directory> is
-# <dir>/IO.ofx.bundle/Contents/Linux-x86-64. Writes IO.manifest and bundle-deps.json in the current directory.
+# OFX_ABI_* limits of linuxCheckBundle.sh and DESKTOP_LIBS_RE in the environment, and with natron-licences (at the
+# root of the source directory), the checkout of Natron's collect_bundled_licenses.sh (NATRON_LICENCES_COMMIT in
+# ci.yml); NATRON_SDK_HOME: Natron's Linux SDK (/opt/Natron-sdk), if the libraries come from it. <binary directory>
+# is <dir>/IO.ofx.bundle/Contents/Linux-x86-64.
+# Writes IO.manifest and bundle-sources.txt in the current directory.
 # 1. find_and_copy_deps.py copies the libraries of IO.ofx, found in the search directories, into the bundle, except the
 #    system libraries (see find_and_copy_deps.py and "Linux runtime requirements" in README.md);
-# 2. copy_bundled_licenses.sh copies their licences (their Ubuntu or Rocky Linux packages' licence files, those of
-#    Natron's Linux SDK, and those of the libraries that CI builds) into Contents/Resources/Licenses;
+# 2. Natron's collect_bundled_licenses.sh copies their licences (their Ubuntu or Rocky Linux packages' licence files,
+#    Natron's licence texts of the components of Natron's Linux SDK, and those of the libraries that CI builds) into
+#    Contents/Resources/Licenses (-s: a missing licence fails);
 # 3. IO.ofx gets the rpath $ORIGIN, and so does every copied library that has an rpath (e.g. the /opt/Natron-sdk/lib
 #    of the SDK's libraries, or a RUNPATH of an Ubuntu library): the bundled libraries are all in the directory of
 #    IO.ofx;
@@ -32,8 +36,9 @@ licdir=$contents/Resources/Licenses
 # the directory that contains IO.ofx.bundle
 plugins=$(dirname "$(dirname "$contents")")
 
-python3 "$here/find_and_copy_deps.py" --manifest=IO.manifest --json=bundle-deps.json "$bindir/IO.ofx" "$bindir" "$@"
-bash "$here/copy_bundled_licenses.sh" bundle-deps.json "$bindir" "$licdir"
+python3 "$here/find_and_copy_deps.py" --manifest=IO.manifest --sources=bundle-sources.txt "$bindir/IO.ofx" "$bindir" "$@"
+bash "$here/../../natron-licences/.github/workflows/collect_bundled_licenses.sh" -s -f bundle-sources.txt linux \
+  "$(dirname "$contents")" ${NATRON_SDK_HOME:+"$NATRON_SDK_HOME"}
 # shellcheck disable=SC2016 # $ORIGIN is for the dynamic loader
 patchelf --force-rpath --set-rpath '$ORIGIN' "$bindir/IO.ofx"
 # (every bundled library is in the directory of IO.ofx: an rpath of $ORIGIN alone is right for all of them)
