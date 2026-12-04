@@ -53,6 +53,6 @@ cmake . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" -DC
     -DCMAKE_INSTALL_NAME_DIR="$prefix/lib" -DCMAKE_CXX_STANDARD=11 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 "$@"
 cmake --build build -j"$(getconf _NPROCESSORS_ONLN)"
 cmake --install build
-# its licence, for the Linux testing bundle (copy_bundled_licenses.sh)
+# its licence, for the Linux testing bundle (Natron's collect_bundled_licenses.sh, called by make_linux_testing_bundle.sh)
 mkdir -p "$prefix/share/licenses/SeExpr"
 cp LICENSE "$prefix/share/licenses/SeExpr/"

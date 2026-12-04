@@ -1,24 +1,28 @@
 #!/bin/bash
 # Check that every library of a testing bundle comes with its licence (#272): each file of the bundle's binary
 # directory, except the plug-in (*.ofx), must be listed in <licence directory>/LIBRARIES.txt (lines
-# "<library> <package> ...", written by copy_bundled_licenses.sh), and <licence directory>/<package> must contain a
-# licence file (PACKAGE-INFO.txt, pacman's package information, doesn't count). The only exceptions are the MSYS2
-# packages of NO_LICENCE_FILE_PACKAGES, which install no licence file: they have only their licence names
-# (PACKAGE-INFO.txt) and, except for "custom" licences, the generic SPDX texts of these licences (the spdx/ files that
-# the "Licence texts (SPDX):" line of PACKAGE-INFO.txt lists, which must exist). (copy_bundled_licenses.sh copies the
-# common licences that the Debian copyright files refer to, or fails.)
+# "<library> <package> ...", written by Natron's collect_bundled_licenses.sh), and <licence directory>/<package> must
+# contain a licence file. The package manager's information (PACKAGE-INFO.txt: pacman, dpkg or rpm; PORT-INFO.txt:
+# MacPorts) doesn't count. Natron's licence texts of the package's component, which collect_bundled_licenses.sh
+# copies for a package without licence files, do, and every file that the info file's "Licence texts (Natron's
+# tools/license/components): <component>: <files>" line names must be there (collect_bundled_licenses.sh doesn't fail
+# when it can't copy one, e.g. a name with a CR from a CRLF checkout of Natron's lists).
+# The only exceptions are the packages of NO_LICENCE_FILE_PACKAGES, which install no licence file and whose component
+# Natron's lists don't have: they have only their licence names (the info file) and the generic SPDX texts of these
+# licences (the spdx/ files that the info file's "Licence texts (SPDX):" line lists, which must exist).
+# (collect_bundled_licenses.sh -s fails on a library without any licence text, and on a common licence that a Debian
+# copyright file refers to and that doesn't exist.)
 #
 #   check_bundled_licenses.sh <binary directory of the bundle> <licence directory>
 
 set -euo pipefail
 
-# The MSYS2 (UCRT64) packages that install no licence file in share/licenses, without their mingw-w64-ucrt-x86_64-
-# prefix (checked against MSYS2's ucrt64.files database), and those of Natron's package repository that the
-# windows-natron job installs (natron_*: Natron's tools/MINGW-packages PKGBUILDs install no licence file, except
-# OpenImageIO's). A new package without a licence file fails the check: add it here only after checking that its
-# licence is in PACKAGE-INFO.txt.
-NO_LICENCE_FILE_PACKAGES="ffmpeg giflib gmp gnutls nettle libidn2 lz4 lame opencore-amr p11-kit ptex rtmpdump snappy
-  libssh libtheora libvorbis libvpx libx264 x265 xvidcore natron_ffmpeg-gpl2 natron_libraw-gpl2 natron_seexpr-git"
+# The packages that install no licence file and whose libraries Natron's tools/license/bundled-libraries.txt doesn't
+# list: MSYS2 (UCRT64) packages, without their mingw-w64-ucrt-x86_64- prefix (checked against MSYS2's ucrt64.files
+# database; the windows job's bundle of run 47166183814, with the script of NATRON_LICENCES_COMMIT), or MacPorts ports
+# (none today). A new one fails the check: add it here only after checking that its licence is in its info file, or
+# better, have its library added to Natron's bundled-libraries.txt and bump NATRON_LICENCES_COMMIT.
+NO_LICENCE_FILE_PACKAGES="gmp gnutls libssh lz4 nettle p11-kit ptex rtmpdump"
 
 if [ $# -ne 2 ]; then
   echo "usage: $0 <binary directory of the bundle> <licence directory>" >&2
@@ -28,12 +32,11 @@ bindir=$1
 licdir=$2
 test -d "$bindir" || { echo "$bindir is not a directory" >&2; exit 2; }
 index=$licdir/LIBRARIES.txt
-known=" ${NO_LICENCE_FILE_PACKAGES//$'\n'/ } "
+known=" $NO_LICENCE_FILE_PACKAGES "
 
 fail=0
 n=0
 names_only=""
-no_text=""
 for f in "$bindir"/*; do
   lib=$(basename "$f")
   case "$lib" in *.ofx) continue ;; esac
@@ -45,19 +48,28 @@ for f in "$bindir"/*; do
     continue
   fi
   base=${pkg#mingw-w64-*x86_64-}
-  if [ -n "$(find "$licdir/$pkg" -type f ! -name PACKAGE-INFO.txt 2> /dev/null | head -1)" ]; then
+  info=
+  for i in PACKAGE-INFO.txt PORT-INFO.txt; do
+    if [ -f "$licdir/$pkg/$i" ]; then info=$licdir/$pkg/$i; fi
+  done
+  # the component texts that the info file names ("<component>: <files>"; the component's name has no ": ")
+  if [ -n "$info" ]; then
+    listed=$(sed -n "s/^Licence texts (Natron's tools\/license\/components): //p" "$info")
+    for t in ${listed:+${listed##*: }} ${listed:+README.md}; do
+      test -f "$licdir/$pkg/$t" || { echo "error: $licdir/$pkg/$t, which $info lists, doesn't exist"; fail=1; }
+    done
+  fi
+  if [ -n "$(find "$licdir/$pkg" -type f ! -name PACKAGE-INFO.txt ! -name PORT-INFO.txt 2> /dev/null | head -1)" ]; then
     echo "  $lib: $pkg"
     if [[ "$known" == *" $base "* ]]; then
       echo "warning: $pkg has licence files now: remove $base from NO_LICENCE_FILE_PACKAGES in $0"
     fi
-  elif [[ "$known" == *" $base "* ]] && [ -f "$licdir/$pkg/PACKAGE-INFO.txt" ]; then
-    texts=$(sed -n 's/^Licence texts (SPDX)://p' "$licdir/$pkg/PACKAGE-INFO.txt")
-    echo "  $lib: $pkg (licence names only, in PACKAGE-INFO.txt; texts:${texts:- missing})"
-    if [ -z "$texts" ]; then
-      echo "error: $licdir/$pkg/PACKAGE-INFO.txt has no \"Licence texts (SPDX):\" line"
+  elif [[ "$known" == *" $base "* ]] && [ -n "$info" ]; then
+    texts=$(sed -n 's/^Licence texts (SPDX)://p' "$info")
+    echo "  $lib: $pkg (licence names only, in $(basename "$info"); texts:${texts:- missing})"
+    if [ -z "$texts" ] || [ "$texts" = " none" ]; then
+      echo "error: $info lists no SPDX licence text (\"Licence texts (SPDX):\" line)"
       fail=1
-    elif [ "$texts" = " none" ]; then
-      [[ " $no_text " == *" $pkg "* ]] || no_text+=" $pkg"
     else
       for t in $texts; do
         test -f "$licdir/$t" || { echo "error: $licdir/$t (of $pkg) doesn't exist"; fail=1; }
@@ -72,13 +84,11 @@ done
 test "$n" -gt 0 || { echo "error: no library in $bindir: nothing was checked" >&2; exit 1; }
 
 if [ "$fail" != 0 ]; then
-  echo "error: some of the $n bundled libraries have no licence (see copy_bundled_licenses.sh)"
+  echo "error: some of the $n bundled libraries have no licence (see Natron's collect_bundled_licenses.sh)"
   exit 1
 fi
 packages=$(awk '{print $2}' "$index" | sort -u | wc -l)
 k=$(wc -w <<< "$names_only")
-c=$(wc -w <<< "$no_text")
 echo "== OK: the $n bundled libraries ($((packages)) packages) have their licences in $licdir"
-echo "  $((k)) packages have only their licence names (PACKAGE-INFO.txt) and their generic SPDX texts" \
+echo "  $((k)) packages have only their licence names (their info file) and their generic SPDX texts" \
   "(spdx/):${names_only:- none}"
-echo "  $((c)) packages have only their licence names (\"custom\": no licence text at all):${no_text:- none}"

@@ -308,24 +308,34 @@ Natron unzips each asset into its `Plugins` directory: the zip holds `IO.ofx.bun
 `README.txt` at its root.
 
 Each testing bundle carries the licences of its libraries in `IO.ofx.bundle/Contents/Resources/Licenses`, where
-`LIBRARIES.txt` gives the package and version of each library (`copy_bundled_licenses.sh`, checked by
-`check_bundled_licenses.sh`, in [`.github/workflows`](.github/workflows)):
+`LIBRARIES.txt` gives the package and version of each library. Natron's
+[`collect_bundled_licenses.sh`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/.github/workflows/collect_bundled_licenses.sh)
+collects them, from Natron's checkout at `NATRON_LICENCES_COMMIT` (in `ci.yml`, not RB-2.6's latest), and
+[`check_bundled_licenses.sh`](.github/workflows/check_bundled_licenses.sh) checks them. A package that has no licence
+file gets Natron's licence texts of its component (Natron's
+[`tools/license/components`](https://github.com/NatronGitHub/Natron/tree/RB-2.6/tools/license/components), as
+[`bundled-libraries.txt`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/tools/license/bundled-libraries.txt)
+gives them), which are not every library's own notice (e.g. FFmpeg's, LibRaw's, x264's):
 - Ubuntu's libraries: the [Debian copyright file](https://www.debian.org/doc/debian-policy/ch-docs.html) of each
   package, and in `common-licenses` the licences of `/usr/share/common-licenses` that these files refer to (GPL-2,
   LGPL-2.1, Apache-2.0...);
 - the [SeExpr](https://github.com/wdas/SeExpr) that CI builds: its licence files;
 - Rocky Linux's libraries (none today: the `rocky9` bundle's all come from Natron's SDK): the licence files of each
   package (`rpm -qL`);
-- the libraries of Natron's Linux SDK, which has no licence file per library: in `natron-sdk`, Natron's component
-  licence texts (Natron's
-  [`tools/license/components`](https://github.com/NatronGitHub/Natron/tree/RB-2.6/tools/license/components)), which
-  are not every library's own notice (e.g. FFmpeg's, LibRaw's, x264's), and the SDK's `natron-sdk.txt`, which says
-  which SDK (hash, image, Natron commit) they come from;
+- the libraries of Natron's Linux SDK, which has no licence file per library: in `natron-sdk`, Natron's licence texts
+  of their components, and the SDK's `natron-sdk.txt`, which says which SDK (hash, image, Natron commit) they come
+  from;
 - Windows: the licence files (`share/licenses`) and the [`pacman -Qi`](https://man.archlinux.org/man/pacman.8)
-  information (`PACKAGE-INFO.txt`) of each [MSYS2](https://www.msys2.org/) or Natron package. Some packages (e.g.
-  MSYS2's ffmpeg and giflib, Natron's FFmpeg, LibRaw and SeExpr) install no licence file: for those, when pacman reports
-  SPDX ids (or legacy names that map to them), `spdx` has the texts of these licences (from
-  [SPDX's licence list](https://github.com/spdx/license-list-data)), but not the projects' copyright notices.
+  information (`PACKAGE-INFO.txt`) of each [MSYS2](https://www.msys2.org/) or Natron package. Some packages install
+  no licence file: MSYS2's ffmpeg and giflib, Natron's FFmpeg, LibRaw and SeExpr, for instance, get Natron's texts of
+  their component; the others (gmp, gnutls, lz4...: `NO_LICENCE_FILE_PACKAGES` in `check_bundled_licenses.sh`) get,
+  in `spdx`, the texts of the SPDX ids that pacman reports (or of the legacy names that map to them, from
+  [SPDX's licence list](https://github.com/spdx/license-list-data)), but not the projects' copyright notices. A
+  component's texts replace those of the licences that the package declares, even when they differ (MSYS2's ffmpeg
+  declares GPL-3.0-or-later, Natron's natron_seexpr-git Apache-2.0, whose text SeExpr's component lacks):
+  [NatronGitHub/Natron#2365](https://github.com/NatronGitHub/Natron/issues/2365);
+- macOS (`macos_arm64`): the licence files of each [MacPorts](https://www.macports.org/) port (or its `port info`,
+  `PORT-INFO.txt`), and always Natron's texts of its component.
 
 The other artifacts (`openfx-io-build-ubuntu_26-testing` of the `linux` job, which needs Ubuntu 26.04,
 `openfx-io-build-windows_ucrt64-msys2-testing` of the `windows` job, with MSYS2's libraries, and the macOS bundles) are

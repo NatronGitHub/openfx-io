@@ -72,10 +72,20 @@ env:
   IO_HOSTDEMO_STRICT: 1
   # The Natron commit (RB-2.6) whose scripts the natron_testing jobs use (natron-sdks, linux-natron, windows-natron,
   # macos-natron): sdk_release.sh, which finds and downloads Natron's prebuilt SDKs, install_natron_pacman_repo.sh (and
-  # the package repository version it pins), macos_sdk.sh, the licence texts of tools/license/components and
-  # tools/tart/check-minos.sh. A sparse checkout of that one commit, not copies that drift. (The Linux SDK found on
-  # 2026-12-01, natron-sdk-linux-x86_64-d876563c84032c77, was built at this commit.)
+  # the package repository version it pins), macos_sdk.sh and tools/tart/check-minos.sh. A sparse checkout of that one
+  # commit, not copies that drift. (The Linux SDK found on 2026-12-01, natron-sdk-linux-x86_64-d876563c84032c77, was
+  # built at this commit.)
   NATRON_CI_COMMIT: 1c41314e576606271eeeb536e3c6517a18573791
+  # The Natron commit (RB-2.6) of the licence collection of every testing bundle (linux, windows, linux-natron,
+  # windows-natron, macos-natron): Natron's collect_bundled_licenses.sh
+  # (https://github.com/NatronGitHub/Natron/pull/2333; openfx-arena is to use it too) and the lists and texts it reads
+  # (tools/license: bundled-libraries.txt, components/), checked out at that commit into natron-licences. Its own pin,
+  # so that a newer script doesn't move the SDKs and the package repository of NATRON_CI_COMMIT; the two may be the
+  # same commit. The lists are pinned, but natron-sdks takes the newest SDKs: a library that a newer SDK adds and
+  # bundled-libraries.txt doesn't list fails linux-natron (-s) until Natron's list has it and this pin is bumped. To
+  # bump when https://github.com/NatronGitHub/Natron/issues/2365 is fixed (CRs in the lists, a failed copy of a
+  # component text that isn't reported, component texts that replace a package's own licence).
+  NATRON_LICENCES_COMMIT: cbeb267c4ea6479cb14af048b6efa589e842f5bd
 
   # SeExpr 2.11 is built (by seexpr211_build.sh) with the patches of Natron's SDKs, at this Natron commit, in this
   # order: those of the MacPorts seexpr211 port (tools/MacPorts/graphics/seexpr211/Portfile) on macOS, and the same ones
@@ -133,6 +143,19 @@ jobs:
         uses: actions/checkout@v4.1.1
         with:
           submodules: recursive
+      - name: Checkout Natron's licence collection
+        uses: actions/checkout@v4.1.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_LICENCES_COMMIT }}
+          path: natron-licences
+          persist-credentials: false
+          # collect_bundled_licenses.sh reads ../../tools/license
+          sparse-checkout: |
+            .github/workflows/collect_bundled_licenses.sh
+            tools/license/bundled-libraries.txt
+            tools/license/components
+          sparse-checkout-cone-mode: false
       - name: Install Ubuntu system packages
         run: |
           sudo apt-get update
@@ -729,6 +752,19 @@ jobs:
         uses: actions/checkout@v4.1.1
         with:
           submodules: recursive
+      - name: Checkout Natron's licence collection
+        uses: actions/checkout@v4.1.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_LICENCES_COMMIT }}
+          path: natron-licences
+          persist-credentials: false
+          # collect_bundled_licenses.sh reads ../../tools/license
+          sparse-checkout: |
+            .github/workflows/collect_bundled_licenses.sh
+            tools/license/bundled-libraries.txt
+            tools/license/components
+          sparse-checkout-cone-mode: false
       - name: Install MSYS2 UCRT64 packages
         uses: msys2/setup-msys2@v2
         with:
@@ -815,16 +851,23 @@ jobs:
           printf '%s\n' "Windows (MSYS2 UCRT64) testing build, not a release." \
             "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             "The licences of the bundled DLLs are in IO.ofx.bundle/Contents/Resources/Licenses: the licence files and" \
-            "the pacman information (PACKAGE-INFO.txt) of each MSYS2 package, and in spdx, the licence texts of the" \
-            "packages that have no licence file (LIBRARIES.txt: the package of each DLL)." \
+            "the pacman information (PACKAGE-INFO.txt) of each MSYS2 package, and for the packages that have no" \
+            "licence file, Natron's licence texts of their component or, in spdx, the texts of their licences" \
+            "(LIBRARIES.txt: the package of each DLL)." \
             > TestingBundle/README.txt
           BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Win64
-          python3 .github/workflows/find_and_copy_deps.py --manifest=IO.manifest --json=bundle-deps.json \
+          python3 .github/workflows/find_and_copy_deps.py --manifest=IO.manifest --sources=bundle-sources.txt \
             ${BINARY_PATH}/IO.ofx ${BINARY_PATH} "$MINGW_PREFIX/bin"
-          # The licences of the bundled DLLs (their MSYS2 packages' share/licenses files and pacman -Qi, and SPDX's
-          # texts for the packages that have no licence file), in Contents/Resources/Licenses
-          bash .github/workflows/copy_bundled_licenses.sh bundle-deps.json ${BINARY_PATH} \
-            TestingBundle/IO.ofx.bundle/Contents/Resources/Licenses
+          # The licences of the bundled DLLs (their MSYS2 packages' share/licenses files and pacman -Qi, and for the
+          # packages that have no licence file, Natron's or SPDX's texts), in Contents/Resources/Licenses (Natron's
+          # collect_bundled_licenses.sh; -s: a missing licence fails)
+          # (Natron's lists are text=auto in its .gitattributes: with a CRLF checkout, the script would lose component
+          # texts without a warning, https://github.com/NatronGitHub/Natron/issues/2365)
+          if grep -rlI $'\r' natron-licences/tools/license; then
+            echo "::error::Natron's licence lists above were checked out with CRLF line ends"; exit 1
+          fi
+          bash natron-licences/.github/workflows/collect_bundled_licenses.sh -s -f bundle-sources.txt windows \
+            TestingBundle/IO.ofx.bundle
           # Use the newest installed Windows SDK's mt.exe (the SDK version on the runner changes over time).
           MT_EXE=`ls -d "/c/Program Files (x86)/Windows Kits/10/bin/"10.*/x64/mt.exe | sort -V | tail -1`
           "${MT_EXE}" -manifest IO.manifest -outputresource:"${BINARY_PATH}/IO.ofx;2"
@@ -941,6 +984,19 @@ jobs:
         uses: actions/checkout@v4.1.1
         with:
           submodules: recursive
+      - name: Checkout Natron's licence collection
+        uses: actions/checkout@v4.1.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_LICENCES_COMMIT }}
+          path: natron-licences
+          persist-credentials: false
+          # collect_bundled_licenses.sh reads ../../tools/license
+          sparse-checkout: |
+            .github/workflows/collect_bundled_licenses.sh
+            tools/license/bundled-libraries.txt
+            tools/license/components
+          sparse-checkout-cone-mode: false
       - name: Checkout Natron's scripts
         uses: actions/checkout@v4.1.1
         with:
@@ -948,9 +1004,7 @@ jobs:
           ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-ci
           persist-credentials: false
-          sparse-checkout: |
-            .github/workflows/sdk_release.sh
-            tools/license/components
+          sparse-checkout: .github/workflows/sdk_release.sh
           sparse-checkout-cone-mode: false
       - name: Download and unpack Natron's Linux SDK
         env:
@@ -1082,18 +1136,17 @@ jobs:
             "$(.github/workflows/check_testing_bundle.sh --packages rpm)" \
             "The licences of the bundled libraries are in IO.ofx.bundle/Contents/Resources/Licenses: the licence files" \
             "of any Rocky Linux package, and for the SDK's libraries (natron-sdk), which have no licence file of" \
-            "their own in the SDK, Natron's component licence texts (not every library's own notice) and the SDK's" \
-            "natron-sdk.txt (LIBRARIES.txt: the package of each library)." \
+            "their own in the SDK, Natron's licence texts of their components (not every library's own notice) and" \
+            "the SDK's natron-sdk.txt (LIBRARIES.txt: the package of each library)." \
             > TestingBundle/README.txt
           BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64
           # Its libraries and their licences, checked (see the script). ldd resolves them with the SDK's
           # LD_LIBRARY_PATH, and find_and_copy_deps.py looks them up in the same order. Today they all come from the
           # SDK (run 46769269532: 79 libraries, one package, natron-sdk); /usr/lib64 is only a fallback, for a Rocky
           # Linux library that a future SDK library needs and the SDK doesn't carry (its licence: the rpm branch of
-          # copy_bundled_licenses.sh, which no CI run has needed yet)
-          NATRON_SDK_HOME="$SDK_HOME" NATRON_SDK_LICENCES="$PWD/natron-ci/tools/license/components" \
-            bash .github/workflows/make_linux_testing_bundle.sh ${BINARY_PATH} "$SDK_HOME/lib" "$FFMPEG_PATH/lib" \
-            "$LIBRAW_PATH/lib" /usr/lib64
+          # collect_bundled_licenses.sh, which no CI run has needed yet)
+          NATRON_SDK_HOME="$SDK_HOME" bash .github/workflows/make_linux_testing_bundle.sh ${BINARY_PATH} \
+            "$SDK_HOME/lib" "$FFMPEG_PATH/lib" "$LIBRAW_PATH/lib" /usr/lib64
           for l in avformat avcodec avutil swscale raw_r OpenImageIO OpenColorIO SeExpr; do
             ls ${BINARY_PATH}/lib${l}.so* > /dev/null || { echo "lib${l} is not in the bundle"; exit 1; }
           done
@@ -1210,6 +1263,19 @@ jobs:
         uses: actions/checkout@v4.1.1
         with:
           submodules: recursive
+      - name: Checkout Natron's licence collection
+        uses: actions/checkout@v4.1.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_LICENCES_COMMIT }}
+          path: natron-licences
+          persist-credentials: false
+          # collect_bundled_licenses.sh reads ../../tools/license
+          sparse-checkout: |
+            .github/workflows/collect_bundled_licenses.sh
+            tools/license/bundled-libraries.txt
+            tools/license/components
+          sparse-checkout-cone-mode: false
       - name: Checkout Natron's scripts
         uses: actions/checkout@v4.1.1
         with:
@@ -1228,10 +1294,9 @@ jobs:
           msystem: UCRT64
           update: true
           cache: true
-          # (unzip, wget: install_natron_pacman_repo.sh; python: find_and_copy_deps.py; diffutils: cmp, in
-          # copy_bundled_licenses.sh)
+          # (unzip, wget: install_natron_pacman_repo.sh; python: find_and_copy_deps.py)
           install: >-
-            unzip diffutils
+            unzip
           pacboy: >-
             cc:p pkgconf:p python:p cmake:p ninja:p wget:p
       - name: Install Natron's package repository and the plug-ins' libraries
@@ -1280,19 +1345,26 @@ jobs:
           printf '%s\n' "Windows (MSYS2 UCRT64) testing build ($(cat ffmpeg-version.txt), Natron's package repository $(cat natron-ci/tools/MINGW-packages/windows_pacman_repo_version.txt)), not a release." \
             "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             "The licences of the bundled DLLs are in IO.ofx.bundle/Contents/Resources/Licenses: the licence files and" \
-            "the pacman information (PACKAGE-INFO.txt) of each MSYS2 or Natron package, and in spdx, the licence texts" \
-            "of the packages that have no licence file (LIBRARIES.txt: the package of each DLL)." \
+            "the pacman information (PACKAGE-INFO.txt) of each MSYS2 or Natron package, and for the packages that have" \
+            "no licence file, Natron's licence texts of their component or, in spdx, the texts of their licences" \
+            "(LIBRARIES.txt: the package of each DLL)." \
             > TestingBundle/README.txt
           BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Win64
-          python3 .github/workflows/find_and_copy_deps.py --manifest=IO.manifest --json=bundle-deps.json \
+          python3 .github/workflows/find_and_copy_deps.py --manifest=IO.manifest --sources=bundle-sources.txt \
             ${BINARY_PATH}/IO.ofx ${BINARY_PATH} "$MINGW_PREFIX/ffmpeg-gpl2/bin" "$MINGW_PREFIX/libraw-gpl2/bin" "$MINGW_PREFIX/bin"
           for l in avformat avcodec avutil swscale; do
             ls ${BINARY_PATH}/${l}-*.dll > /dev/null || { echo "${l} is not in the bundle"; exit 1; }
           done
-          # The licences of the bundled DLLs (their packages' share/licenses files and pacman -Qi, and SPDX's texts for
-          # the packages that have no licence file), in Contents/Resources/Licenses
-          bash .github/workflows/copy_bundled_licenses.sh bundle-deps.json ${BINARY_PATH} \
-            TestingBundle/IO.ofx.bundle/Contents/Resources/Licenses
+          # The licences of the bundled DLLs (their packages' share/licenses files and pacman -Qi, and for the packages
+          # that have no licence file, Natron's or SPDX's texts), in Contents/Resources/Licenses (Natron's
+          # collect_bundled_licenses.sh; -s: a missing licence fails)
+          # (Natron's lists are text=auto in its .gitattributes: with a CRLF checkout, the script would lose component
+          # texts without a warning, https://github.com/NatronGitHub/Natron/issues/2365)
+          if grep -rlI $'\r' natron-licences/tools/license; then
+            echo "::error::Natron's licence lists above were checked out with CRLF line ends"; exit 1
+          fi
+          bash natron-licences/.github/workflows/collect_bundled_licenses.sh -s -f bundle-sources.txt windows \
+            TestingBundle/IO.ofx.bundle
           # Use the newest installed Windows SDK's mt.exe (the SDK version on the runner changes over time).
           MT_EXE=$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin/"10.*/x64/mt.exe | sort -V | tail -1)
           "${MT_EXE}" -manifest IO.manifest -outputresource:"${BINARY_PATH}/IO.ofx;2"
@@ -1342,6 +1414,19 @@ jobs:
         uses: actions/checkout@v4.1.1
         with:
           submodules: recursive
+      - name: Checkout Natron's licence collection
+        uses: actions/checkout@v4.1.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_LICENCES_COMMIT }}
+          path: natron-licences
+          persist-credentials: false
+          # collect_bundled_licenses.sh reads ../../tools/license
+          sparse-checkout: |
+            .github/workflows/collect_bundled_licenses.sh
+            tools/license/bundled-libraries.txt
+            tools/license/components
+          sparse-checkout-cone-mode: false
       - name: Checkout Natron's scripts
         uses: actions/checkout@v4.1.1
         with:
@@ -1422,7 +1507,20 @@ jobs:
           cp -R Bundle/IO.ofx.bundle TestingBundle/
           printf '%s\n' "macOS arm64 testing build for macOS 14.0 or later ($(cat "$RUNNER_TEMP/ffmpeg-version.txt"), Natron's macOS SDK $SDK), not a release." \
             "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            "The licences of the bundled libraries are in IO.ofx.bundle/Contents/Resources/Licenses: the licence files" \
+            "of each MacPorts port, or its port information (PORT-INFO.txt), and Natron's licence texts of its" \
+            "component (LIBRARIES.txt: the port of each library)." \
             > TestingBundle/README.txt
+          # The licences of the bundled libraries (their ports' licence files, found by name below the SDK's
+          # /opt/local, and Natron's texts), in Contents/Resources/Licenses (Natron's collect_bundled_licenses.sh;
+          # -s: a missing licence fails), checked; then the bundle is signed again (ad hoc, as at install), since its
+          # signature seals Contents/Resources, and loaded once more
+          bash natron-licences/.github/workflows/collect_bundled_licenses.sh -s macos TestingBundle/IO.ofx.bundle /opt/local
+          bash .github/workflows/check_bundled_licenses.sh TestingBundle/IO.ofx.bundle/Contents/Libraries \
+            TestingBundle/IO.ofx.bundle/Contents/Resources/Licenses
+          codesign -f -s - TestingBundle/IO.ofx.bundle
+          codesign --verify --strict TestingBundle/IO.ofx.bundle
+          build/io_verify_plugin_loads TestingBundle/IO.ofx.bundle/Contents/MacOS/IO.ofx
       - name: Upload the hostDemo test outputs
         if: failure()
         uses: actions/upload-artifact@v4.3.1
