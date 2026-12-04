@@ -138,21 +138,25 @@ CI's Linux testing bundles (see [Natron's testing bundles](#natrons-testing-bund
 `linuxCheckBundle.sh` checks), and the `ubuntu_26` one with Ubuntu's libraries. Each bundled library comes with its
 licence, in `IO.ofx.bundle/Contents/Resources/Licenses` (see [Natron's testing bundles](#natrons-testing-bundles)).
 The `rocky9` bundle is checked in the container that builds it (`linuxCheckBundle.sh`, and `verify_plugin_loads` and
-hostDemo without `LD_LIBRARY_PATH`), not yet in a clean Rocky Linux 9 container. The system libraries that the
-`ubuntu_26` bundle needs today are provided by the Ubuntu (and Debian) packages
+hostDemo without `LD_LIBRARY_PATH`), and, weekly and on demand, in a clean Rocky Linux 9 container (the `rocky9-clean`
+job). The system libraries that the bundles need today are provided by the Ubuntu (and Debian) packages
 `libc6 libstdc++6 libgcc-s1 libgomp1 libatomic1 libgl1 libdrm2 libselinux1 libudev1 libx11-6 libx11-xcb1 libxau6
 libxdmcp6 libxext6 libxfixes3 libxrender1 libxcb1 libxcb-dri3-0 libxcb-render0 libxcb-shm0`
 (`RUNTIME_PACKAGES` in [`check_testing_bundle.sh`](.github/workflows/check_testing_bundle.sh), also printed in the
-bundles' `README.txt`). CI checks the `ubuntu_26` bundle in two ways:
+`ubuntu_26` bundle's `README.txt`), and by the Rocky Linux 9 packages (BaseOS and AppStream)
+`glibc libstdc++ libgcc libgomp libatomic libglvnd-glx mesa-libGL libdrm libselinux systemd-libs libX11 libX11-xcb
+libXau libXdmcp libXext libXfixes libXrender libxcb` (`RUNTIME_PACKAGES_RPM`). CI checks each bundle in two ways:
 
 1. strictly: every library that a file of the bundle needs (`DT_NEEDED`) and that the bundle doesn't carry must be one
    of the sonames that these packages provide (`RUNTIME_SONAMES`);
-2. it loads `IO.ofx` (with `RTLD_NOW`) in a clean `ubuntu:26.04` container where only these packages
-   and their dependencies are installed (`libgl1`, for instance, brings Mesa's GLX driver).
+2. it loads `IO.ofx` (with `RTLD_NOW`) in a clean container of its system (`ubuntu:26.04`, or
+   `rockylinux/rockylinux:9` for the `rocky9` bundle) where only these packages and their dependencies are installed
+   (`libgl1` and `mesa-libGL`, for instance, bring Mesa's GLX driver).
 
 The other system libraries above (e.g. `libgbm`, `libglapi`, `libdrm_*`, `libEGL`, `libOpenGL`, `libGLES*`,
 `libcrypt`, the GPU drivers and OpenCL ICDs, `libSM`, `libxkbcommon`, `libasound`) are never bundled either: when a
-bundled library first needs one, it must be added to `RUNTIME_SONAMES` and `RUNTIME_PACKAGES`, and here.
+bundled library first needs one, it must be added to `RUNTIME_SONAMES`, `RUNTIME_PACKAGES` and
+`RUNTIME_PACKAGES_RPM`, and here.
 
 The `ubuntu_26` bundle also carries Ubuntu's [libva](https://github.com/intel/libva) (`libva.so.2`, `libva-drm.so.2`,
 `libva-x11.so.2`) and `libvdpau`, because Ubuntu's libavutil.so.58 needs them (and libavcodec.so.60 needs
@@ -191,6 +195,7 @@ libraries are not found, unless `OFX_IO_REQUIRE_ALL` is ON. Options:
 | `OFX_DEPLOY_BUNDLES` | OFF | Make the installed bundle self-contained (macOS: [`osxDeploy.sh`](https://github.com/NatronGitHub/openfx/blob/master/Support/include/osxDeploy.sh)). |
 | `PLUGIN_INSTALLDIR` | `OFX/Plugins` | Where the bundle is installed (relative to `CMAKE_INSTALL_PREFIX`). |
 | `OFX_PLUGIN_RPATH` | empty | Extra install rpath directories of the plug-in (`;`-separated; ignored on Windows). |
+| `OFX_IO_SDK_RPATH` | OFF | Builds against an SDK outside the system, e.g. Natron's Linux SDK: put the library directories of FFmpeg and LibRaw and of their dependencies into the rpath of the build-tree and installed `IO.ofx` (Linux and FreeBSD: DT_RPATH; ignored elsewhere), so that they load without the SDK's `LD_LIBRARY_PATH`. See [Builds against an SDK](#builds-against-an-sdk). |
 | `OFX_USE_OPENMP` | ON | Link [OpenMP](https://www.openmp.org) when LibRaw's pkg-config file asks for it. |
 | `BUILD_TESTING` | ON | Build the test programs of [`tests/`](tests) ([`tests/CMakeLists.txt`](tests/CMakeLists.txt)), with this build's compiler, C++ standard and FFmpeg, and run them with `ctest` (`test-*`, besides `io-load`, `io-icons`, `io-plugin-unload` (not on Windows: IO.ofx is really unloaded by `dlclose()`, and has no thread-local variables; openfx's `plugin-unload-test`), `io-load-installed`, and `io-cmake-unknown-arch`: configuring for a system without an OFX bundle folder, `ARCHDIR`, must fail). See [tests/README.md](tests/README.md). |
 | `IO_TESTS_*` | see [tests/README.md](tests/README.md) | The options of the tests (`IO_TESTS_WITH_LIBRAW`, `IO_TESTS_TIMEOUT`, `IO_TESTS_SANITIZERS`, `IO_TESTS_TSAN_SUPPRESSIONS`): see [tests/README.md](tests/README.md). |
@@ -207,9 +212,20 @@ See the [CI workflow](.github/workflows/ci.yml) for the complete package lists a
   openfx's Python host.
   Ubuntu doesn't package SeExpr 2.11: CI builds it from source (with [`bison`](https://www.gnu.org/software/bison/) and [`flex`](https://github.com/westes/flex)) and passes its
   prefix in `SEEXPR_HOME`.
+- **Builds against an SDK**<a name="builds-against-an-sdk"></a> (Linux, FreeBSD), e.g. Natron's Linux SDK with its
+  environment (`natron-sdk-env.sh`): the SDK's directories are in `LIBRARY_PATH`, so CMake takes them for system
+  directories and gives `IO.ofx` no rpath into the SDK; it then loads only with the SDK's `LD_LIBRARY_PATH`.
+  `-DOFX_IO_SDK_RPATH=ON` adds the `-L` directories that `pkg-config --static` gives for FFmpeg and LibRaw (so also
+  those of their dependencies), except the system ones, as a `DT_RPATH`: the SDK's FFmpeg libraries have no rpath of
+  their own, and only a `DT_RPATH` of `IO.ofx` also applies to their dependencies, e.g. libavformat's
+  `libmodplug.so.1` ([ld.so(8)](https://man7.org/linux/man-pages/man8/ld.so.8.html)). It is OFF by default: it puts
+  build-machine paths into the installed `IO.ofx` (`linuxCheckBundle.sh` reports them unless `OFX_ABI_RPATH_ALLOW`
+  lists them), and a `DT_RPATH` takes precedence over `LD_LIBRARY_PATH`.
 - **macOS**: CI uses MacPorts and Xcode's clang (`/usr/bin/clang++`), with `/opt/local/bin` first in
   `PATH` so that MacPorts' `pkg-config` and `cmake` are used:
   `port install pkgconfig cmake openimageio opencolorio openexr libraw ffmpeg8 libpng lcms2 libomp` (and `python311 py311-nanobind py311-numpy` for `IO_HOSTDEMO_TESTS`).
+  Install `x265 +highdepth` first (CI does): MacPorts' default x265 is 8-bit only, and `test-ffmpeg` needs
+  libx265's 10-bit output.
   Link the FFmpeg plug-ins with the FFmpeg that OpenImageIO links
   (`FFMPEG_PKG_CONFIG_PATH=/opt/local/libexec/ffmpeg8/lib/pkgconfig`). If they would link two different
   FFmpeg builds with the same library names, the build stops, because the bundle could only contain one of
