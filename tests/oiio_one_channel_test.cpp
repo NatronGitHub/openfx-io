@@ -28,11 +28,14 @@
  * color input shows black.
  *
  * For each file: the components of getClipPreferences (as guessed when the file is set), the pixels of a render with
- * them, and the pixels of renders as RGBA and as Alpha (Output Components set by the user). A one-channel layer next to
- * another layer (Y and Z, R and Z) is read as its layer, in both hosts. In a Natron-like host (`--multiplane`: dynamic
- * choices and the plane suite), also the first option of the Output Layer menu, a layer picked in that menu (depth.Z
- * of an RGBA and Z file: RGB, grey), and a Read restored from a Natron 2.5.0 project (Output Layer "Color.Alpha" and
- * Output Components Alpha: RGB for a Y file, unchanged for an alpha file or after a file change).
+ * them, and the pixels of renders as RGBA and as Alpha (Output Components set by the user). Grey TIFF files whose
+ * PhotometricInterpretation is MinIsWhite (0 is white) are read inverted, in 8, 16 and 32 bits, and their alpha is not
+ * (#595: OpenImageIO 2.5 to 3.2 inverts only 8-bit files, alpha included); a floating-point one is read as it is. A
+ * one-channel layer next to another layer (Y and Z, R and Z) is read as its layer, in both hosts. In a Natron-like host
+ * (`--multiplane`: dynamic choices and the plane suite), also the first option of the Output Layer menu, a layer picked
+ * in that menu (depth.Z of an RGBA and Z file: RGB, grey), and a Read restored from a Natron 2.5.0 project (Output
+ * Layer "Color.Alpha" and Output Components Alpha: RGB for a Y file, unchanged for an alpha file or after a file
+ * change).
  *
  * Usage: oiio_one_channel_test <scratch dir> [--multiplane]   (needs $OCIO, see tests/CMakeLists.txt)
  * Exit status: 0 = all checks passed.
@@ -45,6 +48,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -53,6 +57,9 @@ namespace {
 const int kW = 8;
 const int kH = 4;
 const float kColor = 0.6f; // the value of the color (or grey, or only) channel: exact in 8 and 16 bits
+// the grey of the MinIsWhite TIFF files: exact in 8 bits, and neither it nor its inverse (0.2) is kAlpha, so that the
+// grey and the alpha of a grey and alpha file can't be mistaken for each other
+const float kMinIsWhiteGrey = 0.8f;
 const float kAlpha = 0.4f; // the value of the alpha channel (also of a file of one alpha channel)
 const float kOther = 0.2f; // the value of the other channels (Z of a Y and Z file)
 
@@ -65,11 +72,12 @@ enum Expect {
     eOther, // kOther
 };
 
-// a file of the channels names, with the values kColor (the first channel that is not alpha), kAlpha (the alpha
+// a file of the channels names, with the values color (the first channel that is not alpha), kAlpha (the alpha
 // channel) and kOther (the others); unassociated: the values are written as they are, with unassociated alpha (a PNG
 // file: else OpenImageIO's writer divides them by alpha); false if it can't be written
 bool
-writeFile(const std::string& path, const std::vector<std::string>& names, OIIO::TypeDesc type, int alphaChannel, bool unassociated)
+writeFile(const std::string& path, const std::vector<std::string>& names, OIIO::TypeDesc type, int alphaChannel, bool unassociated,
+          float color = kColor)
 {
     OIIO::ImageSpec spec(kW, kH, (int)names.size(), type);
     spec.channelnames = names;
@@ -81,7 +89,7 @@ writeFile(const std::string& path, const std::vector<std::string>& names, OIIO::
     const int firstColor = (alphaChannel == 0) ? 1 : 0;
     for (int i = 0; i < kW * kH; ++i) {
         for (int c = 0; c < (int)names.size(); ++c) {
-            pix.push_back((c == alphaChannel) ? kAlpha : ((c == firstColor) ? kColor : kOther));
+            pix.push_back((c == alphaChannel) ? kAlpha : ((c == firstColor) ? color : kOther));
         }
     }
     auto out = OIIO::ImageOutput::create(path);
@@ -93,6 +101,47 @@ writeFile(const std::string& path, const std::vector<std::string>& names, OIIO::
     }
 
     return true;
+}
+
+// sets the PhotometricInterpretation of the TIFF file path to MinIsWhite (0), as `tiffset -s 262 0` does: OpenImageIO's
+// writer can't write it. False if the file is not a TIFF file with that tag in its first directory.
+bool
+setMinIsWhite(const std::string& path)
+{
+    std::vector<unsigned char> b;
+    {
+        std::ifstream f(path, std::ios::binary);
+        b.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    if ((b.size() < 8) || !((b[0] == 'I' && b[1] == 'I') || (b[0] == 'M' && b[1] == 'M'))) {
+        return false;
+    }
+    const bool little = (b[0] == 'I');
+    auto u16 = [&](size_t o) { return little ? (unsigned)(b[o] | (b[o + 1] << 8)) : (unsigned)((b[o] << 8) | b[o + 1]); };
+    auto u32 = [&](size_t o) { return little ? (u16(o) | ((size_t)u16(o + 2) << 16)) : (((size_t)u16(o) << 16) | u16(o + 2)); };
+    const unsigned kClassicTIFF = 42; // (43 is BigTIFF, whose offsets have 8 bytes)
+    if (u16(2) != kClassicTIFF) {
+        return false;
+    }
+    const size_t ifd = u32(4);
+    if (ifd + 2 > b.size()) {
+        return false;
+    }
+    const unsigned n = u16(ifd);
+    for (unsigned i = 0; i < n && ifd + 2 + 12 * (i + 1) <= b.size(); ++i) {
+        const size_t e = ifd + 2 + 12 * i;
+        const unsigned kTagPhotometric = 262;
+        const unsigned kTypeShort = 3;
+        if ((u16(e) == kTagPhotometric) && (u16(e + 2) == kTypeShort)) {
+            b[e + 8] = b[e + 9] = 0; // (a SHORT value is in the first 2 bytes of the value field)
+            std::ofstream f(path, std::ios::binary | std::ios::trunc);
+            f.write((const char*)b.data(), (std::streamsize)b.size());
+
+            return (bool)f;
+        }
+    }
+
+    return false;
 }
 
 // a white PBM file (P4, one bit per pixel: 0 is white), which OpenImageIO's writer can't write
@@ -119,6 +168,7 @@ struct Case {
     const char* option; // the expected first option of the Output Layer menu
     bool unassociated; // see writeFile()
     float tolerance = 1e-3f; // of the pixel values (half-float files: 0.6 is 0.60009765625)
+    bool minIsWhite = false; // a TIFF file, see setMinIsWhite(), of grey kMinIsWhiteGrey, which reads as its inverse
 };
 
 float
@@ -277,13 +327,15 @@ testCase(OfxPlugin* p, const std::string& dir, const Case& c, bool multiplane)
     std::printf("==== %s (%s) ====\n", c.what, c.file);
     const std::string path = dir + "/" + c.file;
     const ScopedRemove remove({ path });
-    if (!(c.names.empty() ? writePBM(path) : writeFile(path, c.names, c.type, c.alphaChannel, c.unassociated))) {
+    const float written = c.minIsWhite ? kMinIsWhiteGrey : kColor;
+    if (!(c.names.empty() ? writePBM(path) : writeFile(path, c.names, c.type, c.alphaChannel, c.unassociated, written))
+        || (c.minIsWhite && !setMinIsWhite(path))) {
         check(false, "write the file");
 
         return;
     }
-    // the PBM file is white
-    const float color = c.names.empty() ? 1.f : kColor;
+    // the PBM file is white; a MinIsWhite TIFF file is inverted, if it has a largest value (not a float file)
+    const float color = c.names.empty() ? 1.f : ((c.minIsWhite && !c.type.is_floating_point()) ? 1.f - written : written);
     Effect ctx, inst;
     if (!describeReader(p, ctx) || !createReader(p, path, ctx, inst)) {
         return;
@@ -475,6 +527,10 @@ main(int argc,
     const OIIO::TypeDesc half = OIIO::TypeDesc::HALF;
     const OIIO::TypeDesc u8 = OIIO::TypeDesc::UINT8;
     const OIIO::TypeDesc u16 = OIIO::TypeDesc::UINT16;
+    const OIIO::TypeDesc u32 = OIIO::TypeDesc::UINT32;
+    const OIIO::TypeDesc f32 = OIIO::TypeDesc::FLOAT;
+    const auto rgb = kOfxImageComponentRGB;
+    const auto rgba = kOfxImageComponentRGBA;
     const Case cases[] = {
         { "OpenEXR, Y (luminance)", "one_Y.exr", { "Y" }, half, -1, kOfxImageComponentRGB, { eColor, eColor, eColor, eOne }, "Color.Y", false },
         { "OpenEXR, R", "one_R.exr", { "R" }, half, -1, kOfxImageComponentRGB, { eColor, eZero, eZero, eOne }, "Color.R", false },
@@ -496,6 +552,13 @@ main(int argc,
         // a channel of the color layer and one of another layer: the color layer
         { "OpenEXR, Y and Z", "YZ.exr", { "Y", "Z" }, half, -1, kOfxImageComponentRGB, { eColor, eColor, eColor, eOne }, "Color.Y", false },
         { "OpenEXR, R and Z", "RZ.exr", { "R", "Z" }, half, -1, kOfxImageComponentRGB, { eColor, eZero, eZero, eOne }, "Color.R", false },
+        // TIFF MinIsWhite (#595): the grey is inverted (also not twice in 8 bits), the alpha is not
+        { "MinIsWhite TIFF, 8 bits", "miw8.tif", { "Y" }, u8, -1, rgb, { eColor, eColor, eColor, eOne }, "Color.Y", false, 1e-3f, true },
+        { "MinIsWhite TIFF, 16 bits", "miw16.tif", { "Y" }, u16, -1, rgb, { eColor, eColor, eColor, eOne }, "Color.Y", false, 1e-3f, true },
+        { "MinIsWhite TIFF, 32 bits", "miw32.tif", { "Y" }, u32, -1, rgb, { eColor, eColor, eColor, eOne }, "Color.Y", false, 1e-3f, true },
+        { "MinIsWhite TIFF, float (as it is)", "miwf.tif", { "Y" }, f32, -1, rgb, { eColor, eColor, eColor, eOne }, "Color.Y", false, 1e-3f, true },
+        { "MinIsWhite TIFF, grey and alpha, 8 bits", "miwA8.tif", { "Y", "A" }, u8, 1, rgba, { eColor, eColor, eColor, eAlpha }, "Color.YA", true, 1e-3f, true },
+        { "MinIsWhite TIFF, grey and alpha, 16 bits", "miwA16.tif", { "Y", "A" }, u16, 1, rgba, { eColor, eColor, eColor, eAlpha }, "Color.YA", true, 1e-3f, true },
     };
     for (const Case& c : cases) {
         testCase(p, dir, c, multiplane);
