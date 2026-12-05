@@ -80,6 +80,7 @@ test-ffmpeg-leaks-asan # the reader core frees what it allocates: LeakSanitizer 
 test-ofx      # OFX entry-point + action tests (plugin code linked directly)
 test-render   # full WriteFFmpeg encode -> ReadFFmpeg decode round-trip
 test-dnxhr444-noise # WriteFFmpeg DNxHR 444 on binary RGB noise: FFmpeg's encoder must not abort (#267)
+test-writeffmpeg-encoder-corrections # WriteFFmpeg: Codec Options that FFmpeg's encoders mishandle are corrected with a warning (bf without AV_CODEC_CAP_DELAY #389, dnxhd qmax #330 and 10-bit mbd=rd #269); FFmpeg 9.1's timecode track at 12.5 fps is warned about (#255)
 test-writeffmpeg-begin-failure # WriteFFmpeg: a failed beginSequenceRender after a render, then endSequenceRender (#289)
 test-writeffmpeg-dnxhd-profiles # WriteFFmpeg: each DNxHD/DNxHR profile in 1080p and 720p uses the expected CID (#305); DNxHR below 256x120 fails clearly (#248); 1080i (#332), thin raster (#314), DNxHR 444 Y'CbCr (#315); a resized image keeps its shape (#514)
 test-writeffmpeg-field-order # WriteFFmpeg: ProRes and v210 movies have the field order of the Field Order param (#332)
@@ -235,7 +236,8 @@ the real render pipeline, linked directly (no host binary):
   the render; without a view in beginSequenceRender (an OFX 1.4 host), view 0.
   With beginSequenceRender for view 0 and only view 1 rendered, nothing is
   encoded: endSequenceRender must fail ("No frame was written to the file");
-  but not when nothing is rendered, or when every render is aborted.
+  but not when nothing is rendered, or when every render is aborted (then no
+  movie is kept, since it would be incomplete).
 * **WriteFFmpeg Codec Options / Format Options** (issue #71), in an MP4: encode
   MPEG-4 part 2 with Keyframe Interval = 5 (some P frames), then with the codec
   option `g=1`, which must override it (every frame decoded by libavcodec in
@@ -273,8 +275,10 @@ the real render pipeline, linked directly (no host binary):
   from the second frame on, the file param names the open file through
   another path (`.` and `..` components, a `file:` url, a symbolic link to the
   directory, `/tmp` and `/private/tmp` on macOS, another case on Windows and
-  on a case-insensitive file system, a hard link made once the file is open):
-  the frames are encoded; another file is an error. Not on Windows: a symbolic link
+  on a case-insensitive file system): the frames are encoded (WriteFFmpeg
+  writes the movie to a temporary file, so the file can not be hard-linked
+  during the render; the `std::filesystem::equivalent()` fallback is thus
+  covered on case-insensitive file systems, i.e. macOS, only); another file is an error. Not on Windows: a symbolic link
   in the path of the open file is retargeted after the first frame, and the
   next frames, rendered through the directory where the file is, are encoded;
   `dir/lnk/../file`, where `lnk` links to a directory elsewhere, is another
@@ -358,10 +362,11 @@ the real render pipeline, linked directly (no host binary):
   Every frame of the NUT files is checked, including the last one (#215).
 * **WriteFFmpeg, odd sizes with chroma subsampling** ([#208](https://github.com/NatronGitHub/openfx-io/issues/208)):
   a 257x121 movie of two gray frames is written with MPEG-4 (4:2:0), DNxHR
-  HQ (4:2:2) and libx264 4:4:4, and a 259x121 one with ProRes 422 HQ. Not
-  257: FFmpeg's prores_ks rounds the chroma width down
+  HQ (4:2:2), libx264 4:4:4 and ProRes 4444, and a 259x121 one with ProRes 422
+  HQ. Not 257: FFmpeg's prores_ks rounds the chroma width down
   (`libavcodec/proresenc_kostya.c:363,593` in n9.0.2), and at a width of 16n+1
-  it codes the last chroma column as 0 (green). The stream must have that size
+  it codes the last chroma column as 0 (green), so WriteFFmpeg refuses ProRes
+  422 at 257x121 with an error that says it (#449). The stream must have that size
   and pixel format (not padded, nor 4:4:4), and ReadFFmpeg must decode the
   gray in every pixel, the last column and row included. libx264 refuses
   257x121 and 258x121 in 4:2:0, and 257x121 in 4:2:2: beginSequenceRender
@@ -385,8 +390,29 @@ the real render pipeline, linked directly (no host binary):
 `test-dnxhr444-noise` (issue #267) runs `ofx_render_test OUT --dnxhr444-noise`: WriteFFmpeg encodes two
 256x120 frames of binary RGB noise in DNxHR 444. FFmpeg's dnxhd encoder stores the qscale of each macroblock
 in a `uint8_t` (`libavcodec/dnxhdenc.h:101`) while its default qmax is 1024, so on such images it used to
-abort (`put_bits.h` assertion), which killed the host; WriteFFmpeg now limits qmax to 256. The frames must
+abort (`put_bits.h` assertion), which killed the host; WriteFFmpeg now limits qmax to 256, also when the Codec
+Options set it. The frames must
 encode, or fail with "Cannot encode frame". It is a test of its own, so that an abort only fails it.
+
+`test-writeffmpeg-encoder-corrections` (issues #389, #330, #269, #255) runs `ofx_render_test OUT
+--encoder-corrections`. WriteFFmpeg applies the Codec Options before it opens the encoder, and corrects what FFmpeg's
+encoders mishandle, with a warning: `bf` for an encoder without `AV_CODEC_CAP_DELAY` (libxvid lost the frames it
+held back, mjpeg refused to open; every frame must be decoded), a dnxhd `qmax` above 256 (binary noise in DNxHR 444
+must not abort), and dnxhd `mbd=rd` in 10 bits (DNxHR HQX must decode within 0.05 of the image; in 8 bits, DNxHR HQ,
+no warning). Then a Start Timecode at 12.5 fps in QuickTime, with `OFX_IO_TEST_AVFORMAT_VERSION=63.16.100` (FFmpeg
+9.1, whose mov muxer writes that timecode track at 13 fps): the warning must say so, and not at 25 or 23.976 fps, nor
+with the version of FFmpeg 9.0. Also: a private encoder option in Codec Options still applies (prores_ks `vendor=`,
+read back from the ProRes frame header), an explicit `qmax=1024` for dnxhd is reduced with a warning, and a refused
+render (ProRes 422 at 257x121) keeps the existing movie of the same name. WriteFFmpeg writes a movie to a temporary
+file next to it (`<name>.writing-<letters>.<ext>`) and renames it over the file only once the movie is complete: a
+render whose muxer init fails (Format Options `movflags=nosuchflag`) or whose frames are all aborted keeps the
+existing movie, a complete render replaces it, and no temporary file is left. Not on MS Windows (where
+beginSequenceRender refuses it): a complete movie that can not replace the file (a non-empty directory of that name)
+is kept under its temporary name, which the error of endSequenceRender gives; and a symbolic link whose target does not exist yet is written through (the
+target is the movie, and the link is kept). `testWriteFFmpeg()` removes the temporary files of its output that an
+earlier run left (e.g. after a crash) before it renders, and fails if one is left after the render. The test program defines
+`avformat_version()`, so, as for its other overrides, ofx_render_test needs shared FFmpeg libraries. It is a test of
+its own, so that an abort only fails it.
 
 `test-writeffmpeg-begin-failure` (issue #289) runs `ofx_render_test OUT --begin-failure`: WriteFFmpeg renders a
 movie, then on the same instance a beginSequenceRender fails (an interlaced source clip; DNxHD 36 in 720p, which only

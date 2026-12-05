@@ -50,6 +50,9 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <random> // std::random_device
+#include <system_error> // std::error_code
+#include <thread> // std::this_thread::sleep_for
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -330,6 +333,8 @@ rawvideoFallbackMessage(const AVOutputFormat* fmt,
     "Write a video sequence using FFmpeg.\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              \
     "\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  \
     "This plugin can be used to produce entheir digital intermediates, i.e. videos with very high resolution and quality which can be read frame by frame for further processing, or highly compressed videos to distribute on the web. Note that this plug-in does not support audio, but audi can easily be added to the video using the ffmpeg command-line tool (see note below).  In a VFX context, it is often preferable to save processed images as a sequence of individual frames (using WriteOIIO), if disk space and real-time playing are not an issue.\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   \
+    "\n"                                                                                                                         \
+    "A movie is written to a temporary file next to it (its name with \".writing-\" and letters before the extension), which replaces the file only when the movie is complete: a render that fails or is cancelled keeps the previous movie and leaves no partial movie. The directory must be writable, and the disk must hold both movies during the render. A *.writing-* file is a movie that is being written, an unfinished one left by a crash (which can be deleted if no render is writing it), or a complete one that could not replace the file (the error of its render names it).\n" \
     "\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  \
     "The preferred pixel coding (Pref. Pixel Coding) and bit depth (Pref. Bit Depth) can be selected. This is especially useful for codecs that propose multiple pixel formats (e.g. ffv1, ffvhuff, huffyuv, jpeg2000, mjpeg, mpeg2video, vc2, libopenjpeg, png, qtrle, targa, tiff, libschroedinger, libtheora, libvpx, libvpx-vp9, libx264, libx265).\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                \
     "The pixel format is selected from the available choices for the chosen codec using the following rules:\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           \
@@ -676,7 +681,9 @@ enum X26xSpeedEnum {
     "Extra options for the video encoder, passed to avcodec_open2(). Both generic options (e.g. g, bf, b, qmin, flags) and the private "       \
     "options of the selected encoder (e.g. preset, tune, crf, x264-params for libx264; vendor for prores_ks) are accepted. "                    \
     "See https://ffmpeg.org/ffmpeg-codecs.html for the list of options. They override the options set by the plug-in, "                        \
-    "e.g. g overrides Keyframe Interval, bf overrides Max B-Frames, b overrides Bitrate, and crf overrides Output Quality.\n" kParamOptionsSyntaxHint
+    "e.g. g overrides Keyframe Interval, bf overrides Max B-Frames, b overrides Bitrate, and crf overrides Output Quality. "                    \
+    "Settings that FFmpeg's encoders mishandle are corrected, with a warning: bf for an encoder that cannot delay frames (e.g. libxvid, "    \
+    "which would lose the last frames), and for dnxhd a qmax above 256 (a frame that needs more then fails to encode) or mbd=rd in 10 bits.\n" kParamOptionsSyntaxHint
 
 #define kParamFormatOptions "formatOptions"
 #define kParamFormatOptionsLabel "Format Options"
@@ -788,10 +795,12 @@ enum X26xSpeedEnum {
 
 #define kParamDNxHDCodecProfile "DNxHDCodecProfile"
 #define kParamDNxHDCodecProfileLabel "DNxHD Codec Profile"
-#define kParamDNxHDCodecProfileHint "Only for the Avid DNxHD codec, select the target bit rate for the encoded movie. DNxHD only encodes 1920x1080 and 1280x720 (DNxHD 440x and 36: 1920x1080 only), and the stream is resized to 1920x1080 if its size is neither; its bitrate depends on the frame rate. With the Field Order Top or Bottom Field First, DNxHD 220x, 220 and 145 write 1920x1080i (1080i/50 at 25 fps, 1080i/59.94 at 29.97 fps). DNxHD 145 also writes the thin-raster HDV sizes 1440x1080 (progressive or interlaced) and 960x720 as they are (their pixel aspect ratio, 4/3, is the one of the input); the other DNxHD profiles resize them to 1920x1080. DNxHR is resolution-independent and progressive, but FFmpeg's encoder needs at least 256x120 pixels.\nA frame that does not fit in the bit rate (e.g. noise in DNxHR 444) fails to encode. Do not set qmax above 256 in Codec Options: FFmpeg's encoder may crash."
+#define kParamDNxHDCodecProfileHint "Only for the Avid DNxHD codec, select the target bit rate for the encoded movie. DNxHD only encodes 1920x1080 and 1280x720 (DNxHD 440x and 36: 1920x1080 only), and the stream is resized to 1920x1080 if its size is neither; its bitrate depends on the frame rate. With the Field Order Top or Bottom Field First, DNxHD 220x, 220 and 145 write 1920x1080i (1080i/50 at 25 fps, 1080i/59.94 at 29.97 fps). DNxHD 145 also writes the thin-raster HDV sizes 1440x1080 (progressive or interlaced) and 960x720 as they are (their pixel aspect ratio, 4/3, is the one of the input); the other DNxHD profiles resize them to 1920x1080. DNxHR is resolution-independent and progressive, but FFmpeg's encoder needs at least 256x120 pixels.\nA frame that does not fit in the bit rate (e.g. noise in DNxHR 444) fails to encode. A qmax above 256 in Codec Options is reduced to 256 (FFmpeg's encoder may crash above it; a frame that needs more then fails to encode), and mbd=rd is ignored in 10 bits (FFmpeg's encoder damages the image with it)."
 // The smallest image FFmpeg's dnxhd encoder accepts (libavcodec/dnxhdenc.c:406-410 at n9.1, :407-411 at n8.0)
 constexpr int kDNxHRMinWidth = 256;
 constexpr int kDNxHRMinHeight = 120;
+// The largest qmax with which FFmpeg's dnxhd encoder can not abort (see correctEncoderSettings(), #267, #330)
+constexpr int kDNxHDMaxQmax = 256;
 #define kParamDNxHDCodecProfileOptionHR444 "DNxHR 444", "DNxHR 4:4:4 (10 bit, RGB, 4.5:1 compression)", "dnxhr444"
 #define kParamDNxHDCodecProfileOptionHR444YUV "DNxHR 444 Y'CbCr", "DNxHR 4:4:4 (10 bit, Y'CbCr 4:4:4 with the BT.709 matrix, 4.5:1 compression). DNxHR 444 is RGB.", "dnxhr444yuv"
 #define kParamDNxHDCodecProfileOptionHRHQX "DNxHR HQX", "DNxHR High Quality (10 bit, 4:2:2 chroma sub-sampling, 5.5:1 compression)", "dnxhrhqx"
@@ -1031,6 +1040,25 @@ frameRateFromFps(double fps)
         frame_rate = av_d2q(fps, INT_MAX);
     }
     return frame_rate;
+}
+
+// #255: since FFmpeg 9.1 (commit 30359442a7; 63.7.100 is the first libavformat version after it), the timescale of the timecode (tmcd) track of the
+// mov muxer is the rounded frame rate of a non-drop-frame timecode whose avg_frame_rate has a denominator other than 1
+// and 1001 (n9.1 libavformat/movenc.c:8044-8049, still in master), and its frame duration is that timescale times
+// den / num, rounded (:3214), so 1: the track runs at the rounded rate, e.g. 13 fps for 12.5 fps (25/2), and the
+// timecode drifts. FFmpeg 9.0 copies the timescale of the video track, which is right. No avg_frame_rate avoids it:
+// frameRateFromFps() already gives the NTSC rates as x/1001, and the other ones have no such form.
+// Returns the rate of the tmcd track if it is wrong (the timecode's own rounding, libavutil/timecode.c:189-194), or 0.
+// Once upstream fixes it, apply this only below that LIBAVFORMAT_VERSION.
+static int
+wrongTimecodeTrackRate(AVRational rate,
+                       bool dropFrame)
+{
+    if (dropFrame || (rate.num <= 0) || (rate.den <= 1) || (rate.den == 1001) || (avformat_version() < AV_VERSION_INT(63, 7, 100))) {
+        return 0;
+    }
+
+    return (int)((rate.num + rate.den / 2LL) / rate.den);
 }
 
 // The minimum bitrate tolerance (in Mbit/s), bitrate / min(fps, 4) rounded up to 1 bit/s, from ffserver.c
@@ -2048,7 +2076,7 @@ private:
     void replaceMissingCodec(const MissingCodecReplacement& replacement, int rawvideoIndex);
     string codecReplaced() const;
     void setCodecReplaced(const string& codecShortName);
-    int freeFormat();
+    int freeFormat(bool commitOutput = false, string* commitError = nullptr);
     void getColorInfo(AVColorPrimaries* color_primaries, AVColorTransferCharacteristic* color_trc) const;
     const AVOutputFormat* initFormat(const string* filename = nullptr) const;
     bool writesTimecodeTrack(const AVOutputFormat* fmt) const;
@@ -2110,7 +2138,8 @@ private:
     void configureAudioStream(const AVCodec* avCodec, AVStream* avStream);
     void configureVideoStream(const AVCodec* avCodec, MyAVStream* avStream);
     void addStream(AVFormatContext* avFormatContext, const AVCodec* avCodec, MyAVStream* myStreamOut);
-    int openCodec(AVFormatContext* avFormatContext, const AVCodec* avCodec, MyAVStream* myAVStream, AVDictionary** options = nullptr);
+    int openCodec(AVFormatContext* avFormatContext, const AVCodec* avCodec, MyAVStream* myAVStream, AVDictionary** options = nullptr,
+                  string* warnings = nullptr);
     int writeAudio(AVFormatContext* avFormatContext, AVStream* avStream, bool flush);
     int writeVideo(AVFormatContext* avFormatContext, MyAVStream* myAVStream, bool flush, double time, const float* pixelData = nullptr, const OfxRectI* bounds = nullptr, int pixelDataNComps = 0, int dstNComps = 0, int rowBytes = 0);
     int writeToFile(AVFormatContext* avFormatContext, bool finalise, double time, const float* pixelData = nullptr, const OfxRectI* bounds = nullptr, int pixelDataNComps = 0, int dstNComps = 0, int rowBytes = 0);
@@ -2139,6 +2168,13 @@ private:
     // written by beginEncode() and freeFormat(), and read by encode(), which the host calls between them (as
     // _formatContext)
     std::filesystem::path _openPath;
+    // the file param of beginEncode() (encode() compares the file of each frame with it), and, for a local file, the
+    // temporary file that the movie is written to (_tempPath, temporaryOutputPath() of _openPath with _tempInfix),
+    // which endEncode() renames to _openPath once the movie is complete; written by beginEncode() and freeFormat(), as
+    // _openPath
+    string _openUrl;
+    std::filesystem::path _tempPath;
+    string _tempInfix;
     int64_t _packetsWritten; // the number of video packets written since beginEncode()
     WriterError _error;
     AVFormatContext* _formatContext;
@@ -3322,6 +3358,104 @@ WriteFFmpegPlugin::getPixelPreferences(FFmpeg::PixelCodingEnum* pixelCoding,
     }
 }
 
+// The Codec Options that correctEncoderSettings() may correct, and whether the user set each of them (only those are
+// worth a warning: the others are the encoder's or WriteFFmpeg's values).
+struct UserEncoderOptions {
+    bool bf = false;
+    bool qmax = false;
+    bool mbd = false;
+};
+
+// Corrects the settings of ctx (after the Codec Options were applied) that FFmpeg's encoders accept but mishandle, so
+// that neither WriteFFmpeg nor the Codec Options can trigger those bugs. Returns the warnings about the Codec Options
+// that were corrected (user), one per line, or "".
+static string
+correctEncoderSettings(AVCodecContext* ctx,
+                       const AVCodec* codec,
+                       const UserEncoderOptions& user)
+{
+    string warnings;
+    // #389: an encoder without AV_CODEC_CAP_DELAY never gets the flush (NULL) frame (FFmpeg n9.0.2
+    // libavcodec/encode.c:359-363), so the frames that it holds back for B-frames are lost at the end of the movie,
+    // e.g. libxvid, which writes B-frames (libxvid.c:675) without that capability (:912). The mpegvideo encoders
+    // refuse B-frames without it (mpegvideo_enc.c:605-608), and the others ignore max_b_frames. The Max B-Frames param
+    // is hidden for them (GetCodecSupportedParams()), but "bf" in the Codec Options sets them.
+    if ((ctx->max_b_frames > 0) && !(codec->capabilities & AV_CODEC_CAP_DELAY)) {
+        if (user.bf) {
+            const AVCodecDescriptor* desc = avcodec_descriptor_get(codec->id);
+            const bool reorders = desc && (desc->props & AV_CODEC_PROP_REORDER);
+            warnings += string("bf=") + std::to_string(ctx->max_b_frames) + " in " + kParamCodecOptionsLabel + " is ignored: the "
+                        + codec->name + " encoder cannot delay frames, so "
+                        + (reorders ? "the last frames of a movie with B-frames would be lost.\n" : "it cannot write B-frames.\n");
+        }
+        ctx->max_b_frames = 0;
+    }
+    if (codec->id == AV_CODEC_ID_DNXHD) {
+        // Two bugs of FFmpeg's dnxhd encoder (still in n9.1), which no option of the encoder avoids:
+        // - #267, #330: it stores the qscale of each macroblock in a uint8_t (n9.0.2 libavcodec/dnxhdenc.h:101,
+        //   mb_qscale), but its default qmax is 1024 (dnxhdenc.c:1340): a qscale above 255 wraps, the slices overflow,
+        //   and libavcodec aborts (put_bits.h assertion) on high-entropy images (e.g. binary noise in DNxHR 444), or with
+        //   mbd=rd in 10 bits. Its rate control keeps the qscale below qmax (dnxhdenc.c:1001, 1022 and 1119), so 256 is
+        //   the largest safe qmax. A frame that needs a qscale near 255 or more then fails cleanly ("Cannot encode
+        //   frame"). Natron's FFmpeg port carries a local fix (mb_qscale in 16 bits, not upstream yet), with which a
+        //   higher qmax would be safe, but it can not be detected at run time, and the other FFmpeg builds abort the
+        //   host. Once upstream fixes it, apply this only below that LIBAVCODEC_VERSION.
+        // - #269: in 10 bits (the only depth above 8 of the encoder's pixel formats), the rate-distortion macroblock
+        //   decision (mbd=rd) badly damages the image (its distortion estimate in dnxhd_calc_bits_thread() is wrong, and
+        //   overflows 32 bits in dnxhd_encode_rdo(), dnxhdenc.c:1025): the default decision is used instead. In 8 bits,
+        //   it is fine.
+        if (ctx->qmax > kDNxHDMaxQmax) {
+            if (user.qmax) {
+                warnings += string("qmax=") + std::to_string(ctx->qmax) + " in " + kParamCodecOptionsLabel + " is reduced to "
+                            + std::to_string(kDNxHDMaxQmax) + ": above it, FFmpeg's dnxhd encoder may crash. A frame that needs a higher qmax"
+                            " then fails to encode.\n";
+            }
+            ctx->qmax = kDNxHDMaxQmax;
+        }
+        if ((ctx->mb_decision == FF_MB_DECISION_RD) && (FFmpeg::pixelFormatBitDepth(ctx->pix_fmt) > 8)) {
+            if (user.mbd) {
+                warnings += string("mbd=rd in ") + kParamCodecOptionsLabel
+                            + " is ignored: in 10 bits, FFmpeg's dnxhd encoder damages the image with it.\n";
+            }
+            ctx->mb_decision = FF_MB_DECISION_SIMPLE;
+        }
+    }
+    if (!warnings.empty()) {
+        warnings.pop_back();
+    }
+
+    return warnings;
+}
+
+// Opens the encoder as avcodec_open2(ctx, codec, options) does, but applies the options first (as avcodec_open2() does,
+// with av_opt_set_dict2(avctx, options, AV_OPT_SEARCH_CHILDREN), FFmpeg n9.0.2 libavcodec/avcodec.c:226, and as the
+// ffmpeg CLI does, fftools/ffmpeg_mux_init.c:1373), so that correctEncoderSettings() corrects what they set. The
+// recognized options are removed from *options. If warnings is not null, it gets the warnings of
+// correctEncoderSettings().
+static int
+openEncoder(AVCodecContext* ctx,
+            const AVCodec* codec,
+            AVDictionary** options,
+            string* warnings = nullptr)
+{
+    UserEncoderOptions user;
+    if (options) {
+        user.bf = av_dict_get(*options, "bf", nullptr, 0) != nullptr;
+        user.qmax = av_dict_get(*options, "qmax", nullptr, 0) != nullptr;
+        user.mbd = av_dict_get(*options, "mbd", nullptr, 0) != nullptr;
+        const int ret = av_opt_set_dict2(ctx, options, AV_OPT_SEARCH_CHILDREN);
+        if (ret < 0) {
+            return ret;
+        }
+    }
+    const string w = correctEncoderSettings(ctx, codec, user);
+    if (warnings) {
+        *warnings = w;
+    }
+
+    return avcodec_open2(ctx, codec, options);
+}
+
 // Whether the encoder can be opened with this pixel format and these AVCodecContext flags (on a small image, with the
 // user's Codec Options, #149). Encoders may list pixel formats that they can not encode, e.g. libx265 lists yuva420p if FFmpeg was built
 // with a libx265 that has alpha support, but fails in avcodec_open2() with "Loaded libx265 does not support
@@ -3371,7 +3505,7 @@ encoderOpens(const AVCodec* codec,
         ctx->bits_per_raw_sample = FFmpeg::pixelFormatBitDepth(pixelFormat);
         ctx->flags |= flags;
         ctx->log_level_offset = 1000; // (above AV_LOG_TRACE: nothing is printed)
-        opens = avcodec_open2(ctx, codec, options.ptr()) >= 0;
+        opens = openEncoder(ctx, codec, options.ptr()) >= 0;
         avcodec_free_context(&ctx);
     }
     cache[key] = opens;
@@ -4174,7 +4308,9 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     // "avformat/movenc: always derive timecode timescale from timecode rate") the tmcd track's timescale
     // is fps * 1000 for drop-frame, rate.num if rate.den is 1001, else fps (mov_create_timecode_track()),
     // and its frame duration is that timescale divided by avg_frame_rate, rounded (mov_write_tmcd_tag()).
-    // With the reduced 40999/342, a 119.88 fps non-drop-frame timecode would be written at 120/1 fps.
+    // With the reduced 40999/342, a 119.88 fps non-drop-frame timecode would be written at 120/1 fps. The other
+    // non-integer rates that are not x/1001 (e.g. 12.5, 25/2) are written at the rounded rate (13) whatever the
+    // codec: beginEncode() warns about it (wrongTimecodeTrackRate(), #255).
     // FFmpeg < 9.1 copies the video track's timescale (c5f7919a2c, also new in 9.1, had kept that for video
     // timescales up to 100000), which gives the video frame rate (40999/342) in both cases.
     // set before avformat_write_header(), as the ffmpeg CLI does (n8.0 fftools/ffmpeg_mux.c:623)
@@ -4300,19 +4436,7 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
         if (mbs > 0) {
             avCodecContext->bit_rate = mbs * 1000000;
         }
-        // #267: FFmpeg's dnxhd encoder stores the qscale of each macroblock in a uint8_t (libavcodec/dnxhdenc.h:101,
-        // mb_qscale), but its default qmax is 1024: a qscale above 255 wraps, the slices overflow, and libavcodec
-        // aborts (put_bits.h assertion) on high-entropy images (e.g. binary noise in DNxHR 444). 256 is the largest
-        // safe value. A frame that needs a qscale near 255 or more then fails cleanly (a few that FFmpeg could encode
-        // at 250-254 fail too); a frame that encodes is encoded exactly as before.
-        // A qmax in Codec Options still overrides this (it is applied by avcodec_open2()).
-        // There is no fixed FFmpeg version yet: once upstream fixes it, apply this only below that LIBAVCODEC_VERSION.
-        if (avCodecContext->qmax > 256) {
-            avCodecContext->qmax = 256;
-        }
-        // macroblock decision algorithm (high quality mode) = use best rate distortion
-        // if (rd->ffcodecdata.flags & FFMPEG_LOSSLESS_OUTPUT)
-        //  av_opt_set(avCodecContext->priv_data, "mbd", "rd", 0);
+        // (qmax and the macroblock decision: see correctEncoderSettings(), #267, #269)
     }
 
     if (AV_CODEC_ID_HAP == avCodecContext->codec_id) {
@@ -4452,6 +4576,9 @@ oddSizeHint(const AVCodecContext* avCodecContext,
 // @param avFormatContext A reference to an AVFormatContext of the file.
 // @param avCodec A reference to an AVCodec of the video codec.
 // @param avStream A reference to an AVStream of a video stream.
+// @param options The user's Codec Options (video only): the recognized options are removed.
+// @param warnings If not null, gets the warnings about the settings that were corrected (video only, see
+//        correctEncoderSettings()).
 //
 // @return 0 if successful,
 //         <0 otherwise.
@@ -4460,7 +4587,8 @@ int
 WriteFFmpegPlugin::openCodec(AVFormatContext* avFormatContext,
                              const AVCodec* avCodec,
                              MyAVStream* myAVStream,
-                             AVDictionary** options)
+                             AVDictionary** options,
+                             string* warnings)
 {
     assert(avFormatContext && avCodec && myAVStream && myAVStream->stream);
     if (!avFormatContext || !avCodec || !myAVStream || !myAVStream->stream) {
@@ -4481,11 +4609,11 @@ WriteFFmpegPlugin::openCodec(AVFormatContext* avFormatContext,
             return -1;
         }
     } else if (AVMEDIA_TYPE_VIDEO == avCodecContext->codec_type) {
-        // The user options (if any) are applied by avcodec_open2() after all the options that were set
-        // on avCodecContext and its priv_data, so they take precedence. Recognized options are removed
-        // from *options.
+        // The user options (if any) are applied after all the options that were set on avCodecContext and its
+        // priv_data, so they take precedence, except over the corrections of correctEncoderSettings(). Recognized
+        // options are removed from *options.
         const bool hasOptions = options && av_dict_count(*options) > 0;
-        int error = avcodec_open2(avCodecContext, avCodec, options);
+        int error = openEncoder(avCodecContext, avCodec, options, warnings);
         if (error < 0) {
             // Report the error.
             string msg = string("Could not open video codec: ") + avErrorString(error);
@@ -5105,7 +5233,7 @@ WriteFFmpegPlugin::writeVideo(AVFormatContext* avFormatContext,
 
                 // libx265 leaves the dts of the first packets uninitialized if fewer frames were encoded than its
                 // B-frame delay (bframes ? (b-pyramid ? 2 : 1) : 0, so 2 by default): x265's Encoder sets
-                // m_bframeDelayTime only when frame number m_bframeDelay is received (x265 4.2,
+                // m_bframeDelayTime only when frame number m_bframeDelay is received (x265 4.2 and 4.3,
                 // source/encoder/encoder.cpp:1791-1792), but the dts of the first m_bframeDelay packets is
                 // m_reorderedPts - m_bframeDelayTime (encoder.cpp:2444-2446), and m_bframeDelayTime is not
                 // initialized (encoder.h:186). libavcodec/libx265.c copies it (pkt->dts = x265pic_out->dts). With
@@ -5116,6 +5244,8 @@ WriteFFmpegPlugin::writeVideo(AVFormatContext* avFormatContext,
                 // fewer than 3 frames), or the next tick after the previous dts.
                 // The file is then correct, and the user can do nothing about it: the value, which is garbage, is only
                 // logged at the verbose level (#352), not as a warning of every such render.
+                // x265 fixed it after 4.3 (commit fbd43389, x265 PR 936): remove this once the x265 that Natron ships
+                // has it (#254).
                 if ((pkt->pts != AV_NOPTS_VALUE) && (pkt->dts != AV_NOPTS_VALUE) && (pkt->pts >= 0) &&
                     ((pkt->dts > pkt->pts) || (pkt->dts < pkt->pts - (int64_t)_pts_counter))) {
                     const int64_t dts = (_lastDts == AV_NOPTS_VALUE) ? pkt->pts : (std::min)(pkt->pts, _lastDts + 1);
@@ -5272,7 +5402,17 @@ canonicalPathUtf8(const string& utf8)
     const fs::path p(utf8);
 #endif
     std::error_code ec;
-    fs::path c = fs::weakly_canonical(p, ec);
+    // A symbolic link whose target does not exist yet (weakly_canonical() does not resolve it, since its status
+    // fails) is followed, so that its target is written, and the link kept, as when the movie was written in place.
+    fs::path q = p;
+    for (int depth = 0; (depth < 40) && fs::is_symlink(fs::symlink_status(q, ec)) && !fs::exists(q, ec); ++depth) {
+        const fs::path target = fs::read_symlink(q, ec);
+        if (ec) {
+            break;
+        }
+        q = target.is_absolute() ? target : (q.parent_path() / target);
+    }
+    fs::path c = fs::weakly_canonical(q, ec);
     if (!ec) {
         return c;
     }
@@ -5294,6 +5434,130 @@ canonicalLocalPath(const string& url)
     return canonicalPathUtf8(path);
 }
 
+// A path in UTF-8 (as OFX strings and avio_open() take them).
+static string
+pathToUtf8(const std::filesystem::path& p)
+{
+#ifdef _WIN32
+    return OFX::utf16_to_utf8(p.wstring());
+#else
+    return p.string();
+#endif
+}
+
+// The name of the temporary file of the movie path, with infix: the file name of path, with infix inserted before
+// its extension (e.g. movie.writing-qkzbhwle.mov for movie.mov). It keeps the directory of path, so that endEncode()
+// can rename it over path (on the same file system), and the extension, since the muxers read the extension of their
+// url (FFmpeg n9.0.2 libavformat/movenc.c:2200 for the ipod format, mpegtsenc.c:1110 for m2ts), and faststart reads
+// the url again (mux_utils.c:90).
+static std::filesystem::path
+temporaryOutputPath(const std::filesystem::path& path,
+                    const string& infix)
+{
+    std::filesystem::path tmp = path.parent_path() / path.stem();
+    tmp += infix;
+    tmp += path.extension();
+
+    return tmp;
+}
+
+// A new infix for temporaryOutputPath(path) whose file does not exist, or "" if none was found: ".writing-" and eight
+// random letters, with no digit (a name with digits before the extension would look like a frame of an image sequence).
+// The test is not atomic with avio_open() (which does not use O_EXCL), but two renders of the same movie that draw the
+// same 8 letters (26^8 names) are negligible.
+static string
+newTemporaryInfix(const std::filesystem::path& path)
+{
+    std::random_device rd;
+    std::uniform_int_distribution<int> letter(0, 25);
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        string infix = ".writing-";
+        for (int i = 0; i < 8; ++i) {
+            infix += (char)('a' + letter(rd));
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(temporaryOutputPath(path, infix), ec) && !ec) {
+            return infix;
+        }
+    }
+
+    return string();
+}
+
+// Renames the file from (UTF-8) to to, replacing to if it exists: std::rename() does on POSIX systems, but on Windows
+// _wrename() fails if to exists, so MoveFileExW() with MOVEFILE_REPLACE_EXISTING is used. Returns "" on success, else
+// the reason.
+// It is tried again over about a second when another program may hold to briefly (a sharing violation or a denied
+// access, e.g. an antivirus or an indexer on Windows), not after the errors that never clear (e.g. to is a directory).
+static string
+renameReplacingUtf8(const string& from,
+                    const string& to)
+{
+    for (int attempt = 0;; ++attempt) {
+        if (attempt > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+#ifdef _WIN32
+        if (MoveFileExW(OFX::utf8_to_utf16(from).c_str(), OFX::utf8_to_utf16(to).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return string();
+        }
+        const DWORD error = GetLastError();
+        const bool transient = (error == ERROR_SHARING_VIOLATION) || (error == ERROR_LOCK_VIOLATION) || (error == ERROR_ACCESS_DENIED);
+        const std::error_code ec((int)error, std::system_category());
+#else
+        if (std::rename(from.c_str(), to.c_str()) == 0) {
+            return string();
+        }
+        const int error = errno;
+        // (EACCES and EPERM may also be transient, e.g. on an SMB share whose server still has the file open)
+        const bool transient = (error == EBUSY) || (error == EACCES) || (error == EPERM);
+        const std::error_code ec(error, std::generic_category());
+#endif
+        if (!transient || (attempt >= 9)) {
+            return ec.message();
+        }
+    }
+}
+
+#ifdef _WIN32
+// On Windows, why the existing file path (UTF-8) can not be replaced by a rename (renameReplacingUtf8()), or "" if
+// it can (or does not exist). MoveFileExW() needs DELETE access to the file that it replaces, which it does not get if
+// another program has it open without FILE_SHARE_DELETE, as FFmpeg's file protocol opens files (_wsopen() with
+// _SH_DENYNO, FFmpeg n9.0.2 libavutil/file_open.c:54), e.g. a ReadFFmpeg (a Read node) that reads the previous movie;
+// a read-only file or a directory is refused too.
+static string
+whyFileCanNotBeReplaced(const string& path)
+{
+    const std::wstring wpath = OFX::utf8_to_utf16(path);
+    const DWORD attributes = GetFileAttributesW(wpath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        return string(); // (it does not exist, or another error, which the rename reports)
+    }
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+        return path + " is a directory: choose another file name.";
+    }
+    if (attributes & FILE_ATTRIBUTE_READONLY) {
+        return path + " is read-only, so it cannot be replaced: make it writable, or render to another file.";
+    }
+    const HANDLE h = CreateFileW(wpath.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+
+        return string();
+    }
+    const DWORD error = GetLastError();
+    if (error == ERROR_SHARING_VIOLATION) {
+        return path + " is open in another program (e.g. a Read node), so it cannot be replaced: close it, or render to another file.";
+    }
+    if (error == ERROR_ACCESS_DENIED) {
+        return path + " cannot be replaced (access denied): check its permissions, or render to another file.";
+    }
+
+    return string(); // (another error, which the rename reports)
+}
+#endif
+
 // Whether url (as given to avio_open()) is the output that beginEncode() opened, openUrl, whose canonical path was
 // openPath when it was opened (canonicalLocalPath(), empty if it is not a local file): a file may be reached through
 // different paths, e.g. /tmp/x.mov and /private/tmp/x.mov on macOS, where /tmp is a symbolic link. openPath is not
@@ -5302,7 +5566,9 @@ canonicalLocalPath(const string& url)
 static bool
 isSameOutputUrl(const string& url,
                 const string& openUrl,
-                const std::filesystem::path& openPath)
+                const std::filesystem::path& openPath,
+                const std::filesystem::path& tempPath,
+                const string& tempInfix)
 {
     if (url == openUrl) {
         return true;
@@ -5326,12 +5592,16 @@ isSameOutputUrl(const string& url,
         return true;
     }
 #endif
-    // the same existing file, e.g. through a hard link, on a case-insensitive file system (macOS), or on Windows
-    // through an 8.3 short name on the same drive (#140). Not through another drive letter (subst, or a mapped network
-    // drive and its UNC path): libstdc++'s equivalent() on Windows first compares st_dev, the drive (GCC 15
-    // libstdc++-v3/src/c++17/fs_ops.cc:878-881), so these are still other files, which fails safe (an error).
+    // the same existing file, e.g. on a case-insensitive file system (macOS). Not through another drive letter (subst,
+    // or a mapped network drive and its UNC path): libstdc++'s equivalent() on Windows first compares st_dev, the drive
+    // (GCC 15 libstdc++-v3/src/c++17/fs_ops.cc:878-881), so these are still other files, which fails safe (an error).
+    // A movie written to a temporary file (tempPath, see beginEncode()) does not exist under its name yet: url is the
+    // same file if its temporary file name (with the same infix) is tempPath, e.g. in another case on a
+    // case-insensitive file system. A hard link or a Windows 8.3 short name of the file names the previous movie (or
+    // nothing), so it is another file (#140), which fails safe (an error).
     std::error_code ec;
-    const bool same = std::filesystem::equivalent(path, openPath, ec);
+    const bool same = tempPath.empty() ? std::filesystem::equivalent(path, openPath, ec)
+                                       : std::filesystem::equivalent(temporaryOutputPath(path, tempInfix), tempPath, ec);
 
     return !ec && same;
 }
@@ -5441,20 +5711,52 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
             persistentErrorAndThrow(*this, error);
         }
     }
-
-    // If the file exists (which means "overwrite" was checked), remove it first.
-    // See https://github.com/NatronGitHub/Natron/issues/666
-    if (OFX::exists_utf8(filename.c_str())) {
-        OFX::remove_utf8(filename.c_str());
+    string timecodeWarning;
+    if (!startTimecode.empty() && writesTimecodeTrack(avOutputFormat)) {
+        const AVRational rate = frameRateFromFps(_fps->getValue());
+        const int tmcdRate = wrongTimecodeTrackRate(rate, startTimecode.find(';') != string::npos);
+        if (tmcdRate > 0) {
+            char rateStr[64];
+            std::snprintf(rateStr, sizeof(rateStr), "%g", av_q2d(rate));
+            timecodeWarning = string("This FFmpeg's QuickTime muxer writes the timecode track at ") + std::to_string(tmcdRate) + " fps instead of "
+                              + rateStr + " fps (an FFmpeg 9.1 bug), so players that read it show a timecode that drifts from the frames: "
+                              "use an integer or NTSC frame rate, or write_tmcd=0 in " + kParamFormatOptionsLabel + " to write no timecode track.";
+        }
     }
 
     // From here on, any failure (also an exception, e.g. from configureVideoStream()) frees the format and codec
-    // contexts and closes the AVIOContext (a partially written file stays), so that endEncode() has nothing to finish
+    // contexts and closes the AVIOContext (and removes a temporary file, see below), so that endEncode() has nothing to finish
     // and the next render can begin (#289).
     ScopeExit freeFormatOnFailure([this] { freeFormat(); });
 
-    assert(!_formatContext);
-    if (avformat_alloc_output_context2(&_formatContext, avOutputFormat, nullptr, filename.c_str()) < 0) {
+    // A local movie is written to a temporary file next to it, which endEncode() renames to the file once the movie is
+    // complete (freeFormat()), so that a render that fails or is aborted at any point (e.g. the muxer's init, which may
+    // refuse the Format Options, or a frame) keeps an existing movie of the same name, and leaves no partial movie. The
+    // temporary file is the url of the muxer (see temporaryOutputPath()). A muxer that opens its files itself
+    // (AVFMT_NOFILE) and the other protocols write to the file param directly, as before.
+    // The paths are canonical (canonicalLocalPath()), as _openPath: the movie is renamed into the directory where it was
+    // written, even if a symbolic link in the file param is retargeted during the render (#140).
+    assert(!_formatContext && _tempPath.empty());
+    string writeUrl = filename;
+    if (!(avOutputFormat->flags & AVFMT_NOFILE)) {
+        _openPath = canonicalLocalPath(filename);
+        if (!_openPath.empty()) {
+            _tempInfix = newTemporaryInfix(_openPath);
+            if (_tempInfix.empty()) {
+                persistentErrorAndThrow(*this, "Unable to find a name for a temporary file next to " + pathToUtf8(_openPath));
+            }
+            _tempPath = temporaryOutputPath(_openPath, _tempInfix);
+            writeUrl = pathToUtf8(_tempPath);
+#ifdef _WIN32
+            // fail now rather than at the end of the render (renameReplacingUtf8())
+            const string whyNot = whyFileCanNotBeReplaced(pathToUtf8(_openPath));
+            if (!whyNot.empty()) {
+                persistentErrorAndThrow(*this, whyNot);
+            }
+#endif
+        }
+    }
+    if (avformat_alloc_output_context2(&_formatContext, avOutputFormat, nullptr, writeUrl.c_str()) < 0) {
         persistentErrorAndThrow(*this, "Unable to allocate the output format context");
     }
 
@@ -5577,6 +5879,19 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
                                     + ": crop or pad the image, or set the " + kParamFieldOrderLabel + " to Progressive.");
         }
     }
+    // #449: FFmpeg's prores_ks takes the width of the 4:2:2 chroma planes as width >> 1, rounded down (n9.0.2
+    // libavcodec/proresenc_kostya.c:363 and 593, still in n9.1 and master), so the last chroma sample of an odd width is
+    // outside of the planes that it reads. At other odd widths its edge emulation repeats the previous sample
+    // (proresenc_kostya.c:84-90), but when the width is 16n+1 that sample starts a new 8-sample macroblock, which it
+    // codes as zeroes (:67-70): the last column of the movie is green. No option avoids it, and padding would change the
+    // size of the movie. ProRes 4444 is 4:4:4, and not affected.
+    if (!std::strcmp(videoCodec->name, kProresCodec)) {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(targetPixelFormat);
+        if (desc && (desc->log2_chroma_w == 1) && (avCodecContext->width % 16 == 1)) {
+            persistentErrorAndThrow(*this, "FFmpeg's ProRes 422 encoder writes a wrong (green) last column when the width is a multiple of 16 plus 1, and the image is "
+                                    + std::to_string(avCodecContext->width) + " pixels wide: crop or pad the image by one pixel, or choose ProRes 4444.");
+        }
+    }
     setColorTags(avCodecContext, _streamVideo.stream, targetPixelFormat);
 
     avCodecContext->bits_per_raw_sample = FFmpeg::pixelFormatBitDepth(targetPixelFormat);
@@ -5663,7 +5978,8 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     // avcodec_open2() removes the options that it recognizes from the dictionary.
     AVDictionaryHolder codecOptionsLeft;
     av_dict_copy(codecOptionsLeft.ptr(), codecOptions.get(), 0);
-    if (openCodec(_formatContext, videoCodec, &_streamVideo, codecOptionsLeft.ptr()) < 0) {
+    string correctedSettings;
+    if (openCodec(_formatContext, videoCodec, &_streamVideo, codecOptionsLeft.ptr(), &correctedSettings) < 0) {
         throwSuiteStatusException(kOfxStatFailed);
 
         return;
@@ -5673,6 +5989,11 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     }
     // shown again by endEncode(), since GenericWriterPlugin::render() clears the persistent message
     _encodeWarnings = encodeWarnings(avOutputFormat, videoCodec, pixelCoding, bitdepth, alpha, targetPixelFormat, droppedAlphaFormat);
+    for (const string* w : { &correctedSettings, &timecodeWarning }) {
+        if (!w->empty()) {
+            _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + *w;
+        }
+    }
     {
         const string fieldWarnings = fieldOrderWarnings(videoCodec, targetPixelFormat);
         if (!fieldWarnings.empty()) {
@@ -5683,8 +6004,14 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
         setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
     }
 
+    // If the file exists (which means "overwrite" was checked), it is replaced (https://github.com/NatronGitHub/Natron/issues/666):
+    // when the movie is complete, if it is written to a temporary file (endEncode()), else now, after every check that
+    // may refuse the render (e.g. the image size, the codec and its options).
+    if (_tempPath.empty() && OFX::exists_utf8(filename.c_str())) {
+        OFX::remove_utf8(filename.c_str());
+    }
     if (!(avOutputFormat->flags & AVFMT_NOFILE)) {
-        int error = avio_open(&_formatContext->pb, filename.c_str(), AVIO_FLAG_WRITE);
+        int error = avio_open(&_formatContext->pb, writeUrl.c_str(), AVIO_FLAG_WRITE);
         if (error < 0) {
             // Report the error.
             persistentErrorAndThrow(*this, string("Unable to open file: ") + avErrorString(error));
@@ -5878,8 +6205,12 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     }
 
     _isOpen = true;
-    // the file that is open, now that it exists (encode() compares the file of each frame with it, #140)
-    _openPath = canonicalLocalPath(filename);
+    // the file that is written (encode() compares the file of each frame with it, #140); if it is not written to a
+    // temporary file, now that it exists
+    if (_tempPath.empty()) {
+        _openPath = canonicalLocalPath(filename);
+    }
+    _openUrl = filename;
     _lastDts = AV_NOPTS_VALUE;
     _packetsWritten = 0;
     _error = CLEANUP;
@@ -5950,10 +6281,9 @@ WriteFFmpegPlugin::encode(const string& filename,
             // beginEncode() opened the file param at beginSequenceRender, and the frames of a movie can only go
             // to that file: the param at this frame (if it is animated, or was changed during the render) must
             // name the same file, maybe through another path (#137).
-            const string openUrl = _formatContext->url ? _formatContext->url : "";
-            if (!isSameOutputUrl(filename, openUrl, _openPath)) {
+            if (!isSameOutputUrl(filename, _openUrl, _openPath, _tempPath, _tempInfix)) {
                 stringstream ss;
-                ss << "Trying to render " << filename << " but another active render is rendering " << openUrl;
+                ss << "Trying to render " << filename << " but another active render is rendering " << _openUrl;
                 persistentErrorAndThrow(*this, ss.str());
             }
 
@@ -6083,7 +6413,12 @@ WriteFFmpegPlugin::endEncode(const EndSequenceRenderArguments& /*args*/)
     // Finalise the movie.
     int error = av_write_trailer(_formatContext);
 
-    const int closeError = freeFormat();
+    // The movie replaces the file only if it is complete: every frame was encoded and written, and the trailer too
+    // (and the file is closed, freeFormat()). Otherwise an existing movie of the same name is kept.
+    const bool complete = !flushFailed && (error >= 0) && (_error == SUCCESS) && allEncoded && (_packetsWritten > 0);
+    const string finalPath = pathToUtf8(_openPath);
+    string commitError;
+    const int closeError = freeFormat(complete, &commitError);
 
     _pts_counter = 0;
 
@@ -6100,6 +6435,9 @@ WriteFFmpegPlugin::endEncode(const EndSequenceRenderArguments& /*args*/)
     if (error < 0) {
         // e.g. the moov atom of a mov/mp4 file could not be written: the file is unreadable
         persistentErrorAndThrow(*this, string("Unable to finalize the file: ") + avErrorString(error));
+    }
+    if (!commitError.empty()) {
+        persistentErrorAndThrow(*this, "Unable to replace " + finalPath + " with the new movie: " + commitError);
     }
     // issue #129: every frame was rendered, but nothing was written to the file; or the host rendered frames, but none
     // reached encode() (_error is still CLEANUP, as beginEncode() left it), and none failed or was aborted (e.g. the
@@ -6162,15 +6500,13 @@ WriteFFmpegPlugin::updateVisibility()
     // We use the bitrate to set the min range for bitrate tolerance.
     updateBitrateToleranceRange();
 
-    // Only enable the DNxHD codec profile knob if the Avid
-    // DNxHD codec has been selected.
-    // Only enable the video range knob if the Avid DNxHD codec
-    // has been selected.
-    bool isdnxhd = (!strcmp(codecShortName.c_str(), "dnxhd"));
+    // The DNxHD Codec Profile and Output Range, and the HAP Format, are profile menus of these codecs (#335), which
+    // configureVideoStream() and beginEncode() apply by codec ID.
+    const bool isdnxhd = codec && (codec->id == AV_CODEC_ID_DNXHD);
     _dnxhdCodecProfile->setIsSecretAndDisabled(!isdnxhd);
     _encodeVideoRange->setIsSecretAndDisabled(!isdnxhd);
 
-    bool ishap = (!strcmp(codecShortName.c_str(), "hap"));
+    const bool ishap = codec && (codec->id == AV_CODEC_ID_HAP);
     _hapFormat->setIsSecretAndDisabled(!ishap);
 
     /// Do not allow custom channel shuffling for the user, it's either RGB or RGBA
@@ -6740,8 +7076,13 @@ WriteFFmpegPlugin::setOutputFrameRate(double fps)
 
 // Returns the error of avio_close() (e.g. when the last data could not be written to a network
 // share), or 0.
+// A temporary file that the movie was written to (beginEncode()) is renamed to the file if commitOutput (the movie is
+// complete) and it was closed without an error (if the rename fails, the movie is kept under its temporary name, and
+// commitError gets the reason and that name); otherwise it is removed, e.g. after a failed or aborted render, or when
+// the instance is destroyed during a render.
 int
-WriteFFmpegPlugin::freeFormat()
+WriteFFmpegPlugin::freeFormat(bool commitOutput,
+                              string* commitError)
 {
     int closeError = 0;
     if (_streamVideo.stream) {
@@ -6767,7 +7108,25 @@ WriteFFmpegPlugin::freeFormat()
         avformat_free_context(_formatContext); // also cleans up the allocation by avformat_new_stream()
         _formatContext = nullptr;
     }
+    if (!_tempPath.empty()) {
+        // a complete movie that can not be renamed is kept under its temporary name, which the error gives
+        bool keep = false;
+        if (commitOutput && (closeError >= 0)) {
+            const string error = renameReplacingUtf8(pathToUtf8(_tempPath), pathToUtf8(_openPath));
+            keep = true;
+            if (!error.empty() && commitError) {
+                *commitError = error + ". The new movie is " + pathToUtf8(_tempPath);
+            }
+        }
+        if (!keep) {
+            std::error_code ec;
+            std::filesystem::remove(_tempPath, ec); // (no error if it does not exist)
+        }
+        _tempPath.clear();
+        _tempInfix.clear();
+    }
     _openPath.clear();
+    _openUrl.clear();
     if (_convertCtx) {
         sws_freeContext(_convertCtx);
         _convertCtx = nullptr;

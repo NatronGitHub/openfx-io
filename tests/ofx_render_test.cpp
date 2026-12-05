@@ -92,7 +92,7 @@
  *       Pref. Pixel Coding to 4:4:4
  *
  *   WriteFFmpeg, the file param names the open file through another path (issues #137, #140):
- *     - ".", "..", "file:", a symbolic link to the directory, a hard link (made once the file is open), another case
+ *     - ".", "..", "file:", a symbolic link to the directory, another case
  *       on a case-insensitive file system: encoded; another file: an error
  *     - not on MS Windows: a symbolic link in the path of the open file retargeted during the render does not make it
  *       another file; dir/lnk/../file (lnk links elsewhere), lexically dir/file, is another file
@@ -116,9 +116,10 @@
  *     - a project saved with the v308 or v410 encoder, which FFmpeg 9 removed, writes rawvideo with the same tag
  *
  *   WriteFFmpeg, an odd size with chroma subsampling (issue #208):
- *     - 257x121 with MPEG-4 (4:2:0), DNxHR HQ (4:2:2) and libx264 4:4:4, and 259x121 with ProRes 422 HQ: the stream
- *       has that size and pixel format, and ReadFFmpeg decodes every pixel (ProRes at a width of 16n+1 has a green
- *       last column)
+ *     - 257x121 with MPEG-4 (4:2:0), DNxHR HQ (4:2:2), libx264 4:4:4 and ProRes 4444, and 259x121 with ProRes 422 HQ:
+ *       the stream has that size and pixel format, and ReadFFmpeg decodes every pixel
+ *     - ProRes 422 HQ at 257x121 (FFmpeg's encoder writes a green last column at a width of 16n+1): beginSequenceRender
+ *       fails with an error that says it (#449)
  *     - libx264 in 4:2:0 (257x121 and 258x121) and 4:2:2 (257x121), which refuses these sizes: beginSequenceRender
  *       fails without writing a file, and the error says that the encoder may need a width and/or a height that is
  *       a multiple of 2 with this pixel format
@@ -126,6 +127,17 @@
  *   WriteFFmpeg DNxHR 444 on binary RGB noise (issue #267), with the option --dnxhr444-noise (only this test):
  *     - FFmpeg's dnxhd encoder must not abort (qscale above 255 in its 8-bit mb_qscale): the frames encode, or
  *       fail with "Cannot encode frame"
+ *
+ *   WriteFFmpeg encoder corrections (issues #389, #330, #269, #255), with the option --encoder-corrections (only this
+ *   test):
+ *     - libxvid and mjpeg with bf=2 in Codec Options: every frame is written, and a warning says that B-frames are
+ *       disabled (libxvid lost the frames it held back, mjpeg failed to open)
+ *     - DNxHR 444 on binary noise with qmax=1000: FFmpeg's encoder must not abort, and a warning says qmax is reduced
+ *     - DNxHR HQX (10 bits) with mbd=rd: the image is intact, and a warning says mbd=rd is ignored; DNxHR HQ (8 bits):
+ *       mbd=rd is applied, without a warning
+ *     - a Start Timecode at 12.5 fps in QuickTime, with the libavformat version of FFmpeg 9.1
+ *       (OFX_IO_TEST_AVFORMAT_VERSION): a warning says the timecode track is written at 13 fps; none at 25 or 23.976
+ *       fps, nor with FFmpeg 9.0
  *
  *   WriteFFmpeg, beginSequenceRender fails after a render (issue #289), with the option --begin-failure (only this test):
  *     - render a movie, then on the same instance with an interlaced input, DNxHD 36 in 720p (1080p only), or Codec
@@ -418,6 +430,21 @@ avcodec_find_encoder_by_name(const char* name)
     return nullptr;
 }
 
+// #255: the libavformat version that the plug-ins see is $OFX_IO_TEST_AVFORMAT_VERSION (major.minor.micro), if set, to
+// check WriteFFmpeg with the mov muxer of another FFmpeg version (see avcodec_find_encoder_by_name() above). Without
+// the variable, it is the version of the libavformat headers that this program was built with (LIBAVFORMAT_VERSION_INT,
+// which is what libavformat's own one returns if it is the same library, n9.0.2 libavformat/utils.c:43-47). As the
+// overrides above, it needs shared FFmpeg libraries: with a static libavformat, ofx_render_test fails to link.
+extern "C" unsigned
+avformat_version(void)
+{
+    unsigned major, minor, micro;
+    if (const char* v = std::getenv("OFX_IO_TEST_AVFORMAT_VERSION")) {
+        if (std::sscanf(v, "%u.%u.%u", &major, &minor, &micro) == 3) return AV_VERSION_INT(major, minor, micro);
+    }
+    return LIBAVFORMAT_VERSION_INT;
+}
+
 // #209: the decoders named in $OFX_IO_TEST_HIDE_DECODERS (comma-separated) are missing from this FFmpeg build for
 // avcodec_find_decoder(), which FFmpegFile uses to find the decoder of a stream (see avcodec_find_encoder_by_name()
 // above). It is process-wide: on ELF systems it also replaces the calls of libavformat (e.g. in
@@ -507,6 +534,11 @@ struct WriterParams {
     // the frames may fail to encode (and endSequenceRender may fail), with the error "Cannot encode frame"; if they
     // all encode, the file must be written (#267: what matters is that the encoder does not abort)
     bool allowEncodeFailure = false;
+    // the output file is not removed before the render (e.g. to check that a refused render keeps it)
+    bool keepOutFile = false;
+    // the render must leave no output file: WriteFFmpeg keeps a movie only if it is complete (e.g. not if nothing was
+    // rendered, or every frame was aborted)
+    bool expectNoMovie = false;
 };
 
 // The persistent warning of WriteFFmpeg after endSequenceRender (see testWriteFFmpeg()).
@@ -635,11 +667,41 @@ private:
     Effect* _inst = nullptr;
 };
 
+// The file that WriteFFmpeg writes the movie outFile to during a render: its temporary file next to outFile (the stem
+// of outFile, ".writing-" and letters, the extension of outFile), which is renamed to outFile at endSequenceRender, or
+// outFile if there is none.
+std::string movieBeingWritten(const std::string& outFile)
+{
+    namespace fs = std::filesystem;
+    const fs::path out = fs::absolute(fs::path(outFile));
+    const std::string prefix = out.stem().string() + ".writing-";
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(out.parent_path(), ec)) {
+        const std::string name = e.path().filename().string();
+        if ((name.compare(0, prefix.size(), prefix) == 0) && (e.path().extension() == out.extension())) return e.path().string();
+    }
+    return outFile;
+}
+
+// Removes the temporary files of outFile that an earlier run left (e.g. when it crashed or was killed during a render),
+// so that the checks of movieBeingWritten() see only the files of this render.
+void removeStaleTemporaryFiles(const std::string& outFile)
+{
+    for (std::string file = movieBeingWritten(outFile); file != outFile; file = movieBeingWritten(outFile)) {
+        std::error_code ec;
+        if (!std::filesystem::remove(file, ec)) {
+            std::printf("  FAIL: cannot remove the stale temporary file %s\n", file.c_str());
+            return;
+        }
+    }
+}
+
 int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const WriterParams& wp = WriterParams())
 {
     OfxPlugin* p = findPlugin("fr.inria.openfx.WriteFFmpeg");
     if (!p) { std::printf("  FAIL: WriteFFmpeg not found\n"); return 1; }
-    std::remove(outFile.c_str());
+    if (!wp.keepOutFile) std::remove(outFile.c_str());
+    removeStaleTemporaryFiles(outFile);
 
     Effect ctx;
     Effect inst; // (before loaded, which destroys it)
@@ -700,6 +762,7 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
                 std::FILE* f = std::fopen(outFile.c_str(), "rb");
                 if (f) { std::fclose(f); std::printf("  FAIL: the output file was created\n"); return 1; }
             }
+            if (movieBeingWritten(outFile) != outFile) { std::printf("  FAIL: a temporary file was left\n"); return 1; }
             std::printf("  PASS (beginSequenceRender failed as expected)\n");
             return 0;
         }
@@ -819,6 +882,7 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
     long sz = 0;
     if (f) { std::fseek(f, 0, SEEK_END); sz = std::ftell(f); std::fclose(f); }
     std::printf("  encoded %s (%ld bytes), render failures=%d\n", outFile.c_str(), sz, rfail);
+    if (movieBeingWritten(outFile) != outFile) { std::printf("  FAIL: a temporary file was left after endSequenceRender\n"); return 1; }
     if (wp.expectRenderFailure) {
         const int expected = (nFrames - 1) * (int)wp.views.size();
         if ((rfail != expected) || (error.find(wp.renderErrorText) == std::string::npos)) {
@@ -834,6 +898,11 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
             return 1;
         }
         std::printf("  PASS (the encoder failed cleanly: %s)\n", error.c_str());
+        return 0;
+    }
+    if (wp.expectNoMovie) {
+        if (sz > 0) { std::printf("  FAIL: an incomplete movie was kept\n"); return 1; }
+        std::printf("  PASS (no movie, as expected)\n");
         return 0;
     }
     if (rfail || sz <= 0) { std::printf("  FAIL (encode)\n"); return 1; }
@@ -2860,23 +2929,8 @@ int testWriteFFmpegSameFile(const std::string& outFile, int W, int H, int nFrame
         std::printf("  -- %s: %s\n", a.first.c_str(), a.second.c_str());
         failures += testWriteFFmpeg(outFile, W, H, nFrames, wp) || testReadFFmpeg(outFile, W, H, nFrames);
     }
-    // #140: a hard link to the open file, made once it is open (beginSequenceRender replaces the file): the same file
-    // (std::filesystem::equivalent(), also on MS Windows)
-    {
-        const std::string hardLink = out.string() + ".hardlink.mov";
-        std::error_code ec2;
-        fs::remove(hardLink, ec2);
-        WriterParams wp;
-        wp.renderFile = hardLink;
-        wp.beforeSecondFrame = [&]() {
-            std::error_code e;
-            fs::create_hard_link(out, hardLink, e);
-            if (e) std::printf("  hard link %s: %s\n", hardLink.c_str(), e.message().c_str());
-        };
-        std::printf("  -- hard link: %s\n", hardLink.c_str());
-        failures += testWriteFFmpeg(outFile, W, H, nFrames, wp) || testReadFFmpeg(outFile, W, H, nFrames);
-        fs::remove(hardLink, ec2);
-    }
+    // (#140 also had a hard link to the open file, made during the render: WriteFFmpeg now writes the movie to a
+    // temporary file, which is renamed to the file at endSequenceRender, so the file does not exist during the render.)
 #ifndef _WIN32
     // #140: another case of the file name on a case-insensitive file system (macOS, by default): the same file
     {
@@ -3474,6 +3528,7 @@ int testWriteFFmpegEncodeFailure(const std::string& outFile, const char* label, 
     const int N = 4;
     const int timeoutSeconds = 60;
     std::remove(outFile.c_str());
+    removeStaleTemporaryFiles(outFile);
     int failures = 0;
     {
         WriterSession s;
@@ -3566,7 +3621,8 @@ int testWriteFFmpegEncodeFailureDiskFull(const std::string& outFile)
     return testWriteFFmpegEncodeFailure(outFile, "frame 1 fails to be written (the disk is full)",
                                         [&outFile, &oldLimit](WriterSession&) {
                                             struct stat sb;
-                                            if (::stat(outFile.c_str(), &sb) != 0) { std::printf("  FAIL: no file %s\n", outFile.c_str()); std::_Exit(1); }
+                                            const std::string file = movieBeingWritten(outFile);
+                                            if (::stat(file.c_str(), &sb) != 0) { std::printf("  FAIL: no file %s\n", file.c_str()); std::_Exit(1); }
                                             struct rlimit limit = oldLimit;
                                             limit.rlim_cur = (rlim_t)sb.st_size; // the file can not grow any more
                                             ::setrlimit(RLIMIT_FSIZE, &limit);
@@ -9412,6 +9468,316 @@ void setTestEnv(const char* name, const char* value)
 #endif
 }
 
+// #389, #330, #269, #255: the encoder settings that WriteFFmpeg corrects (Codec Options that FFmpeg's encoders accept
+// but mishandle), and its warning about the timecode track of FFmpeg 9.1's mov muxer.
+int testEncoderCorrections(const std::string& outFile)
+{
+    int failures = 0;
+    auto warned = [](const char* text) { return gWarningAfterRender.find(text) != std::string::npos; };
+    auto countFrames = [](const std::string& file) {
+        int n = 0;
+        decodeFrames(file, [&n](const AVFrame*, int) { ++n; });
+        return n;
+    };
+
+    // #389: an encoder without AV_CODEC_CAP_DELAY loses the frames that it holds back for B-frames (libxvid: 1 packet
+    // of 5 frames with bf=2); the mpegvideo encoders without it refuse B-frames (mjpeg: "B-frames not supported by
+    // codec", which failed beginSequenceRender). WriteFFmpeg disables them, with a warning.
+    for (const char* codec : { "libxvid", "mjpeg" }) {
+        std::printf("==== WriteFFmpeg %s with bf=2 in Codec Options: every frame is written (issue #389) ====\n", codec);
+        if (!avcodec_find_encoder_by_name(codec)) {
+            std::printf("  SKIP: no %s encoder\n", codec);
+            continue;
+        }
+        const int N = 5;
+        // (AVI: libxvid writes "packed" B-frames, which it delays, outside of QuickTime-based formats, libxvid.c:678)
+        const std::string file = outFile + "." + codec + ".avi";
+        WriterParams wp;
+        wp.strings = { { "codecShortName", codec }, { "codecOptions", "bf=2" } };
+        wp.color = { 0.25f, 0.5f, 0.75f }; // (the same image in every frame: no scene change, which libxvid codes as keyframes)
+        gWarningAfterRender.clear();
+        int f = testWriteFFmpeg(file, 64, 48, N, wp);
+        const int n = f ? 0 : countFrames(file);
+        std::printf("  %d frames decoded (expected %d), warning \"%s\"\n", n, N, gWarningAfterRender.c_str());
+        if (!f && (n != N)) { std::printf("  FAIL: frames lost\n"); ++f; }
+        // (libxvid's codec reorders frames, AV_CODEC_PROP_REORDER: its warning says that frames would be lost)
+        if (!f && !warned(std::string(codec) == "libxvid" ? "the last frames of a movie with B-frames would be lost" : "it cannot write B-frames")) {
+            std::printf("  FAIL: no warning about the B-frames\n");
+            ++f;
+        }
+        std::printf(f ? "  FAIL\n" : "  PASS\n");
+        failures += f;
+        std::remove(file.c_str());
+    }
+
+    // #330: a qmax above 256 in Codec Options made FFmpeg's dnxhd encoder abort on binary noise in DNxHR 444 (as #267
+    // with its default qmax): it is reduced to 256, with a warning. The frames encode, or fail with "Cannot encode
+    // frame". (Natron's FFmpeg port carries a local fix, not upstream yet, and does not abort.)
+    {
+        std::printf("==== WriteFFmpeg DNxHR 444, binary RGB noise, qmax=1000 in Codec Options: no abort (issue #330) ====\n");
+        const std::string file = outFile + ".dnxhr444.mov";
+        WriterParams wp;
+        wp.strings = { { "codecShortName", "dnxhd" }, { "codecOptions", "qmax=1000" } };
+        wp.ints = { { "DNxHDCodecProfile", 0 } }; // DNxHR 444
+        wp.pattern = WriterParams::Pattern::eBinaryNoise;
+        wp.allowEncodeFailure = true;
+        gWarningAfterRender.clear();
+        gMessages.clear();
+        int f = testWriteFFmpeg(file, 256, 120, 2, wp);
+        // (the warning is the persistent message after the render if every frame encodes, else a message of beginSequenceRender)
+        if (!f && !warned("qmax=1000") && (gMessages.find("qmax=1000") == std::string::npos)) {
+            std::printf("  FAIL: no warning about qmax\n");
+            ++f;
+        }
+        std::printf(f ? "  FAIL\n" : "  PASS\n");
+        failures += f;
+        std::remove(file.c_str());
+    }
+
+    // #269: mbd=rd in 10 bits (DNxHR HQX) badly damages the image in FFmpeg's dnxhd encoder (or aborts, as #330, without
+    // the upstream fix): it is ignored, with a warning. In 8 bits (DNxHR HQ), it is applied, without a warning.
+    for (const int profile : { 1, 2 }) { // DNxHR HQX, DNxHR HQ
+        const bool tenBits = (profile == 1);
+        std::printf("==== WriteFFmpeg %s with mbd=rd in Codec Options: the image is intact (issue #269) ====\n", tenBits ? "DNxHR HQX" : "DNxHR HQ");
+        const int W = 256, H = 120, N = 2;
+        const std::string file = outFile + ".mbd.mov";
+        WriterParams wp;
+        wp.strings = { { "codecShortName", "dnxhd" }, { "codecOptions", "mbd=rd" } };
+        wp.ints = { { "DNxHDCodecProfile", profile }, { "inputPremult", 2 } };
+        wp.pattern = WriterParams::Pattern::eColor;
+        gWarningAfterRender.clear();
+        int f = testWriteFFmpeg(file, W, H, N, wp);
+        std::vector<std::vector<float>> frames;
+        if (!f && readFFmpegFrames(file, W, H, N, false, "Auto", &frames)) ++f;
+        double maxErr = 0.;
+        for (int t = 1; !f && (t <= N); ++t) {
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    float e[4];
+                    colorPattern(x, H - 1 - y, t, W, H, false, e); // (frames are top-down)
+                    for (int k = 0; k < 3; ++k) {
+                        const double err = std::fabs((double)frames[t - 1][((size_t)y * W + x) * 3 + k] - (double)e[k]);
+                        if (!(err <= maxErr)) maxErr = err;
+                    }
+                }
+            }
+        }
+        const double tolerance = 0.05;
+        std::printf("  max error %g (tolerance %g), warning \"%s\"\n", maxErr, tolerance, gWarningAfterRender.c_str());
+        if (!f && !(maxErr <= tolerance)) { std::printf("  FAIL: the image is damaged\n"); ++f; }
+        if (!f && (warned("mbd=rd") != tenBits)) { std::printf("  FAIL: %s warning about mbd=rd\n", tenBits ? "no" : "a"); ++f; }
+        std::printf(f ? "  FAIL\n" : "  PASS\n");
+        failures += f;
+        std::remove(file.c_str());
+    }
+
+    // The Codec Options are applied before avcodec_open2() (openEncoder()): a private option of the encoder still applies
+    // (prores_ks vendor=, the creator of the ProRes frame header, bytes 12-15 of each frame, after the frame size,
+    // "icpf", the header size and the version), and a qmax of 1024 set by the user is reduced with a warning.
+    {
+        std::printf("==== WriteFFmpeg ProRes with vendor=abcd in Codec Options: the private option applies ====\n");
+        const std::string file = outFile + ".vendor.mov";
+        WriterParams wp;
+        wp.strings = { { "codecShortName", "prores_ksapch" }, { "codecOptions", "vendor=abcd" } };
+        int f = testWriteFFmpeg(file, 64, 48, 2, wp);
+        StreamInfo si;
+        if (!f && probeStream(file, &si)) ++f;
+        const std::string vendor = (si.firstPacket.size() >= 16) ? std::string(si.firstPacket.begin() + 12, si.firstPacket.begin() + 16) : std::string();
+        std::printf("  vendor \"%s\" (expected \"abcd\")\n", vendor.c_str());
+        if (!f && (vendor != "abcd")) { std::printf("  FAIL: vendor= was not applied\n"); ++f; }
+        std::printf(f ? "  FAIL\n" : "  PASS\n");
+        failures += f;
+        std::remove(file.c_str());
+    }
+    {
+        std::printf("==== WriteFFmpeg DNxHR HQ with qmax=1024 in Codec Options: reduced, with a warning ====\n");
+        const std::string file = outFile + ".qmax.mov";
+        WriterParams wp;
+        wp.strings = { { "codecShortName", "dnxhd" }, { "codecOptions", "qmax=1024" } };
+        wp.ints = { { "DNxHDCodecProfile", 2 } }; // DNxHR HQ
+        gWarningAfterRender.clear();
+        int f = testWriteFFmpeg(file, 256, 120, 2, wp);
+        if (!f && !warned("qmax=1024 in Codec Options is reduced to 256")) { std::printf("  FAIL: no warning about qmax\n"); ++f; }
+        std::printf(f ? "  FAIL\n" : "  PASS\n");
+        failures += f;
+        std::remove(file.c_str());
+    }
+
+    // A refused render (here ProRes 422 at a width of 16n+1, #449) keeps the existing movie (with Overwrite): the file
+    // is only removed once every check has passed.
+    {
+        std::printf("==== WriteFFmpeg ProRes 422 refused at 257x121 over an existing movie: the movie is kept (issue #449) ====\n");
+        const std::string file = outFile + ".kept.mov";
+        WriterParams first;
+        first.strings = { { "codecShortName", "mjpeg" } };
+        int f = testWriteFFmpeg(file, 257, 121, 2, first);
+        std::error_code ec;
+        const auto size = f ? 0 : std::filesystem::file_size(file, ec);
+        WriterParams wp;
+        wp.strings = { { "codecShortName", "prores_ksapch" } };
+        wp.ints = { { "overwrite", 1 } };
+        wp.expectBeginFailure = true;
+        wp.keepOutFile = true;
+        if (!f) f += testWriteFFmpeg(file, 257, 121, 2, wp);
+        const auto after = std::filesystem::file_size(file, ec);
+        std::printf("  the movie is %ju bytes before, %ju after the refused render\n", (uintmax_t)size, ec ? (uintmax_t)0 : (uintmax_t)after);
+        if (!f && (ec || (after != size) || !size)) { std::printf("  FAIL: the existing movie was not kept\n"); ++f; }
+        std::printf(f ? "  FAIL\n" : "  PASS\n");
+        failures += f;
+        std::remove(file.c_str());
+    }
+
+    // A movie is written to a temporary file next to the file, which replaces the file only once the movie is
+    // complete: a render that fails after the checks of beginSequenceRender (here the muxer's init, which refuses a
+    // Format Options value) or whose frames are all aborted keeps the existing movie, a complete render replaces it,
+    // and no temporary file is left in the directory.
+    {
+        namespace fs = std::filesystem;
+        const std::string file = outFile + ".replace.mov";
+        const fs::path dir = fs::absolute(fs::path(file)).parent_path();
+        const std::string stem = fs::path(file).stem().string();
+        auto temporaryFiles = [&]() {
+            int n = 0;
+            std::error_code ec;
+            for (const auto& e : fs::directory_iterator(dir, ec)) {
+                const std::string name = e.path().filename().string();
+                if ((name.compare(0, stem.size(), stem) == 0) && (name.find(".writing-") != std::string::npos)) ++n;
+            }
+            return n;
+        };
+        auto width = [&]() {
+            StreamInfo si;
+            return probeStream(file, &si) ? -1 : si.width;
+        };
+        std::printf("==== WriteFFmpeg over an existing movie: a failed or aborted render keeps it, a complete one replaces it ====\n");
+        WriterParams first;
+        first.strings = { { "codecShortName", "mjpeg" } };
+        int f = testWriteFFmpeg(file, 64, 48, 2, first);
+        WriterParams bad = first;
+        bad.strings.push_back({ "formatOptions", "movflags=nosuchflag" }); // refused by avformat_init_output()
+        bad.ints = { { "overwrite", 1 } };
+        bad.expectBeginFailure = true;
+        bad.keepOutFile = true;
+        if (!f) f += testWriteFFmpeg(file, 96, 64, 2, bad);
+        if (!f && (width() != 64)) { std::printf("  FAIL: the movie was not kept after a failed muxer init\n"); ++f; }
+        WriterParams aborted = first;
+        aborted.ints = { { "overwrite", 1 } };
+        aborted.abortRenders = true;
+        aborted.keepOutFile = true;
+        if (!f) f += testWriteFFmpeg(file, 96, 64, 2, aborted);
+        if (!f && (width() != 64)) { std::printf("  FAIL: the movie was not kept after an aborted render\n"); ++f; }
+        WriterParams replace = first;
+        replace.ints = { { "overwrite", 1 } };
+        replace.keepOutFile = true;
+        if (!f) f += testWriteFFmpeg(file, 96, 64, 2, replace);
+        const int w = f ? -1 : width();
+        std::printf("  width after the complete render %d (expected 96), %d temporary files left\n", w, temporaryFiles());
+        if (!f && (w != 96)) { std::printf("  FAIL: the complete render did not replace the movie\n"); ++f; }
+        if (temporaryFiles() != 0) { std::printf("  FAIL: a temporary file was left\n"); ++f; }
+        std::printf(f ? "  FAIL\n" : "  PASS\n");
+        failures += f;
+        std::remove(file.c_str());
+    }
+#ifndef _WIN32
+    // The complete movie can not replace the file (here a non-empty directory, as a Windows file that another program
+    // has open): it is kept under its temporary name, which the error of endSequenceRender gives. (Not on MS Windows,
+    // where beginSequenceRender refuses a directory, whyFileCanNotBeReplaced().)
+    {
+        namespace fs = std::filesystem;
+        const std::string file = outFile + ".isdir.mov";
+        std::error_code ec;
+        fs::remove_all(file, ec);
+        fs::create_directories(fs::path(file) / "x", ec);
+        std::printf("==== WriteFFmpeg, the movie can not replace the file: it is kept, and the error names it ====\n");
+        WriterParams wp;
+        wp.strings = { { "codecShortName", "mjpeg" } };
+        wp.ints = { { "overwrite", 1 } };
+        wp.keepOutFile = true;
+        wp.endErrorText = "The new movie is ";
+        gMessages.clear();
+        int f = testWriteFFmpeg(file, 64, 48, 2, wp);
+        const std::string kept = movieBeingWritten(file);
+        StreamInfo si;
+        if (kept == file) {
+            std::printf("  FAIL: the movie was not kept\n");
+            ++f;
+        } else if (probeStream(kept, &si) || (si.width != 64)) {
+            std::printf("  FAIL: %s is not the movie\n", kept.c_str());
+            ++f;
+        } else if (gMessages.find(kept) == std::string::npos) {
+            std::printf("  FAIL: the error does not name %s\n", kept.c_str());
+            ++f;
+        }
+        std::printf(f ? "  FAIL\n" : "  PASS (%s)\n", kept.c_str());
+        failures += f;
+        if (kept != file) fs::remove(kept, ec);
+        fs::remove_all(file, ec);
+    }
+    // A symbolic link whose target does not exist yet: the movie is written to its target, and the link is kept.
+    {
+        namespace fs = std::filesystem;
+        const std::string link = outFile + ".link.mov";
+        const std::string target = outFile + ".target.mov";
+        std::error_code ec;
+        fs::remove(link, ec);
+        fs::remove(target, ec);
+        fs::create_symlink(fs::path(target).filename(), link, ec);
+        std::printf("==== WriteFFmpeg to a symbolic link whose target does not exist: the target is written ====\n");
+        WriterParams wp;
+        wp.strings = { { "codecShortName", "mjpeg" } };
+        wp.keepOutFile = true;
+        int f = ec ? 1 : testWriteFFmpeg(link, 64, 48, 2, wp);
+        StreamInfo si;
+        if (!f && !fs::is_symlink(fs::symlink_status(link, ec))) { std::printf("  FAIL: the link was replaced\n"); ++f; }
+        if (!f && (probeStream(target, &si) || (si.width != 64))) { std::printf("  FAIL: the target is not the movie\n"); ++f; }
+        std::printf(f ? "  FAIL\n" : "  PASS\n");
+        failures += f;
+        fs::remove(link, ec);
+        fs::remove(target, ec);
+    }
+#endif
+
+    // #255: FFmpeg 9.1's mov muxer writes the timecode track of a non-integer rate that is not x/1001 at the rounded
+    // rate (12.5 fps: 13). With libavformat 63.16.100 (FFmpeg 9.1, set by OFX_IO_TEST_AVFORMAT_VERSION, see
+    // avformat_version() above), WriteFFmpeg warns about it at 12.5 fps, not at 25 or 23.976 fps; with this FFmpeg
+    // (the timecode track is written by the real muxer), it warns only if this FFmpeg has that muxer.
+    {
+        struct TimecodeCase {
+            double fps;
+            const char* avformatVersion; // OFX_IO_TEST_AVFORMAT_VERSION, or nullptr
+            bool expectWarning;
+        };
+        const bool thisFFmpegAffected = LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(63, 7, 100);
+        const TimecodeCase cases[] = {
+            { 12.5, "63.16.100", true }, { 25., "63.16.100", false }, { 23.976, "63.16.100", false },
+            { 12.5, "63.1.102", false }, { 12.5, nullptr, thisFFmpegAffected },
+        };
+        for (const TimecodeCase& c : cases) {
+            std::printf("==== WriteFFmpeg Start Timecode at %g fps, libavformat %s: %s (issue #255) ====\n", c.fps,
+                        c.avformatVersion ? c.avformatVersion : "of this FFmpeg", c.expectWarning ? "a warning" : "no warning");
+            const std::string file = outFile + ".timecode.mov";
+            WriterParams wp;
+            wp.strings = { { "codecShortName", "mjpeg" }, { "startTimecode", "01:00:00:00" } };
+            wp.doubles = { { "fps", c.fps } };
+            setTestEnv("OFX_IO_TEST_AVFORMAT_VERSION", c.avformatVersion);
+            gWarningAfterRender.clear();
+            int f = testWriteFFmpeg(file, 64, 48, 3, wp);
+            setTestEnv("OFX_IO_TEST_AVFORMAT_VERSION", nullptr);
+            std::printf("  warning \"%s\"\n", gWarningAfterRender.c_str());
+            if (!f && (warned("writes the timecode track at 13 fps instead of 12.5 fps") != c.expectWarning)) {
+                std::printf("  FAIL: %s warning about the timecode track\n", c.expectWarning ? "no" : "a");
+                ++f;
+            }
+            if (!f) f += checkTimecode(file, "01:00:00:00");
+            std::printf(f ? "  FAIL\n" : "  PASS\n");
+            failures += f;
+            std::remove(file.c_str());
+        }
+    }
+
+    return failures;
+}
+
 // The persistent error of a ReadFFmpeg instance that renders the first frame of file (empty if it renders)
 std::string readFFmpegOpenError(const std::string& file)
 {
@@ -9874,6 +10240,8 @@ main(int argc, char** argv)
         int failures = 0;
         if (mode == "--dnxhr444-noise") {
             failures = testDNxHR444Noise(outFile);
+        } else if (mode == "--encoder-corrections") {
+            failures = testEncoderCorrections(outFile);
         } else if (mode == "--begin-failure") {
             failures = testWriteFFmpegBeginFailures(outFile);
         } else if (mode == "--dnxhd-profiles") {
@@ -10097,8 +10465,10 @@ main(int argc, char** argv)
         failures += testWriteFFmpeg(outFile + ".i129.mov", W, H, N, wp);
         // #129: no error when nothing was rendered (e.g. the render was cancelled before its first frame), or when
         // the renders were aborted
+        // (WriteFFmpeg then keeps no movie, which would be incomplete)
         wp.endErrorText.clear();
         wp.views = {};
+        wp.expectNoMovie = true;
         std::printf("==== WriteFFmpeg, nothing rendered between beginSequenceRender and endSequenceRender: no error (issue #129) ====\n");
         failures += testWriteFFmpeg(outFile + ".i129.mov", W, H, N, wp);
         wp.views = { 0 };
@@ -10573,8 +10943,12 @@ main(int argc, char** argv)
             // libavcodec/proresenc_kostya.c:363,593; n8.0.1 :581,812; n9.1 :367,601). get_slice_data() then repeats
             // the neighbour of the missing chroma sample (n9.0.2 :84-90), exact on flat content, except when the
             // missing column starts a new 8-sample chroma macroblock, i.e. width % 16 == 1 (257): that macroblock is
-            // zeroed (:67-70), and the last pixel of each row decodes green.
+            // zeroed (:67-70), and the last pixel of each row decodes green: WriteFFmpeg refuses it (#449), but not
+            // in ProRes 4444, which is 4:4:4.
             { "ProRes 422 HQ, odd width", "prores_ksapch", 259, 121, 1, -1, "yuv422p10le", nullptr },
+            { "ProRes 422 HQ, width 16n+1", "prores_ksapch", 257, 121, 1, -1, nullptr,
+              "FFmpeg's ProRes 422 encoder writes a wrong (green) last column when the width is a multiple of 16 plus 1" },
+            { "ProRes 4444, width 16n+1", "prores_ksap4h", 257, 121, 1, -1, "yuv444p12le", nullptr }, // (as the decoder reads it)
             { "DNxHR HQ", "dnxhd", 257, 121, 1, 2, "yuv422p", nullptr },
         };
         for (const OddSizeCase& c : cases) {
