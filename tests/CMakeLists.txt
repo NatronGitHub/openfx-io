@@ -591,9 +591,9 @@ if(TARGET io_tests_ofx)
   endif()
 
   # test-oiio-one-channel: ReadOIIO's output components and pixels for files of one channel (and of a channel and
-  # alpha, or a one-channel layer and another layer), by channel name, as the reference host reads them (tests/nuke);
-  # -multiplane: also the Output Layer menu, a layer picked in it and a Read restored from an old project, in a
-  # Natron-like host
+  # alpha, or a one-channel layer and another layer), by channel name, as the reference host reads them (tests/nuke),
+  # and grey TIFF files whose PhotometricInterpretation is MinIsWhite (#595); -multiplane: also the Output Layer menu,
+  # a layer picked in it and a Read restored from an old project, in a Natron-like host
   io_test_program(oiio_one_channel_test OFX SOURCES ${T}/oiio_one_channel_test.cpp ${S}/OIIO/ReadOIIO.cpp
                   ${S}/OIIO/OIIOGlobal.cpp ${_io_reader_srcs})
   io_test(test-oiio-one-channel DIR "${B}/.oiio_one_channel" ENV "${_io_ocio_env}"

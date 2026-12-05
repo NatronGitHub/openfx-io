@@ -956,8 +956,10 @@ ReadOIIOPlugin::getSpecs(const string& filename,
 
         std::unique_ptr<ImageInput> img = ImageInput::open(filename, &config);
         if (!img.get()) {
+            // (OIIO::geterror() also clears OpenImageIO's pending error, else it would be the message of a later error)
+            const string oiioError = OIIO::geterror();
             if (error) {
-                *error = "Could node open file " + filename;
+                *error = "Cannot open file " + filename + (oiioError.empty() ? "" : ": " + oiioError);
             }
 
             return;
@@ -967,7 +969,7 @@ ReadOIIOPlugin::getSpecs(const string& filename,
     }
     if (subimages->empty()) {
         if (error) {
-            *error = "Could node open file " + filename;
+            *error = "Cannot open file " + filename;
         }
 
         return;
@@ -1127,11 +1129,11 @@ ReadOIIOPlugin::guessColorspace(const string& filename,
         }
     } else if (photoshopICCProfileValue) {
         const char* ICCProfileStr = *(const char**)photoshopICCProfileValue->data();
-        if (!strcmp(ICCProfileStr, "HDTV (Rec. 709)") || !strcmp(ICCProfileStr, "SDTV NTSC") || !strcmp(ICCProfileStr, "SDTV PAL") || !strcmp(ICCProfileStr, "HDTV (Rec. 709) 16-235") || !strcmp(ICCProfileStr, "SDTV NTSC 16-235") || !strcmp(ICCProfileStr, "SDTV PAL 16-235") || !strcmp(ICCProfileStr, "SDTV NTSC 16-235")) {
+        if (!strcmp(ICCProfileStr, "HDTV (Rec. 709)") || !strcmp(ICCProfileStr, "SDTV NTSC") || !strcmp(ICCProfileStr, "SDTV PAL") || !strcmp(ICCProfileStr, "HDTV (Rec. 709) 16-235") || !strcmp(ICCProfileStr, "SDTV NTSC 16-235") || !strcmp(ICCProfileStr, "SDTV PAL 16-235")) {
             colorSpaceStr = "Rec709";
         } else if (!strcmp(ICCProfileStr, "sRGB IEC61966-2.1")) {
             colorSpaceStr = "sRGB";
-        } else if (!strcmp(ICCProfileStr, "Universal Camera Film Printing Density)")) {
+        } else if (!strcmp(ICCProfileStr, "Universal Camera Film Printing Density")) {
             colorSpaceStr = "KodakLog";
         }
     }
@@ -1772,6 +1774,36 @@ sameLayout(const ImageSpec& a,
         && a.full_height == b.full_height && a.full_depth == b.full_depth && a.tile_width == b.tile_width
         && a.tile_height == b.tile_height && a.tile_depth == b.tile_depth && a.nchannels == b.nchannels
         && a.alpha_channel == b.alpha_channel && a.channelnames == b.channelnames && a.deep == b.deep;
+}
+
+// Whether decodePlane() must invert (1 - v) the channel fileChannel of a subimage of spec, read by the reader
+// formatName, after OpenImageIO read it (#595): a sample that OpenImageIO did not invert, or inverted but must not
+// have. In a TIFF file whose PhotometricInterpretation is MinIsWhite (0), 0 is white and the largest value black, and
+// that applies to the grey sample only, not to the extra samples (alpha) that follow it (TIFF 6.0,
+// PhotometricInterpretation and ExtraSamples; libtiff's TIFFReadRGBAImage() inverts only the grey). OpenImageIO's
+// TIFF reader inverts every sample of a UINT8 image (also of fewer than 8 bits, expanded to 8), alpha included, and no
+// sample of the other formats (9 to 32 bits): TIFFInput::invert_photometric(), OpenImageIO 3.1.17
+// src/tiff.imageio/tiffinput.cpp:1874-1885, called after each read (:2135, :2291, :2330, :2488, :2660), the same in
+// OpenImageIO 2.5 to 3.2 and main. So ReadOIIO inverts the grey channel of a UINT16 or UINT32 file, and inverts back
+// the extra samples of a UINT8 file. TIFF and libtiff define no MinIsWhite inversion for signed or floating-point
+// samples, which are left as OpenImageIO reads them. A test of the reader's name and of a "tiff:" attribute (#335): no
+// generic attribute says that a reader did not apply the photometric interpretation, and the fix is for one reader's
+// behaviour. No OpenImageIO version fixes it yet: test-oiio-one-channel fails on the first one that changes it, which
+// this function must then test for.
+static bool
+oiioMinIsWhiteNeedsInvert(const char* formatName,
+                          const ImageSpec& spec,
+                          int fileChannel)
+{
+    constexpr int kPhotometricMinIsWhite = 0; // PHOTOMETRIC_MINISWHITE in libtiff's tiff.h
+    if (std::strcmp(formatName, "tiff") || (spec.get_int_attribute("tiff:PhotometricInterpretation", -1) != kPhotometricMinIsWhite)) {
+        return false;
+    }
+    if (spec.format == TypeDesc::UINT8) {
+        return fileChannel > 0;
+    }
+
+    return (fileChannel == 0) && ((spec.format == TypeDesc::UINT16) || (spec.format == TypeDesc::UINT32));
 }
 
 // Whether OpenImageIO's ImageInput::read_scanlines() steps from chunk to chunk without overflowing near INT_MAX: from
@@ -2536,6 +2568,19 @@ ReadOIIOPlugin::decodePlane(const string& filename,
                     }
                 }
             }
+
+            // the TIFF MinIsWhite samples that OpenImageIO did not invert, or inverted but must not have (#595)
+            for (int ch = chbegin; ch < chend; ++ch) {
+                if (oiioMinIsWhiteNeedsInvert(img->format_name(), spec, ch)) {
+                    char* yptr = (char*)pixelData + bottomScanLineDataStartOffset;
+                    for (int y = renderWindowUnPadded.y1; y < renderWindowUnPadded.y2; ++y, yptr += rowBytes) {
+                        float* xptr = (float*)yptr + outputChannelBegin + (ch - chbegin);
+                        for (int x = renderWindowUnPadded.x1; x < renderWindowUnPadded.x2; ++x, xptr += numChannels) {
+                            *xptr = 1.f - *xptr;
+                        }
+                    }
+                }
+            }
         } // if (channels[i] < kXChannelFirst) {
     } // for (std::size_t i = 0; i < channels.size(); i+=incr) {
 
@@ -2598,7 +2643,9 @@ ReadOIIOPlugin::metadata(const string& filename)
 
         img = ImageInput::open(filename, &config);
         if (!img.get()) {
-            setPersistentMessage(Message::eMessageError, "", string("ReadOIIO: cannot open file ") + filename);
+            // (OIIO::geterror() also clears OpenImageIO's pending error)
+            const string error = OIIO::geterror();
+            setPersistentMessage(Message::eMessageError, "", string("ReadOIIO: cannot open file ") + filename + (error.empty() ? "" : ": " + error));
             throwSuiteStatusException(kOfxStatFailed);
 
             return string();
@@ -2607,7 +2654,7 @@ ReadOIIOPlugin::metadata(const string& filename)
     vector<ImageSpec> subImages;
     getSpecs(filename, &subImages);
     if (subImages.empty()) {
-        setPersistentMessage(Message::eMessageError, "", string("No information found in") + filename);
+        setPersistentMessage(Message::eMessageError, "", string("No information found in ") + filename);
         throwSuiteStatusException(kOfxStatFailed);
 
         return string();
