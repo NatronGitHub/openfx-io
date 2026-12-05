@@ -1091,6 +1091,9 @@ OCIOCDLTransformPlugin::exportCDL(double time,
 
         return;
     }
+#ifndef _WIN32
+    removeWritePermissionOfAllFromNewFile(fileno(file)); // (#458; a new file, created by createNewFile())
+#endif
     const bool written = std::fputs(xml.c_str(), file) >= 0;
     if ((std::fclose(file) != 0) || !written) {
         sendMessage(Message::eMessageError, "", string("Error while writing file ") + exportName);

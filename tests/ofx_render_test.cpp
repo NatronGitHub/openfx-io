@@ -155,9 +155,12 @@
  *
  *   WriteOIIO, the disk is full (issues #292, #362), with the option --writeoiio-disk-full (only this test; not on MS
  *   Windows: exit status 77):
- *     - EXR (also a 2-view multi-part EXR), TIFF, DPX, PNG and JPEG files can not grow beyond 16 KB (RLIMIT_FSIZE):
- *       the render must fail with an error that names the file, the process must survive (OpenImageIO's JPEG writer
- *       can exit it), and the same instance must then write a file that OpenImageIO reads back, without the limit
+ *     - EXR (also a 2-view multi-part EXR, a tiled EXR and an EXR texture, issue #378), TIFF, DPX, PNG, JPEG and
+ *       JPEG 2000 (htj2k256, OpenJPH; skipped without it) files can not grow beyond 16 KB (RLIMIT_FSIZE): the render
+ *       must fail with an error
+ *       that names the file, the process must survive (OpenImageIO's JPEG writer can exit it, OpenJPH throws), and
+ *       must not hang (OpenEXR, tiled), and the same instance must then write a file that OpenImageIO reads back,
+ *       without the limit
  *
  *   WriteOIIO, views of different sizes (issue #593), with the option --writeoiio-views-rod (only this test):
  *     - a 2-view EXR, Views "All", view 0 16x8 at (0,0) and view 1 24x12 at (5,-2) (each with a 1-pixel border), Parts
@@ -171,12 +174,18 @@
  *   test):
  *     - a 2-view EXR, with Parts "Split Views" and "Split Views,Layers" (multi-part: OpenImageIO's multi-part EXR
  *       writer ignores the oiio:ioproxy attribute) and "Single Part"; a JPEG 2000 file with the htj2k256 compression
- *       (OpenJPH, which writes the file by name; skipped without OpenJPH): each file must be read back, with its views,
+ *       (OpenJPH, which writes the file by name; skipped without OpenJPH), and JPEG 2000 files with Tile Size 64
+ *       (issue #378: the writer wrote only their headers): each file must be read back, with its views,
  *       and Output Components must be shown (issue #540: the Source clip has its Color plane), and hidden in a case
  *       whose Source clip has no planes
  *     - an EXR file with the zstd compression (issue #171): if the file read back is not zstd (OpenImageIO < 3.2.1, or
  *       its OpenEXR < 3.5, writes zip), the render must end with a persistent warning that names zstd; else no warning;
  *       a zip render of the same instance then ends without a warning
+ *     - tiled files (issue #378): a 2-view EXR (Split Views, Clip To RoD, views at other offsets) and a TIFF file,
+ *       100x70 with tiles of 64x64, have the windows and pixels of their scan-line files; an IFF file (whose writer
+ *       makes tiles) is written and read back
+ *     - Quality is shown when a plug-in edit (a script, in Natron) sets the compression of a TIFF file to JPEG, and
+ *       Tile Size is hidden for JPEG 2000 (issue #378)
  *     - a PFM file of more than 64 MiB (issue #476): its rows are in order
  *     - a JPEG XL file (Natron#980; skipped without OpenImageIO's jpegxl plug-in): the Quality param is visible, quality
  *       100 (the default) is lossless, and quality 50 is lossy and smaller
@@ -258,6 +267,10 @@
  *       instance must then write the file without the limit; then, with "Overwrite" unchecked, a file that exists but
  *       can not be read (mode 000) must be left as it is (skipped as root)
  *     - --pfm-read-errors: ReadPFM, a header with an empty, negative or huge size: getRegionOfDefinition must fail
+ *   The writers with umask 000 (issue #458, DaVinci Resolve), with the option --writer-umask (only this test; not on MS
+ *   Windows: exit status 77): the files that WriteOIIO, WritePFM, WritePNG and WriteFFmpeg write are 0644, not
+ *   writable by everyone, also over an existing 0666 file; with umask 002 they are 0664; an existing file of mode 0666
+ *   that a render keeps ("Overwrite" unchecked) keeps it
  *   WriteFFmpeg selects a pixel format that fits the Pref. Pixel Coding (issue #218), with the option --pixfmt-choice
  *   (only this test):
  *     - FFV1 at 720x576 and 720x480, with each Pref. Pixel Coding (4:2:0, 4:2:2, 4:4:4) and Bit Depth: the
@@ -3067,7 +3080,7 @@ public:
     float* sourcePixels() { return reinterpret_cast<float*>(_src->buffer.data()); }
 
     // kOfxActionInstanceChanged on the param or clip name (a user edit), as the host calls it on its main thread
-    OfxStatus instanceChanged(const char* type, const char* name) { return ::instanceChanged(_p, _inst, name, kOfxChangeUserEdited, type); }
+    OfxStatus instanceChanged(const char* type, const char* name, const char* reason = kOfxChangeUserEdited) { return ::instanceChanged(_p, _inst, name, reason, type); }
 
     // kOfxActionSyncPrivateData, as the host calls it before it saves the project
     OfxStatus syncPrivateData() { return _p->mainEntry(kOfxActionSyncPrivateData, EH(_inst), nullptr, nullptr); }
@@ -3693,12 +3706,15 @@ bool readBackOIIO(const std::string& file, int W, int H, const std::vector<int>&
     return true;
 }
 
-// #292, #362, POSIX only: WriteOIIO, the file can not grow beyond a few KB (RLIMIT_FSIZE, as on a full disk), so that
-// a write fails, after open() succeeded: the render must fail with an error that names the file, and the process
-// must survive. OpenImageIO 3.1 does not report the PNG write errors, and exits the process on JPEG write errors (when
-// its JPEG writer writes through a "file" proxy). Each format is then written without the limit, and read back, to
-// check that the failure came from the limit. GenericWriter removes the partial file (#251). Exits with 77 (skipped)
-// on MS Windows, which has no RLIMIT_FSIZE.
+bool hasOpenJPH();
+
+// #292, #362, #378, POSIX only: WriteOIIO, the file can not grow beyond a few KB (RLIMIT_FSIZE, as on a full disk), so
+// that a write fails, after open() succeeded: the render must fail with an error that names the file, and the process
+// must survive (and not hang: a tiled EXR file; an EXR texture, which is refused before it is written). OpenImageIO
+// 3.1 does not report the PNG write errors, and exits the process on JPEG write errors (when its JPEG writer writes
+// through a "file" proxy). Each format is then written without the limit, and read back, to check that the failure
+// came from the limit. GenericWriter removes the partial file (#251). Exits with 77 (skipped) on MS Windows, which has
+// no RLIMIT_FSIZE.
 int testWriteOIIODiskFull(const std::string& outFile)
 {
 #ifdef _WIN32
@@ -3717,9 +3733,20 @@ int testWriteOIIODiskFull(const std::string& outFile)
         const char* ext;
         int nViews;                // the views of the project (all written)
         std::vector<int> nChannels; // the channels of each subimage of the file
+        int tileSize = 0;           // the index of the Tile Size option (0: Scan-Line Based)
+        const char* compression = nullptr; // the label of the Compression option (nullptr: the default)
+        const char* textureFormat = nullptr; // the label of the Texture Format option (nullptr: None)
     };
     const Case cases[] = {
         { "exr", "exr", 1, { 4 } },
+        // #378: an EXR texture, which make_texture() writes with the loop that hangs: WriteOIIO refuses it at once
+        // when it can't be written whole
+        { "EXR texture (Plain Texture)", "exr", 1, { 4 }, 0, nullptr, "Plain Texture" },
+        // #378: tiles of 64x64; OpenEXR waited forever for the tile buffer of the failed write when OpenImageIO wrote
+        // the next row of tiles
+        { "tiled EXR (Tile Size 64)", "exr", 1, { 4 }, 1 },
+        // #378: OpenJPH, which writes the file by name, throws on a write error (skipped without OpenJPH)
+        { "JPEG 2000, compression htj2k256 (OpenJPH)", "jp2", 1, { 4 }, 0, "htj2k256" },
         // multi-part, through the proxy: OpenEXR writes the offset tables when the file is closed, after seeking back
         { "2-view EXR, Parts Split Views", "exr", 2, { 4, 4 } },
         { "tif", "tif", 1, { 4 } },
@@ -3730,14 +3757,23 @@ int testWriteOIIODiskFull(const std::string& outFile)
     for (const Case& c : cases) {
         const char* ext = c.ext;
         const std::string file = outFile + "." + ext;
-        std::printf("==== WriteOIIO %s, the disk is full after %d bytes (issues #292, #362) ====\n", c.label, (int)kMaxFileSize);
+        std::printf("==== WriteOIIO %s, the disk is full after %d bytes (issues #292, #362, #378) ====\n", c.label, (int)kMaxFileSize);
+        if (c.compression && !std::strncmp(c.compression, "htj2k", 5) && !hasOpenJPH()) {
+            std::printf("  SKIP: OpenImageIO was built without OpenJPH\n");
+            continue;
+        }
         std::remove(file.c_str());
         FileSizeLimit fileSizeLimit(file);
         const ViewCountGuard viewCount(c.nViews);
         WriterParams wp;
         if (c.nViews > 1) wp.ints.emplace_back("partSplitting", 1); // Split Views
+        if (c.tileSize) wp.ints.emplace_back("tileSize", c.tileSize);
         WriterSession s;
-        if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+        if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO") || (c.compression && !s.setChoice("compression", c.compression))
+            || (c.textureFormat && !s.setChoice("textureFormat", c.textureFormat))) {
+            ++failures;
+            continue;
+        }
         fillNoise(s, W, H, 292);
 
         OfxStatus st = s.begin(1);
@@ -3790,6 +3826,7 @@ int testWriteOIIOFiles(const std::string& outFile)
         int nViews;      // the views of the project
         std::vector<int> nChannels; // the channels of each subimage of the file
         bool noPlanes = false; // the Source clip has no planes (#540): Output Components stays hidden
+        int tileSize = 0; // the index of the Tile Size option (0: Scan-Line Based)
     };
     // Parts: 0 "Single Part", 1 "Split Views", 2 "Split Views,Layers" (the default); the views: "All" (the default)
     const Case cases[] = {
@@ -3800,6 +3837,13 @@ int testWriteOIIOFiles(const std::string& outFile)
         { "EXR, 2 views, Single Part", "exr", nullptr, 0, 2, { 8 } }, // RGBA and right.RGBA
         // OpenImageIO's JPEG 2000 writer uses OpenJPH for a "htj2k..." compression (jpeg2000output.cpp:224-226)
         { "JPEG 2000, compression htj2k256 (OpenJPH)", "jp2", "htj2k256", -1, 1, { 4 } },
+        // #378: the JPEG 2000 writer says it supports tiles, and wrote only the headers of a tiled file (Tile Size,
+        // hidden for JPEG 2000, may have been set in an older project)
+        { "JPEG 2000, Tile Size 64", "jp2", nullptr, -1, 1, { 4 }, false, 1 },
+        { "JPEG 2000, compression htj2k256 (OpenJPH), Tile Size 64", "jp2", "htj2k256", -1, 1, { 4 }, false, 1 },
+        // #378: the IFF writer of OpenImageIO 3.1 makes 64x64 tiles whatever the spec says, and can't write scan
+        // lines: WriteOIIO writes the tiles of the opened file
+        { "IFF, Scan-Line Based", "iff", nullptr, -1, 1, { 4 } },
     };
     for (const Case& c : cases) {
         const std::string file = outFile + "." + c.ext;
@@ -3812,6 +3856,7 @@ int testWriteOIIOFiles(const std::string& outFile)
         std::remove(file.c_str());
         WriterParams wp;
         if (c.parts >= 0) wp.ints.emplace_back("partSplitting", c.parts);
+        if (c.tileSize) wp.ints.emplace_back("tileSize", c.tileSize);
         const ViewCountGuard viewCount(c.nViews);
         WriterSession s;
         if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO") || (c.compression && !s.setChoice("compression", c.compression))) { ++failures; }
@@ -3833,6 +3878,141 @@ int testWriteOIIOFiles(const std::string& outFile)
     }
     if (!failures && skipped) std::printf("  PASS (%d case skipped)\n", skipped);
     else if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// WriteOIIO's params that depend on the file and the compression: Quality is shown when the compression of a TIFF file
+// changes to JPEG, also when a script sets it (a plug-in edit in Natron: it was refreshed only on a user edit), and
+// Tile Size is hidden for JPEG 2000 (#378: its writer does not write the tiles) and shown for EXR.
+int testWriteOIIOParamVisibility(const std::string& outFile)
+{
+    std::printf("==== WriteOIIO, Quality after a compression change by a script, Tile Size for JPEG 2000 (issue #378) ====\n");
+    int failures = 0;
+    const Expect expect { failures };
+    auto shown = [](WriterSession& s, const char* name) {
+        int secret = 1;
+        const auto it = s.context().params.find(name);
+        return (it != s.context().params.end()) && (pGetInt(PH(it->second.props), kOfxParamPropSecret, 0, &secret) == kOfxStatOK) && !secret;
+    };
+    {
+        WriterSession s;
+        if (s.create(outFile + ".tif", 8, 8, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) return 1;
+        expect(!shown(s, "quality"), "TIFF, the default compression: Quality is hidden");
+        if (!s.setChoice("compression", "jpeg")) return failures + 1;
+        expect(ok(s.instanceChanged(kOfxTypeParameter, "compression", kOfxChangePluginEdited)) && shown(s, "quality"),
+               "TIFF, the compression set to JPEG by a plug-in edit: Quality is shown");
+        expect(shown(s, "tileSize"), "TIFF: Tile Size is shown");
+        s.setFilename(outFile + ".jp2");
+        expect(ok(s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName)) && !shown(s, "tileSize"), "JPEG 2000: Tile Size is hidden");
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #378: WriteOIIO writes the rows of tiles itself (writeTileRows()). A tiled file must have the same windows and pixels
+// as the scan-line file of the same render: a 2-view EXR with Split Views (two parts), each view 100x70 at another
+// offset, with Clip To RoD in a 128x96 project, and a TIFF file of 100x70 (Format Input: its RoD at (3,-4) is
+// written at (0,0)), with tiles of 64x64 (partial tiles at the right and bottom edges). The pixels are a gradient,
+// different in each view.
+int testWriteOIIOTiledPixels(const std::string& outFile)
+{
+    std::printf("==== WriteOIIO, tiled EXR (2 views, Split Views) and TIFF: the windows and pixels of the scan-line files (issue #378) ====\n");
+    setMultiPlanarHost();
+    struct View {
+        OfxRectI rod;
+        float seed;
+    };
+    const View views[2] = { { { 3, -4, 103, 66 }, 0.f }, { { 20, 10, 120, 80 }, 0.5f } };
+    auto setupView = [](Clip* c, const View& v) {
+        const int w = v.rod.x2 - v.rod.x1, h = v.rod.y2 - v.rod.y1;
+        setupClipImage(c, w, h, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        float* px = reinterpret_cast<float*>(c->buffer.data());
+        for (int j = 0; j < h; ++j) {
+            for (int i = 0; i < w; ++i) {
+                float* p = px + ((size_t)j * w + i) * 4;
+                p[0] = v.seed + i / 128.f;
+                p[1] = v.seed + j / 128.f;
+                p[2] = (float)((i * 7 + j * 13) % 64) / 64.f;
+                p[3] = 1.f;
+            }
+        }
+        const int bounds[4] = { v.rod.x1, v.rod.y1, v.rod.x2, v.rod.y2 };
+        pSetIntN(PH(&c->image), kOfxImagePropBounds, 4, bounds);
+        pSetIntN(PH(&c->image), kOfxImagePropRegionOfDefinition, 4, bounds);
+        const double rod[4] = { (double)v.rod.x1, (double)v.rod.y1, (double)v.rod.x2, (double)v.rod.y2 };
+        pSetDoubleN(PH(&c->props), kOfxImageEffectPropRegionOfDefinition, 4, rod);
+    };
+    struct Subimage {
+        OIIO::ImageSpec spec;
+        std::vector<float> pixels;
+    };
+    // the subimages of file, or nothing if it can't be read
+    auto readAll = [](const std::string& file) {
+        std::vector<Subimage> subs;
+        auto in = OIIO::ImageInput::open(file);
+        if (!in) return subs;
+        for (int n = 0; in->seek_subimage(n, 0); ++n) {
+            Subimage sub { in->spec(), {} };
+            sub.pixels.resize((size_t)sub.spec.width * sub.spec.height * sub.spec.nchannels);
+            if (!in->read_image(n, 0, 0, sub.spec.nchannels, OIIO::TypeDesc::FLOAT, sub.pixels.data())) return std::vector<Subimage>();
+            subs.push_back(std::move(sub));
+        }
+        (void)in->geterror();
+        return subs;
+    };
+    struct Case {
+        const char* label;
+        const char* ext;
+        int nViews;
+    };
+    const Case cases[] = { { "EXR, 2 views, Split Views, Clip To RoD", "exr", 2 }, { "TIFF, Format Input", "tif", 1 } };
+    int failures = 0;
+    for (const Case& c : cases) {
+        const ViewCountGuard viewCount(c.nViews);
+        std::vector<Subimage> files[2]; // scan-line, tiled
+        bool rendered = true;
+        for (int tiled = 0; rendered && (tiled < 2); ++tiled) {
+            const std::string file = outFile + ".i378tiles." + c.ext;
+            const ScopedRemove removeFile { file };
+            Clip view1; // (declared before the session, which points to it)
+            view1.name = kOfxImageEffectSimpleSourceClipName;
+            view1.connected = true;
+            setupView(&view1, views[1]);
+            WriterParams wp;
+            if (c.nViews > 1) wp.ints.emplace_back("partSplitting", 1); // Split Views
+            if (tiled) wp.ints.emplace_back("tileSize", 1); // 64
+            WriterSession s;
+            if (s.create(file, 128, 96, 1, wp, "fr.inria.openfx.WriteOIIO")) { rendered = false; break; }
+            s.setProject(OfxPointD { 128., 96. }, OfxPointD { 0., 0. }, 1.);
+            s.setInt("formatType", (c.nViews > 1) ? 1 : 0); // Project Format, Input Format
+            if (c.nViews > 1) s.setInt("clipToRoD", 1);
+            setupView(&s.source(), views[0]);
+            if (c.nViews > 1) s.source().views[1] = &view1;
+            (void)s.clipPreferences();
+            const OfxStatus st = s.begin(1);
+            OfxStatus r = ok(st) ? s.render(1., views[0].rod, 0) : st;
+            if ((c.nViews > 1) && ok(r)) r = s.render(1., views[1].rod, 1);
+            const OfxStatus est = ok(st) ? s.end(1) : st;
+            if (!ok(r) || !ok(est)) { std::printf("  FAIL: %s, %s: the render: \"%s\"\n", c.label, tiled ? "tiled" : "scan-line", persistentError().c_str()); rendered = false; break; }
+            files[tiled] = readAll(file);
+        }
+        if (!rendered) { ++failures; continue; }
+        const std::vector<Subimage>& scan = files[0];
+        const std::vector<Subimage>& tiles = files[1];
+        bool same = !scan.empty() && (scan.size() == tiles.size()) && (scan.size() == (size_t)c.nViews);
+        for (size_t n = 0; same && (n < scan.size()); ++n) {
+            const OIIO::ImageSpec& a = scan[n].spec;
+            const OIIO::ImageSpec& b = tiles[n].spec;
+            std::printf("  %s: subimage %zu: %dx%d at (%d,%d), display %dx%d at (%d,%d); tiled: tiles %dx%d, %s pixels\n", c.label, n,
+                        b.width, b.height, b.x, b.y, b.full_width, b.full_height, b.full_x, b.full_y, b.tile_width, b.tile_height,
+                        (scan[n].pixels == tiles[n].pixels) ? "the same" : "other");
+            same = (a.tile_width == 0) && (b.tile_width == 64) && (b.tile_height == 64) && (a.width == b.width) && (a.height == b.height)
+                && (a.x == b.x) && (a.y == b.y) && (a.full_x == b.full_x) && (a.full_y == b.full_y) && (a.full_width == b.full_width)
+                && (a.full_height == b.full_height) && (a.width == 100) && (a.height == 70) && (scan[n].pixels == tiles[n].pixels);
+        }
+        if (!same) { std::printf("  FAIL: %s: the tiled file is not the scan-line file in tiles\n", c.label); ++failures; }
+    }
+    if (!failures) std::printf("  PASS\n");
     return failures;
 }
 
@@ -7960,6 +8140,104 @@ int testReadFFmpegViewsPixelFormat(const std::string& outFile)
     return failures;
 }
 
+// #458, POSIX only: DaVinci Resolve runs the plug-ins with umask 000. The files that the writers write (WriteOIIO's
+// TIFF and tiled EXR, WritePFM's, WritePNG's if it is built, WriteFFmpeg's movie, whose mode is fixed after
+// endSequenceRender) must not be writable by everyone: with umask 000 they are 0644 (as with umask 022), also when they
+// replace an existing file of mode 0666 ("Overwrite" checked), and with umask 002 they keep 0664. An existing file of
+// mode 0666 that a render keeps ("Overwrite" unchecked) keeps its mode. Exits with 77 (skipped) on MS Windows, which
+// has no POSIX permissions.
+int testWriterUmask(const std::string& outFile)
+{
+#ifdef _WIN32
+    (void)outFile;
+    std::printf("SKIP: no POSIX permissions on MS Windows\n");
+    std::exit(77);
+#else
+    const int W = 64, H = 48, N = 2;
+    std::printf("==== the writers, umask 000 and 002: the files they write are not writable by everyone (issue #458) ====\n");
+    int failures = 0;
+    const Expect expect { failures };
+    auto modeOf = [](const std::string& file) {
+        struct stat sb;
+        return (::stat(file.c_str(), &sb) == 0) ? (int)(sb.st_mode & 07777) : -1;
+    };
+    // an existing file of mode 0666 (whatever the umask)
+    auto makeExisting = [](const std::string& file) {
+        std::FILE* f = std::fopen(file.c_str(), "wb");
+        if (f) {
+            std::fputs("old", f);
+            std::fclose(f);
+        }
+        (void)::chmod(file.c_str(), 0666);
+    };
+    struct Case {
+        const char* plugin;
+        const char* ext;
+        int tileSize; // the index of WriteOIIO's Tile Size option (0: Scan-Line Based)
+    };
+    std::vector<Case> cases = {
+        { "fr.inria.openfx.WriteOIIO", "tif", 0 },
+        { "fr.inria.openfx.WriteOIIO", "exr", 1 },
+        { "fr.inria.openfx.WritePFM", "pfm", 0 },
+        { "fr.inria.openfx.WriteFFmpeg", "mov", 0 },
+    };
+    if (findPlugin("fr.inria.openfx.WritePNG")) {
+        cases.push_back({ "fr.inria.openfx.WritePNG", "png", 0 });
+    } else {
+        std::printf("  (no WritePNG in this build)\n");
+    }
+    const mode_t oldMask = ::umask(0);
+    for (const mode_t mask : { (mode_t)0, (mode_t)002 }) {
+        const int expected = (mask == 0) ? 0644 : 0664;
+        for (const Case& c : cases) {
+            for (const bool existing : { false, true }) {
+                (void)::umask(mask);
+                const std::string file = outFile + ".i458." + c.ext;
+                std::remove(file.c_str());
+                if (existing) makeExisting(file);
+                WriterParams wp;
+                if (c.tileSize) wp.ints.emplace_back("tileSize", c.tileSize);
+                WriterSession s;
+                if (s.create(file, W, H, N, wp, c.plugin)) { ++failures; continue; }
+                const int failed = s.renderAll(N);
+                const int mode = modeOf(file);
+                char what[200];
+                std::snprintf(what, sizeof(what), "umask %03o: %s writes %s%s with mode %04o (expected %04o)",
+                              (unsigned)mask, c.plugin, c.ext, existing ? " over an existing 0666 file" : "",
+                              (unsigned)mode, (unsigned)expected);
+                expect(!failed && (mode == expected),
+                       std::string(what) + (failed ? " (the render failed: \"" + persistentError() + "\")" : std::string()));
+                std::remove(file.c_str());
+            }
+        }
+    }
+    {
+        // an existing image file of mode 0666, which a render with "Overwrite" unchecked keeps: it keeps its mode
+        (void)::umask(0);
+        const std::string file = outFile + ".i458-existing.pfm";
+        std::remove(file.c_str());
+        makeExisting(file);
+        WriterParams wp;
+        wp.ints = { { "overwrite", 0 } };
+        WriterSession s;
+        if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WritePFM")) { ++failures; }
+        else {
+            const int failed = s.renderAll(1);
+            const int mode = modeOf(file);
+            char what[160];
+            std::snprintf(what, sizeof(what),
+                          "umask 000: an existing file of mode 0666 that the render keeps (Overwrite unchecked) keeps it: %04o",
+                          (unsigned)mode);
+            expect(!failed && (mode == 0666), what);
+        }
+        std::remove(file.c_str());
+    }
+    (void)::umask(oldMask);
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+#endif
+}
+
 // #470: WriteFFmpeg with "Overwrite" unchecked. A new movie must be written: beginEncode() created the file, which
 // renderFile() took for an existing one, so every frame was skipped and the render failed ("No frame was written").
 // Rendering again (another image) to the same movie must fail in beginSequenceRender, with an error that says that the
@@ -9636,7 +9914,8 @@ main(int argc, char** argv)
         } else if (mode == "--writeoiio-views-rod") {
             failures = testWriteOIIOViewsRoD(outFile) + testWriterClipToRoDVisibility(outFile);
         } else if (mode == "--writeoiio-files") {
-            failures = testWriteOIIOFiles(outFile) + testWriteOIIOEXRZstd(outFile) + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
+            failures = testWriteOIIOFiles(outFile) + testWriteOIIOParamVisibility(outFile) + testWriteOIIOTiledPixels(outFile)
+                + testWriteOIIOEXRZstd(outFile) + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
                 + testWriteOIIOTextures(outFile) + testWriteOIIOInteropColorSpace(outFile);
         } else if (mode == "--icc-profile") {
             failures = testICCProfile(outFile);
@@ -9668,6 +9947,8 @@ main(int argc, char** argv)
             failures = testWriterIntRanges(outFile);
         } else if (mode == "--pfm-read-errors") {
             failures = testReadPFMHeaderSize(outFile);
+        } else if (mode == "--writer-umask") {
+            failures = testWriterUmask(outFile);
         } else if (mode == "--writer-no-overwrite") {
             failures = testWriterNoOverwrite(outFile);
         } else if (mode == "--writer-overlapping-begin-end") {

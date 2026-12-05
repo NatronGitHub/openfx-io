@@ -52,6 +52,9 @@
 #include <string>
 
 #include <cfloat> // DBL_MAX
+#ifndef _WIN32
+#include <sys/stat.h> // stat, chmod
+#endif
 
 #include "ofxsChoiceToEnum.h" // ofxsChoiceToEnum(), for the Choice params
 #include "ofxsImageEffect.h"
@@ -403,6 +406,38 @@ public:
         }
     }
 };
+
+// #458: DaVinci Resolve runs the plug-ins with umask 000, so that the files that they create with the usual mode 0666
+// (fopen(), and the open() of FFmpeg's avio, OpenImageIO and OpenEXR) were writable by everyone. A new file whose mode
+// is 0666 was created with a umask that has none of the bits of 0666: the group and the others lose their write
+// permission, as with the usual umask 022. Another umask is left as it is (e.g. 002 gives 0664). The umask itself is
+// not read: umask() changes it for the whole process to read it, which is not thread-safe. Call it only on a file that
+// the plug-in has just created, not on an existing file (whose mode may be 0666 on purpose). Not on MS Windows, which
+// has no POSIX permissions.
+inline void
+removeWritePermissionOfAllFromNewFile(const std::string& filename)
+{
+#ifdef _WIN32
+    (void)filename;
+#else
+    struct stat sb;
+    if ((::stat(filename.c_str(), &sb) == 0) && S_ISREG(sb.st_mode) && ((sb.st_mode & 07777) == 0666)) {
+        (void)::chmod(filename.c_str(), 0644); // (nothing better to do if it fails: the file is written)
+    }
+#endif
+}
+
+// The same for the file open on fd (POSIX only), without resolving its path again.
+#ifndef _WIN32
+inline void
+removeWritePermissionOfAllFromNewFile(int fd)
+{
+    struct stat sb;
+    if ((::fstat(fd, &sb) == 0) && S_ISREG(sb.st_mode) && ((sb.st_mode & 07777) == 0666)) {
+        (void)::fchmod(fd, 0644);
+    }
+}
+#endif
 
 NAMESPACE_OFX_IO_EXIT
 NAMESPACE_OFX_EXIT

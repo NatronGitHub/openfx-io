@@ -45,6 +45,9 @@
 #include <string>
 #include <system_error>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h> // stat(), umask()
+#endif
 
 namespace OCIO = OCIO_NAMESPACE;
 
@@ -127,7 +130,19 @@ testExport(OfxPlugin* p, Effect& ctx, Effect& inst, const std::string& dir)
     const std::string filename = dir + "/grade.cc";
     gMessages.clear();
     gPersistentError.clear();
+#ifndef _WIN32
+    // #458: with umask 000 (DaVinci Resolve), the new file is not writable by everyone
+    const mode_t oldMask = ::umask(0);
+#endif
     OfxStatus st = exportTo(p, ctx, inst, filename);
+#ifndef _WIN32
+    (void)::umask(oldMask);
+    {
+        struct stat sb;
+        const int mode = (::stat(filename.c_str(), &sb) == 0) ? (int)(sb.st_mode & 07777) : -1;
+        check(mode == 0644, "with umask 000, the file has mode 0644 (got %04o)", (unsigned)mode);
+    }
+#endif
     check(ok(st), "instanceChanged(export) returns OK (status %d)", st);
     check(gMessages.empty(), "no error message (got \"%s\")", gMessages.c_str());
     check(gPersistentError.empty(), "no persistent error (got \"%s\")", gPersistentError.c_str());

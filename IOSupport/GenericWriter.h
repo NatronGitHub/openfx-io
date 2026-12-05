@@ -31,7 +31,9 @@
 #include "ofxsMacros.h"
 #include "ofxsPixelProcessor.h" // for getImageData
 #include <atomic>
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 #include <ofxsImageEffect.h>
 #include <ofxsMultiPlane.h>
@@ -55,6 +57,27 @@ namespace IO {
 
 // The name of the Clip To RoD param, which a writer may describe further in its describeInContext() (#559)
 #define kParamClipToRoD "clipToRoD"
+
+    // What render() compares to know whether a render changed a file: whether it exists, and its device, inode, size,
+    // modification time and status change time (nanoseconds where POSIX gives them). The writers remove the previous
+    // file and create a new one, or truncate it, so a file that they wrote, even in part, differs, even within the same
+    // second (MS Windows has no inodes, _wstat64() gives 0, and its times are in seconds).
+    struct FileStamp {
+        bool exists = false;
+        uint64_t device = 0;
+        uint64_t inode = 0;
+        int64_t size = 0;
+        int64_t mtime = 0;
+        int64_t mtimeNsec = 0;
+        int64_t ctime = 0;
+
+        friend bool operator==(const FileStamp& a, const FileStamp& b) noexcept
+        {
+            return (a.exists == b.exists) && (a.device == b.device) && (a.inode == b.inode) && (a.size == b.size)
+                && (a.mtime == b.mtime) && (a.mtimeNsec == b.mtimeNsec) && (a.ctime == b.ctime);
+        }
+        friend bool operator!=(const FileStamp& a, const FileStamp& b) noexcept { return !(a == b); }
+    };
 
     /**
      * @brief A generic writer plugin, derive this to create a new writer for a specific file format.
@@ -382,6 +405,12 @@ namespace IO {
         void noteFailedBegin(bool claimed, const SequenceArgs& sequenceArgs, OfxStatus status);
         SequenceArgs _activeArgs {};
         std::vector<SequenceArgs> _rejected;
+        // #458: the movie of the active sequence render and its stamp before beginEncode(), guarded by
+        // _sequenceArgsMutex: its endSequenceRender removes the write permission of all from the movie after
+        // endEncode(), which may create it, or rename a temporary file to it (see removeWritePermissionOfAll() in
+        // GenericWriter.cpp)
+        std::string _movieFile;
+        FileStamp _movieStamp {};
         // whether a render or the beginSequenceRender failed with a persistent error since GenericWriter last
         // cleared the persistent message (renderFile(), changedParam(), changedClip()): setEndOfSequenceWarning()
         // then keeps that error (#527). A failure with kOfxStatFailed (persistentErrorAndThrow()) or
