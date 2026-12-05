@@ -47,11 +47,13 @@
 #include <cstdint>
 #include <functional>
 #include <locale>
+#include <optional>
 #include <sstream>
 #include <string>
 
 #include <cfloat> // DBL_MAX
 
+#include "ofxsChoiceToEnum.h" // ofxsChoiceToEnum(), for the Choice params
 #include "ofxsImageEffect.h"
 #include "ofxsMacros.h" // OFXS_LN2
 
@@ -302,6 +304,44 @@ persistentErrorAndThrow(OFX::ImageEffect& effect,
     OFX::throwSuiteStatusException(kOfxStatFailed);
     // not reached (throwSuiteStatusException() isn't declared [[noreturn]])
     throw OFX::Exception::Suite(kOfxStatFailed);
+}
+
+/**
+ * @brief Fails a render action whose Choice param has a value that is not one of its options, as a project, a script
+ * or a host can set (any int), e.g. WritePNG's "Depth: the value 2 is not one of its options (0 to 1)." The render
+ * must not render or write another option in its place; the other actions use a default option (ofxsChoiceToEnum()).
+ **/
+[[noreturn]] inline void
+invalidChoiceError(OFX::ImageEffect& effect,
+                   const OFX::ChoiceParam& param,
+                   int value)
+{
+    std::string label;
+    param.getLabel(label);
+    const int n = param.getNOptions();
+    std::ostringstream ss;
+    ss << label << ": the value " << value << " is not one of its options";
+    if (n > 0) {
+        ss << " (0 to " << (n - 1) << ')';
+    }
+    ss << '.';
+    persistentErrorAndThrow(effect, ss.str());
+}
+
+/**
+ * @brief Fails a render action (invalidChoiceError()) if value, the value of the Choice param that the render uses (read
+ * as the render reads it: getValue(), or getValueAtTime() at the render's time), is not one of its options. A menu
+ * without options (a dynamic one, e.g. the looks of an OCIO config that has none) selects nothing: it is not checked.
+ **/
+inline void
+checkChoiceValue(OFX::ImageEffect& effect,
+                 const OFX::ChoiceParam& param,
+                 int value)
+{
+    const int n = param.getNOptions();
+    if ( (n > 0) && ( (value < 0) || (value >= n) ) ) {
+        invalidChoiceError(effect, param, value);
+    }
 }
 
 /**

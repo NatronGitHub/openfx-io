@@ -802,6 +802,10 @@ SeNoisePlugin::setupAndProcess(SeNoiseProcessorBase& processor,
 {
     const double time = args.time;
 
+    // the Choice params that select what is rendered are checked where they are read below: a value out of range
+    // fails rather than render another option; the Skew Order here, getInverseTransformCanonical() reads it
+    OFX::IO::checkChoiceValue(*this, *_skewOrder, _skewOrder->getValueAtTime(time));
+
     std::unique_ptr<Image> dst(_dstClip->fetchImage(time));
     if (!dst.get()) {
         throwSuiteStatusException(kOfxStatFailed);
@@ -843,7 +847,8 @@ SeNoisePlugin::setupAndProcess(SeNoiseProcessorBase& processor,
     // fetch noise parameter values
     int noiseType_i;
     _noiseType->getValueAtTime(time, noiseType_i);
-    NoiseTypeEnum noiseType = (NoiseTypeEnum)noiseType_i;
+    OFX::IO::checkChoiceValue(*this, *_noiseType, noiseType_i);
+    NoiseTypeEnum noiseType = (NoiseTypeEnum)noiseType_i; // (in range: the enum depends on SENOISE_PERLIN)
     bool noiseColored;
     _noiseColored->getValueAtTime(time, noiseColored);
     OfxPointD noiseSize;
@@ -858,9 +863,11 @@ SeNoisePlugin::setupAndProcess(SeNoiseProcessorBase& processor,
     double jitter = 0.5;
     double fbmScale = 0.;
     if (noiseType == eNoiseTypeVoronoi) {
+        // (used whenever the Noise Type is Voronoi, which may animate: checked here, not by its visibility)
         int voronoiType_i;
         _voronoiType->getValueAtTime(time, voronoiType_i);
-        voronoiType = (VoronoiTypeEnum)voronoiType_i;
+        OFX::IO::checkChoiceValue(*this, *_voronoiType, voronoiType_i);
+        (void)ofxsChoiceToEnum(voronoiType_i, eVoronoiType5, &voronoiType);
         _jitter->getValueAtTime(time, jitter);
         _fbmScale->getValueAtTime(time, fbmScale);
     }
@@ -883,7 +890,9 @@ SeNoisePlugin::setupAndProcess(SeNoiseProcessorBase& processor,
     // Ramp parameters
     int type_i;
     _type->getValueAtTime(time, type_i);
-    RampTypeEnum type = (RampTypeEnum)type_i;
+    OFX::IO::checkChoiceValue(*this, *_type, type_i);
+    RampTypeEnum type = eRampTypeLinear;
+    (void)ofxsChoiceToEnum(type_i, eRampTypeNone, &type);
     OfxPointD point0;
     _point0->getValueAtTime(time, point0.x, point0.y);
     OfxRGBAColourD color0;
@@ -1218,6 +1227,9 @@ SeNoisePlugin::changedParam(const InstanceChangedArgs& args,
     } else if ((paramName == kParamNoiseType) && (args.reason == eChangeUserEdit)) {
         int noiseType_i;
         _noiseType->getValue(noiseType_i);
+        if ( (noiseType_i < 0) || ( noiseType_i >= _noiseType->getNOptions() ) ) {
+            noiseType_i = kParamNoiseTypeDefault; // (the default, for a value out of range)
+        }
         NoiseTypeEnum noiseType = (NoiseTypeEnum)noiseType_i;
         bool isfbm = (noiseType == eNoiseTypeFBM) || (noiseType == eNoiseTypeTurbulence)
 #ifdef SENOISE_VORONOI
@@ -1236,8 +1248,7 @@ SeNoisePlugin::changedParam(const InstanceChangedArgs& args,
     } else if ((paramName == kParamRampType) && (args.reason == eChangeUserEdit)) {
         int type_i;
         _type->getValue(type_i);
-        RampTypeEnum type = (RampTypeEnum)type_i;
-        bool noramp = (type == eRampTypeNone);
+        bool noramp = (type_i == eRampTypeNone); // (a value out of range is not None)
         _color0->setIsSecretAndDisabled(noramp);
         _point0->setIsSecretAndDisabled(noramp);
         _point1->setIsSecretAndDisabled(noramp);

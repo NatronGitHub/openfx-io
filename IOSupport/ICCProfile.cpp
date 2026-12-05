@@ -935,6 +935,7 @@ ICCProfilePtr
 ICCProfileParams::getProfile(double time)
 {
     _lastTime = time;
+    checkChoiceValue(_effect, *_mode, _mode->getValueAtTime(time)); // (rather than embed no profile, as getMode() gives)
     switch (getMode(time)) {
     case eICCProfileModeNone:
         return ICCProfilePtr();

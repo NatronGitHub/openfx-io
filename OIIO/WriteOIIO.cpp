@@ -404,6 +404,7 @@ public:
 private:
     virtual LayerViewsPartsEnum getPartsSplittingPreference() const OVERRIDE FINAL;
     virtual int getViewToRender() const OVERRIDE FINAL;
+    virtual void checkChoiceParams(std::optional<double> time) OVERRIDE FINAL;
     virtual void onOutputFileChanged(const string& filename, bool setColorSpace) OVERRIDE FINAL;
     virtual void refreshOutputComponentsVisibility() OVERRIDE FINAL;
 
@@ -793,9 +794,25 @@ WriteOIIOPlugin::getViewToRender() const
     } else {
         int view_i;
         _views->getValue(view_i);
+        if ( (view_i < 0) || ( view_i >= _views->getNOptions() ) ) {
+            return kGenericWriterViewDefault; // (the default, for a value out of range: checkChoiceParams())
+        }
 
         return view_i - 1;
     }
+}
+
+void
+WriteOIIOPlugin::checkChoiceParams(std::optional<double> time)
+{
+    // (read as beginEncodeParts() reads them, with getValue(); the hidden ones are not used, their visibility follows
+    // the file name)
+    for (ChoiceParam* param : { _bitDepth, _orientation, _compression, _lineOrder, _tileSize, _textureformat, _wrapMode, _parts, _views }) {
+        if ( param && !param->getIsSecret() ) {
+            checkChoiceValue(*this, *param, param->getValue());
+        }
+    }
+    GenericWriterPlugin::checkChoiceParams(time);
 }
 
 LayerViewsPartsEnum
@@ -805,6 +822,9 @@ WriteOIIOPlugin::getPartsSplittingPreference() const
         return eLayerViewsSinglePart;
     }
     int index = _parts->getValue();
+    if ( (index < 0) || ( index >= _parts->getNOptions() ) ) {
+        return eLayerViewsSinglePart; // (the default, for a value out of range: checkChoiceParams())
+    }
     string optionEnum;
     _parts->getEnum(index, optionEnum);
     if (optionEnum.empty()) {
@@ -882,9 +902,9 @@ WriteOIIOPlugin::onOutputFileChanged(const string& filename,
 {
     if (setColorSpace) {
 #ifdef OFX_IO_USING_OCIO
-        int finalBitDepth_i;
-        _bitDepth->getValue(finalBitDepth_i);
-        ETuttlePluginBitDepth finalBitDepth = getDefaultBitDepth(filename, (ETuttlePluginBitDepth)finalBitDepth_i);
+        ETuttlePluginBitDepth bitDepth = eTuttlePluginBitDepthAuto; // (the default, for a value out of range)
+        (void)ofxsChoiceToEnum(_bitDepth->getValue(), eTuttlePluginBitDepth64f, &bitDepth);
+        ETuttlePluginBitDepth finalBitDepth = getDefaultBitDepth(filename, bitDepth);
 
         // no colorspace... we'll probably have to try something else, then.
         // we set the following defaults:
@@ -1460,9 +1480,8 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         // (the compression names of the TIFF writer: OpenImageIO has no query for them either)
         bool isTIFF = strcmp(output->format_name(), "tiff") == 0;
         if (isEXR || isTIFF) {
-            int compression_i;
-            _compression->getValue(compression_i);
-            EParamCompression compression = (EParamCompression)compression_i;
+            EParamCompression compression = eParamCompressionAuto; // (the default, for a value out of range)
+            (void)ofxsChoiceToEnum(_compression->getValue(), eParamCompressionZSTD, &compression);
             hasQuality = (compression == eParamCompressionJPEG);
             hasZIP = (compression == eParamCompressionZip);
             if (isEXR) {
@@ -1720,9 +1739,8 @@ WriteOIIOPlugin::setPartWindows(const ImageOutput& output,
         spec.full_height = (int)fullHeight;
     }
     if (output.supports("tiles")) {
-        int tileSize_i;
-        _tileSize->getValue(tileSize_i);
-        EParamTileSize tileSizeE = (EParamTileSize)tileSize_i;
+        EParamTileSize tileSizeE = eParamTileSizeScanLineBased;
+        (void)ofxsChoiceToEnum(_tileSize->getValue(), eParamTileSize512, &tileSizeE);
         switch (tileSizeE) {
         case eParamTileSize64:
             spec.tile_width = (std::min)(64, spec.full_width);
@@ -1791,9 +1809,11 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     OIIO::TypeDesc oiioBitDepth;
     // size_t sizeOfChannel = 0;
     int bitsPerSample = 0;
-    int finalBitDepth_i;
-    _bitDepth->getValue(finalBitDepth_i);
-    ETuttlePluginBitDepth finalBitDepth = getDefaultBitDepth(filename, (ETuttlePluginBitDepth)finalBitDepth_i);
+    // (checkChoiceParams() checked the values, read the same way: the defaults below are for an edit since, on another
+    // thread)
+    ETuttlePluginBitDepth bitDepth = eTuttlePluginBitDepthAuto;
+    (void)ofxsChoiceToEnum(_bitDepth->getValue(), eTuttlePluginBitDepth64f, &bitDepth);
+    ETuttlePluginBitDepth finalBitDepth = getDefaultBitDepth(filename, bitDepth);
 
     switch (finalBitDepth) {
     case eTuttlePluginBitDepthAuto:
@@ -1892,16 +1912,16 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     if (!_zstdCompressionLevel->getIsSecret()) {
         _zstdCompressionLevel->getValue(zstdCompressionLevel);
     }
-    int orientation;
-    _orientation->getValue(orientation);
-    int compression_i;
-    _compression->getValue(compression_i);
+    EOutputOrientation orientation = eOutputOrientationNormal;
+    (void)ofxsChoiceToEnum(_orientation->getValue(), eOutputOrientationR90CounterClockwise, &orientation);
+    EParamCompression compressionE = eParamCompressionAuto;
+    (void)ofxsChoiceToEnum(_compression->getValue(), eParamCompressionZSTD, &compressionE);
     string compression;
-    int lineOrder_i;
-    _lineOrder->getValue(lineOrder_i);
+    EParamLineOrder lineOrderE = eParamLineOrderIncreasingY;
+    (void)ofxsChoiceToEnum(_lineOrder->getValue(), eParamLineOrderDecreasingY, &lineOrderE);
     string lineOrder;
 
-    switch ((EParamCompression)compression_i) {
+    switch (compressionE) {
     case eParamCompressionAuto: {
         // Set compression string for formats that only have a single compression type: the formats with a quality
         if (isQualityFormat(data->output->format_name())) {
@@ -1962,7 +1982,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     }
     data->zstdWrittenAsZip = isEXR && (compression == "zstd") && !oiioWritesEXRZstd();
 
-    switch ((EParamLineOrder)lineOrder_i) {
+    switch (lineOrderE) {
     case eParamLineOrderIncreasingY:
         lineOrder = "increasingY";
         break;
@@ -2052,7 +2072,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     } else if (!_zstdCompressionLevel->getIsSecret()) {
         compression += ':' + std::to_string(zstdCompressionLevel); // zstd compression level 1 to 22 range
     }
-    spec.attribute("Orientation", orientation + 1);
+    spec.attribute("Orientation", static_cast<int>(orientation) + 1);
     if (isEXR && !lineOrder.empty()) {
         spec.attribute("openexr:lineOrder", lineOrder);
     }
@@ -2323,11 +2343,11 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             persistentErrorAndThrow(*this, err);
         }
     }
-    int textureformat_i = eParamTextureformatNone;
+    EParamTextureformat textureformat = eParamTextureformatNone;
     if (supportsTextureOutput(*data->output)) {
-        _textureformat->getValue(textureformat_i);
+        (void)ofxsChoiceToEnum(_textureformat->getValue(), eParamTextureformatShadow, &textureformat);
     }
-    if (textureformat_i != eParamTextureformatNone) {
+    if (textureformat != eParamTextureformatNone) {
         // Textures are written by ImageBufAlgo::make_texture() in encodePart(), which
         // creates the tiled, MIP-mapped file itself.
         if (data->specs.size() != 1) {
@@ -2341,7 +2361,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             const char* const wrapMode = ((wrapMode_i >= 0) && (wrapMode_i <= eParamWrapModeMirror)) ? kWrapModes[wrapMode_i] : kWrapModes[eParamWrapModeBlack];
             data->textureWrapModes = string(wrapMode) + ',' + wrapMode;
         }
-        switch ((EParamTextureformat)textureformat_i) {
+        switch (textureformat) {
         case eParamTextureformatLatLong:
             data->textureMode = ImageBufAlgo::MakeTxEnvLatl;
             break;

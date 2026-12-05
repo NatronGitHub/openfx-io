@@ -345,6 +345,14 @@ protected:
     virtual bool isOutputFrameVarying() const { return false; }
 
     /**
+     * @brief Fails the render with an error (checkChoiceValue()) if a Choice param that selects what is rendered has a
+     * value at time that is not one of its options, as a project or a script can set: no other option is rendered in
+     * its place. The other actions use a default option (ofxsChoiceToEnum()). A reader that overrides it checks its
+     * own Choice params, then calls this one.
+     **/
+    virtual void checkChoiceParams(double time);
+
+    /**
      * @brief The time of the render action being processed (RenderArguments::time), in host time.
      * Only meaningful when called from decode() or decodePlane() (it is 0 otherwise). Unlike their
      * `time` argument, which is the time in the file sequence (constant for a held still image),

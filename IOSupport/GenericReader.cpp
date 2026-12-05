@@ -30,7 +30,7 @@
 #include <cmath>
 #include <cstddef> // std::ptrdiff_t
 #include <cstring> // memset
-#include <iterator> // std::advance
+#include <iterator> // std::advance, std::size()
 #include <memory>
 #include <sstream>
 #include <vector>
@@ -116,6 +116,36 @@ enum FrameModeEnum {
     eFrameModeStartingTime,
     eFrameModeTimeOffset,
 };
+
+// The Frame Mode option value, or the default (Starting Time) for a value out of range
+static FrameModeEnum
+frameModeOption(int value)
+{
+    FrameModeEnum frameMode = eFrameModeStartingTime;
+    (void)ofxsChoiceToEnum(value, eFrameModeTimeOffset, &frameMode);
+
+    return frameMode;
+}
+
+// The Before or After option value, or the default (Hold) for a value out of range (checkChoiceParams())
+static GenericReaderPlugin::BeforeAfterEnum
+beforeAfterOption(int value)
+{
+    GenericReaderPlugin::BeforeAfterEnum choice = GenericReaderPlugin::eBeforeAfterHold;
+    (void)ofxsChoiceToEnum(value, GenericReaderPlugin::eBeforeAfterError, &choice);
+
+    return choice;
+}
+
+// The premultiplication option value, or the default (PreMultiplied) for a value out of range (checkChoiceParams())
+static PreMultiplicationEnum
+premultOption(int value)
+{
+    PreMultiplicationEnum premult = eImagePreMultiplied;
+    (void)ofxsChoiceToEnum(value, eImageUnPreMultiplied, &premult);
+
+    return premult;
+}
 
 #define kParamFrameModeOptionStartingTime "Starting Time", "Set at what output frame the first sequence frame is output. The sequence frame designated by the firstFrame parameter is output at frame timeOffset.", "startingTime"
 #define kParamFrameModeOptionTimeOffset "Time Offset", "Set an offset to be applied as a number of frames. The sequence frame designated by the firstFrame parameter is output at frame firstFrame+timeOffset.", "timeOffset"
@@ -388,11 +418,7 @@ GenericReaderPlugin::refreshSubLabel(OfxTime time)
 void
 GenericReaderPlugin::restoreStateFromParams()
 {
-    int frameMode_i;
-
-    _frameMode->getValue(frameMode_i);
-    FrameModeEnum frameMode = FrameModeEnum(frameMode_i);
-    switch (frameMode) {
+    switch ( frameModeOption( _frameMode->getValue() ) ) {
     case eFrameModeStartingTime: // starting frame
         _startingTime->setIsSecretAndDisabled(false);
         _timeOffset->setIsSecretAndDisabled(true);
@@ -537,7 +563,7 @@ GenericReaderPlugin::syncTimeParams()
 {
     // only set a param if it changes, so that the instance is not modified for nothing
     const int firstFrame = _firstFrame->getValue();
-    if (static_cast<FrameModeEnum>(_frameMode->getValue()) == eFrameModeTimeOffset) {
+    if (frameModeOption( _frameMode->getValue() ) == eFrameModeTimeOffset) {
         // the user sees and sets the time offset: keep it (#260)
         const int startingTime = firstFrame + _timeOffset->getValue();
         if (_startingTime->getValue() != startingTime) {
@@ -719,17 +745,13 @@ GenericReaderPlugin::getSequenceTime(double t,
         return eGetSequenceTimeWithinSequence;
     } else if (*sequenceTime < sequenceTimeDomain.min) {
         /////if we're before the first frame
-        int beforeChoice_i;
-        _beforeFirst->getValue(beforeChoice_i);
-        BeforeAfterEnum beforeChoice = BeforeAfterEnum(beforeChoice_i);
+        const BeforeAfterEnum beforeChoice = beforeAfterOption( _beforeFirst->getValue() );
 
         return getSequenceTimeBefore(sequenceTimeDomain, beforeChoice, sequenceTime);
     } else {
         assert(*sequenceTime > sequenceTimeDomain.max); /// the time given is after the sequence
         /////if we're after the last frame
-        int afterChoice_i;
-        _afterLast->getValue(afterChoice_i);
-        BeforeAfterEnum afterChoice = BeforeAfterEnum(afterChoice_i);
+        const BeforeAfterEnum afterChoice = beforeAfterOption( _afterLast->getValue() );
 
         return getSequenceTimeAfter(sequenceTimeDomain, afterChoice, sequenceTime);
     }
@@ -754,7 +776,8 @@ GenericReaderPlugin::getFilenameAtSequenceTime(double time,
 {
     GetFilenameRetCodeEnum ret;
     // kParamOnMissingFrame animates: evaluate it at the host time, not at the sequence time
-    const MissingEnum missingFrame = (MissingEnum)_missingFrameParam->getValueAtTime(time);
+    MissingEnum missingFrame = eMissingError; // (the default, for a value out of range: checkChoiceParams())
+    (void)ofxsChoiceToEnum(_missingFrameParam->getValueAtTime(time), eMissingBlack, &missingFrame);
     string filename0;
     bool filenameGood = true;
     int offset = 0;
@@ -1631,6 +1654,7 @@ GenericReaderPlugin::render(const RenderArguments& args)
 
         return;
     }
+    checkChoiceParams(args.time);
 
     assert(kSupportsRenderScale || (args.renderScale.x == 1. && args.renderScale.y == 1.));
     /// The image will have the appropriate size since we support the render scale (multi-resolution)
@@ -2005,13 +2029,8 @@ GenericReaderPlugin::render(const RenderArguments& args)
             } else if (remappedComponents == ePixelComponentAlpha) {
                 filePremult = outputPremult = eImagePreMultiplied;
             } else if ((it->comps == ePixelComponentRGBA) || (isCustom && isColor && (remappedComponents == ePixelComponentRGBA))) {
-                int premult_i;
-                _filePremult->getValue(premult_i);
-                filePremult = (PreMultiplicationEnum)premult_i;
-
-                int oPremult_i;
-                _outputPremult->getValue(oPremult_i);
-                outputPremult = (PreMultiplicationEnum)oPremult_i;
+                filePremult = premultOption( _filePremult->getValue() );
+                outputPremult = premultOption( _outputPremult->getValue() );
             }
 
             // we have to do the final premultiplication if:
@@ -2561,7 +2580,7 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
         _lastFrame->setDefault(oLast);
 
         _startingTime->setDefault(oFirst);
-        if (static_cast<FrameModeEnum>(_frameMode->getValue()) != eFrameModeTimeOffset) {
+        if (frameModeOption( _frameMode->getValue() ) != eFrameModeTimeOffset) {
             // Starting Time mode: the starting time is reset to the first frame, and the time offset is now 0 (#154)
             _startingTime->setValue(oFirst);
         }
@@ -2590,8 +2609,7 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
 
         _timeDomainUserSet->setValue(true);
     } else if ((paramName == kParamFrameMode) && (args.reason == eChangeUserEdit)) {
-        FrameModeEnum frameMode = (FrameModeEnum)_frameMode->getValueAtTime(time);
-        switch (frameMode) {
+        switch ( frameModeOption( _frameMode->getValueAtTime(time) ) ) {
         case eFrameModeStartingTime: // starting frame
             _startingTime->setIsSecretAndDisabled(false);
             _timeOffset->setIsSecretAndDisabled(true);
@@ -2621,7 +2639,7 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
         _timeDomainUserSet->setValue(true);
     } else if ((paramName == kParamOutputComponents) && (args.reason == eChangeUserEdit)) {
         PixelComponentEnum comps = getOutputComponents();
-        PreMultiplicationEnum premult = (PreMultiplicationEnum)_outputPremult->getValueAtTime(time);
+        PreMultiplicationEnum premult = premultOption( _outputPremult->getValueAtTime(time) );
         if ((comps == ePixelComponentRGB) && (premult != eImageOpaque)) {
             // RGB is always opaque
             _outputPremult->setValue(eImageOpaque);
@@ -2630,7 +2648,7 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
             _outputPremult->setValue(eImagePreMultiplied);
         }
     } else if ((paramName == kParamOutputPremult) && (args.reason == eChangeUserEdit)) {
-        PreMultiplicationEnum premult = (PreMultiplicationEnum)_outputPremult->getValueAtTime(time);
+        PreMultiplicationEnum premult = premultOption( _outputPremult->getValueAtTime(time) );
         PixelComponentEnum comps = getOutputComponents();
         // reset to authorized values if necessary
         if ((comps == ePixelComponentRGB) && (premult != eImageOpaque)) {
@@ -2684,10 +2702,34 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
 #endif
 } // GenericReaderPlugin::changedParam
 
+void
+GenericReaderPlugin::checkChoiceParams(double time)
+{
+    // (read as the render reads them: On Missing Frame at the render's time, the others with getValue(); the hidden
+    // ones are not used)
+    if ( !_missingFrameParam->getIsSecret() ) {
+        checkChoiceValue(*this, *_missingFrameParam, _missingFrameParam->getValueAtTime(time));
+    }
+    for (ChoiceParam* param : { _beforeFirst, _afterLast, _outputComponents, _filePremult, _outputPremult }) {
+        if ( param && !param->getIsSecret() ) {
+            checkChoiceValue(*this, *param, param->getValue());
+        }
+    }
+}
+
 PixelComponentEnum
 GenericReaderPlugin::getOutputComponents() const
 {
-    int outputComponents_i = _outputComponents->getValue();
+    const int outputComponents_i = _outputComponents->getValue();
+    // (the table ends with ePixelComponentNone; a value out of range is the default, the first option:
+    // checkChoiceParams())
+    int n = 0;
+    while ( ( n < static_cast<int>(std::size(_outputComponentsTable) - 1) ) && (_outputComponentsTable[n] != ePixelComponentNone) ) {
+        ++n;
+    }
+    if ( (outputComponents_i < 0) || (outputComponents_i >= n) ) {
+        return _outputComponentsTable[0];
+    }
 
     return _outputComponentsTable[outputComponents_i];
 }
@@ -2720,12 +2762,8 @@ GenericReaderPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
     bool gotSequenceTimeDomain = getSequenceTimeDomainInternal(sequenceTimeDomain, false);
 
     if (sequenceTimeDomain.min == sequenceTimeDomain.max) {
-        int beforeChoice_i;
-        _beforeFirst->getValue(beforeChoice_i);
-        BeforeAfterEnum beforeChoice = BeforeAfterEnum(beforeChoice_i);
-        int afterChoice_i;
-        _afterLast->getValue(afterChoice_i);
-        BeforeAfterEnum afterChoice = BeforeAfterEnum(afterChoice_i);
+        const BeforeAfterEnum beforeChoice = beforeAfterOption( _beforeFirst->getValue() );
+        const BeforeAfterEnum afterChoice = beforeAfterOption( _afterLast->getValue() );
         if ((beforeChoice == eBeforeAfterHold) && (afterChoice == eBeforeAfterHold)) {
             frameVarying = false;
         }
@@ -2739,9 +2777,7 @@ GenericReaderPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
     PixelComponentEnum outputComponents = getOutputComponents();
     clipPreferences.setClipComponents(*_outputClip, outputComponents);
 
-    int premult_i;
-    _outputPremult->getValue(premult_i);
-    PreMultiplicationEnum premult = (PreMultiplicationEnum)premult_i;
+    PreMultiplicationEnum premult = premultOption( _outputPremult->getValue() );
     switch (outputComponents) {
     case ePixelComponentAlpha:
         // (the Output Components menu has only the supported components: kOfxStatFailed, which OFX 1.5.1 lists for

@@ -663,7 +663,9 @@ OCIOCDLTransformPlugin::getProcessor(OfxTime time)
     if (!result.grade) {
         persistentErrorAndThrow(*this, result.error);
     }
+    // (the render fails on a Choice value out of range, rather than apply another option)
     const int directioni = _direction->getValueAtTime(time);
+    checkChoiceValue(*this, *_direction, directioni);
 
     return processorOrFail([&] { return processorForGrade(*result.grade, directioni); });
 } // OCIOCDLTransformPlugin::getProcessor

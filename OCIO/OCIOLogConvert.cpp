@@ -427,7 +427,9 @@ OCIOLogConvertPlugin::copyPixelData(bool unpremult,
 OCIO::ConstProcessorRcPtr
 OCIOLogConvertPlugin::getProcessor(OfxTime time)
 {
+    // (the render fails on a Choice value out of range, rather than apply another option)
     const int mode_i = _mode->getValueAtTime(time);
+    checkChoiceValue(*this, *_mode, mode_i);
 
     const OCIO::ConstConfigRcPtr config = _config.get();
     if (!config) {

@@ -173,6 +173,9 @@ public:
      * Any derived implementation must call GenericReaderPlugin::restoreStateFromParams() first
      **/
     virtual void restoreStateFromParams() OVERRIDE FINAL;
+    virtual void checkChoiceParams(double time) OVERRIDE FINAL;
+    // the Color Matrix and Color Range of file: their options, or Auto for a value out of range (checkChoiceParams())
+    void setColorOverrides(FFmpegFile& file) const;
 
 private:
     // Sets the Start Timecode param from the file (see ReadFFmpeg.cpp)
@@ -254,6 +257,25 @@ ReadFFmpegPlugin::~ReadFFmpegPlugin()
     // factory, which outlives every instance (kOfxActionUnload: "all instances of a plugin have been destroyed"), and
     // is keyed by this address, which a later instance may reuse (issue #290).
     _manager.clear(this);
+}
+
+void
+ReadFFmpegPlugin::checkChoiceParams(double time)
+{
+    // (read as setColorOverrides() reads them)
+    checkChoiceValue(*this, *_colorMatrix, _colorMatrix->getValue());
+    checkChoiceValue(*this, *_colorRange, _colorRange->getValue());
+    GenericReaderPlugin::checkChoiceParams(time);
+}
+
+void
+ReadFFmpegPlugin::setColorOverrides(FFmpegFile& file) const
+{
+    FFmpegFile::ColorMatrixEnum colorMatrix = FFmpegFile::eColorMatrixAuto;
+    (void)ofxsChoiceToEnum(_colorMatrix->getValue(), FFmpegFile::eColorMatrixRec2020, &colorMatrix);
+    FFmpegFile::ColorRangeEnum colorRange = FFmpegFile::eColorRangeAuto;
+    (void)ofxsChoiceToEnum(_colorRange->getValue(), FFmpegFile::eColorRangeFull, &colorRange);
+    file.setColorOverrides(colorMatrix, colorRange);
 }
 
 /**
@@ -432,7 +454,7 @@ ReadFFmpegPlugin::frameInfo(double time)
         return "No frame of " + filename + at.str() + " (Before/After: black or error).";
     }
     // (as decode() does)
-    file->setColorOverrides((FFmpegFile::ColorMatrixEnum)_colorMatrix->getValue(), (FFmpegFile::ColorRangeEnum)_colorRange->getValue());
+    setColorOverrides(*file);
 
     return "File: " + filename + '\n' + file->getFrameInfo(streamIndexForView(0), (int)sequenceTime, loadNearestFrame(getMissingFrame(time)));
 }
@@ -568,7 +590,7 @@ ReadFFmpegPlugin::decode(const string& filename,
     // the stream of the view, passed to each call: the file is shared by the renders of all the views (#291)
     const int streamIndex = streamIndexForView(view);
     // the params do not animate
-    file->setColorOverrides((FFmpegFile::ColorMatrixEnum)_colorMatrix->getValue(), (FFmpegFile::ColorRangeEnum)_colorRange->getValue());
+    setColorOverrides(*file);
 
     int width, height, frames;
     double ap;

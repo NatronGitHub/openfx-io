@@ -830,7 +830,9 @@ if(TARGET io_tests_ofx)
     # kOfxImagePropRowBytes; OFX14_ROWBYTES) and must give the same output in each layout (#456), in the OFX 1.4-only and
     # full hosts; with AddressSanitizer and UBSan's pointer-overflow check, stopping at the first error (none with MinGW,
     # which has neither)
-    set(_io_rowbytes_san ${_io_asan} -fsanitize=pointer-overflow -fno-sanitize-recover=pointer-overflow)
+    # (and UBSan's enum check, for test-ofx14-choices: an out-of-range value loaded from an enum, as a Choice value cast
+    # without a range check gives)
+    set(_io_rowbytes_san ${_io_asan} -fsanitize=pointer-overflow,enum -fno-sanitize-recover=pointer-overflow,enum)
     io_test_program(ofx14_host_test_rowbytes OFX THREADS SOURCES ${_io_ofx14_srcs}
                     DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_ofx14_incs} SANITIZE ${_io_rowbytes_san} LIBS ${_io_ofx14_libs})
     set(_p $<TARGET_FILE:ofx14_host_test_rowbytes>)
@@ -838,6 +840,12 @@ if(TARGET io_tests_ofx)
     io_test(test-ofx14-rowbytes DIR "${B}/.ofx14rowbytes" ENV ${_io_rowbytes_env} COMMAND ${_p} "${B}/.ofx14rowbytes")
     io_test(test-ofx14-rowbytes-full DIR "${B}/.ofx14rowbytesfull" ENV ${_io_rowbytes_env}
             COMMAND ${_p} --full "${B}/.ofx14rowbytesfull")
+    # test-ofx14-choices: every Choice param of every plug-in out of the range of its options (-1, the number of
+    # options, INT_MAX; OFX14_CHOICES), as a project or a script can set it, in the full host, with the same
+    # sanitizers (UBSan's enum check too): no action may crash; each succeeds (with a valid option) or fails with an
+    # error message, and the render of every visible Choice param fails, except those of kChoiceMayRender
+    io_test(test-ofx14-choices DIR "${B}/.ofx14choices" ENV "${_io_ocio_env}" "${_io_asan_env}"
+            "UBSAN_OPTIONS=print_stacktrace=1 $ENV{UBSAN_OPTIONS}" OFX14_CHOICES=1 COMMAND ${_p} --full "${B}/.ofx14choices")
 
     if(IO_TESTS_SANITIZERS AND NOT WIN32)
       # test-ofx14-scan-asan: the same with AddressSanitizer (without LeakSanitizer, as the other ASan tests: the

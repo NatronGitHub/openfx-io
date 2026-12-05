@@ -191,6 +191,9 @@ enum RawOutputColorEnum {
     eRawOutputColorXYZ,
 #if LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 18, 0)
     eRawOutputColorACES,
+    eRawOutputColorLast = eRawOutputColorACES, // (the last option, for ofxsChoiceToEnum())
+#else
+    eRawOutputColorLast = eRawOutputColorXYZ,
 #endif
 };
 
@@ -375,6 +378,7 @@ public:
      * Any derived implementation must call GenericReaderPlugin::restoreStateFromParams() first
      **/
     virtual void restoreStateFromParams() OVERRIDE FINAL;
+    virtual void checkChoiceParams(double time) OVERRIDE FINAL;
 
 private:
     virtual bool isIdentity(const OFX::IsIdentityArguments& args, OFX::Clip*& identityClip, double& identityTime, int& view, std::string& plane) OVERRIDE FINAL;
@@ -658,6 +662,9 @@ ReadOIIOPlugin::changedParam(const InstanceChangedArgs& args,
     } else if (_outputLayerString && (paramName == kParamChannelOutputLayer)) {
         int index;
         _outputLayer->getValue(index);
+        if ( (index < 0) || ( index >= _outputLayer->getNOptions() ) ) {
+            return; // (a value out of range selects no layer: the render fails, "Failure to find requested layer")
+        }
         string optionName;
         _outputLayer->getOption(index, optionName);
         if (args.reason == eChangeUserEdit) {
@@ -879,7 +886,7 @@ ReadOIIOPlugin::buildOutputLayerMenu(const vector<ImageSpec>& subimages)
         }
         if (foundOption != -1) {
             _outputLayer->setValue(foundOption);
-        } else {
+        } else if (!options.empty()) { // (an empty menu has no first option: the params are kept)
             // (ReadOIIO 2.0, in Natron 2.5.0, named every Color layer of one channel "Color.Alpha": that option is
             // now Color.Y, Color.R...)
             const bool colorAlphaGone = (valueStr == kReaderColorLayer ".Alpha") && (_outputLayerMenu[0].first == kReaderColorLayer)
@@ -977,6 +984,14 @@ ReadOIIOPlugin::getSpecs(const string& filename,
             return;
         }
     }
+}
+
+void
+ReadOIIOPlugin::checkChoiceParams(double time)
+{
+    // (the Output Layer fails in decodePlane(); the raw params use their defaults, see getConfig())
+    checkChoiceValue(*this, *_edgePixels, _edgePixels->getValue()); // (read as decodePlane() reads it)
+    GenericReaderPlugin::checkChoiceParams(time);
 }
 
 /**
@@ -1427,7 +1442,10 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
 
     // Check to see if the user has explicitly set the output colorspace primaries
     const char* cs = NULL;
-    RawOutputColorEnum rawOutputColor = (RawOutputColorEnum)_rawOutputColor->getValue();
+    // (these fixed menus use their defaults for a value out of range, rather than fail the render: they apply only to
+    // raw files, and are visible for every file)
+    RawOutputColorEnum rawOutputColor = eRawOutputColorSRGB;
+    (void)ofxsChoiceToEnum(_rawOutputColor->getValue(), eRawOutputColorLast, &rawOutputColor);
     switch (rawOutputColor) {
     case eRawOutputColorRaw:
         cs = "raw";
@@ -1464,7 +1482,8 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
     //    (always), for other files only if use_camera_wb is set.
     // 3: use embedded color data (if present) regardless of white
     //    balance setting.
-    RawUseCameraMatrixEnum rawUseCameraMatrix = (RawUseCameraMatrixEnum)_rawUseCameraMatrix->getValue();
+    RawUseCameraMatrixEnum rawUseCameraMatrix = eRawUseCameraMatrixDefault;
+    (void)ofxsChoiceToEnum(_rawUseCameraMatrix->getValue(), eRawUseCameraMatrixForce, &rawUseCameraMatrix);
     switch (rawUseCameraMatrix) {
     case eRawUseCameraMatrixNone:
         config->attribute("raw:use_camera_matrix", 0);
@@ -1505,7 +1524,8 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
     // This is possible because the blue pixels tends to saturate less quickly than the greens and the reds. digiKam/dcraw will try to reconstruct the missing green and red colors from the remaining none saturated blue pixels. Of course here everything is a question of tradeoff between how much color or white you want.
 
     // If you select Reconstruct as the option, you will be given the choice to set a level. A value of 3 is a compromise and can/should be adapted on a per image basis.
-    RawHighlightModeEnum rawHighlightMode = (RawHighlightModeEnum)_rawHighlightMode->getValue();
+    RawHighlightModeEnum rawHighlightMode = eRawHighlightModeClip;
+    (void)ofxsChoiceToEnum(_rawHighlightMode->getValue(), eRawHighlightModeRebuild, &rawHighlightMode);
     if (rawHighlightMode != eRawHighlightModeClip) {
         if (rawHighlightMode != eRawHighlightModeRebuild) {
             config->attribute("raw:HighlightMode", (int)rawHighlightMode);
@@ -1526,8 +1546,9 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
     // will silently use option 3 - AHD.
     int rawDemosaic = _rawDemosaic->getValue();
     const char* d = NULL;
-    // out-of-range values (e.g. from a project saved with another LibRaw build) use AHD
-    RawDemosaicEnum demosaic = (rawDemosaic >= 0 && rawDemosaic < eRawDemosaicCount) ? libraw_demosaic[rawDemosaic] : eRawDemosaicAHD;
+    // out-of-range values (e.g. from a project saved with another LibRaw build) use AHD: libraw_demosaic[] holds the
+    // options of the menu, which may be fewer than eRawDemosaicCount (the entries after them are 0, None)
+    RawDemosaicEnum demosaic = ((rawDemosaic >= 0) && (rawDemosaic < _rawDemosaic->getNOptions()) && (rawDemosaic < eRawDemosaicCount)) ? libraw_demosaic[rawDemosaic] : eRawDemosaicAHD;
     switch (demosaic) {
     case eRawDemosaicNone:
         d = "none";
@@ -2238,12 +2259,9 @@ ReadOIIOPlugin::decodePlane(const string& filename,
         // The image of this file is its frame bounds, as getFrameBounds() computes them, which include the black
         // padding (that black is in the RoD: for an Opaque file, its alpha is 1, as elsewhere in the RoD). Out of
         // them, e.g. if the file was rewritten smaller since getFrameBounds(), the black is transparent.
-        EdgePixelsEnum edgePixelsMode;
-        {
-            int edgeMode_i;
-            _edgePixels->getValue(edgeMode_i);
-            edgePixelsMode = (EdgePixelsEnum)edgeMode_i;
-        }
+        EdgePixelsEnum edgePixelsMode = eEdgePixelsAuto;
+        // (checkChoiceParams() checked it, read the same way: the default is for an edit since, on another thread)
+        (void)ofxsChoiceToEnum(_edgePixels->getValue(), eEdgePixelsBlack, &edgePixelsMode);
         OfxRectI fileBounds, fileFormat;
         getFrameBoundsOfSpecs(subimages, offsetNegativeDisplayWindow, edgePixelsMode, &fileBounds, &fileFormat);
         OfxRectI fileWindow;
@@ -2542,12 +2560,8 @@ ReadOIIOPlugin::getFrameBounds(const string& filename,
     bool offsetNegativeDisplayWindow;
     _offsetNegativeDispWindow->getValue(offsetNegativeDisplayWindow);
 
-    EdgePixelsEnum edgePixelsMode;
-    {
-        int edgeMode_i;
-        _edgePixels->getValue(edgeMode_i);
-        edgePixelsMode = (EdgePixelsEnum)edgeMode_i;
-    }
+    EdgePixelsEnum edgePixelsMode = eEdgePixelsAuto;
+    (void)ofxsChoiceToEnum(_edgePixels->getValue(), eEdgePixelsBlack, &edgePixelsMode); // (a value out of range: the default)
 
     const string windowsError = subimagesWindowsError(specs, offsetNegativeDisplayWindow, filename);
     if (!windowsError.empty()) {

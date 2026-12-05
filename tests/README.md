@@ -22,7 +22,7 @@ of runs shares a name prefix (`test-<name>`, plus a suffix for each further run:
 `test-ocio-static-params`; `test-ofx14`, `test-ofx14-11`, `test-ofx14-gl`, `test-ofx14-resolve`, `test-ofx14-full`, `test-ofx14-no-ocio`,
 `test-ofx14-11-setvalue`, `test-ofx14-full-setvalue`, `test-ofx14-full-setvalue-create`, `test-ofx14-full-overlays`,
 `test-ofx14-overlays-glctx` and `test-ofx14-full-overlays-glctx` (macOS, and Linux with `OpenGL::EGL`), `test-ofx14-scale075` and
-`test-ofx14-scale05` are `test-ofx14`; `test-ofx14-scan` and `test-ofx14-scan-full` are `test-ofx14-scan`; `test-ofx14-rowbytes` and `test-ofx14-rowbytes-full` are `test-ofx14-rowbytes`;
+`test-ofx14-scale05` are `test-ofx14`; `test-ofx14-scan` and `test-ofx14-scan-full` are `test-ofx14-scan`; `test-ofx14-rowbytes`, `test-ofx14-rowbytes-full` and `test-ofx14-choices` are `test-ofx14-rowbytes`;
 `test-runscript-win32` (MS Windows only), `test-runscript-output` and `test-runscript-render` (POSIX only) are
 `test-runscript`). A test is only added if the bundle has the plug-ins
 it links (e.g. `test-seexpr`, with the SeExpr of the build). The programs run in `build/tests`, where they write their
@@ -152,7 +152,8 @@ test-reader-window-host # the same readers and ReadFFmpeg in a host built on ope
 test-ofx14    # every plug-in described, instantiated and rendered in an OFX 1.4-only host (and the full host); half float images that a filter or reader didn't declare fail with kOfxStatFailed and a message (#494); a reversed render window fails or renders nothing (#545)
 test-ofx14-scan # the same after a plug-in scan (Load, Describe, then Unload of every plug-in, openfx #174)
 test-ofx14-scan-asan # the same, built with AddressSanitizer
-test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow check (#456)
+test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow and enum checks (#456)
+test-ofx14-choices # every Choice param of every plug-in out of its range (-1, its number of options, INT_MAX), with ASan and UBSan's enum check: no crash; the render fails with an error where the option selects what is rendered or written (WritePNG's Bit Depth crashed, #299)
 test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
@@ -1325,7 +1326,7 @@ tested by `io-hostdemo` (CMake, `IO_HOSTDEMO_TESTS`), whose hostDemo unloads it 
 
 `test-ofx14-rowbytes` ([#456](https://github.com/NatronGitHub/openfx-io/issues/456)) runs the OFX 1.4-only and the
 full hosts with `OFX14_ROWBYTES=1`, built with [AddressSanitizer](https://clang.llvm.org/docs/AddressSanitizer.html) and
-[UBSan](https://clang.llvm.org/docs/UndefinedBehaviorSanitizer.html)'s `pointer-overflow` check (stopping at the first
+[UBSan](https://clang.llvm.org/docs/UndefinedBehaviorSanitizer.html)'s `pointer-overflow` and `enum` checks (stopping at the first
 error; neither with MinGW). "Row bytes can be negative, which allows hosts with a native top down row order
 to pass image into OFX without having to repack pixels" (`ofxImageEffect.h`, `kOfxImagePropRowBytes`), and they need
 not be packed. The source is then a pattern that differs in every row and column, alpha included (in (0, 1]), and each plug-in renders four
@@ -1340,6 +1341,27 @@ render with the same file and output colour spaces and an unpremultiplied output
 GenericReader decodes straight into the output image. The colour checks of the other runs are skipped (the source is not a constant colour). The plug-ins
 that link OpenImageIO (OIIOResize, OIIOText) are checked by their output: ASan does not see the accesses of OpenImageIO
 itself.
+
+`test-ofx14-choices` ([#299](https://github.com/NatronGitHub/openfx-io/issues/299)) runs the full host with
+`OFX14_CHOICES=1`, with the sanitizers of `test-ofx14-rowbytes` (whose UBSan `enum` check catches an out-of-range
+value loaded from an enum). A Choice param holds an int, and a project, a script or a host can give it any value: the
+OFX spec doesn't ask the host to keep it in the range of the options (`ofxParam.h`, `kOfxParamTypeChoice`), and setting
+WritePNG's Bit Depth to 2 from a script (it has 2 options, 0 and 1) crashed in `WritePNGPlugin::encode()`, which wrote
+16-bit samples into a buffer of 8-bit ones. After each plug-in's render, each of its Choice params in turn gets -1, its
+number of options and INT_MAX, then an InstanceChanged on it, GetClipPreferences, GetRegionOfDefinition, IsIdentity
+and a sequence render of one frame. No action may crash, and each one succeeds or fails with `kOfxStatFailed` and an
+error message. The plug-ins check the Choice params that select what is rendered or written, read as the render reads
+them, at the start of the render (and of a writer's beginSequenceRender, the params that its beginEncode() reads), or
+where the render reads them, and fail with an error such as WritePNG's "Depth: the value 2 is not one of its options
+(0 to 1)." rather than render or write another option (`checkChoiceValue()` in `IOSupport/IOUtility.h`); the other
+actions use a default option (`ofxsChoiceToEnum()`). The render of every visible Choice param must fail so, except
+those of `kChoiceMayRender`, each listed with its reason (they select nothing that is rendered: the Frame Range, the
+colorspace menus that mirror their string params, ReadOIIO's raw params, fixed menus that apply only to raw files...).
+The hidden params are not used (e.g. WriteFFmpeg's DNxHD Codec Profile with the default codec), and may render.
+RunScript is also run with one argument, whose Type must then fail the render, and its Number of Parameters (an int
+param) set to 11 and -1 must fail it too; SeNoise is also run with the Voronoi Noise Type, whose Voronoi Type must fail
+the render whatever its visibility (the render checks it where it reads it). `test.ocio` has an identity look, so that
+OCIOLookTransform's Look menu is checked. Then the params are restored, and the render must succeed again.
 
 ### 1g. `test-exr` — ReadEXR (#123)
 
@@ -2282,7 +2304,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `oiio_edge_test.cpp`        | OIIOResize and OIIOText with degenerate inputs and images they can't render, OIIOResize's size set before the Source is connected (`test-oiio-edge`). |
 | `oiio_threadpool_test.cpp`  | OpenImageIO's thread pool, started and stopped by the OIIO plug-ins' instances, loads and unloads, also from several threads (`test-oiio-threads`, `test-oiio-threads-tsan`, #118, #250, #256). |
 | `ocio_static_params_test.cpp` | The OCIO colorspace params and the like don't animate (#544): descriptors, keys of an old project, menus, Swap Colorspaces, with a Natron-like param suite (`test-ocio-static-params`). |
-| `ofx14_host_test.cpp`       | Every plug-in in an OFX 1.4-only host, and in the full host (`test-ofx14`, `test-ofx14-rowbytes`). |
+| `ofx14_host_test.cpp`       | Every plug-in in an OFX 1.4-only host, and in the full host (`test-ofx14`, `test-ofx14-rowbytes`, `test-ofx14-choices`). |
 | `runscript_output_test.cpp` | RunScript's stderr line splitting (`test-runscript`, all systems). |
 | `runscript_render_test.cpp` | RunScript's render: an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), a short write of the script file (RLIMIT_FSIZE of 64 bytes) fails the render with "cannot write the script" instead of running the truncated script, and a script file that can't be created (RLIMIT_NOFILE) with "cannot create the script file" (`test-runscript`, POSIX only). |
 | `runscript_win32_test.cpp`  | RunScript on MS Windows: quoting, program/batch/shebang launch, abort, the child's environment block sorted, WSL's bash.exe skipped by `#!bash` and rejected by its full path, also through an alias of the system directory (`System32\.`, `..`, `\\?\`, and an 8.3 name when it differs, which it does not on a standard install), which a Unix-style name skips in the PATH too (#131). The rest of #131: a line of stderr that is not valid UTF-8 is read in the OEM code page (`stderrLineToUtf8()`, and a batch file's `echo`, skipped if the OEM code page is not 437, 850 or 858), and is unchanged after `chcp 65001`; the private directory is removed with a file, a read-only file, a subdirectory and a junction that the script wrote in it, and the junction's target is kept; `removeStaleDirectories()` removes the private directory of a process that has exited, with a junction in it removed itself, and keeps a directory with an inherited DACL, a junction named `runscript<pid>_*`, the current process's directory and that of another running process (the exited process's handle is kept open until the check, so that its id is not reused) (skipped if the temporary directory has no ACLs); and each allowed Windows PowerShell 5.1 option (its shortest form, full name, `/` dash, other case) runs the script with `-File` in the real `powershell.exe`, with the arguments as literal strings, while the other options (a typo, `--name`, a Unicode dash, a missing value, a bare word, `-NoExit`, `-Version`, ...) are an error and run nothing, as is a control character (a NUL) on the shebang line. The check of the private directory after it is opened has only its normal path tested (#131): an owner mismatch and a junction in its place need a second account, and the skip on a file system without ACLs (FAT, exFAT) and the removal after a failed query need another file system or a failing system call (`test-runscript`, MS Windows only). |

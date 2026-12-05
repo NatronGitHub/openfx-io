@@ -668,7 +668,11 @@ OCIODisplayPlugin::getProcessor(OfxTime time)
     string inputSpace;
 
     _ocio->getInputColorspaceAtTime(time, inputSpace);
-    ChannelSelectorEnum channel = (ChannelSelectorEnum)_channel->getValueAtTime(time);
+    // (the render fails on a Choice value out of range, rather than apply another option)
+    ChannelSelectorEnum channel = eChannelSelectorRGB;
+    const int channel_i = _channel->getValueAtTime(time);
+    checkChoiceValue(*this, *_channel, channel_i);
+    (void)ofxsChoiceToEnum(channel_i, eChannelSelectorLuminance, &channel);
     string display;
     _display->getValueAtTime(time, display);
     string view;
@@ -1066,7 +1070,10 @@ OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
         _displayChoice->getValue(displayIndex);
         string displayOld;
         _display->getValue(displayOld);
-        assert(0 <= displayIndex && displayIndex < config->getNumDisplays());
+        // (the entries of the menu; a value out of range keeps the display)
+        if ((displayIndex < 0) || (displayIndex >= config->getNumDisplays())) {
+            return;
+        }
         string display = config->getDisplay(displayIndex);
         // avoid an infinite loop on bad hosts (for examples those which don't set args.reason correctly)
         if (display != displayOld) {

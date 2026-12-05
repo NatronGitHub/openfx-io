@@ -1982,6 +1982,11 @@ private:
     virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
     virtual void changedClip(const InstanceChangedArgs& args, const string& clipName) OVERRIDE FINAL;
     virtual void onOutputFileChanged(const string& filename, bool setColorSpace) OVERRIDE FINAL;
+    virtual void checkChoiceParams(std::optional<double> time) OVERRIDE FINAL;
+    // the options of these Choice params, or their defaults for a value out of range (checkChoiceParams())
+    FieldOrderEnum fieldOrderOption() const;
+    DNxHDCodecProfileEnum dnxhdCodecProfileOption() const;
+    CRFEnum crfOption() const;
     /** @brief The sync private data action, called when the effect needs to sync any private data to persistent parameters */
     virtual void syncPrivateData(void) OVERRIDE FINAL
     {
@@ -2936,6 +2941,48 @@ const EncoderRateControl kEncoderRateControl[] = {
 };
 } // namespace
 
+void
+WriteFFmpegPlugin::checkChoiceParams(std::optional<double> time)
+{
+    // (read as beginEncode() reads them, with getValue(); the visibility of the hidden ones follows the Codec, which
+    // doesn't animate)
+    // (not the Codec: a project may select it by its codecShortName, out of the menu of this FFmpeg build, see
+    // selectedCodec(); the hidden ones are not used)
+    for (ChoiceParam* param : { _format, _fieldOrder, _prefPixelCoding, _prefBitDepth, _dnxhdCodecProfile, _encodeVideoRange, _hapFormat, _crf, _x26xSpeed }) {
+        if ( param && !param->getIsSecret() ) {
+            checkChoiceValue(*this, *param, param->getValue());
+        }
+    }
+    GenericWriterPlugin::checkChoiceParams(time);
+}
+
+FieldOrderEnum
+WriteFFmpegPlugin::fieldOrderOption() const
+{
+    FieldOrderEnum fieldOrder = eFieldOrderProgressive;
+    (void)ofxsChoiceToEnum(_fieldOrder->getValue(), eFieldOrderBFF, &fieldOrder);
+
+    return fieldOrder;
+}
+
+DNxHDCodecProfileEnum
+WriteFFmpegPlugin::dnxhdCodecProfileOption() const
+{
+    DNxHDCodecProfileEnum profile = eDNxHDCodecProfileHR444;
+    (void)ofxsChoiceToEnum(_dnxhdCodecProfile->getValue(), eDNxHDCodecProfileHR444YUV, &profile);
+
+    return profile;
+}
+
+CRFEnum
+WriteFFmpegPlugin::crfOption() const
+{
+    CRFEnum crf = eCRFMedium;
+    (void)ofxsChoiceToEnum(_crf->getValue(), eCRFLowest, &crf);
+
+    return crf;
+}
+
 // The error of a Field Order that the input or the DNxHD Codec Profile can not have (whatever the image size), or an
 // empty string (#332): an interlaced input written as progressive, an interlaced DNxHR (FFmpeg's encoder: "Interlaced
 // encoding is not supported for DNxHR profiles.", libavcodec/dnxhdenc.c:454-458 in n9.0.2), and DNxHD 440x and 36,
@@ -2943,7 +2990,7 @@ const EncoderRateControl kEncoderRateControl[] = {
 string
 WriteFFmpegPlugin::fieldOrderError() const
 {
-    const bool interlaced = ((FieldOrderEnum)_fieldOrder->getValue() != eFieldOrderProgressive);
+    const bool interlaced = (fieldOrderOption() != eFieldOrderProgressive);
     if (!interlaced) {
         if (_inputClip && (_inputClip->getFieldOrder() != eFieldNone)) {
             return string("The input is interlaced, and the ") + kParamFieldOrderLabel
@@ -2956,7 +3003,7 @@ WriteFFmpegPlugin::fieldOrderError() const
     if ((codec < 0) || (FFmpegSingleton::Instance().getCodecsIds()[codec] != AV_CODEC_ID_DNXHD)) {
         return string();
     }
-    const DNxHDCodecProfileEnum profile = (DNxHDCodecProfileEnum)_dnxhdCodecProfile->getValue();
+    const DNxHDCodecProfileEnum profile = dnxhdCodecProfileOption();
     if (isDNxHR(profile)) {
         return string("DNxHR has no interlaced profile: choose a DNxHD profile (") + AVID_DNXHD_422_220X_NAME + ", "
             + AVID_DNXHD_422_220_NAME + " or " + AVID_DNXHD_422_145_NAME + " write 1080i), or set the " + kParamFieldOrderLabel
@@ -3145,7 +3192,7 @@ WriteFFmpegPlugin::getSettingsWarnings() const
     }
     const bool alpha = alphaEnabled();
     if (!alpha && codecReplaced().empty() && (videoCodec->id != AV_CODEC_ID_RAWVIDEO)
-        && ((FieldOrderEnum)_fieldOrder->getValue() == eFieldOrderProgressive)) {
+        && (fieldOrderOption() == eFieldOrderProgressive)) {
         // (no warning)
         return string();
     }
@@ -3186,9 +3233,10 @@ WriteFFmpegPlugin::initFormat(const string* filename) const
         fmt = av_guess_format(fileSpecified ? nullptr : "mov", file, nullptr);
     } else {
         const vector<string>& formatsShortNames = FFmpegSingleton::Instance().getFormatsShortNames();
-        assert(format < (int)formatsShortNames.size());
-
-        fmt = av_guess_format(formatsShortNames[format].c_str(), nullptr, nullptr);
+        // (none for a value out of range: checkChoiceParams())
+        if ( (format > 0) && ( format < static_cast<int>( formatsShortNames.size() ) ) ) {
+            fmt = av_guess_format(formatsShortNames[format].c_str(), nullptr, nullptr);
+        }
     }
 
     return fmt;
@@ -3234,7 +3282,12 @@ WriteFFmpegPlugin::getPixelPreferences(FFmpeg::PixelCodingEnum* pixelCoding,
     // the Pref. params that replaceMissingCodec() sets, if the params still select the replacement of a missing codec
     // (a render that no main thread action preceded, #398)
     const std::optional<MissingCodecReplacement> replacement = selectedCodec().replacement;
-    switch (replacement ? replacement->pixelCoding : (PrefPixelCodingEnum)_prefPixelCoding->getValue()) {
+    // (a value out of range is the default, ePrefPixelCodingYUV422, and ePrefBitDepth8 below)
+    PrefPixelCodingEnum prefPixelCoding = ePrefPixelCodingYUV422;
+    (void)ofxsChoiceToEnum(_prefPixelCoding->getValue(), ePrefPixelCodingXYZ, &prefPixelCoding);
+    PrefBitDepthEnum prefBitDepth = ePrefBitDepth8;
+    (void)ofxsChoiceToEnum(_prefBitDepth->getValue(), ePrefBitDepth16, &prefBitDepth);
+    switch (replacement ? replacement->pixelCoding : prefPixelCoding) {
     case ePrefPixelCodingYUV420:
         *pixelCoding = FFmpeg::ePixelCodingYUV420;
         break;
@@ -3252,7 +3305,7 @@ WriteFFmpegPlugin::getPixelPreferences(FFmpeg::PixelCodingEnum* pixelCoding,
         *pixelCoding = FFmpeg::ePixelCodingXYZ;
         break;
     }
-    switch (replacement ? replacement->bitDepth : (PrefBitDepthEnum)_prefBitDepth->getValue()) {
+    switch (replacement ? replacement->bitDepth : prefBitDepth) {
     case ePrefBitDepth8:
     default:
         *bitdepth = 8;
@@ -3373,7 +3426,7 @@ string
 WriteFFmpegPlugin::fieldOrderWarnings(const AVCodec* videoCodec,
                                       AVPixelFormat target) const
 {
-    const FieldOrderEnum fieldOrder = (FieldOrderEnum)_fieldOrder->getValue();
+    const FieldOrderEnum fieldOrder = fieldOrderOption();
     if (fieldOrder == eFieldOrderProgressive) {
         return string();
     }
@@ -3465,7 +3518,7 @@ WriteFFmpegPlugin::getPixelFormatsFromList(const AVOutputFormat* fmt,
             outTargetPixelFormat = AV_PIX_FMT_YUV422P10;
         }
     } else if (AV_CODEC_ID_DNXHD == videoCodec->id) {
-        DNxHDCodecProfileEnum dnxhdCodecProfile = (DNxHDCodecProfileEnum)_dnxhdCodecProfile->getValue();
+        DNxHDCodecProfileEnum dnxhdCodecProfile = dnxhdCodecProfileOption();
         // FFmpeg's dnxhd encoder takes yuv422p (8 bit), and yuv422p10, yuv444p10 and gbrp10 (10 bit), and
         // dnxhd_encode_init() checks the pixel format of each DNxHR profile (libavcodec/dnxhdenc.c:358-390 and :1355
         // in n9.1, the same one line further in n8.0)
@@ -3789,7 +3842,7 @@ WriteFFmpegPlugin::activeRateControl(const CodecParams& p) const
 {
     ActiveRateControl rc;
     if (p.crf) {
-        rc.crfValue = (CRFEnum)_crf->getValue();
+        rc.crfValue = crfOption();
     }
     rc.crf = rc.crfValue != eCRFNone;
     rc.qscale = p.qscale && !rc.crf;
@@ -3917,7 +3970,8 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
             av_opt_set_int(avCodecContext->priv_data, "lossless", 1, 0);
         }
         if (p.x26xSpeed) {
-            X26xSpeedEnum e = (X26xSpeedEnum)_x26xSpeed->getValue();
+            X26xSpeedEnum e = eX26xSpeedMedium;
+            (void)ofxsChoiceToEnum(_x26xSpeed->getValue(), eX26xSpeedVeryslow, &e);
             const char* preset = nullptr;
             switch (e) {
             case eX26xSpeedUltrafast:
@@ -4040,9 +4094,6 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
 #endif
 
     av_dict_set(&_formatContext->metadata, kMetaKeyWriter, kMetaValueWriter64, 0);
-
-    int dnxhdCodecProfile_i = 0;
-    _dnxhdCodecProfile->getValue(dnxhdCodecProfile_i);
 
     avStream->sample_aspect_ratio.num = 1;
     avStream->sample_aspect_ratio.den = 1;
@@ -4171,13 +4222,13 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     if (!fieldError.empty()) {
         persistentErrorAndThrow(*this, fieldError);
     }
-    const FieldOrderEnum fieldOrder = (FieldOrderEnum)_fieldOrder->getValue();
+    const FieldOrderEnum fieldOrder = fieldOrderOption();
     const bool interlaced = (fieldOrder != eFieldOrderProgressive);
     avCodecContext->field_order = !interlaced ? AV_FIELD_PROGRESSIVE : (fieldOrder == eFieldOrderTFF) ? AV_FIELD_TB : AV_FIELD_BT;
 
     // the following was moved here from openCodec()
     if (AV_CODEC_ID_DNXHD == avCodecContext->codec_id) {
-        const DNxHDCodecProfileEnum dnxhdCodecProfile = (DNxHDCodecProfileEnum)dnxhdCodecProfile_i;
+        const DNxHDCodecProfileEnum dnxhdCodecProfile = dnxhdCodecProfileOption();
         const int srcWidth = avCodecContext->width;
         const int srcHeight = avCodecContext->height;
         const DNxHDCidEntry* cid = nullptr;
@@ -4265,7 +4316,8 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     }
 
     if (AV_CODEC_ID_HAP == avCodecContext->codec_id) {
-        HapFormatEnum hapFormat = (HapFormatEnum)_hapFormat->getValue();
+        HapFormatEnum hapFormat = eHapFormatHap;
+        (void)ofxsChoiceToEnum(_hapFormat->getValue(), eHapFormatHapQ, &hapFormat);
         switch (hapFormat) {
         case eHapFormatHap:
             av_opt_set(avCodecContext->priv_data, "format", "hap", 0);
@@ -4438,7 +4490,7 @@ WriteFFmpegPlugin::openCodec(AVFormatContext* avFormatContext,
             // Report the error.
             string msg = string("Could not open video codec: ") + avErrorString(error);
             const CodecParams p = GetCodecSupportedParams(avCodec);
-            if (p.crf && !p.crfLossless && ((CRFEnum)_crf->getValue() == eCRFLossless)) {
+            if (p.crf && !p.crfLossless && (crfOption() == eCRFLossless)) {
                 // e.g. libvpx (VP8), whose CRF 0 is out of its quantizer range (FFmpeg n9.1 libavcodec/libvpxenc.c:1145)
                 msg += string("\nThe ") + kParamCRFLabel + " Lossless (CRF 0) may not be available with the " + avCodec->name
                        + " encoder: it has no lossless mode. Choose another " + kParamCRFLabel + ".";
@@ -5726,7 +5778,7 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
         }
     }
     if (AV_CODEC_ID_DNXHD == videoCodec->id) {
-        DNxHDCodecProfileEnum dnxhdCodecProfile = (DNxHDCodecProfileEnum)_dnxhdCodecProfile->getValue();
+        DNxHDCodecProfileEnum dnxhdCodecProfile = dnxhdCodecProfileOption();
         switch (dnxhdCodecProfile) {
         case eDNxHDCodecProfileHR444:
         case eDNxHDCodecProfileHR444YUV:
@@ -6074,7 +6126,7 @@ WriteFFmpegPlugin::updateVisibility()
 
     _codecShortName->getValue(codecShortName);
     //  codecShortName may be empty if this was configured in an old version
-    if (!codecShortName.empty() && (((int)codecsShortNames.size() <= index) || (codecShortName != codecsShortNames[index]))) {
+    if (!codecShortName.empty() && ((index < 0) || ((int)codecsShortNames.size() <= index) || (codecShortName != codecsShortNames[index]))) {
         _codecShortName->setIsSecret(false); // something may be wrong. Make it visible, at least
     } else {
         _codecShortName->setIsSecret(true);
@@ -6524,8 +6576,9 @@ WriteFFmpegPlugin::onOutputFileChanged(const string& filename,
         _format->setValue(formatIndex);
         const AVOutputFormat* fmt = av_guess_format(FFmpegSingleton::Instance().getFormatsShortNames()[formatIndex].c_str(), nullptr, nullptr);
         const vector<AVCodecID>& codecs = FFmpegSingleton::Instance().getCodecsIds();
-        // is the current codec compatible with this format ?
-        if (!codecCompatible(fmt, codecs[_codec->getValue()])) {
+        // is the current codec compatible with this format ? (a value out of the menu is not)
+        const int codec = _codec->getValue();
+        if ( (codec < 0) || ( codec >= static_cast<int>( codecs.size() ) ) || !codecCompatible(fmt, codecs[codec]) ) {
             // set the default codec for this format, or the first compatible codec
             enum AVCodecID default_video_codec = fmt->video_codec;
             bool codecSet = false;
@@ -6593,8 +6646,10 @@ WriteFFmpegPlugin::changedParam(const InstanceChangedArgs& args,
         // update the secret parameter
         int codec = _codec->getValue();
         const vector<string>& codecsShortNames = FFmpegSingleton::Instance().getCodecsShortNames();
-        assert((codec >= 0) && (codec < (int)codecsShortNames.size()));
-        _codecShortName->setValue(codecsShortNames[codec]);
+        // (a value out of the menu keeps the codecShortName, which may select a codec, see selectedCodec())
+        if ( (codec >= 0) && ( codec < static_cast<int>( codecsShortNames.size() ) ) ) {
+            _codecShortName->setValue(codecsShortNames[codec]);
+        }
         if (args.reason == eChangeUserEdit) {
             // the user chose a codec: the replacement of a missing codec (checkCodec()) is no longer reported
             setCodecReplaced(string());
