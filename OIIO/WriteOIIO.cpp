@@ -138,6 +138,12 @@ enum ETuttlePluginComponents {
     "Amount of compression when using Dreamworks DWAA or DWAB compression options. These lossy formats are variable in quality and can minimize the compression artifacts. Higher values will result in greater compression and likewise smaller file size, but increases the chance for artifacts. Values from 45 to 150 are usually correct for production shots, whereas HDR vacation photos could use up to 500. Values below 45 should give no visible imprrovement on photographs. [EXR w/ DWAa or DWAb comp.]"
 #define kParamOutputDWACompressionLevelDefault 45
 
+#define kParamOutputHTJ2KCompressionLevel "htj2kCompressionLevel"
+#define kParamOutputHTJ2KCompressionLevelLabel "HTJ2K Compression Level"
+#define kParamOutputHTJ2KCompressionLevelHint \
+    "Amount of compression when using htj2k compression options. These lossy formats are variable in quality and can minimize the compression artifacts. Higher values will result in greater compression and likewise smaller file size, but increases the chance for artifacts. Values from 1 to 150 are usually correct for production shots. [EXR w/ lj2k comp.]"
+#define kParamOutputHTJ2KCompressionLevelDefault 110
+
 #define kParamOutputZIPCompressionLevel "zipCompressionLevel"
 #define kParamOutputZIPCompressionLevelLabel "ZIP Compression Level"
 #define kParamOutputZIPCompressionLevelHint \
@@ -228,6 +234,7 @@ enum EOutputOrientation {
 #define kParamOutputCompressionOptionDWAb "dwab", "lossy DCT based compression, in blocks of 256 scanlines. More efficient space wise and faster to decode full frames than DWAA. [EXR]", "dwab"
 #define kParamOutputCompressionOptionHTJ2K256 "htj2k256", "JPEG 2000 lossless coding, in blocks of 256 scanlines and using the High-Throughput (HT) blocker. Offers both speed and high-coding efficiency. Requires OpenImageIO built with OpenEXR >= 3.4, falls back to zip otherwise. [EXR]", "htj2k256"
 #define kParamOutputCompressionOptionHTJ2K32 "htj2k32", "JPEG 2000 lossless coding, in blocks of 32 scanlines and using the High-Throughput (HT) blocker. Offers both speed and high-coding efficiency. Requires OpenImageIO built with OpenEXR >= 3.4, falls back to zip otherwise. [EXR]", "htj2k32"
+#define kParamOutputCompressionOptionLJ2K "lj2k", "JPEG 2000 lossy coding, in blocks of 256 scanlines and using the High-Throughput (HT) block coder. Offers smaller files at the expense of introducing distortion. Requires OpenImageIO >= 3.2.1 built with OpenEXR >= 3.5, falls back to zip otherwise. [EXR]", "lj2k"
 #define kParamOutputCompressionOptionZSTD "zstd", "Zstandard compression (lossless). Requires OpenImageIO >= 3.2.1 built with OpenEXR >= 3.5, falls back to zip otherwise. [EXR]", "zstd"
 #define kParamOutputCompressionOptionLZW "lzw", "Lempel-Ziv Welsch compression (lossless) [TIFF]", "lzw"
 #define kParamOutputCompressionOptionCCITTRLE "ccittrle", "CCITT modified Huffman RLE (lossless) [TIFF]", "ccittrle"
@@ -253,6 +260,7 @@ enum EParamCompression {
     // new options must be appended at the end, to keep the index of existing ones
     eParamCompressionHTJ2K256,
     eParamCompressionHTJ2K32,
+    eParamCompressionLJ2K,
     eParamCompressionZSTD,
 };
 
@@ -555,6 +563,7 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     _dwaCompressionLevel = fetchDoubleParam(kParamOutputDWACompressionLevel);
     _zipCompressionLevel = fetchIntParam(kParamOutputZIPCompressionLevel);
     _zstdCompressionLevel = fetchIntParam(kParamOutputZSTDCompressionLevel);
+    _htj2kCompressionLevel = fetchIntParam(kParamOutputHTJ2KCompressionLevel);
     _orientation = fetchChoiceParam(kParamOutputOrientation);
     _compression = fetchChoiceParam(kParamOutputCompression);
     _lineOrder = fetchChoiceParam(kParamOutputLineOrder);
@@ -1493,6 +1502,7 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         _dwaCompressionLevel->setIsSecretAndDisabled(!hasDWA);
         _zipCompressionLevel->setIsSecretAndDisabled(!hasZIP);
         _zstdCompressionLevel->setIsSecretAndDisabled(!hasZSTD);
+        _htj2kCompressionLevel->setIsSecretAndDisabled(!hasHTJ2K);
         _quality->setIsSecretAndDisabled(!hasQuality);
         if (_views) {
             _views->setIsSecretAndDisabled(!isEXR);
@@ -1518,6 +1528,7 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         _dwaCompressionLevel->setIsSecretAndDisabled(true);
         _zipCompressionLevel->setIsSecretAndDisabled(true);
         _zstdCompressionLevel->setIsSecretAndDisabled(true);
+        _htj2kCompressionLevel->setIsSecretAndDisabled(true);
         if (_views) {
             _views->setIsSecretAndDisabled(true);
         }
@@ -1912,6 +1923,10 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     if (!_zstdCompressionLevel->getIsSecret()) {
         _zstdCompressionLevel->getValue(zstdCompressionLevel);
     }
+    int htj2kCompressionLevel = kParamOutputHTJ2KCompressionLevelDefault;
+    if (!_htj2kCompressionLevel->getIsSecret()) {
+        _htj2kCompressionLevel->getValue(htj2kCompressionLevel);
+    }
     EOutputOrientation orientation = eOutputOrientationNormal;
     (void)ofxsChoiceToEnum(_orientation->getValue(), eOutputOrientationR90CounterClockwise, &orientation);
     EParamCompression compressionE = eParamCompressionAuto;
@@ -1966,6 +1981,9 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         break;
     case eParamCompressionZSTD: // EXR
         compression = "zstd";
+        break;
+        case eParamCompressionLJ2K: // EXR
+        compression = "lj2k";
         break;
     case eParamCompressionLZW: // TIFF
         compression = "lzw";
@@ -2067,6 +2085,8 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         compression += ':' + std::to_string(quality);
     } else if (!_dwaCompressionLevel->getIsSecret()) {
         compression += ':' + std::to_string((int)dwaCompressionLevel);
+    } else if (!_htj2kCompressionLevel->getIsSecret()) {
+        compression += ':' + std::to_string((int)htj2kCompressionLevel);
     } else if (!_zipCompressionLevel->getIsSecret()) {
         compression += ':' + std::to_string(zipCompressionLevel); // zip and zips compression level 1 to 9 range
     } else if (!_zstdCompressionLevel->getIsSecret()) {
@@ -2750,6 +2770,17 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         }
     }
     {
+        DoubleParamDescriptor* param = desc.defineDoubleParam(kParamOutputHTJ2KCompressionLevel);
+        param->setLabel(kParamOutputHTJ2KCompressionLevelLabel);
+        param->setHint(kParamOutputHTJ2KCompressionLevelHint);
+        param->setRange(1, 150);
+        param->setDisplayRange(1, 150);
+        param->setDefault(kParamOutputHTJ2KCompressionLevelDefault);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
         IntParamDescriptor* param = desc.defineIntParam(kParamOutputZIPCompressionLevel);
         param->setLabel(kParamOutputZIPCompressionLevelLabel);
         param->setHint(kParamOutputZIPCompressionLevelHint);
@@ -2836,6 +2867,8 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         param->appendOption(kParamOutputCompressionOptionHTJ2K32);
         assert(param->getNOptions() == eParamCompressionZSTD);
         param->appendOption(kParamOutputCompressionOptionZSTD);
+            assert(param->getNOptions() == eParamCompressionHTJ2K);
+        param->appendOption(kParamOutputCompressionOptionHTJ2K);
         param->setDefault(eParamCompressionAuto);
         if (page) {
             page->addChild(*param);
