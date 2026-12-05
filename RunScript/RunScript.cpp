@@ -300,7 +300,7 @@ private:
     }
 
 private:
-    Clip* _srcClip[kRunScriptPluginSourceClipCount];
+    Clip* _srcClip[kRunScriptPluginSourceClipCount]{};
     Clip* _dstClip;
     IntParam* _param_count;
     ChoiceParam* _type[kRunScriptPluginArgumentsCount];
@@ -315,16 +315,15 @@ private:
 RunScriptPlugin::RunScriptPlugin(OfxImageEffectHandle handle)
     : ImageEffect(handle)
 {
-    if (getContext() != eContextGenerator) {
-        for (int i = 0; i < kRunScriptPluginSourceClipCount; ++i) {
-            if ((i == 0) && (getContext() == eContextFilter)) {
-                _srcClip[i] = fetchClip(kOfxImageEffectSimpleSourceClipName);
-            } else {
-                const string istr = unsignedToString(i + 1);
-                _srcClip[i] = fetchClip(istr);
-            }
-            assert(_srcClip[i]);
+    // the inputs, defined in every context (describeInContext), the generator context included
+    for (int i = 0; i < kRunScriptPluginSourceClipCount; ++i) {
+        if ((i == 0) && (getContext() == eContextFilter)) {
+            _srcClip[i] = fetchClip(kOfxImageEffectSimpleSourceClipName);
+        } else {
+            const string istr = unsignedToString(i + 1);
+            _srcClip[i] = fetchClip(istr);
         }
+        assert(_srcClip[i]);
     }
     _dstClip = fetchClip(kOfxImageEffectOutputClipName);
     assert(_dstClip);
@@ -818,8 +817,7 @@ RunScriptPluginFactory::describeInContext(ImageEffectDescriptor& desc,
     const ImageEffectHostDescription& gHostDescription = *getImageEffectHostDescription();
     bool hostIsNuke = (gHostDescription.hostName.find("nuke") != string::npos || gHostDescription.hostName.find("Nuke") != string::npos);
 
-    // Source clip only in the filter context
-    // create the mandated source clip
+    // the inputs "1".."N", optional, in every context; input 1 is the Source clip, mandated, in the filter context
     for (int i = 0; i < kRunScriptPluginSourceClipCount; ++i) {
         ClipDescriptor* srcClip;
         if ((i == 0) && (context == eContextFilter)) {

@@ -376,6 +376,9 @@ run OCIOLookTransform $P.OCIOLookTransform filter
 # (OIIOText needs one of OpenImageIO's default fonts, DroidSans, cour, Courier New or FreeMono, or else it reports
 # "Could not set default font face": Ubuntu's fonts-freefont-ttf has FreeMono)
 run OIIOText          $P.OIIOText          filter
+# and in the generator context, which has no Source: the text on black, in the project's frame (it failed: "Source
+# needs to be connected")
+run OIIOText-generator $P.OIIOText          generator
 run OIIOResize        $P.OIIOResize        filter
 # SeExpr and SeExprSimple, in hosts other than Natron, and RunScript don't render until their script is validated
 # ("Validate the script before rendering/running."): validate the default one. RunScript's default script does
@@ -385,6 +388,16 @@ run SeExprSimple      $P.SeExprSimple      filter -- -s validate=1
 run SeGrain           net.sf.openfx.SeGrain filter
 run SeNoise           net.sf.openfx.SeNoise filter
 run RunScript         $P.RunScript         filter -- -s validate=1
+# the same in the generator context, where their optional inputs "1".."10" are defined too (they read them unfetched,
+# and crashed), with none connected (hostDemo connects every input by default): black
+NOINPUTS="-i 1=none -i 2=none -i 3=none -i 4=none -i 5=none -i 6=none -i 7=none -i 8=none -i 9=none -i 10=none"
+BLACK="mean@0=0,0,0,0 mean@1=0,0,0,0"
+# shellcheck disable=SC2086
+CHECK=$BLACK run SeExpr-generator       $P.SeExpr       generator -- -s validate=1 $NOINPUTS -i Mask=none
+# shellcheck disable=SC2086
+CHECK=$BLACK run SeExprSimple-generator $P.SeExprSimple generator -- -s validate=1 $NOINPUTS -i Mask=none
+# shellcheck disable=SC2086
+CHECK=$BLACK run RunScript-generator    $P.RunScript    generator -- -s validate=1 $NOINPUTS
 
 # --- every plug-in of the bundle is tested or skipped ------------------------------------------------------------
 for id in $PLUGINS; do
