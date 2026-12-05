@@ -34,6 +34,7 @@
 #include <iostream>
 #include <memory> // std::unique_ptr
 #include <new> // std::bad_alloc
+#include <optional>
 #include <set>
 #include <sstream>
 
@@ -42,6 +43,7 @@
 #include "OIIOGlobal.h"
 // clang-format off
 GCC_DIAG_OFF(unused-parameter)
+#include <OpenImageIO/filesystem.h> // Filesystem::IOMemReader
 #include <OpenImageIO/imageio.h>
 GCC_DIAG_ON(unused-parameter)
 // clang-format on
@@ -1776,6 +1778,142 @@ sameLayout(const ImageSpec& a,
         && a.alpha_channel == b.alpha_channel && a.channelnames == b.channelnames && a.deep == b.deep;
 }
 
+constexpr int kPhotometricMinIsWhite = 0; // PHOTOMETRIC_MINISWHITE in libtiff's tiff.h
+
+// What OpenImageIO's TIFF reader does to the samples of a MinIsWhite file of one integer format (#595): whether it
+// inverts the grey sample, and whether it inverts the extra samples (alpha). OpenImageIO has no option to read them as
+// stored and doesn't say whether it inverted them, so oiioMinIsWhiteReadings() reads small files to find out.
+struct OiioMinIsWhiteReading
+{
+    bool greyInverted;
+    bool extraSamplesInverted;
+};
+
+// for each integer format, as OpenImageIO 2.5 to 3.2 read them (every UINT8 sample inverted, no UINT16 or UINT32 one)
+struct OiioMinIsWhiteReadings
+{
+    OiioMinIsWhiteReading uint8 = { true, true };
+    OiioMinIsWhiteReading uint16 = { false, false };
+    OiioMinIsWhiteReading uint32 = { false, false };
+};
+
+// Three uncompressed MinIsWhite TIFF files of one pixel, a grey sample stored 0.7 and an associated alpha (ExtraSamples)
+// stored 0.4, in UINT8, UINT16 and UINT32, written by OpenImageIO 3.1.17 and libtiff 4.7.2's tools (T is uint8, uint16
+// or uint32):
+//   oiiotool --nosoftwareattrib --pattern constant:color=0.7,0.4 1x1 2 --chnames Y,A -d T --eraseattrib ".*" \
+//       --compression none -o a.tif
+//   tiffset -s 262 0 a.tif; tiffset -u 306 a.tif; tiffcp a.tif probe.tif; xxd -i probe.tif
+static const unsigned char kMinIsWhiteGreyAlpha8Tif[] = {
+    0x49, 0x49, 0x2a, 0x00, 0x0a, 0x00, 0x00, 0x00, 0xb3, 0x66, 0x0d, 0x00, 0x00, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x01, 0x03, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x08, 0x00, 0x08, 0x00, 0x03, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x06, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x08, 0x00, 0x00, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x01, 0x03, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x16, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x17, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x1c, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x52, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x53, 0x01, 0x03, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+static const unsigned char kMinIsWhiteGreyAlpha16Tif[] = {
+    0x49, 0x49, 0x2a, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x33, 0xb3, 0x66, 0x66, 0x0d, 0x00, 0x00, 0x01, 0x03, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x01,
+    0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x03, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x06, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x01, 0x04, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x01,
+    0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x16, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x17, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x1c, 0x01, 0x03, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x52, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x53, 0x01,
+    0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+static const unsigned char kMinIsWhiteGreyAlpha32Tif[] = {
+    0x49, 0x49, 0x2a, 0x00, 0x10, 0x00, 0x00, 0x00, 0xff, 0x32, 0x33, 0xb3, 0x80, 0x66, 0x66, 0x66, 0x0d, 0x00, 0x00, 0x01,
+    0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x02, 0x01, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x03, 0x01, 0x03, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x01,
+    0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x15, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x16, 0x01, 0x03, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x17, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x1c, 0x01,
+    0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x52, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x53, 0x01, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+constexpr float kMinIsWhiteProbeGrey = 0.7f;
+constexpr float kMinIsWhiteProbeAlpha = 0.4f;
+
+// The pixel of the one-pixel MinIsWhite TIFF file data, a grey and an extra sample of format, read through
+// OpenImageIO from memory, as floats (0 to 1); none if it can't be read. The TIFF reader reads from an IOProxy from
+// OpenImageIO 2.5.3 (supports("ioproxy"), v2.5.3.2-rc1 src/tiff.imageio/tiffinput.cpp:106), and the ".tif" name only
+// picks it.
+static std::optional<std::array<float, 2>>
+oiioReadMinIsWhiteProbe(const unsigned char* data,
+                        std::size_t size,
+                        TypeDesc format)
+{
+    Filesystem::IOMemReader memReader(data, size);
+    std::unique_ptr<ImageInput> img = ImageInput::open("probe.tif", nullptr, &memReader);
+    if (!img) {
+        (void)OIIO::geterror(); // clears OpenImageIO's pending error, else it would be the message of a later error
+
+        return std::nullopt;
+    }
+    const ImageSpec& spec = img->spec();
+    std::array<float, 2> pixel = {};
+    const bool read = !std::strcmp(img->format_name(), "tiff") && (spec.width == 1) && (spec.height == 1)
+        && (spec.nchannels == 2) && (spec.format == format)
+        && (spec.get_int_attribute("tiff:PhotometricInterpretation", -1) == kPhotometricMinIsWhite)
+        && img->read_image(0, 0, 0, 2, TypeDesc::FLOAT, pixel.data());
+    (void)img->geterror();
+    img->close();
+    if (!read) {
+        return std::nullopt;
+    }
+
+    return pixel;
+}
+
+// Sets *inverted to whether OpenImageIO inverted a sample stored as stored, which it read as value: if value is near
+// stored or near 1 - stored (they are 0.2 or more apart, so a reader that rounds differently is still classified);
+// else leaves *inverted as it is
+static void
+classifyMinIsWhiteSample(float value,
+                         float stored,
+                         bool* inverted)
+{
+    const float kTolerance = 0.05f;
+    if (std::fabs(value - stored) <= kTolerance) {
+        *inverted = false;
+    } else if (std::fabs(value - (1.f - stored)) <= kTolerance) {
+        *inverted = true;
+    }
+}
+
+// What the running OpenImageIO does to MinIsWhite samples, for each integer format, probed once (the initialization of
+// a function-local static is thread-safe). Each of the grey and the alpha of a probe is classified on its own; if a
+// probe can't be read, or a sample reads as neither the stored value nor its inverse, that sample keeps what OpenImageIO
+// 2.5 to 3.2 do (every UINT8 sample inverted, no UINT16 or UINT32 sample). The probes are uncompressed contiguous
+// strips, one of the five read paths that call TIFFInput::invert_photometric() (3.1.17 tiffinput.cpp:2330): this
+// assumes that an upstream fix changes them all together.
+static const OiioMinIsWhiteReadings&
+oiioMinIsWhiteReadings()
+{
+    static const OiioMinIsWhiteReadings readings = [] {
+        OiioMinIsWhiteReadings r;
+        auto probe = [](const unsigned char* data, std::size_t size, TypeDesc format, OiioMinIsWhiteReading* reading) {
+            if (const std::optional<std::array<float, 2>> pixel = oiioReadMinIsWhiteProbe(data, size, format)) {
+                classifyMinIsWhiteSample((*pixel)[0], kMinIsWhiteProbeGrey, &reading->greyInverted);
+                classifyMinIsWhiteSample((*pixel)[1], kMinIsWhiteProbeAlpha, &reading->extraSamplesInverted);
+            }
+        };
+        probe(kMinIsWhiteGreyAlpha8Tif, sizeof(kMinIsWhiteGreyAlpha8Tif), TypeDesc::UINT8, &r.uint8);
+        probe(kMinIsWhiteGreyAlpha16Tif, sizeof(kMinIsWhiteGreyAlpha16Tif), TypeDesc::UINT16, &r.uint16);
+        probe(kMinIsWhiteGreyAlpha32Tif, sizeof(kMinIsWhiteGreyAlpha32Tif), TypeDesc::UINT32, &r.uint32);
+
+        return r;
+    }();
+
+    return readings;
+}
+
 // Whether decodePlane() must invert (1 - v) the channel fileChannel of a subimage of spec, read by the reader
 // formatName, after OpenImageIO read it (#595): a sample that OpenImageIO did not invert, or inverted but must not
 // have. In a TIFF file whose PhotometricInterpretation is MinIsWhite (0), 0 is white and the largest value black, and
@@ -1784,26 +1922,41 @@ sameLayout(const ImageSpec& a,
 // TIFF reader inverts every sample of a UINT8 image (also of fewer than 8 bits, expanded to 8), alpha included, and no
 // sample of the other formats (9 to 32 bits): TIFFInput::invert_photometric(), OpenImageIO 3.1.17
 // src/tiff.imageio/tiffinput.cpp:1874-1885, called after each read (:2135, :2291, :2330, :2488, :2660), the same in
-// OpenImageIO 2.5 to 3.2 and main. So ReadOIIO inverts the grey channel of a UINT16 or UINT32 file, and inverts back
-// the extra samples of a UINT8 file. TIFF and libtiff define no MinIsWhite inversion for signed or floating-point
-// samples, which are left as OpenImageIO reads them. A test of the reader's name and of a "tiff:" attribute (#335): no
-// generic attribute says that a reader did not apply the photometric interpretation, and the fix is for one reader's
-// behaviour. No OpenImageIO version fixes it yet: test-oiio-one-channel fails on the first one that changes it, which
-// this function must then test for.
+// OpenImageIO 2.5 to 3.2 and main. oiioMinIsWhiteReadings() finds what the running OpenImageIO does, so that ReadOIIO
+// inverts the grey if OpenImageIO did not, and inverts back the extra samples if OpenImageIO inverted them, and a fixed
+// OpenImageIO is not inverted twice. A JPEG or old-JPEG file of other than 3 channels is read through libtiff's
+// TIFFReadRGBAImage(), which applies MinIsWhite itself, and OpenImageIO does not invert it (3.1.17
+// tiffinput.cpp:1717-1734; the "tiff:PhotometricInterpretation" attribute stays 0, :1296): nothing is inverted then.
+// TIFF and libtiff define no MinIsWhite inversion for signed or floating-point samples, which are left as OpenImageIO
+// reads them. A test of the reader's name and of "tiff:" attributes (#335): no generic attribute says that a reader
+// did not apply the photometric interpretation, and the fix is for one reader's behaviour.
 static bool
 oiioMinIsWhiteNeedsInvert(const char* formatName,
                           const ImageSpec& spec,
                           int fileChannel)
 {
-    constexpr int kPhotometricMinIsWhite = 0; // PHOTOMETRIC_MINISWHITE in libtiff's tiff.h
     if (std::strcmp(formatName, "tiff") || (spec.get_int_attribute("tiff:PhotometricInterpretation", -1) != kPhotometricMinIsWhite)) {
         return false;
     }
+    constexpr int kCompressionOJPEG = 6; // COMPRESSION_OJPEG in libtiff's tiff.h
+    constexpr int kCompressionJPEG = 7; // COMPRESSION_JPEG
+    const int compression = spec.get_int_attribute("tiff:Compression", 0);
+    if (((compression == kCompressionJPEG) || (compression == kCompressionOJPEG)) && (spec.nchannels != 3)) {
+        return false;
+    }
+    const OiioMinIsWhiteReadings& readings = oiioMinIsWhiteReadings();
+    const OiioMinIsWhiteReading* reading = nullptr;
     if (spec.format == TypeDesc::UINT8) {
-        return fileChannel > 0;
+        reading = &readings.uint8;
+    } else if (spec.format == TypeDesc::UINT16) {
+        reading = &readings.uint16;
+    } else if (spec.format == TypeDesc::UINT32) {
+        reading = &readings.uint32;
+    } else {
+        return false;
     }
 
-    return (fileChannel == 0) && ((spec.format == TypeDesc::UINT16) || (spec.format == TypeDesc::UINT32));
+    return (fileChannel == 0) ? !reading->greyInverted : reading->extraSamplesInverted;
 }
 
 // Whether OpenImageIO's ImageInput::read_scanlines() steps from chunk to chunk without overflowing near INT_MAX: from
