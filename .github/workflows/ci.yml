@@ -75,6 +75,10 @@ concurrency:
 env:
   # Debug builds (C++20, CMake, in build-debug) are an extra variant: only on schedule or on demand.
   EXTRA_VARIANTS: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+  # The weekly and manual runs make the cached test inputs again (paff-assets, and x265 +highdepth on macOS) with this
+  # week's toolchain (see "Weekly packages" above): they neither restore nor save them, so that they leave no cache
+  # entry that no other run reads.
+  FRESH_CACHES: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
   # Bundles (testing bundles, e.g. those of Natron's CI: see "Natron's testing bundles" in README.md) are only uploaded
   # for tags and manual runs.
   UPLOAD_BUNDLES: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
@@ -98,7 +102,7 @@ env:
   # https://github.com/NatronGitHub/Natron/issues/2365 (https://github.com/NatronGitHub/Natron/pull/2367). The lists
   # are pinned, but natron-sdks takes the newest SDKs: a library that a newer SDK adds and bundled-libraries.txt
   # doesn't list fails linux-natron (-s) until Natron's list has it and this pin is bumped.
-  NATRON_CI_COMMIT: c0aa1356aab16e39f381c71692592d037176cd56
+  NATRON_CI_COMMIT: e9e396d0ae98ff004a79a24b670f8969895f37fd
 
   # SeExpr 2.11 is built (by seexpr211_build.sh) with the patches of Natron's SDKs, at this Natron commit, in this
   # order: those of the MacPorts seexpr211 port (tools/MacPorts/graphics/seexpr211/Portfile) on macOS, and the same ones
@@ -273,14 +277,17 @@ jobs:
           cmake --build build-debug -j4
           # installs build-debug-install/Bundle/IO.ofx.bundle, for io-load-installed (#309)
           cmake --install build-debug
-      - name: Cache the field-coded H.264 test files
-        uses: actions/cache@v6.1.0
+      - name: Restore the field-coded H.264 test files
+        id: cache-paff
+        # (not by the weekly and manual runs, which make them again, with this week's toolchain: FRESH_CACHES)
+        if: env.FRESH_CACHES != 'true'
+        uses: actions/cache/restore@v6.1.0
         with:
           path: paff-assets
           # (tests/make_paff_ramp.sh holds the JM commit)
-          # (the weekly and dispatched runs make them again, with this week's toolchain: G38)
-          key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('-{0}', github.run_id) || '' }}
+          key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Field-coded H.264 test files (tests/make_paff_ramp.sh)
+        id: paff
         # (if it fails, e.g. vcgit.hhi.fraunhofer.de is down, the other tests still run, and test-ffmpeg fails on the
         # skips of its PAFF checks; PAFF_CHECKSUMS=report: the tests check the decoded frames, and the script checks
         # what they rely on)
@@ -292,6 +299,15 @@ jobs:
           for b in build build-debug; do
             if [ -d "$b/tests" ]; then rm -rf "$b/tests/paff-assets"; cp -R paff-assets "$b/tests/paff-assets"; fi
           done
+      - name: Save the field-coded H.264 test files
+        # (when this run made them)
+        if: >-
+          env.FRESH_CACHES != 'true' && steps.cache-paff.outputs.cache-hit != 'true' && steps.paff.outcome == 'success' &&
+          hashFiles('paff-assets/paff_iref.h264') != ''
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: paff-assets
+          key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Tests
         # the tests of tests/ (tests/CMakeLists.txt), io-load, io-icons, and io-hostdemo (on the installed bundle), run
         # by ctest
@@ -573,13 +589,14 @@ jobs:
           echo "X265_CACHE_KEY=x265-${v}+highdepth-darwin_$(uname -r | cut -d. -f1)" >> "$GITHUB_ENV"
       - name: Restore x265 +highdepth
         id: cache-x265
+        # (not by the weekly and manual runs, which build it again, as MacPorts moves: FRESH_CACHES)
+        if: env.FRESH_CACHES != 'true'
         uses: actions/cache/restore@v6.1.0
         with:
           path: x265-archive
           # the MacPorts version (its archive format and paths), the port's version and revision, the archive
-          # platform, OS and arch; rebuilt by the weekly and manual runs (a run_id suffix: never found), as MacPorts
-          # moves
-          key: x265-archive-macports-${{ env.MACPORTS_VERSION }}-${{ env.X265_CACHE_KEY }}-${{ runner.os }}-${{ runner.arch }}${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('-{0}', github.run_id) || '' }}
+          # platform, OS and arch
+          key: x265-archive-macports-${{ env.MACPORTS_VERSION }}-${{ env.X265_CACHE_KEY }}-${{ runner.os }}-${{ runner.arch }}
       - name: Install x265 +highdepth
         run: |
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -620,7 +637,7 @@ jobs:
           ls -l x265-archive
       - name: Save x265 +highdepth
         # right after the build, so that a later failure of the job doesn't lose it
-        if: steps.cache-x265.outputs.cache-hit != 'true'
+        if: env.FRESH_CACHES != 'true' && steps.cache-x265.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6.1.0
         with:
           path: x265-archive
@@ -681,14 +698,17 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ffbin"
           ln -sf "/opt/local/bin/ffmpeg${FFMPEG_BIN_SUFFIX}" "$RUNNER_TEMP/ffbin/ffmpeg"
           ln -sf "/opt/local/bin/ffprobe${FFMPEG_BIN_SUFFIX}" "$RUNNER_TEMP/ffbin/ffprobe"
-      - name: Cache the field-coded H.264 test files
-        uses: actions/cache@v6.1.0
+      - name: Restore the field-coded H.264 test files
+        id: cache-paff
+        # (not by the weekly and manual runs, which make them again, with this week's toolchain: FRESH_CACHES)
+        if: env.FRESH_CACHES != 'true'
+        uses: actions/cache/restore@v6.1.0
         with:
           path: paff-assets
           # (tests/make_paff_ramp.sh holds the JM commit)
-          # (the weekly and dispatched runs make them again, with this week's toolchain: G38)
-          key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('-{0}', github.run_id) || '' }}
+          key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Field-coded H.264 test files (tests/make_paff_ramp.sh)
+        id: paff
         # (if it fails, e.g. vcgit.hhi.fraunhofer.de is down, the other tests still run, and test-ffmpeg fails on the
         # skips of its PAFF checks; PAFF_CHECKSUMS=report: the tests check the decoded frames, and the script checks
         # what they rely on)
@@ -701,6 +721,15 @@ jobs:
           for b in build build-debug; do
             if [ -d "$b/tests" ]; then rm -rf "$b/tests/paff-assets"; cp -R paff-assets "$b/tests/paff-assets"; fi
           done
+      - name: Save the field-coded H.264 test files
+        # (when this run made them)
+        if: >-
+          env.FRESH_CACHES != 'true' && steps.cache-paff.outputs.cache-hit != 'true' && steps.paff.outcome == 'success' &&
+          hashFiles('paff-assets/paff_iref.h264') != ''
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: paff-assets
+          key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Tests
         run: |
           export PATH="$RUNNER_TEMP/ffbin":/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -819,14 +848,17 @@ jobs:
           cmake -S . -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOFX_CXX_STANDARD=20 -DOFX_IO_REQUIRE_ALL=ON \
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$ffpc"
           cmake --build build-debug -j4
-      - name: Cache the field-coded H.264 test files
-        uses: actions/cache@v6.1.0
+      - name: Restore the field-coded H.264 test files
+        id: cache-paff
+        # (not by the weekly and manual runs, which make them again, with this week's toolchain: FRESH_CACHES)
+        if: env.FRESH_CACHES != 'true'
+        uses: actions/cache/restore@v6.1.0
         with:
           path: paff-assets
           # (tests/make_paff_ramp.sh holds the JM commit)
-          # (the weekly and dispatched runs make them again, with this week's toolchain: G38)
-          key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('-{0}', github.run_id) || '' }}
+          key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Field-coded H.264 test files (tests/make_paff_ramp.sh)
+        id: paff
         # (if it fails, e.g. vcgit.hhi.fraunhofer.de is down, the other tests still run, and test-ffmpeg fails on the
         # skips of its PAFF checks; PAFF_CHECKSUMS=report: the tests check the decoded frames, and the script checks
         # what they rely on)
@@ -839,6 +871,15 @@ jobs:
           for b in build build-debug; do
             if [ -d "$b/tests" ]; then rm -rf "$b/tests/paff-assets"; cp -R paff-assets "$b/tests/paff-assets"; fi
           done
+      - name: Save the field-coded H.264 test files
+        # (when this run made them)
+        if: >-
+          env.FRESH_CACHES != 'true' && steps.cache-paff.outputs.cache-hit != 'true' && steps.paff.outcome == 'success' &&
+          hashFiles('paff-assets/paff_iref.h264') != ''
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: paff-assets
+          key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Tests
         # the tests of tests/ (tests/CMakeLists.txt; test-ffmpeg is a bash script, which calls MSYS2's ffmpeg), io-load,
         # io-icons, io-hostdemo and io-reader-window (on the installed bundle; bash scripts, which call MSYS2's ffmpeg and
@@ -1260,16 +1301,15 @@ jobs:
         run: |
           # (the output, also in the weekly package's -tests.txt)
           {
-          # (artifacts don't keep the file modes)
-          chmod +x verify/io_verify_plugin_loads
+          # (artifacts don't keep the file modes: those of the load checker and of the bundle's binaries, which the
+          # weekly package keeps, as the other packages do)
+          chmod +x verify/io_verify_plugin_loads TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64/*
           .github/workflows/check_testing_bundle.sh TestingBundle/IO.ofx.bundle rockylinux/rockylinux:9 verify/io_verify_plugin_loads
           } 2>&1 | tee -a verify/bundle-tests.txt
       - name: Zip the weekly package
         # (only after its checks passed, here and in linux-natron)
         if: env.WEEKLY_PACKAGES == 'true'
         run: |
-          # (artifacts don't keep the file modes: those of the bundle's binaries, as in the other packages)
-          chmod +x TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64/*
           base=pkg/openfx-io-master-rocky9-$(date -u +%Y%m%d)-${GITHUB_SHA::7}
           mkdir pkg
           (cd TestingBundle && zip -qr "../$base.zip" .)
@@ -1884,9 +1924,9 @@ jobs:
   weekly-key:
     name: Weekly build key
     needs: weekly-inputs
-    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@c0aa1356aab16e39f381c71692592d037176cd56
+    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@e9e396d0ae98ff004a79a24b670f8969895f37fd
     with:
-      script_ref: c0aa1356aab16e39f381c71692592d037176cd56
+      script_ref: e9e396d0ae98ff004a79a24b670f8969895f37fd
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-inputs.outputs.inputs }}
@@ -1911,9 +1951,9 @@ jobs:
        needs.windows-natron.result == 'success')
     permissions:
       contents: write
-    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@c0aa1356aab16e39f381c71692592d037176cd56
+    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@e9e396d0ae98ff004a79a24b670f8969895f37fd
     with:
-      script_ref: c0aa1356aab16e39f381c71692592d037176cd56
+      script_ref: e9e396d0ae98ff004a79a24b670f8969895f37fd
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-key.outputs.inputs }}

@@ -292,6 +292,11 @@ on RB-2.6) tests Natron with the plug-ins of the assets of openfx-io's
 | `openfx-io-build-ubuntu_24-testing.zip` | Linux, `ubuntu-24.04` (Natron built with Ubuntu's libraries) | `linux-ubuntu24` (`ubuntu-24.04`, Ubuntu's libraries), `openfx-io-build-ubuntu_24-testing` |
 | `openfx-io-build-windows_ucrt64-testing.zip` | Windows, MSYS2 | `windows-natron` (MSYS2 UCRT64, Natron's package repository), `openfx-io-build-windows_ucrt64-testing` |
 
+Of the two Linux bundles, `rocky9` is for Natron's own Rocky Linux 9 packages: it carries the libraries of Natron's
+Linux SDK that the plug-ins need, including libpng and those that FFmpeg's librsvg pulls in (GLib, cairo, fontconfig).
+`ubuntu_24` is for hosts built on Ubuntu 24.04's libraries, such as Natron's Linux CI: it carries no GLib, cairo or
+fontconfig, and the Ubuntu libraries that it does carry (e.g. libpng) are Ubuntu's own files.
+
 These bundles are built on standard GitHub runners, with Natron's own scripts at the Natron commit `NATRON_CI_COMMIT`
 of [`ci.yml`](.github/workflows/ci.yml), and, except `ubuntu_24`, like Natron's own packages, with Natron's prebuilt
 SDK of the platform:
