@@ -11,7 +11,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ...   # from the repository root
 cmake --build build -j4
 ctest --test-dir build --output-on-failure          # everything (with io-load, io-icons, io-plugin-unload, io-hostdemo: ../README.md)
 ctest --test-dir build -R '^test-ofx-actions$'        # one test
-ctest --test-dir build -R '^test-ofx14(-11|-gl|-resolve|-full|-scale075|-scale05)?$'   # the runs of test-ofx14
+ctest --test-dir build -R '^test-ofx14([-](11|gl|resolve|full|no-ocio|scale075|scale05|11-setvalue|full-setvalue|full-setvalue-create|full-overlays|overlays-glctx|full-overlays-glctx))?$'   # the 14 runs of the test-ofx14 group below (not test-ofx14-scan*, -rowbytes*, -choices)
+ctest --test-dir build -R '^test-ofx14([-]|$)'          # every test-ofx14* test, those groups too (19; 21 with IO_TESTS_SANITIZERS)
 cmake --build build --target ofx_render_test          # one test program
 ```
 
@@ -52,6 +53,8 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
   the same tests without the purges while 3 threads render, so that the concurrent renders are checked on every pull
   request. On macOS, TSan ignores uninstrumented libraries (`ignore_noninstrumented_modules=1` by default on Darwin),
   so all the TSan tests run with MacPorts' libraries.
+* `IO_TEST_PAFF_DIR` (`paff-assets` in the tests build directory): the field-coded H.264 files of `test-ffmpeg`,
+  which `make_paff_ramp.sh` makes ("Field-coded H.264 test files" below); without them, its PAFF checks are skipped;
 * `IO_TESTS_TSAN_SUPPRESSIONS` (`tests/tsan.supp`): the ThreadSanitizer suppressions file of the TSan tests
   (`TSAN_OPTIONS=suppressions=...`); empty: none. For libraries built with TSan (CI's `linux-tsan`):
   [`tsan-libs.supp`](tsan-libs.supp), the races inside them that a newer upstream release fixes (one entry,

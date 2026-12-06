@@ -659,8 +659,8 @@ ofx_deploy_bundle(IO)
 #   (tests/check_icons.cmake);
 # - io-plugin-unload (not Windows): IO.ofx is really unloaded by dlclose(), and has no thread-local variables (openfx's
 #   plugin-unload-test, below);
-# - io-load-installed (macOS, OFX_DEPLOY_BUNDLES): the same on the installed, deployed bundle, without DYLD_*
-#   variables: run it after cmake --install;
+# - io-load-installed (macOS with OFX_DEPLOY_BUNDLES, Linux, FreeBSD): the same on the installed bundle (deployed on
+#   macOS, with its install rpath elsewhere), without DYLD_* and LD_LIBRARY_PATH: run it after cmake --install;
 # - io-cmake-unknown-arch: configuring for a system without an OFX bundle folder (CMAKE_SYSTEM_NAME Generic) fails
 #   (cmake/OpenFXLocal.cmake, #106);
 # - test-*: the tests of tests/, built by CMake in build/tests with this build's compiler, C++ standard and FFmpeg,
