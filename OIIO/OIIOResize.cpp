@@ -521,8 +521,7 @@ OIIOResizePlugin::renderInternal(const RenderArguments& args,
     if (filter == 0) {
         /// Use nearest neighboor
         if (!ImageBufAlgo::resample(dstBuf, srcBuf, /*interpolate*/ false, ROI::All(), MultiThread::getNumCPUs())) {
-            setPersistentMessage(Message::eMessageError, "", dstBuf.geterror());
-            throwSuiteStatusException(kOfxStatFailed);
+            OFX::IO::persistentErrorAndThrow(*this, dstBuf.geterror());
         }
     } else {
         // the source image is not empty (see above)
@@ -554,11 +553,17 @@ OIIOResizePlugin::renderInternal(const RenderArguments& args,
         }
         float w = fd.width * (std::max)(1.0f, wratio);
         float h = fd.width * (std::max)(1.0f, hratio);
-        std::unique_ptr<Filter2D> filter(Filter2D::create(fd.name, w, h));
+        std::unique_ptr<Filter2D> filter2D(Filter2D::create(fd.name, w, h));
 
-        if (!ImageBufAlgo::resize(dstBuf, srcBuf, filter.get(), ROI::All(), MultiThread::getNumCPUs())) {
-            setPersistentMessage(Message::eMessageError, "", dstBuf.geterror());
-            throwSuiteStatusException(kOfxStatFailed);
+        // (OpenImageIO 3.0 deprecated the resize() that takes a Filter2D*: the filter goes in the "filterptr" option,
+        // as that resize() does, imagebufalgo.h)
+#if OIIO_VERSION >= OIIO_MAKE_VERSION(3, 0, 0)
+        const bool resized = ImageBufAlgo::resize(dstBuf, srcBuf, { make_pv("filterptr", filter2D.get()) }, ROI::All(), MultiThread::getNumCPUs());
+#else
+        const bool resized = ImageBufAlgo::resize(dstBuf, srcBuf, filter2D.get(), ROI::All(), MultiThread::getNumCPUs());
+#endif
+        if (!resized) {
+            OFX::IO::persistentErrorAndThrow(*this, dstBuf.geterror());
         }
     }
 } // OIIOResizePlugin::renderInternal

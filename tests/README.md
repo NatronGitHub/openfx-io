@@ -2261,8 +2261,8 @@ CI, the outputs (`build/hostdemo/out`) are uploaded as an artifact when the job 
 With `-DIO_HOSTDEMO_TESTS=ON`, the CMake configuration fails if the test can't be added (no bash, no Python with
 nanobind, or `BUILD_TESTING=OFF`).
 
-Not tested: ReadOIIO's RAW support (LibRaw). No RAW file can be generated at test time (no writer makes camera RAW
-files), and real camera RAW or DNG files are much larger than the few KB a test file may take.
+ReadOIIO's RAW support (LibRaw) is not rendered here but by `test-raw-unload`, on the DNG file that
+`raw_unload --write-dng` writes.
 
 ### 4b. `tests/nuke` — ReadOIIO and the reference host on multi-resolution files and one-channel files (local only)
 
