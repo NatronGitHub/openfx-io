@@ -339,10 +339,17 @@ OIIOTextPlugin::render(const RenderArguments& args)
     std::unique_ptr<const OIIO::ImageBuf> srcBuf;
     OfxRectI dstRod = dstImg->getRegionOfDefinition();
     if (!srcImg.get()) {
-        setPersistentMessage(Message::eMessageError, "", "Source needs to be connected");
-        throwSuiteStatusException(kOfxStatFailed);
+        if (_srcClip) {
+            setPersistentMessage(Message::eMessageError, "", "Source needs to be connected");
+            throwSuiteStatusException(kOfxStatFailed);
 
-        return;
+            return;
+        }
+        // the generator context (no Source): the text on a black, transparent background, in the output's frame
+        srcRod = dstRod;
+        pixelComponents = dstComponents;
+        pixelComponentCount = dstImg->getPixelComponentCount();
+        bitDepth = dstBitDepth;
     } else {
         srcRod = srcImg->getRegionOfDefinition();
         srcBounds = srcImg->getBounds();
@@ -404,7 +411,7 @@ OIIOTextPlugin::render(const RenderArguments& args)
     ImageMemory mem(memSize, this);
     float* tmpPixelData = (float*)mem.lock();
     const bool flipit = true;
-    OIIO::ImageSpec tmpSpec = imageSpecFromOFXImage(*this, srcImg.get() ? srcRod : args.renderWindow, args.renderWindow, pixelComponents, bitDepth);
+    OIIO::ImageSpec tmpSpec = imageSpecFromOFXImage(*this, srcRod, args.renderWindow, pixelComponents, bitDepth);
     assert(tmpSpec.width == args.renderWindow.x2 - args.renderWindow.x1);
     assert(tmpSpec.width == args.renderWindow.x2 - args.renderWindow.x1);
     assert(tmpSpec.height == args.renderWindow.y2 - args.renderWindow.y1);
@@ -484,6 +491,10 @@ OIIOTextPlugin::isIdentity(const IsIdentityArguments& args,
 
         return false;
     }
+    if (!_srcClip) {
+        // the generator context: no input to be the identity of (an empty text renders black)
+        return false;
+    }
 
     string text;
     _text->getValueAtTime(args.time, text);
@@ -530,6 +541,14 @@ OIIOTextPlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
     }
     if (_srcClip && _srcClip->isConnected()) {
         rod = _srcClip->getRegionOfDefinition(args.time);
+    } else if (!_srcClip) {
+        // the generator context: the project's frame, as the generators' Project extent (ofxsGenerator.cpp)
+        const OfxPointD size = getProjectSize();
+        const OfxPointD offset = getProjectOffset();
+        rod.x1 = offset.x;
+        rod.y1 = offset.y;
+        rod.x2 = offset.x + size.x;
+        rod.y2 = offset.y + size.y;
     } else {
         rod.x1 = rod.y1 = kOfxFlagInfiniteMin;
         rod.x2 = rod.y2 = kOfxFlagInfiniteMax;
@@ -580,19 +599,21 @@ OIIOTextPluginFactory::describe(ImageEffectDescriptor& desc)
 /** @brief The describe in context function, passed a plugin descriptor and a context */
 void
 OIIOTextPluginFactory::describeInContext(ImageEffectDescriptor& desc,
-                                         ContextEnum /*context*/)
+                                         ContextEnum context)
 {
     // gHostIsNatron = (getImageEffectHostDescription()->isNatron);
 
-    // Source clip only in the filter context
-    // create the mandated source clip
-    ClipDescriptor* srcClip = desc.defineClip(kOfxImageEffectSimpleSourceClipName);
+    // the Source clip, mandated in the filter context, in every context but the generator one, whose input clips must
+    // be optional (ofxImageEffectContexts.rst): there, the text is drawn on black
+    if (context != eContextGenerator) {
+        ClipDescriptor* srcClip = desc.defineClip(kOfxImageEffectSimpleSourceClipName);
 
-    srcClip->addSupportedComponent(ePixelComponentRGBA);
-    srcClip->addSupportedComponent(ePixelComponentRGB);
-    srcClip->setTemporalClipAccess(false);
-    srcClip->setSupportsTiles(kSupportsTiles);
-    srcClip->setIsMask(false);
+        srcClip->addSupportedComponent(ePixelComponentRGBA);
+        srcClip->addSupportedComponent(ePixelComponentRGB);
+        srcClip->setTemporalClipAccess(false);
+        srcClip->setSupportsTiles(kSupportsTiles);
+        srcClip->setIsMask(false);
+    }
 
     // create the mandated output clip
     ClipDescriptor* dstClip = desc.defineClip(kOfxImageEffectOutputClipName);

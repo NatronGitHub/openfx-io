@@ -653,7 +653,7 @@ private:
     int boundingBoxOption(int value) const;
 
     const bool _simple;
-    Clip* _srcClip[kSourceClipCount];
+    Clip* _srcClip[kSourceClipCount]{};
     Clip* _maskClip;
     Clip* _dstClip;
 
@@ -3623,15 +3623,15 @@ SeExprPlugin::SeExprPlugin(OfxImageEffectHandle handle,
     : ImageEffect(handle)
     , _simple(simple)
 {
-    if (getContext() != eContextGenerator) {
-        for (int i = 0; i < kSourceClipCount; ++i) {
-            if ((i == 0) && (getContext() == eContextFilter)) {
-                _srcClip[i] = fetchClip(kOfxImageEffectSimpleSourceClipName);
-            } else {
-                const string istr = unsignedToString(i + 1);
-                _srcClip[i] = fetchClip(istr);
-            }
+    // the inputs, defined in every context (describeInContext), the generator context included
+    for (int i = 0; i < kSourceClipCount; ++i) {
+        if ((i == 0) && (getContext() == eContextFilter)) {
+            _srcClip[i] = fetchClip(kOfxImageEffectSimpleSourceClipName);
+        } else {
+            const string istr = unsignedToString(i + 1);
+            _srcClip[i] = fetchClip(istr);
         }
+        assert(_srcClip[i]);
     }
 
     _maskClip = fetchClip(getContext() == eContextPaint ? "Brush" : "Mask");
@@ -4831,8 +4831,7 @@ SeExprPluginFactory<simple>::describeInContext(ImageEffectDescriptor& desc,
     gHostSupportsRGB = supportsRGBHost;
     gHostSupportsAlpha = supportsAlphaHost;
 
-    // Source clip only in the filter context
-    // create the mandated source clip
+    // the inputs "1".."N", optional, in every context; input 1 is the Source clip, mandated, in the filter context
     for (int i = 0; i < kSourceClipCount; ++i) {
         ClipDescriptor* srcClip;
         if ((i == 0) && (context == eContextFilter)) {
