@@ -812,14 +812,14 @@ bool ok(OfxStatus s) { return s == kOfxStatOK || s == kOfxStatReplyDefault; }
 // built with -ffast-math: the compiler then assumes that there are no NaNs, so std::isnan() is always false, and
 // clang marks float arguments and return values as never NaN (nofpclass), which also folds a test on their bits.
 // (bits: another value, for a test that needs a value other than NaN, compared with hasBits())
-void fillUnwritten(float* begin, size_t count, uint32_t bits = 0x7fc00000u /* quiet NaN */)
+inline void fillUnwritten(float* begin, size_t count, uint32_t bits = 0x7fc00000u /* quiet NaN */)
 {
     for (size_t i = 0; i < count; ++i) {
         std::memcpy(begin + i, &bits, sizeof(bits));
     }
 }
 
-bool isUnwritten(const float* p)
+inline bool isUnwritten(const float* p)
 {
     uint32_t bits;
     std::memcpy(&bits, p, sizeof(bits));
