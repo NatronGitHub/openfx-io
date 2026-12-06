@@ -86,7 +86,7 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginDescription "Write images using OpenImageIO."
 #define kPluginIdentifier "fr.inria.openfx.WriteOIIO"
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 4 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 5 // Increment this when you have fixed a bug or made it faster.
 #define kPluginEvaluation 91 // plugin quality from 0 (bad) to 100 (perfect) or -1 if not evaluated
 
 #define kSupportsRGBA true
@@ -155,6 +155,19 @@ enum ETuttlePluginComponents {
     "Compression level for Zstandard compression, on a scale from 1 (fastest, minimal compression) to 22 (slowest, maximal compression). Needs OpenImageIO >= 3.2.1. [EXR w/ ZSTD comp.]"
 #define kParamOutputZSTDCompressionLevelDefault 5
 
+// the range and default of OpenEXR 3.5 (MIN/MAX_LOSSY_HTJ2K_QUALITY in OpenEXRCore/internal_ht_quality.h, the default
+// in OpenEXRCore/base.c), which OpenImageIO passes on (v3.2.1.0 exroutput.cpp:1088-1090: 110 for a quality out of
+// 1..150). An int: OpenImageIO decodes "lj2k:N" as an int (decode_compression_metadata(), v3.2.1.0
+// exroutput.cpp:1039-1041), so a fractional value could not reach OpenEXR. The 90..110 recommendation is OpenImageIO's
+// (v3.2.1.0 exroutput.cpp:1083-1087).
+#define kParamOutputLJ2KQuality "lj2kQuality"
+#define kParamOutputLJ2KQualityLabel "LJ2K Quality"
+#define kParamOutputLJ2KQualityHint \
+    "Quality of the lossy HTJ2K (lj2k) compression, from 1 (smallest files) to 150 (best quality, largest files). Values below 97 are the JPEG 2000 Qfactor for 8-bit images; 97 to 150 extend it for higher bit depths. The default, 110, is OpenEXR's; OpenImageIO recommends 90 to 110 for a balance of quality and size. Needs OpenImageIO 3.2.1 or later, built with OpenEXR 3.5 or later. [EXR w/ lj2k comp.]"
+#define kParamOutputLJ2KQualityMin 1
+#define kParamOutputLJ2KQualityMax 150
+#define kParamOutputLJ2KQualityDefault 110
+
 #define kParamOutputLineOrder "lineOrder"
 #define kParamOutputLineOrderLabel "Line Order"
 #define kParamOutputLineOrderHint "Order in which the scanlines (or tiles) are stored in the file. Only matters for downstream tools that depend on the storage order; the image itself is the same. [EXR]"
@@ -215,10 +228,11 @@ enum EOutputOrientation {
     "Indicates the type of compression the file uses. Supported compression modes will vary from format to format. "           \
     "As an example, the TIFF format supports \"none\", \"lzw\", \"ccittrle\", \"zip\" (the default), \"jpeg\", \"packbits\", " \
     "and the EXR format supports \"none\", \"rle\", \"zip\" (the default), \"zips\", \"piz\", \"pxr24\", \"b44\", "            \
-    "\"b44a\", \"dwaa\", \"dwab\", \"htj2k256\", \"htj2k32\" (OpenImageIO built with OpenEXR 3.4 or later) or "                \
-    "\"zstd\" (OpenImageIO 3.2.1 or later, built with OpenEXR 3.5 or later). An EXR compression that OpenImageIO does not "    \
-    "support falls back to \"zip\". The DWA, ZIP and ZSTD Compression Level parameters set the level of the dwaa/dwab, "       \
-    "zip/zips and zstd compressions."
+    "\"b44a\", \"dwaa\", \"dwab\", \"htj2k256\", \"htj2k32\" (OpenImageIO built with OpenEXR 3.4 or later), "                  \
+    "\"zstd\" and \"lj2k\" (lossy HTJ2K; OpenImageIO 3.2.1 or later, built with OpenEXR 3.5 or later). An EXR "                \
+    "compression that OpenImageIO does not support falls back to \"zip\". The DWA, ZIP and ZSTD Compression Level "            \
+    "parameters set the level of the dwaa/dwab, zip/zips and zstd compressions, and LJ2K Quality the quality of the lj2k "     \
+    "compression."
 
 #define kParamOutputCompressionOptionAuto "default", "Guess from the output format", "default"
 #define kParamOutputCompressionOptionNone "none", "No compression [EXR, TIFF, IFF]", "none"
@@ -231,9 +245,10 @@ enum EOutputOrientation {
 #define kParamOutputCompressionOptionB44a "b44a", "Lossy 4-by-4 pixel block compression, flat fields are compressed more [EXR]", "b44a"
 #define kParamOutputCompressionOptionDWAa "dwaa", "lossy DCT based compression, in blocks of 32 scanlines. More efficient for partial buffer access. [EXR]", "dwaa"
 #define kParamOutputCompressionOptionDWAb "dwab", "lossy DCT based compression, in blocks of 256 scanlines. More efficient space wise and faster to decode full frames than DWAA. [EXR]", "dwab"
-#define kParamOutputCompressionOptionHTJ2K256 "htj2k256", "JPEG 2000 lossless coding, in blocks of 256 scanlines and using the High-Throughput (HT) blocker. Offers both speed and high-coding efficiency. Requires OpenImageIO built with OpenEXR >= 3.4, falls back to zip otherwise. [EXR]", "htj2k256"
-#define kParamOutputCompressionOptionHTJ2K32 "htj2k32", "JPEG 2000 lossless coding, in blocks of 32 scanlines and using the High-Throughput (HT) blocker. Offers both speed and high-coding efficiency. Requires OpenImageIO built with OpenEXR >= 3.4, falls back to zip otherwise. [EXR]", "htj2k32"
+#define kParamOutputCompressionOptionHTJ2K256 "htj2k256", "JPEG 2000 lossless coding, in blocks of 256 scanlines and using the High-Throughput (HT) block coder. Offers both speed and high-coding efficiency. Requires OpenImageIO built with OpenEXR >= 3.4, falls back to zip otherwise. [EXR]", "htj2k256"
+#define kParamOutputCompressionOptionHTJ2K32 "htj2k32", "JPEG 2000 lossless coding, in blocks of 32 scanlines and using the High-Throughput (HT) block coder. Offers both speed and high-coding efficiency. Requires OpenImageIO built with OpenEXR >= 3.4, falls back to zip otherwise. [EXR]", "htj2k32"
 #define kParamOutputCompressionOptionZSTD "zstd", "Zstandard compression (lossless). Requires OpenImageIO >= 3.2.1 built with OpenEXR >= 3.5, falls back to zip otherwise. [EXR]", "zstd"
+#define kParamOutputCompressionOptionLJ2K "lj2k", "High-Throughput JPEG 2000, lossy, in blocks of 256 scanlines. Smaller files than htj2k256, with some loss; LJ2K Quality sets the quality. Requires OpenImageIO >= 3.2.1 built with OpenEXR >= 3.5, falls back to zip otherwise. [EXR]", "lj2k"
 #define kParamOutputCompressionOptionLZW "lzw", "Lempel-Ziv Welsch compression (lossless) [TIFF]", "lzw"
 #define kParamOutputCompressionOptionCCITTRLE "ccittrle", "CCITT modified Huffman RLE (lossless) [TIFF]", "ccittrle"
 #define kParamOutputCompressionOptionJPEG "jpeg", "JPEG [TIFF]", "jpeg"
@@ -259,6 +274,7 @@ enum EParamCompression {
     eParamCompressionHTJ2K256,
     eParamCompressionHTJ2K32,
     eParamCompressionZSTD,
+    eParamCompressionLJ2K,
 };
 
 #define kParamTileSize "tileSize"
@@ -525,6 +541,7 @@ private:
     DoubleParam* _dwaCompressionLevel;
     IntParam* _zipCompressionLevel;
     IntParam* _zstdCompressionLevel;
+    IntParam* _lj2kQuality;
     ChoiceParam* _lineOrder;
     ChoiceParam* _orientation;
     ChoiceParam* _compression;
@@ -538,10 +555,10 @@ private:
     ICCProfileParams _icc; // Embed ICC Profile (#82)
     std::list<string> _currentInputComponents;
     std::list<string> _availableViews;
-    // a file of this sequence render was written as zip instead of zstd (#171): set by endEncodeParts() (on render
-    // threads), reset by beginEncode() and read by endEncode() (beginSequenceRender and endSequenceRender, while no
-    // frame of the sequence renders)
-    std::atomic<bool> _zstdWrittenAsZip { false };
+    // the compression ("zstd" or "lj2k") that a file of this sequence render was written with as zip (#171), or NULL:
+    // set by endEncodeParts() (on render threads), reset by beginEncode() and read by endEncode()
+    // (beginSequenceRender and endSequenceRender, while no frame of the sequence renders)
+    std::atomic<const char*> _compressionWrittenAsZip { nullptr };
 };
 
 WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
@@ -552,6 +569,7 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     , _dwaCompressionLevel(NULL)
     , _zipCompressionLevel(NULL)
     , _zstdCompressionLevel(NULL)
+    , _lj2kQuality(NULL)
     , _lineOrder(NULL)
     , _orientation(NULL)
     , _compression(NULL)
@@ -576,6 +594,7 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     _dwaCompressionLevel = fetchDoubleParam(kParamOutputDWACompressionLevel);
     _zipCompressionLevel = fetchIntParam(kParamOutputZIPCompressionLevel);
     _zstdCompressionLevel = fetchIntParam(kParamOutputZSTDCompressionLevel);
+    _lj2kQuality = fetchIntParam(kParamOutputLJ2KQuality);
     _orientation = fetchChoiceParam(kParamOutputOrientation);
     _compression = fetchChoiceParam(kParamOutputCompression);
     _lineOrder = fetchChoiceParam(kParamOutputLineOrder);
@@ -641,18 +660,19 @@ oiioOpenEXRVersion()
     return libs.substr(begin, libs.find(';', begin) - begin);
 }
 
-// #171: true if OpenImageIO writes EXR files with the zstd compression. For a compression that it or its OpenEXR does
-// not support, OpenImageIO's EXR writer keeps the default zip compression without an error (OpenEXROutput::
-// put_parameter(): `header.compression() = Imf::ZIP_COMPRESSION;  // Default`, exroutput.cpp:1155 in OIIO v3.1.7.0,
-// :1317 in v3.2.1.0), and no OpenImageIO API lists the compressions of a format, so this is a version check, specific
-// to zstd: it needs OpenImageIO 3.2.1 at runtime (v3.2.1.0 exroutput.cpp:1352, `#ifdef IMF_ZSTD_COMPRESSION`), built
-// with OpenEXR 3.5 or later (IMF_ZSTD_COMPRESSION is defined in OpenEXR v3.5.0 ImfCRgbaFile.h:91, not in v3.4.0).
+// #171: true if OpenImageIO writes EXR files with the zstd and lj2k compressions. For a compression that it or its
+// OpenEXR does not support, OpenImageIO's EXR writer keeps the default zip compression without an error
+// (OpenEXROutput::put_parameter(): `header.compression() = Imf::ZIP_COMPRESSION;  // Default`, exroutput.cpp:1155 in
+// OIIO v3.1.7.0, :1317 in v3.2.1.0), and no OpenImageIO API lists the compressions of a format, so this is a version
+// check, specific to these two: they need OpenImageIO 3.2.1 at runtime (v3.2.1.0 exroutput.cpp:1348-1350,
+// `#ifdef IMF_LJ2K_COMPRESSION`, and :1352-1354, `#ifdef IMF_ZSTD_COMPRESSION`), built with OpenEXR 3.5 or later
+// (IMF_LJ2K_COMPRESSION and IMF_ZSTD_COMPRESSION are defined in OpenEXR v3.5.0 ImfCRgbaFile.h:90-91, not in v3.4.0).
 static bool
-oiioWritesEXRZstd()
+oiioWritesEXRZstdAndLJ2K()
 {
-    static const bool writesZstd = []() {
-        constexpr int kOIIOVersionZstd = 30201; // OpenImageIO 3.2.1
-        if (openimageio_version() < kOIIOVersionZstd) {
+    static const bool writes = []() {
+        constexpr int kOIIOVersion = 30201; // OpenImageIO 3.2.1
+        if (openimageio_version() < kOIIOVersion) {
             return false;
         }
         int major = 0;
@@ -664,7 +684,7 @@ oiioWritesEXRZstd()
         return (major > 3) || ((major == 3) && (minor >= 5));
     }();
 
-    return writesZstd;
+    return writes;
 }
 
 #ifdef OFX_IO_USING_OCIO
@@ -1490,7 +1510,7 @@ addMetadataAttributes(const string& text,
 // Whether OpenImageIO's writer of output is its OpenEXR writer. OpenImageIO has no supports() query for what this is
 // used for (#335): the "openexr:lineOrder" attribute, which only the OpenEXR writer reads, several views in one file
 // (only the OpenEXR writer writes the "multiView" attribute), the compression names of the OpenEXR writer, and its
-// version check for zstd (oiioWritesEXRZstd()).
+// version check for zstd and lj2k (oiioWritesEXRZstdAndLJ2K()).
 static bool
 isOpenEXROutput(const ImageOutput& output)
 {
@@ -1510,23 +1530,26 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         bool hasDWA = false;
         bool hasZIP = false;
         bool hasZSTD = false;
+        bool hasLJ2K = false;
         bool isEXR = isOpenEXROutput(*output);
         // (the compression names of the TIFF writer: OpenImageIO has no query for them either)
         bool isTIFF = strcmp(output->format_name(), "tiff") == 0;
         if (isEXR || isTIFF) {
             EParamCompression compression = eParamCompressionAuto; // (the default, for a value out of range)
-            (void)ofxsChoiceToEnum(_compression->getValue(), eParamCompressionZSTD, &compression);
+            (void)ofxsChoiceToEnum(_compression->getValue(), eParamCompressionLJ2K, &compression);
             hasQuality = (compression == eParamCompressionJPEG);
             hasZIP = (compression == eParamCompressionZip);
             if (isEXR) {
                 hasDWA = (compression == eParamCompressionDWAa) || (compression == eParamCompressionDWAb);
                 hasZIP |= (compression == eParamCompressionZips);
                 hasZSTD = (compression == eParamCompressionZSTD);
+                hasLJ2K = (compression == eParamCompressionLJ2K);
             }
         }
         _dwaCompressionLevel->setIsSecretAndDisabled(!hasDWA);
         _zipCompressionLevel->setIsSecretAndDisabled(!hasZIP);
         _zstdCompressionLevel->setIsSecretAndDisabled(!hasZSTD);
+        _lj2kQuality->setIsSecretAndDisabled(!hasLJ2K);
         _quality->setIsSecretAndDisabled(!hasQuality);
         if (_views) {
             _views->setIsSecretAndDisabled(!isEXR);
@@ -1552,6 +1575,7 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         _dwaCompressionLevel->setIsSecretAndDisabled(true);
         _zipCompressionLevel->setIsSecretAndDisabled(true);
         _zstdCompressionLevel->setIsSecretAndDisabled(true);
+        _lj2kQuality->setIsSecretAndDisabled(true);
         if (_views) {
             _views->setIsSecretAndDisabled(true);
         }
@@ -1676,7 +1700,8 @@ struct WriteOIIOEncodePlanesData {
     std::unique_ptr<ImageOutput> output;
     vector<ImageSpec> specs;
     string filename; // the file that output writes (for the error messages of endEncodeParts())
-    bool zstdWrittenAsZip = false; // an EXR file with the zstd compression, which OpenImageIO writes as zip (#171)
+    // an EXR file with the zstd or lj2k compression, which OpenImageIO writes as zip (#171): that compression, or NULL
+    const char* compressionWrittenAsZip = nullptr;
     bool makeTexture = false;
     ImageBufAlgo::MakeTextureMode textureMode = ImageBufAlgo::MakeTxTexture;
     string textureWrapModes = kWrapModeBlack "," kWrapModeBlack; // the "wrapmodes" attribute of a texture (make_texture()'s default)
@@ -1946,10 +1971,14 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     if (!_zstdCompressionLevel->getIsSecret()) {
         _zstdCompressionLevel->getValue(zstdCompressionLevel);
     }
+    int lj2kQuality = kParamOutputLJ2KQualityDefault;
+    if (!_lj2kQuality->getIsSecret()) {
+        _lj2kQuality->getValue(lj2kQuality);
+    }
     EOutputOrientation orientation = eOutputOrientationNormal;
     (void)ofxsChoiceToEnum(_orientation->getValue(), eOutputOrientationR90CounterClockwise, &orientation);
     EParamCompression compressionE = eParamCompressionAuto;
-    (void)ofxsChoiceToEnum(_compression->getValue(), eParamCompressionZSTD, &compressionE);
+    (void)ofxsChoiceToEnum(_compression->getValue(), eParamCompressionLJ2K, &compressionE);
     string compression;
     EParamLineOrder lineOrderE = eParamLineOrderIncreasingY;
     (void)ofxsChoiceToEnum(_lineOrder->getValue(), eParamLineOrderDecreasingY, &lineOrderE);
@@ -2001,6 +2030,9 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     case eParamCompressionZSTD: // EXR
         compression = "zstd";
         break;
+    case eParamCompressionLJ2K: // EXR
+        compression = "lj2k";
+        break;
     case eParamCompressionLZW: // TIFF
         compression = "lzw";
         break;
@@ -2014,7 +2046,9 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         compression = "packbits";
         break;
     }
-    data->zstdWrittenAsZip = isEXR && (compression == "zstd") && !oiioWritesEXRZstd();
+    if (isEXR && ((compressionE == eParamCompressionZSTD) || (compressionE == eParamCompressionLJ2K)) && !oiioWritesEXRZstdAndLJ2K()) {
+        data->compressionWrittenAsZip = (compressionE == eParamCompressionZSTD) ? "zstd" : "lj2k";
+    }
 
     switch (lineOrderE) {
     case eParamLineOrderIncreasingY:
@@ -2105,6 +2139,8 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         compression += ':' + std::to_string(zipCompressionLevel); // zip and zips compression level 1 to 9 range
     } else if (!_zstdCompressionLevel->getIsSecret()) {
         compression += ':' + std::to_string(zstdCompressionLevel); // zstd compression level 1 to 22 range
+    } else if (!_lj2kQuality->getIsSecret()) {
+        compression += ':' + std::to_string(lj2kQuality); // lj2k quality 1 to 150 range
     }
     spec.attribute("Orientation", static_cast<int>(orientation) + 1);
     if (isEXR && !lineOrder.empty()) {
@@ -2656,8 +2692,8 @@ WriteOIIOPlugin::endEncodeParts(void* user_data)
             }
         }
     }
-    if (data->zstdWrittenAsZip) {
-        _zstdWrittenAsZip = true;
+    if (data->compressionWrittenAsZip) {
+        _compressionWrittenAsZip = data->compressionWrittenAsZip;
     }
 }
 
@@ -2667,7 +2703,7 @@ WriteOIIOPlugin::beginEncode(const string& filename,
                              float /*pixelAspectRatio*/,
                              const BeginSequenceRenderArguments& args)
 {
-    _zstdWrittenAsZip = false;
+    _compressionWrittenAsZip = nullptr;
     // #82: the ICC profile of From OCIO Colour Space, generated here (an RGB or RGBA output: the images that get one)
     std::unique_ptr<ImageOutput> output = createFormatOutput(filename);
     const int comps = _outputComponents->getValueAtTime(args.frameRange.min);
@@ -2680,12 +2716,12 @@ void
 WriteOIIOPlugin::endEncode(const EndSequenceRenderArguments& /*args*/)
 {
     // #171: shown after the sequence render, since GenericWriterPlugin::renderFile() clears the persistent message
-    // after each frame. A warning, not an error, so that the projects that use zstd still render.
+    // after each frame. A warning, not an error, so that the projects that use zstd or lj2k still render.
     // #82: the warning of the ICC profile (a config without interchange roles)
     string warning = _icc.warning();
-    if (_zstdWrittenAsZip) {
+    if (const char* compression = _compressionWrittenAsZip) {
         const string exrVersion = oiioOpenEXRVersion();
-        warning = "The zstd compression needs OpenImageIO 3.2.1 or later, built with OpenEXR 3.5 or later (running with OpenImageIO "
+        warning = "The " + string(compression) + " compression needs OpenImageIO 3.2.1 or later, built with OpenEXR 3.5 or later (running with OpenImageIO "
             + oiioVersionString(openimageio_version()) + ", OpenEXR " + (exrVersion.empty() ? string("unknown") : exrVersion)
             + "): the EXR files were written with the zip compression." + (warning.empty() ? string() : '\n' + warning);
     }
@@ -2912,6 +2948,17 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         }
     }
     {
+        IntParamDescriptor* param = desc.defineIntParam(kParamOutputLJ2KQuality);
+        param->setLabel(kParamOutputLJ2KQualityLabel);
+        param->setHint(kParamOutputLJ2KQualityHint);
+        param->setRange(kParamOutputLJ2KQualityMin, kParamOutputLJ2KQualityMax);
+        param->setDisplayRange(kParamOutputLJ2KQualityMin, kParamOutputLJ2KQualityMax);
+        param->setDefault(kParamOutputLJ2KQualityDefault);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
         ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamOutputOrientation);
         param->setLabel(kParamOutputOrientationLabel);
         param->setHint(kParamOutputOrientationHint);
@@ -2976,6 +3023,8 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         param->appendOption(kParamOutputCompressionOptionHTJ2K32);
         assert(param->getNOptions() == eParamCompressionZSTD);
         param->appendOption(kParamOutputCompressionOptionZSTD);
+        assert(param->getNOptions() == eParamCompressionLJ2K);
+        param->appendOption(kParamOutputCompressionOptionLJ2K);
         param->setDefault(eParamCompressionAuto);
         if (page) {
             page->addChild(*param);

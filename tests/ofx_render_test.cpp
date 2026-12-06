@@ -190,9 +190,9 @@
  *       (issue #378: the writer wrote only their headers): each file must be read back, with its views,
  *       and Output Components must be shown (issue #540: the Source clip has its Color plane), and hidden in a case
  *       whose Source clip has no planes
- *     - an EXR file with the zstd compression (issue #171): if the file read back is not zstd (OpenImageIO < 3.2.1, or
- *       its OpenEXR < 3.5, writes zip), the render must end with a persistent warning that names zstd; else no warning;
- *       a zip render of the same instance then ends without a warning
+ *     - EXR files with the zstd and lj2k compressions (issue #171): if the file read back does not have that
+ *       compression (OpenImageIO < 3.2.1, or its OpenEXR < 3.5, writes zip), the render must end with a persistent
+ *       warning that names it; else no warning; a zip render of the same instance then ends without a warning
  *     - tiled files (issue #378): a 2-view EXR (Split Views, Clip To RoD, views at other offsets) and a TIFF file,
  *       100x70 with tiles of 64x64, have the windows and pixels of their scan-line files; an IFF file (whose writer
  *       makes tiles) is written and read back
@@ -3938,11 +3938,12 @@ int testWriteOIIOFiles(const std::string& outFile)
 }
 
 // WriteOIIO's params that depend on the file and the compression: Quality is shown when the compression of a TIFF file
-// changes to JPEG, also when a script sets it (a plug-in edit in Natron: it was refreshed only on a user edit), and
-// Tile Size is hidden for JPEG 2000 (#378: its writer does not write the tiles) and shown for EXR.
+// changes to JPEG, also when a script sets it (a plug-in edit in Natron: it was refreshed only on a user edit),
+// Tile Size is hidden for JPEG 2000 (#378: its writer does not write the tiles) and shown for EXR, and LJ2K Quality is
+// shown only for an EXR file with the lj2k compression.
 int testWriteOIIOParamVisibility(const std::string& outFile)
 {
-    std::printf("==== WriteOIIO, Quality after a compression change by a script, Tile Size for JPEG 2000 (issue #378) ====\n");
+    std::printf("==== WriteOIIO, Quality after a compression change by a script, Tile Size for JPEG 2000 (issue #378), LJ2K Quality ====\n");
     int failures = 0;
     const Expect expect { failures };
     auto shown = [](WriterSession& s, const char* name) {
@@ -3960,6 +3961,25 @@ int testWriteOIIOParamVisibility(const std::string& outFile)
         expect(shown(s, "tileSize"), "TIFF: Tile Size is shown");
         s.setFilename(outFile + ".jp2");
         expect(ok(s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName)) && !shown(s, "tileSize"), "JPEG 2000: Tile Size is hidden");
+    }
+    {
+        WriterSession s;
+        if (s.create(outFile + ".exr", 8, 8, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) return failures + 1;
+        expect(!shown(s, "lj2kQuality"), "EXR, the default compression: LJ2K Quality is hidden");
+        if (!s.setChoice("compression", "lj2k")) return failures + 1;
+        expect(ok(s.instanceChanged(kOfxTypeParameter, "compression", kOfxChangePluginEdited)) && shown(s, "lj2kQuality")
+                   && !shown(s, "zstdCompressionLevel") && !shown(s, "dwaCompressionLevel"),
+               "EXR, the compression set to lj2k: LJ2K Quality is shown, and not the other levels");
+        s.setFilename(outFile + ".tif");
+        expect(ok(s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName)) && !shown(s, "lj2kQuality"),
+               "TIFF, the compression lj2k: LJ2K Quality is hidden");
+        s.setFilename(outFile + ".exr");
+        expect(ok(s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName)) && shown(s, "lj2kQuality"),
+               "EXR again: LJ2K Quality is shown");
+        if (!s.setChoice("compression", "zstd")) return failures + 1;
+        expect(ok(s.instanceChanged(kOfxTypeParameter, "compression", kOfxChangePluginEdited)) && !shown(s, "lj2kQuality")
+                   && shown(s, "zstdCompressionLevel"),
+               "EXR, the compression set to zstd: LJ2K Quality is hidden, ZSTD Compression Level is shown");
     }
     if (!failures) std::printf("  PASS\n");
     return failures;
@@ -4072,15 +4092,16 @@ int testWriteOIIOTiledPixels(const std::string& outFile)
     return failures;
 }
 
-// #171: WriteOIIO, an EXR file with the zstd compression. OpenImageIO writes zip instead, without an error, if it or
-// its OpenEXR does not support zstd: the render must then end with a persistent warning that names zstd, and without
-// it if the file is zstd. The compression of the file, read back, tells which case it is, with any OpenImageIO. The
-// next sequence render of the same instance, with the zip compression, must end without the warning.
-int testWriteOIIOEXRZstd(const std::string& outFile)
+// #171: WriteOIIO, an EXR file with the zstd or lj2k (lossy HTJ2K) compression. OpenImageIO writes zip instead, without
+// an error, if it or its OpenEXR does not support it: the render must then end with a persistent warning that names
+// the compression, and without it if the file has that compression. The compression of the file, read back, tells
+// which case it is, with any OpenImageIO. The next sequence render of the same instance, with the zip compression, must
+// end without the warning.
+int testWriteOIIOEXRZipFallback(const std::string& outFile, const std::string& codec)
 {
     const int W = 64, H = 48;
-    const std::string file = outFile + ".i171.exr";
-    std::printf("==== WriteOIIO EXR, compression zstd: a warning if the file is not zstd (issue #171) ====\n");
+    const std::string file = outFile + ".i171." + codec + ".exr";
+    std::printf("==== WriteOIIO EXR, compression %s: a warning if the file is not %s (issue #171) ====\n", codec.c_str(), codec.c_str());
     const int ver = OIIO::openimageio_version();
     std::printf("  OpenImageIO %d.%d.%d, libraries: %s\n", ver / 10000, (ver / 100) % 100, ver % 100,
                 OIIO::get_string_attribute("library_list").c_str());
@@ -4090,7 +4111,7 @@ int testWriteOIIOEXRZstd(const std::string& outFile)
         gPersistentWarning.clear();
     }
     WriterSession s;
-    if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO") || !s.setChoice("compression", "zstd")) return 1;
+    if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO") || !s.setChoice("compression", codec.c_str())) return 1;
     if (s.renderAll(1)) return 1;
     std::string warning;
     {
@@ -4104,14 +4125,14 @@ int testWriteOIIOEXRZstd(const std::string& outFile)
         compression = in->spec().get_string_attribute("compression");
     }
     std::remove(file.c_str());
-    const bool isZstd = !compression.compare(0, 4, "zstd");
+    const bool isCodec = !compression.compare(0, codec.size(), codec); // (OpenImageIO may append ":<level>")
     std::printf("  file compression \"%s\", persistent warning \"%s\"\n", compression.c_str(), warning.c_str());
-    if (!isZstd && (warning.find("zstd") == std::string::npos)) {
-        std::printf("  FAIL: the file is not zstd, and there is no warning\n");
+    if (!isCodec && (warning.find("The " + codec + " compression") == std::string::npos)) {
+        std::printf("  FAIL: the file is not %s, and there is no warning that names it\n", codec.c_str());
         return 1;
     }
-    if (isZstd && !warning.empty()) {
-        std::printf("  FAIL: the file is zstd, but there is a warning\n");
+    if (isCodec && !warning.empty()) {
+        std::printf("  FAIL: the file is %s, but there is a warning\n", codec.c_str());
         return 1;
     }
 
@@ -10283,7 +10304,7 @@ main(int argc, char** argv)
             failures = testWriteOIIOViewsRoD(outFile) + testWriterClipToRoDVisibility(outFile);
         } else if (mode == "--writeoiio-files") {
             failures = testWriteOIIOFiles(outFile) + testWriteOIIOParamVisibility(outFile) + testWriteOIIOTiledPixels(outFile)
-                + testWriteOIIOEXRZstd(outFile) + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
+                + testWriteOIIOEXRZipFallback(outFile, "zstd") + testWriteOIIOEXRZipFallback(outFile, "lj2k") + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
                 + testWriteOIIOTextures(outFile) + testWriteOIIOInteropColorSpace(outFile);
         } else if (mode == "--icc-profile") {
             failures = testICCProfile(outFile);
