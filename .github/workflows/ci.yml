@@ -7,16 +7,28 @@ name: Continuous Integration
 # Every build, test and dependency build uses CMake (and ctest), openfx-io's only build system.
 #
 # Natron's testing bundles (the natron_testing assets, see "Natron's testing bundles" in README.md) are built by the
-# natron_testing jobs (#541), each on a standard GitHub runner with Natron's prebuilt SDK of its platform, with Natron's
-# own scripts: linux-natron (a rockylinux/rockylinux:9 container with Natron's Linux SDK, found and downloaded by
-# sdk_release.sh in natron-sdks: openfx-io-build-rocky9-testing), windows-natron (MSYS2 UCRT64 with Natron's package
-# repository, installed by install_natron_pacman_repo.sh: openfx-io-build-windows_ucrt64-testing) and macos-natron
-# (macOS 15 targeting macOS 14.0, arm64, with Natron's macOS SDK, unpacked by macos_sdk.sh, skipped if Natron
-# publishes none: openfx-io-build-macos_arm64-testing). They run on pushes to master, RB-* and
-# tags, weekly and on demand, not for pull requests. Weekly and on demand, rocky9-clean also loads the rocky9 bundle in
-# a clean Rocky Linux 9 container (#554). The last openfx-io-build-ubuntu_24-testing.zip asset stays on
-# natron_testing and must not be deleted until Natron's Linux CI has switched to the Rocky Linux 9 one
-# (https://github.com/NatronGitHub/Natron/issues/2223).
+# natron_testing jobs (#541): linux-natron (a rockylinux/rockylinux:9 container with Natron's Linux SDK, found and
+# downloaded by sdk_release.sh in natron-sdks: openfx-io-build-rocky9-testing), linux-ubuntu24 (ubuntu-24.04 with
+# Ubuntu's libraries, and FFmpeg, OpenColorIO and OpenImageIO built at the versions of Natron's Linux SDK, for hosts
+# built on Ubuntu 24.04 such as Natron's Linux CI: openfx-io-build-ubuntu_24-testing), windows-natron (MSYS2 UCRT64
+# with Natron's package repository, installed by install_natron_pacman_repo.sh: openfx-io-build-windows_ucrt64-testing)
+# and macos-natron (macOS 15 targeting macOS 14.0, arm64, with Natron's macOS SDK, unpacked by macos_sdk.sh, skipped if
+# Natron publishes none: openfx-io-build-macos_arm64-testing). They run on pushes to master, RB-* and tags, weekly and
+# on demand, not for pull requests. Weekly and on demand, rocky9-clean also loads the rocky9 bundle in a clean Rocky
+# Linux 9 container (#554).
+#
+# Weekly packages (https://github.com/NatronGitHub/Natron/issues/2156): the weekly run, and a manual run on master,
+# publish the rocky9, ubuntu_24 and windows_ucrt64 bundles on this repository's natron_testing pre-release, each once
+# its own checks have passed, and only if the run's tests (linux, linux-sanitizers, windows) have passed: dated, as
+# openfx-io-master-<platform>-<YYYYMMDD>-<short sha>.zip with its .sha256, -build-key.txt, -build-inputs.txt and
+# -tests.txt (the output of the bundle's checks), and
+# under the stable names that Natron's CI downloads, openfx-io-build-<platform>-testing.zip. Natron's
+# weekly_release.yml (pinned) uploads them and deletes the dated assets older than 30 days, except the 2 newest of each
+# platform; it never deletes a stable name. The build key (weekly-inputs, then Natron's read-only weekly_key.yml in
+# weekly-key, which also keeps it as the run's weekly-key artifact) is recorded with each package. Pinned jobs: none.
+# Every job installs a rolling toolchain (apt on the ubuntu-24.04 image, dnf in rockylinux:9, MSYS2) and takes the
+# newest Natron SDK, so the weekly run builds and publishes even when the key is unchanged. Pull requests, pushes, tags
+# and manual runs on other branches publish nothing (manual runs still upload the pkg-* artifacts).
 #
 # Weekly run (Saturdays): every job's upstream moves (linux: Ubuntu 26.04's updates and runner image; windows: MSYS2
 # UCRT64, a rolling distribution; macos: MacPorts, updated by "port selfupdate"; the natron_testing jobs: the
@@ -28,7 +40,7 @@ name: Continuous Integration
 # only runs after the Linux and Windows jobs passed; merging requires only Linux and Windows. Pushes run CI only on
 # master, RB-* and tags; feature branches run through their pull request. Draft pull requests don't run CI: drafts are
 # validated locally; CI runs once, when the PR is marked ready (ready_for_review). Superseded runs are cancelled,
-# except for tags. Artifacts only for tags and manual runs.
+# except for tags. Artifacts only for tags, weekly and manual runs.
 on:
   workflow_dispatch: {}
   schedule:
@@ -56,7 +68,9 @@ concurrency:
   # Runs of draft pull requests (which skip every job) have their own group too: otherwise a late run of a push made
   # while the PR was a draft cancels the ready_for_review run, then skips itself, and no CI runs at all.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.event_name || 'ci' }}${{ github.event.pull_request.draft && '-draft' || '' }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  # Not for tags, nor for the weekly and manual runs: a run cancelled while weekly-publish replaces a stable asset
+  # (sdk_release.sh upload deletes it first) would leave it missing until the next publication.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
 
 env:
   # Debug builds (C++20, CMake, in build-debug) are an extra variant: only on schedule or on demand.
@@ -64,6 +78,9 @@ env:
   # Bundles (testing bundles, e.g. those of Natron's CI: see "Natron's testing bundles" in README.md) are only uploaded
   # for tags and manual runs.
   UPLOAD_BUNDLES: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
+  # The weekly packages (see "Weekly packages" above): the weekly and manual runs zip the bundles of Natron's CI, once
+  # checked, under their dated names, as the pkg-* artifacts, which weekly-publish publishes (on master only).
+  WEEKLY_PACKAGES: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
   # The desktop libraries of Natron's Linux installer (SYSTEM_LIBS_RE in tools/jenkins/build-Linux-installer.sh), which
   # the Linux testing bundles never carry (find_and_copy_deps.py): their linuxCheckBundle.sh check counts the runner's
   # sonames that match it as system libraries (OFX_ABI_SYSTEM_LIBS), so that it fails if one is bundled.
@@ -139,6 +156,13 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
+      - name: Natron pins of the weekly jobs
+        # "uses:" can't read env: weekly-key's and weekly-publish's pins of Natron's weekly_key.yml and
+        # weekly_release.yml (two "uses:" and two "script_ref:" lines) must be NATRON_CI_COMMIT, checked here, per pull
+        # request, since those jobs only run weekly and on demand
+        run: |
+          n=$(grep -c -E "^ +(uses: NatronGitHub/Natron/\.github/workflows/weekly_(key|release)\.yml@|script_ref: )$NATRON_CI_COMMIT\$" .github/workflows/ci.yml)
+          [ "$n" = 4 ] || { echo "::error::the weekly_key.yml and weekly_release.yml pins are not all NATRON_CI_COMMIT ($n of 4)"; exit 1; }
       - name: Checkout Natron's licence collection
         uses: actions/checkout@v7.0.1
         with:
@@ -888,8 +912,8 @@ jobs:
   # each built on a standard GitHub runner with Natron's prebuilt SDK of that platform, as Natron's own packages are.
   # Not per pull request (which stays at three builds: linux, windows, macos): on pushes to master, RB-* and tags (so
   # that a merge that breaks a bundle Natron uses is seen at once), weekly (the containers, runners and packages they
-  # install move) and on demand (the runs whose artifacts replace the natron_testing assets). The artifacts are
-  # uploaded for tags and manual runs only (UPLOAD_BUNDLES).
+  # install move) and on demand. The bundle artifacts are uploaded for tags and manual runs (UPLOAD_BUNDLES), the
+  # weekly packages for weekly and manual runs (WEEKLY_PACKAGES, published by weekly-publish).
   natron-sdks:
     # Natron's Linux and macOS SDKs: the newest complete archive of each, found by Natron's sdk_release.sh
     # (NATRON_CI_COMMIT), which linux-natron and macos-natron then use. (windows-natron uses the package repository
@@ -1144,6 +1168,8 @@ jobs:
           ls ${BINARY_PATH}
       - name: Check the testing bundle (verify_plugin_loads, hostDemo)
         run: |
+          # (the output, also in the weekly package's -tests.txt)
+          {
           # oiiotool (for the EXR window files of tests/hostdemo/run.sh) is the SDK's: it runs with the SDK's
           # environment, the rest without it
           printf '#!/bin/sh\n. %s/natron-sdk-env.sh\nexec %s/bin/oiiotool "$@"\n' "$SDK_HOME" "$SDK_HOME" > "$RUNNER_TEMP/oiiotool"
@@ -1168,6 +1194,7 @@ jobs:
           # hostDemo renders every plug-in of the testing bundle (tests/hostdemo/run.sh, as io-hostdemo), including
           # Read/WriteFFmpeg (FFmpeg 9)
           bash tests/hostdemo/run.sh "$hd" TestingBundle/IO.ofx.bundle "$vp" "$PWD/hostdemo-testing"
+          } 2>&1 | tee -a verify/bundle-tests.txt
       - name: Upload the hostDemo test outputs
         if: failure()
         uses: actions/upload-artifact@v7.0.2
@@ -1192,8 +1219,9 @@ jobs:
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7.0.2
         with:
+          # (and the output of the checks above, bundle-tests.txt, for the weekly package)
           name: io-verify-plugin-loads-rocky9
-          path: verify/io_verify_plugin_loads
+          path: verify
           if-no-files-found: error
           retention-days: 1
 
@@ -1230,9 +1258,267 @@ jobs:
           path: verify
       - name: Check the testing bundle on a clean Rocky Linux 9 (docker)
         run: |
+          # (the output, also in the weekly package's -tests.txt)
+          {
           # (artifacts don't keep the file modes)
           chmod +x verify/io_verify_plugin_loads
           .github/workflows/check_testing_bundle.sh TestingBundle/IO.ofx.bundle rockylinux/rockylinux:9 verify/io_verify_plugin_loads
+          } 2>&1 | tee -a verify/bundle-tests.txt
+      - name: Zip the weekly package
+        # (only after its checks passed, here and in linux-natron)
+        if: env.WEEKLY_PACKAGES == 'true'
+        run: |
+          # (artifacts don't keep the file modes: those of the bundle's binaries, as in the other packages)
+          chmod +x TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64/*
+          base=pkg/openfx-io-master-rocky9-$(date -u +%Y%m%d)-${GITHUB_SHA::7}
+          mkdir pkg
+          (cd TestingBundle && zip -qr "../$base.zip" .)
+          # its test results: the output of its checks
+          { echo "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), rocky9 testing bundle: the output of its checks. The other jobs' results:"
+            echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; echo; cat verify/bundle-tests.txt; } > "$base-tests.txt"
+      - name: Upload the weekly package
+        if: env.WEEKLY_PACKAGES == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pkg-rocky9
+          path: pkg
+          if-no-files-found: error
+          retention-days: 14
+
+  linux-ubuntu24:
+    # Natron's Linux testing bundle for hosts built on Ubuntu 24.04's libraries, the natron_testing asset
+    # openfx-io-build-ubuntu_24-testing.zip: Natron's Linux CI runs on ubuntu-24.04, with Ubuntu's Qt, cairo, fontconfig,
+    # GLib, libpng... already loaded when it loads IO.ofx. The rocky9 bundle doesn't load there: Natron's Linux SDK's
+    # librsvg chain needs a newer fontconfig and its OpenImageIO a newer libpng than Ubuntu 24.04's, whose copies
+    # the process uses (same sonames). So this bundle is built on ubuntu-24.04 against Ubuntu's libraries, which it
+    # carries (identical to the system's, so they can't clash), with FFmpeg, OpenColorIO and OpenImageIO, which
+    # Ubuntu 24.04 has too old, built at the versions of Natron's Linux SDK (ubuntu24_libs_build.sh, cached; FFmpeg
+    # without librsvg, libharfbuzz and libtheora; see the script for how it differs from rocky9), and SeExpr 2.11. It is checked
+    # without LD_LIBRARY_PATH: loaded (verify_plugin_loads), also with
+    # Ubuntu's cairo, fontconfig, GLib and libpng16 preloaded, as in Natron; its symbols resolved against Ubuntu's
+    # libraries (check_host_symbols.py); every plug-in rendered (hostDemo); and loaded in a clean ubuntu:24.04
+    # container. The other tests are the "linux" job's.
+    name: Linux testing bundle for Natron (Ubuntu 24.04)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # seexpr211_build.sh's extra CMake arguments (part of the SeExpr cache key): none
+      SEEXPR_CMAKE_ARGS: ""
+      # OIIOText's default font (FreeMono, from fonts-freefont-ttf), as in the "linux" job
+      OPENIMAGEIO_FONTS: /usr/share/fonts/truetype/freefont
+      # The -dev packages that ubuntu24_libs_build.sh builds against (FFmpeg: nasm and the SDK's external libraries but
+      # librsvg, libharfbuzz and libtheora; OpenColorIO: expat, yaml-cpp, Imath; OpenImageIO: OpenEXR, libtiff, libjpeg-turbo,
+      # libpng, libwebp, OpenJPEG, giflib, FreeType, LibRaw): their versions are in the libraries' cache key
+      UBUNTU24_LIBS_DEPS: >-
+        nasm zlib1g-dev libmp3lame-dev libvorbis-dev libopus-dev libopenh264-dev libopenjp2-7-dev
+        libsnappy-dev libmodplug-dev libvpx-dev libsoxr-dev libspeex-dev liblzma-dev libaom-dev libdav1d-dev
+        liblcms2-dev libwebp-dev libx264-dev libx265-dev libxvidcore-dev libexpat1-dev libyaml-cpp-dev libimath-dev
+        libopenexr-dev libtiff-dev libjpeg-turbo8-dev libpng-dev libgif-dev libfreetype-dev libraw-dev
+      # The libraries that Natron, built on Ubuntu 24.04, has loaded before the plug-ins (with their dependencies:
+      # freetype, pixman, expat...): the load check preloads them
+      HOST_PRELOAD: libcairo.so.2 libfontconfig.so.1 libglib-2.0.so.0 libpng16.so.16
+      # linuxCheckBundle.sh's symbol version limits: this build uses Ubuntu's libraries, so none (99)
+      OFX_ABI_GLIBC: 99
+      OFX_ABI_GLIBCXX: 99
+      OFX_ABI_CXXABI: 99
+      OFX_ABI_GCC: 99
+      OFX_ABI_GOMP: 99
+      OFX_ABI_LIBATOMIC: 99
+      OFX_ABI_ZLIB: 99
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v7.0.1
+        with:
+          submodules: recursive
+      - name: Checkout Natron's licence collection
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_CI_COMMIT }}
+          path: natron-licences
+          persist-credentials: false
+          # collect_bundled_licenses.sh reads ../../tools/license
+          sparse-checkout: |
+            .github/workflows/collect_bundled_licenses.sh
+            tools/license/bundled-libraries.txt
+            tools/license/components
+          sparse-checkout-cone-mode: false
+      - name: Checkout Natron's FFmpeg patches
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_CI_COMMIT }}
+          path: natron-ci
+          persist-credentials: false
+          sparse-checkout: tools/jenkins/include/patches/FFmpeg
+          sparse-checkout-cone-mode: false
+      - name: Install Ubuntu system packages
+        run: |
+          sudo apt-get update
+          # UBUNTU24_LIBS_DEPS, and for openfx-io: bison, flex (SeExpr), libgl-dev, libegl-dev; fonts-freefont-ttf for
+          # OIIOText; libcairo2, libfontconfig1, libglib2.0-0t64, libpng16-16t64: HOST_PRELOAD
+          # shellcheck disable=SC2086 # one package per word
+          sudo apt-get install -y cmake pkg-config bison flex $UBUNTU24_LIBS_DEPS libgl-dev libegl-dev patchelf \
+            fonts-freefont-ttf libcairo2 libfontconfig1 libglib2.0-0t64 libpng16-16t64 zip
+      - name: The cache key of the libraries
+        id: libs-key
+        # the versions of the packages they are built against: every run (push, weekly or manual) rebuilds them when
+        # Ubuntu updates one, and only then
+        run: |
+          # shellcheck disable=SC2086
+          dpkg-query -W -f '${Package}=${Version}\n' $UBUNTU24_LIBS_DEPS | sort | tee "$RUNNER_TEMP/ubuntu24-libs-deps.txt"
+          echo "deps=$(sha256sum < "$RUNNER_TEMP/ubuntu24-libs-deps.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: The prefixes of ubuntu24_libs_build.sh
+        # outside the source tree: INSTALL_RPATH_USE_LINK_PATH then puts them into the rpath of the build-tree and
+        # installed IO.ofx (see CMakeLists.txt); the same path as the cache's below
+        run: echo "UBUNTU24_LIBS=$RUNNER_TEMP/ubuntu24-libs" >> "$GITHUB_ENV"
+      - name: Cache FFmpeg, OpenColorIO and OpenImageIO
+        id: cache-libs
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ubuntu24-libs
+          key: ubuntu24-libs-${{ hashFiles('.github/workflows/ubuntu24_libs_build.sh') }}-${{ env.NATRON_CI_COMMIT }}-${{ steps.libs-key.outputs.deps }}
+      - name: Build FFmpeg, OpenColorIO and OpenImageIO (ubuntu24_libs_build.sh)
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: CMAKE_BUILD_PARALLEL_LEVEL=4 .github/workflows/ubuntu24_libs_build.sh "$UBUNTU24_LIBS" natron-ci
+      - name: Cache SeExpr
+        id: cache-seexpr
+        uses: actions/cache@v6.1.0
+        with:
+          path: SeExprBuild
+          key: seexpr-2.11-ubuntu-24.04-LinuxSDK-${{ hashFiles('.github/workflows/seexpr211_build.sh') }}-${{ env.NATRON_SEEXPR_COMMIT }}-${{ env.NATRON_SEEXPR_PATCHES }}-${{ env.SEEXPR_CMAKE_ARGS }}
+      - name: Build SeExpr 2.11
+        if: steps.cache-seexpr.outputs.cache-hit != 'true'
+        run: |
+          # with the patches of Natron's Linux SDK (see NATRON_SEEXPR_PATCHES)
+          # shellcheck disable=SC2086 # SEEXPR_CMAKE_ARGS: a space-separated list
+          .github/workflows/seexpr211_build.sh "$GITHUB_WORKSPACE/SeExprBuild" LinuxSDK $SEEXPR_CMAKE_ARGS
+      - name: Build (release, C++17, CMake)
+        run: |
+          grep -q '^Version: 63\.' "$UBUNTU24_LIBS/FFmpeg/lib/pkgconfig/libavcodec.pc" || { echo "::error::the FFmpeg is not FFmpeg 9"; exit 1; }
+          # OFX_IO_SDK_RPATH: the FFmpeg's directory in IO.ofx's DT_RPATH, which also applies to the FFmpeg libraries'
+          # own dependencies (they have no rpath). BUILD_EXAMPLE_HOSTS: openfx's C++ hostDemo and
+          # io_verify_plugin_loads, for the checks below (only the load checks of ctest are run here).
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME="$PWD/SeExprBuild" \
+            -DFFMPEG_PKG_CONFIG_PATH="$UBUNTU24_LIBS/FFmpeg/lib/pkgconfig" \
+            -DCMAKE_PREFIX_PATH="$UBUNTU24_LIBS/OpenColorIO;$UBUNTU24_LIBS/OpenImageIO" -DOFX_IO_SDK_RPATH=ON \
+            -DCMAKE_INSTALL_PREFIX="$PWD" -DPLUGIN_INSTALLDIR=Bundle -DBUILD_EXAMPLE_HOSTS=ON
+          cmake --build build -j4
+          cmake --build build -j4 --target hostDemo
+          # installs Bundle/IO.ofx.bundle
+          cmake --install build
+      - name: Load the build-tree and installed IO.ofx (ctest io-load, io-icons, io-load-installed)
+        run: |
+          # (the output, also in the weekly package's -tests.txt)
+          {
+          unset LD_LIBRARY_PATH
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons|load-installed)$'
+          } 2>&1 | tee -a bundle-tests.txt
+      - name: Generate testing bundle
+        run: |
+          cp -r Bundle TestingBundle
+          printf '%s\n' "Ubuntu 24.04 testing build (FFmpeg 9.0.2, OpenColorIO 2.6.0, OpenImageIO 3.1.17.0, as in Natron's Linux SDK), not a release." \
+            "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            "For hosts built on Ubuntu 24.04's libraries (Natron's Linux CI). It carries FFmpeg, OpenColorIO, OpenImageIO," \
+            "SeExpr and Ubuntu's libraries, but no system libraries: glibc, libstdc++, libgcc_s, libgomp, libatomic," \
+            "libGL (GLVND), libdrm, libselinux, libudev and the desktop libraries (libX11, libxcb...) come from the" \
+            "system, and those of Ubuntu 24.04 (glibc 2.39) or later are needed. Ubuntu packages:" \
+            "$(.github/workflows/check_testing_bundle.sh --packages)" \
+            "The licences of the bundled libraries are in IO.ofx.bundle/Contents/Resources/Licenses: the Debian" \
+            "copyright file of each Ubuntu package, and the licences they refer to in common-licenses, and the licence" \
+            "files of FFmpeg, OpenColorIO, OpenImageIO and SeExpr (LIBRARIES.txt: the package of each library)." \
+            "Release builds target Rocky Linux 9." \
+            > TestingBundle/README.txt
+          BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64
+          # Its libraries (from the prefixes of ubuntu24_libs_build.sh, SeExprBuild and Ubuntu) and their licences,
+          # checked (see the script)
+          bash .github/workflows/make_linux_testing_bundle.sh ${BINARY_PATH} "$UBUNTU24_LIBS/FFmpeg/lib" \
+            "$UBUNTU24_LIBS/OpenColorIO/lib" "$UBUNTU24_LIBS/OpenImageIO/lib" SeExprBuild/lib /usr/lib /usr/lib/x86_64-linux-gnu
+          for l in avformat avcodec avutil swscale OpenImageIO OpenColorIO SeExpr; do
+            ls ${BINARY_PATH}/lib${l}.so* > /dev/null || { echo "lib${l} is not in the bundle"; exit 1; }
+          done
+          ls ${BINARY_PATH}
+      - name: Check the testing bundle (host libraries, verify_plugin_loads, hostDemo)
+        env:
+          OCIO: ${{ github.workspace }}/tests/test.ocio
+        run: |
+          # (the output, also in the weekly package's -tests.txt)
+          {
+          BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64
+          # Without LD_LIBRARY_PATH: the bundle must find its libraries by itself (IO.ofx's DT_RPATH $ORIGIN)
+          unset LD_LIBRARY_PATH
+          ldd ${BINARY_PATH}/IO.ofx | tee "$RUNNER_TEMP/ldd.txt"
+          if grep 'not found' "$RUNNER_TEMP/ldd.txt"; then exit 1; fi
+          if grep -E 'lib(av|sw|OpenImageIO|OpenColorIO|SeExpr)' "$RUNNER_TEMP/ldd.txt" | grep -v -F 'IO.ofx.bundle/Contents/Linux-x86-64/'; then
+            echo "these libraries are not the bundle's"; exit 1
+          fi
+          # A library that the host may have loaded is only bundled as the system's own file, which can't clash with
+          # it; none of the librsvg chain (pango, cairo, GLib...) is bundled
+          for l in $HOST_PRELOAD; do
+            if [ -e "${BINARY_PATH}/$l" ] && ! cmp "${BINARY_PATH}/$l" "$(realpath "/usr/lib/x86_64-linux-gnu/$l")"; then
+              echo "::error::the bundled $l is not Ubuntu's"; exit 1
+            fi
+          done
+          for f in "${BINARY_PATH}"/lib{rsvg,pango,cairo,glib,gobject,gio,fontconfig}*; do
+            if [ -e "$f" ]; then echo "::error::the bundle carries $f, which a host built on Ubuntu has in its own version"; exit 1; fi
+          done
+          # Every undefined symbol of the bundle is defined, with the system's copies of its libraries
+          python3 .github/workflows/check_host_symbols.py ${BINARY_PATH}
+          hd=$(find build -type f -name hostDemo -perm -u+x | head -1)
+          vp="$PWD/build/io_verify_plugin_loads"
+          test -n "$hd" && test -x "$vp"
+          # Load checks (io_verify_plugin_loads: RTLD_NOW, so that missing symbols make loading fail): alone, and in a
+          # process that has loaded Ubuntu's cairo, fontconfig, GLib and libpng16 first, as Natron has
+          "$vp" ${BINARY_PATH}/IO.ofx
+          LD_PRELOAD="$HOST_PRELOAD" "$vp" ${BINARY_PATH}/IO.ofx | grep '^Num_plugins: '
+          # hostDemo renders every plug-in of the testing bundle (tests/hostdemo/run.sh, as io-hostdemo), with the
+          # OpenImageIO prefix's oiiotool
+          OIIOTOOL="$UBUNTU24_LIBS/OpenImageIO/bin/oiiotool" PYTHON=/usr/bin/python3 \
+            bash tests/hostdemo/run.sh "$hd" TestingBundle/IO.ofx.bundle "$vp" "$PWD/hostdemo-testing"
+          } 2>&1 | tee -a bundle-tests.txt
+      - name: Check the testing bundle on a clean Ubuntu 24.04 (docker)
+        # check_testing_bundle.sh: the bundle needs no undocumented system library, and loads (RTLD_NOW) in a clean
+        # ubuntu:24.04 container, with only the documented runtime packages and their dependencies
+        run: |
+          # (the output, also in the weekly package's -tests.txt)
+          .github/workflows/check_testing_bundle.sh TestingBundle/IO.ofx.bundle ubuntu:24.04 build/io_verify_plugin_loads 2>&1 | tee -a bundle-tests.txt
+      - name: Upload the hostDemo test outputs
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: openfx-io-hostdemo-ubuntu_24-testing
+          path: hostdemo-testing/out
+          if-no-files-found: ignore
+      - name: Upload testing artifacts
+        if: env.UPLOAD_BUNDLES == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          # the name of the natron_testing asset that Natron's CI downloads (with .zip)
+          name: openfx-io-build-ubuntu_24-testing
+          path: TestingBundle
+          # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it
+          retention-days: 90
+      - name: Zip the weekly package
+        if: env.WEEKLY_PACKAGES == 'true'
+        run: |
+          base=pkg/openfx-io-master-ubuntu_24-$(date -u +%Y%m%d)-${GITHUB_SHA::7}
+          mkdir pkg
+          (cd TestingBundle && zip -qr "../$base.zip" .)
+          # its test results: the output of its checks
+          { echo "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), ubuntu_24 testing bundle: the output of its checks. The other jobs' results:"
+            echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; echo; cat bundle-tests.txt; } > "$base-tests.txt"
+      - name: Upload the weekly package
+        if: env.WEEKLY_PACKAGES == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pkg-ubuntu_24
+          path: pkg
+          if-no-files-found: error
+          retention-days: 14
 
   windows-natron:
     # Natron's Windows testing bundle, the natron_testing asset openfx-io-build-windows_ucrt64-testing.zip: MSYS2
@@ -1285,9 +1571,9 @@ jobs:
           msystem: UCRT64
           update: true
           cache: true
-          # (unzip, wget: install_natron_pacman_repo.sh; python: find_and_copy_deps.py)
+          # (unzip, wget: install_natron_pacman_repo.sh; python: find_and_copy_deps.py; zip: the weekly package)
           install: >-
-            unzip
+            unzip zip
           pacboy: >-
             cc:p pkgconf:p python:p cmake:p ninja:p wget:p
       - name: Install Natron's package repository and the plug-ins' libraries
@@ -1331,6 +1617,10 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons)$'
       - name: Generate testing bundle
         run: |
+          # (msys2 {0} has no pipefail: without it, tee would hide a failed check)
+          set -eo pipefail
+          # (the output, also in the weekly package's -tests.txt)
+          {
           export PATH="$MINGW_PREFIX/ffmpeg-gpl2/bin:$MINGW_PREFIX/libraw-gpl2/bin:$PATH"
           cp -r Bundle TestingBundle
           printf '%s\n' "Windows (MSYS2 UCRT64) testing build ($(cat ffmpeg-version.txt), Natron's package repository $(cat natron-ci/tools/MINGW-packages/windows_pacman_repo_version.txt)), not a release." \
@@ -1366,6 +1656,7 @@ jobs:
           # Every bundled DLL comes with its licence (#272)
           bash .github/workflows/check_bundled_licenses.sh ${BINARY_PATH} \
             TestingBundle/IO.ofx.bundle/Contents/Resources/Licenses
+          } 2>&1 | tee -a bundle-tests.txt
       - name: Upload testing artifacts
         if: env.UPLOAD_BUNDLES == 'true'
         uses: actions/upload-artifact@v7.0.2
@@ -1376,6 +1667,23 @@ jobs:
           # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it (Natron's
           # testing assets are made from these bundles)
           retention-days: 90
+      - name: Zip the weekly package
+        if: env.WEEKLY_PACKAGES == 'true'
+        run: |
+          base=pkg/openfx-io-master-windows_ucrt64-$(date -u +%Y%m%d)-${GITHUB_SHA::7}
+          mkdir pkg
+          (cd TestingBundle && zip -qr "../$base.zip" .)
+          # its test results: the output of its checks
+          { echo "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), windows_ucrt64 testing bundle: the output of its checks. The other jobs' results:"
+            echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; echo; cat bundle-tests.txt; } > "$base-tests.txt"
+      - name: Upload the weekly package
+        if: env.WEEKLY_PACKAGES == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pkg-windows_ucrt64
+          path: pkg
+          if-no-files-found: error
+          retention-days: 14
 
   macos-natron:
     # The macOS testing bundle (openfx-io-build-macos_arm64-testing; Natron's CI doesn't use one today): macOS 15,
@@ -1522,3 +1830,93 @@ jobs:
           path: TestingBundle
           # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it
           retention-days: 90
+
+  # The weekly packages (see "Weekly packages" above), weekly and on demand: the build key, then, on master only, the
+  # publication. Natron's weekly_key.yml and weekly_release.yml are pinned to NATRON_CI_COMMIT: "uses:" can't read env,
+  # so keep their two "uses:" lines and two script_refs on that commit (the linux job checks it).
+  # The inputs of the build key (sdk_release.sh key: NAME=VALUE lines): the repository's commit, its submodules, the
+  # workflows (the .github tree: this file and its scripts, with the library versions of ubuntu24_libs_build.sh),
+  # NATRON_CI_COMMIT (Natron's scripts, patches and Windows package repository), and Natron's Linux SDK. And the
+  # PREFIXes and stable names of the three packages.
+  weekly-inputs:
+    name: Weekly build key inputs
+    needs: natron-sdks
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      inputs: ${{ steps.inputs.outputs.inputs }}
+      pattern: ${{ steps.inputs.outputs.pattern }}
+      stable: ${{ steps.inputs.outputs.stable }}
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - id: inputs
+        env:
+          SDK_LINUX: ${{ needs.natron-sdks.outputs.linux }}
+        run: |
+          inputs="self=$(git rev-parse HEAD)
+          submodule.openfx=$(git rev-parse HEAD:openfx)
+          submodule.SupportExt=$(git rev-parse HEAD:SupportExt)
+          submodule.SequenceParsing=$(git rev-parse HEAD:IOSupport/SequenceParsing)
+          workflow=$(git rev-parse HEAD:.github)
+          natron=$NATRON_CI_COMMIT
+          sdk.linux=$SDK_LINUX"
+          echo "$inputs"
+          # openfx-io-master-<platform>-<YYYYMMDD>-<short sha>.zip (and -tests.txt), also published as
+          # openfx-io-build-<platform>-testing.zip: the platforms are those of the existing stable names, which Natron's
+          # CI downloads (two Linux bundles, so the distribution, not only the OS and architecture)
+          pattern='' stable=''
+          for p in rocky9 ubuntu_24 windows_ucrt64; do
+            pattern="$pattern openfx-io-master-$p-"
+            stable="$stable openfx-io-master-$p-=openfx-io-build-$p-testing"
+          done
+          { echo "inputs<<EOF_INPUTS"; echo "$inputs"; echo "EOF_INPUTS"
+            echo "pattern=${pattern# }"; echo "stable=${stable# }"; } >> "$GITHUB_OUTPUT"
+
+  # The build key, and whether the latest published packages have it (unchanged), also kept as the run's weekly-key
+  # artifact. Pinned jobs: none (see "Weekly packages" above), so no job reads unchanged: every weekly run builds.
+  # Read-only (the workflow's contents: read).
+  weekly-key:
+    name: Weekly build key
+    needs: weekly-inputs
+    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@c0aa1356aab16e39f381c71692592d037176cd56
+    with:
+      script_ref: c0aa1356aab16e39f381c71692592d037176cd56
+      tag: natron_testing
+      pattern: ${{ needs.weekly-inputs.outputs.pattern }}
+      key_inputs: ${{ needs.weekly-inputs.outputs.inputs }}
+
+  # The publication, on master only, of the run's pkg-* artifacts (each uploaded by the last steps of its job, so only
+  # once that bundle's checks have passed: linux-ubuntu24, rocky9-clean after linux-natron, windows-natron), once the
+  # run's tests have passed (linux, linux-sanitizers and windows; not macOS, which is informative, nor linux-tsan, which
+  # nothing waits for). A bundle whose job failed has no artifact: its assets stay as they are. Then the retention (the
+  # defaults: dated assets older than 30 days deleted, the 2 newest of each platform kept; never a stable name). The
+  # only job that writes. A test job that got no runner (e.g. windows) holds back all three bundles: re-run it with
+  # "gh run rerun --failed", which re-runs this job too. Once a newer master run has published, don't re-run an older
+  # one: it would put its bundles back under the stable names; dispatch a new run instead.
+  weekly-publish:
+    name: Publish the weekly packages
+    needs: [weekly-inputs, weekly-key, linux, linux-sanitizers, windows, linux-ubuntu24, rocky9-clean, windows-natron]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/master' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      needs.weekly-inputs.result == 'success' && needs.weekly-key.result == 'success' &&
+      needs.linux.result == 'success' && needs.linux-sanitizers.result == 'success' && needs.windows.result == 'success' &&
+      (needs.linux-ubuntu24.result == 'success' || needs.rocky9-clean.result == 'success' ||
+       needs.windows-natron.result == 'success')
+    permissions:
+      contents: write
+    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@c0aa1356aab16e39f381c71692592d037176cd56
+    with:
+      script_ref: c0aa1356aab16e39f381c71692592d037176cd56
+      tag: natron_testing
+      pattern: ${{ needs.weekly-inputs.outputs.pattern }}
+      key_inputs: ${{ needs.weekly-key.outputs.inputs }}
+      # the packages only (not weekly-*, which would match weekly_key.yml's weekly-key artifact)
+      artifacts: pkg-*
+      stable: ${{ needs.weekly-inputs.outputs.stable }}
