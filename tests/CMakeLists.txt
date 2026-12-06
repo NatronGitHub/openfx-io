@@ -7,8 +7,8 @@
 # The build type doesn't apply to the test programs: -O0 -g for the tests that link the plug-ins, -O2 -g -Wall for the
 # others, and assert() is enabled (no NDEBUG, no DEBUG).
 #
-# Options (IO_TESTS_WITH_LIBRAW, IO_TESTS_TIMEOUT, IO_TESTS_SANITIZERS, and the tests that IO_TESTS_SANITIZERS
-# adds): see tests/README.md.
+# Options (IO_TESTS_WITH_LIBRAW, IO_TESTS_TIMEOUT, IO_TESTS_SANITIZERS and the tests that it adds,
+# IO_TESTS_TSAN_SUPPRESSIONS, IO_TEST_PAFF_DIR): see tests/README.md.
 # bench-exr is not a test: cmake --build <dir> --target bench-exr.
 # tests/nuke is not a ctest test either: a local pytest (tests/README.md, section 4b).
 
@@ -190,8 +190,7 @@ if(_io_t_ffmpeg)
     LIBS PkgConfig::FFMPEG)
   io_test_program(ffmpeg_read_test ${_io_ffmpeg_read_test_args})
   if(IO_BASH)
-    # (about 290 s on a recent Mac, 2026-11-23, of which about 15 s for the forward-request clips of #311; MS Windows
-    # runners are much slower)
+    # (900 to 1200 s on the Linux, macOS and MS Windows runners of CI, 2026-12-05: the longest test by far)
     math(EXPR _io_t "${IO_TESTS_TIMEOUT} * 2")
     # IO_TEST_PAFF_DIR: the field-coded H.264 files of its PAFF checks, made by tests/make_paff_ramp.sh (CI runs it
     # before ctest); without them, these checks are skipped
