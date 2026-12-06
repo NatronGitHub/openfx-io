@@ -91,7 +91,7 @@ test-writeffmpeg-alpha-follow-ups # WriteFFmpeg: alpha-dropped warning, persiste
 test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while other threads wait (#288)
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
-test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd warning (#171); PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
+test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
 test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; Clip To RoD shown in a format with a display window, any Format Type (#593)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
@@ -535,10 +535,11 @@ multi-planar host, the Source clip has its Color plane, `kFnOfxImageEffectPropCo
 the output plane is found; these renders used to go through the hidden path). One more multi-part EXR case gives
 the Source clip no planes, as a multi-planar host may: Output Components stays hidden, and the file is still
 written. Without OpenJPH, the JPEG 2000 case prints a `SKIP:` line, and the result is "PASS (1 case skipped)".
-It then writes an EXR file with the zstd compression (issue #171). OpenImageIO < 3.2.1, or one built with OpenEXR
-< 3.5, writes zip instead without an error: if the file read back is not zstd, the render must end with a persistent
-warning that names zstd, and otherwise with no warning. The next render of the same instance, with the zip
-compression, must end with no warning.
+It then checks that LJ2K Quality is shown only for an EXR file with the lj2k compression (not for TIFF, nor for
+another EXR compression), and writes EXR files with the zstd and lj2k (lossy HTJ2K) compressions (issue #171).
+OpenImageIO < 3.2.1, or one built with OpenEXR < 3.5, writes zip instead without an error: if the file read back
+does not have that compression, the render must end with a persistent warning that names it, and otherwise with no
+warning. The next render of the same instance, with the zip compression, must end with no warning.
 Then it writes a 4096x1500 RGB float PFM file (73.7 MB, issue #476) whose rows hold their row and column numbers,
 and reads it back as bytes: row k of the file (PFM is stored bottom row first) must hold row k of the image. With
 OpenImageIO < 3.2.1, `write_image()` wrote the file in chunks of about 64 MiB, each stored bottom row first on its

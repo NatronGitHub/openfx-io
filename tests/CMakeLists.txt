@@ -355,8 +355,8 @@ if(TARGET io_tests_ofx)
   # test-writeoiio-files (#362, #171, #476, #81, #82): WriteOIIO, a 2-view multi-part EXR and an htj2k JPEG 2000
   # (OpenJPH), which OpenImageIO writes by name, are written and read back, also with Tile Size 64 (#378: the JPEG 2000
   # writer wrote only the headers of a tiled file); tiled EXR and TIFF files have the pixels of their scan-line files,
-  # and an IFF file (tiled by its writer) is written (#378); a zstd EXR must warn if the file is not
-  # zstd; a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
+  # and an IFF file (tiled by its writer) is written (#378); zstd and lj2k EXRs must warn if the file does not have
+  # that compression, and LJ2K Quality is shown only for EXR + lj2k; a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
   # lossless; EXR and TIFF textures with their Wrap Mode (#81); a Display P3 PNG has its cICP chunk (#82)
   io_render_test(test-writeoiio-files --writeoiio-files OUT "${B}/.render_out.i362")
   # test-writeoiio-views-rod (#593): WriteOIIO, a 2-view EXR whose views have different RoDs, with Views "All": each
