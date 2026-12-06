@@ -72,9 +72,10 @@ namespace FFmpeg {
     int pixelFormatBPPFromSpec(PixelCodingEnum coding, int bitdepth, bool alpha);
 
     // The pixel formats in which rawvideo can be written in a muxer that checks its tags against its own codec_tag
-    // tables (AVOutputFormat::codec_tag), e.g. AVI and Matroska (and asf and wtv, which WriteFFmpeg does not offer), in WriteFFmpeg's order of preference, terminated by
-    // AV_PIX_FMT_NONE, or an empty vector if there is none. WriteFFmpeg (rawvideoPixelFormats()) and its test
-    // (test-writeffmpeg-rawvideo-riff) both use this. See PixelFormat.cpp.
+    // tables (AVOutputFormat::codec_tag), e.g. AVI and Matroska (and asf and wtv, which WriteFFmpeg does not offer), in
+    // WriteFFmpeg's order of preference, terminated by AV_PIX_FMT_NONE, or an empty vector if there is none.
+    // WriteFFmpeg (rawvideoPixelFormats()) and its test (test-writeffmpeg-rawvideo-riff) both use this. See
+    // PixelFormat.cpp.
     std::vector<AVPixelFormat> rawvideoPixelFormatsOfMuxer(const AVOutputFormat* fmt);
 
     // The swscale Y'CbCr coefficient table (the SWS_CS_* argument of sws_getCoefficients(), libswscale/swscale.h)
