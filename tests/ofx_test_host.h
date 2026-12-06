@@ -99,6 +99,7 @@ struct ParamRec {
     bool hasOv = false;
     std::function<std::string(double)> stringAtTime; // string param: the value returned by getValueAtTime() (optional)
     std::function<double(double)> numberAtTime; // 1-D double, integer, boolean or choice param: likewise (optional)
+    unsigned int numKeys = 0; // what paramGetNumKeys returns (an animated param also sets numberAtTime)
     int nSet = 0;             // number of paramSetValue/paramSetValueAtTime calls by the plug-in
     Effect* set = nullptr;    // the param set that defined it (a context descriptor; gInstanceChangedOnSetValue)
 };
@@ -554,7 +555,7 @@ OfxStatus prmSetValueAtTime(OfxParamHandle ph, OfxTime time, ...)
 { va_list ap; va_start(ap, time); OfxStatus s = prmSetV(ph, ap); va_end(ap);
   if (gInstanceChangedOnSetValue && (s == kOfxStatOK)) pluginEditedParam(reinterpret_cast<ParamRec*>(ph), time);
   return s; }
-OfxStatus prmGetNumKeys(OfxParamHandle, unsigned int* n) { if (n) *n = 0; return kOfxStatOK; }
+OfxStatus prmGetNumKeys(OfxParamHandle ph, unsigned int* n) { if (n) *n = reinterpret_cast<ParamRec*>(ph)->numKeys; return kOfxStatOK; }
 OfxStatus prmGetKeyTime(OfxParamHandle, unsigned int, OfxTime*) { return kOfxStatErrBadIndex; }
 OfxStatus prmGetKeyIndex(OfxParamHandle, OfxTime, int, int*) { return kOfxStatFailed; }
 OfxStatus prmDeleteKey(OfxParamHandle, OfxTime) { return kOfxStatOK; }

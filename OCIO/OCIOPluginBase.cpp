@@ -19,9 +19,16 @@
 
 #include "OCIOPluginBase.h"
 
+#include <cstdio> // printf
+#include <memory> // std::unique_ptr
+
 #include "IOUtility.h"
+#include "ofxsCoords.h"
+#include "ofxsCopier.h"
 #include "ofxsImageEffect.h"
 #include "ofxsMaskMix.h"
+
+namespace OCIO = OCIO_NAMESPACE;
 
 NAMESPACE_OFX_ENTER
 NAMESPACE_OFX_IO_ENTER
@@ -34,24 +41,44 @@ NAMESPACE_OFX_IO_ENTER
 #define kParamEnableGPU "enableGPU"
 #define kParamEnableGPULabel "Enable GPU Render"
 #define kParamEnableGPUHint                                                                                                                                                              \
-    "Enable GPU-based OpenGL render (only available when \"(Un)premult\" is not checked).\n"                                                                                             \
+    "Enable GPU-based OpenGL render (not available when \"(Un)premult\" is checked; the CPU renders while Mix is not 1 or a Mask is applied).\n"                                    \
     "If the checkbox is checked but is not enabled (i.e. it cannot be unchecked), GPU render can not be enabled or disabled from the plugin and is probably part of the host options.\n" \
     "If the checkbox is not checked and is not enabled (i.e. it cannot be checked), GPU render is not available on this host."
 #endif
 
-OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle)
+OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle,
+                               bool maskMix)
     : ImageEffect(handle)
+    , _dstClip(nullptr)
+    , _srcClip(nullptr)
+    , _maskClip(nullptr)
+    , _mix(nullptr)
+    , _maskApply(nullptr)
+    , _maskInvert(nullptr)
     , _premult(fetchBooleanParam(kParamPremult))
     , _premultSet(fetchBooleanParam(kParamPremultSet))
     , _premultChannel(fetchChoiceParam(kParamPremultChannel))
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     , _enableGPU(fetchBooleanParam(kParamEnableGPU))
+    , _openGLContextData(nullptr)
 #endif
 {
     assert(_premult && _premultSet && _premultChannel);
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     assert(_enableGPU);
 #endif
+    _dstClip = fetchClip(kOfxImageEffectOutputClipName);
+    assert(_dstClip && (!_dstClip->isConnected() || _dstClip->getPixelComponents() == ePixelComponentRGBA || _dstClip->getPixelComponents() == ePixelComponentRGB));
+    _srcClip = getContext() == eContextGenerator ? nullptr : fetchClip(kOfxImageEffectSimpleSourceClipName);
+    assert((!_srcClip && getContext() == eContextGenerator) || (_srcClip && (!_srcClip->isConnected() || _srcClip->getPixelComponents() == ePixelComponentRGBA || _srcClip->getPixelComponents() == ePixelComponentRGB)));
+    if (maskMix) {
+        _maskClip = fetchClip(getContext() == eContextPaint ? "Brush" : "Mask");
+        assert(!_maskClip || !_maskClip->isConnected() || _maskClip->getPixelComponents() == ePixelComponentAlpha);
+        _mix = fetchDoubleParam(kParamMix);
+        _maskApply = paramExists(kParamMaskApply) ? fetchBooleanParam(kParamMaskApply) : nullptr;
+        _maskInvert = fetchBooleanParam(kParamMaskInvert);
+        assert(_mix && _maskInvert);
+    }
 }
 
 OCIOPluginBase::~OCIOPluginBase() { }
@@ -107,14 +134,6 @@ OCIOPluginBase::checkRenderWindow(const OfxRectI& renderWindow,
     }
 }
 
-void
-OCIOPluginBase::checkProcessorComponents(PixelComponentEnum components)
-{
-    if ((components != ePixelComponentRGBA) && (components != ePixelComponentRGB)) {
-        persistentErrorAndThrow(*this, std::string("OCIO: invalid components (only RGB and RGBA are supported): ") + mapPixelComponentEnumToStr(components));
-    }
-}
-
 // static
 void
 OCIOPluginBase::defineEnableGPUParam(ImageEffectDescriptor& desc, PageParamDescriptor* page)
@@ -167,28 +186,105 @@ OCIOPluginBase::getPremultAndPremultChannelAtTime(double time, bool& premult, in
 }
 
 bool
+OCIOPluginBase::maskApplied(std::optional<double> time,
+                            bool keyed) const
+{
+    if (!_maskClip || !_maskClip->isConnected()) {
+        return false;
+    }
+    if (!_maskApply) {
+        return true;
+    }
+
+    return (keyed && (_maskApply->getNumKeys() > 0)) || (time ? _maskApply->getValueAtTime(*time) : _maskApply->getValue());
+}
+
+bool
+OCIOPluginBase::maskMixActive(std::optional<double> time,
+                              bool keyed) const
+{
+    if (!_mix) {
+        return false;
+    }
+    const double mix = time ? _mix->getValueAtTime(*time) : _mix->getValue();
+
+    return (keyed && (_mix->getNumKeys() > 0)) || (mix != 1.) || maskApplied(time, keyed);
+}
+
+bool
+OCIOPluginBase::isMaskMixIdentity(const IsIdentityArguments& args,
+                                  Clip*& identityClip) const
+{
+    if (!_mix) {
+        return false;
+    }
+    double mix;
+    _mix->getValueAtTime(args.time, mix);
+
+    if (mix == 0.) {
+        identityClip = _srcClip;
+
+        return true;
+    }
+
+    if (maskApplied(args.time)) {
+        bool maskInvert;
+        _maskInvert->getValueAtTime(args.time, maskInvert);
+        if (!maskInvert) {
+            OfxRectI maskRoD;
+            Coords::toPixelEnclosing(_maskClip->getRegionOfDefinition(args.time), args.renderScale, _maskClip->getPixelAspectRatio(), &maskRoD);
+            // effect is identity if the renderWindow doesn't intersect the mask RoD
+            if (!Coords::rectIntersection<OfxRectI>(args.renderWindow, maskRoD, 0)) {
+                identityClip = _srcClip;
+
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+void
+OCIOPluginBase::changedClip(const InstanceChangedArgs& args,
+                            const std::string& clipName)
+{
+    if ((clipName == kOfxImageEffectSimpleSourceClipName) && _srcClip && (args.reason == eChangeUserEdit)) {
+        changedSrcClip(_srcClip);
+    }
+#if defined(OFX_SUPPORTS_OPENGLRENDER)
+    if (_maskClip && (clipName == _maskClip->getName())) {
+        setSupportsOpenGLAndTileInfoAtTime(args.time);
+    }
+#endif
+}
+
+bool
 OCIOPluginBase::paramEffectsOpenGLAndTileSupport(const std::string& paramName)
 {
-    return paramName == kParamEnableGPU || paramName == kParamPremult;
+    return paramName == kParamEnableGPU || paramName == kParamPremult || paramName == kParamMix || paramName == kParamMaskApply;
 }
 
 void
 OCIOPluginBase::setSupportsOpenGLAndTileInfo()
 {
-    setSupportsOpenGLAndTileInfo_internal(_premult->getValue(), _enableGPU->getValue());
+    setSupportsOpenGLAndTileInfo_internal(_premult->getValue(), _enableGPU->getValue(), maskMixActive(std::nullopt, /*keyed=*/true));
 }
 
 void
 OCIOPluginBase::setSupportsOpenGLAndTileInfoAtTime(double time)
 {
-    setSupportsOpenGLAndTileInfo_internal(_premult->getValueAtTime(time), _enableGPU->getValueAtTime(time));
+    setSupportsOpenGLAndTileInfo_internal(_premult->getValueAtTime(time), _enableGPU->getValueAtTime(time), maskMixActive(time, /*keyed=*/true));
 }
 
 void
-OCIOPluginBase::setSupportsOpenGLAndTileInfo_internal(bool premult, bool enableGPU)
+OCIOPluginBase::setSupportsOpenGLAndTileInfo_internal(bool premult,
+                                                      bool enableGPU,
+                                                      bool maskMix)
 {
     _enableGPU->setEnabled(getImageEffectHostDescription()->supportsOpenGLRender && !premult);
-    const bool supportsGL = !premult && enableGPU;
+    // renderGPU() applies neither the mix nor the mask: the CPU renders then
+    const bool supportsGL = !premult && enableGPU && !maskMix;
     setSupportsOpenGLRender(supportsGL);
     setSupportsTiles(!supportsGL);
 }
@@ -226,6 +322,398 @@ OCIOPluginBase::changedPremultParam(const InstanceChangedArgs& args, const std::
         _premultSet->setValue(true);
     }
 }
+
+// the copiers of copyPixelData(), by number of components
+template <int nComponents>
+using UnPremultCopier = PixelCopierUnPremult<float, nComponents, 1, float, nComponents, 1>;
+template <int nComponents>
+using PremultCopier = PixelCopierPremult<float, nComponents, 1, float, nComponents, 1>;
+template <int nComponents>
+using MaskMixCopier = PixelCopierMaskMix<float, nComponents, 1, true>;
+template <int nComponents>
+using PremultMaskMixCopier = PixelCopierPremultMaskMix<float, nComponents, 1, float, nComponents, 1>;
+
+void
+OCIOPluginBase::setupAndCopy(PixelProcessorFilterBase& processor,
+                             double time,
+                             const Image* maskMixOrig,
+                             const OfxRectI& renderWindow,
+                             const OfxPointD& renderScale,
+                             const void* srcPixelData,
+                             const OfxRectI& srcBounds,
+                             PixelComponentEnum srcPixelComponents,
+                             int srcPixelComponentCount,
+                             BitDepthEnum srcPixelDepth,
+                             int srcRowBytes,
+                             void* dstPixelData,
+                             const OfxRectI& dstBounds,
+                             PixelComponentEnum dstPixelComponents,
+                             int dstPixelComponentCount,
+                             BitDepthEnum dstPixelDepth,
+                             int dstRowBytes)
+{
+    assert(srcPixelData && dstPixelData);
+
+    checkSameImages(srcPixelDepth, srcPixelComponents, dstPixelDepth, dstPixelComponents);
+
+    // the mask, only for the copy that mixes with the source (OCIODisplay has no mask and no mix)
+    const bool doMasking = maskMixOrig && maskApplied(time);
+    std::unique_ptr<const Image> mask(doMasking ? _maskClip->fetchImage(time) : nullptr);
+    if (doMasking) {
+        bool maskInvert;
+        _maskInvert->getValueAtTime(time, maskInvert);
+        processor.doMasking(true);
+        processor.setMaskImg(mask.get(), maskInvert);
+    }
+
+    // set the images
+    processor.setOrigImg(maskMixOrig);
+    processor.setDstImg(dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstPixelDepth, dstRowBytes);
+    processor.setSrcImg(srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, 0);
+
+    // set the render window
+    processor.setRenderWindow(renderWindow, renderScale);
+
+    bool premult;
+    int premultChannel;
+    getPremultAndPremultChannelAtTime(time, premult, premultChannel);
+    double mix = 1.;
+    if (maskMixOrig) {
+        _mix->getValueAtTime(time, mix);
+    }
+    processor.setPremultMaskMix(premult, premultChannel, mix);
+
+    // Call the base class process member, this will call the derived templated process code
+    processor.process();
+}
+
+template <template <int> class Copier>
+void
+OCIOPluginBase::copyWith(double time,
+                         const Image* maskMixOrig,
+                         const OfxRectI& renderWindow,
+                         const OfxPointD& renderScale,
+                         const void* srcPixelData,
+                         const OfxRectI& srcBounds,
+                         PixelComponentEnum srcPixelComponents,
+                         int srcPixelComponentCount,
+                         BitDepthEnum srcBitDepth,
+                         int srcRowBytes,
+                         void* dstPixelData,
+                         const OfxRectI& dstBounds,
+                         PixelComponentEnum dstPixelComponents,
+                         int dstPixelComponentCount,
+                         BitDepthEnum dstBitDepth,
+                         int dstRowBytes)
+{
+    if (dstPixelComponents == ePixelComponentRGBA) {
+        Copier<4> fred(*this);
+        setupAndCopy(fred, time, maskMixOrig, renderWindow, renderScale,
+                     srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
+                     dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
+    } else if (dstPixelComponents == ePixelComponentRGB) {
+        Copier<3> fred(*this);
+        setupAndCopy(fred, time, maskMixOrig, renderWindow, renderScale,
+                     srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
+                     dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
+    } else if (dstPixelComponents == ePixelComponentAlpha) {
+        Copier<1> fred(*this);
+        setupAndCopy(fred, time, maskMixOrig, renderWindow, renderScale,
+                     srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
+                     dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
+    } // switch
+}
+
+void
+OCIOPluginBase::copyPixelData(bool unpremult,
+                              bool premult,
+                              const Image* maskMixOrig,
+                              double time,
+                              const OfxRectI& renderWindow,
+                              const OfxPointD& renderScale,
+                              const void* srcPixelData,
+                              const OfxRectI& srcBounds,
+                              PixelComponentEnum srcPixelComponents,
+                              int srcPixelComponentCount,
+                              BitDepthEnum srcBitDepth,
+                              int srcRowBytes,
+                              void* dstPixelData,
+                              const OfxRectI& dstBounds,
+                              PixelComponentEnum dstPixelComponents,
+                              int dstPixelComponentCount,
+                              BitDepthEnum dstBitDepth,
+                              int dstRowBytes)
+{
+    assert(srcPixelData && dstPixelData);
+    assert(!maskMixOrig || _mix);
+    const bool maskmix = (maskMixOrig != nullptr);
+    // do the rendering
+    checkCopyImage(dstBitDepth, dstPixelComponents);
+    if (!unpremult && !premult && !maskmix) {
+        copyPixels(*this, renderWindow, renderScale,
+                   srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
+                   dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
+    } else if (unpremult && !premult && !maskmix) {
+        copyWith<UnPremultCopier>(time, maskMixOrig, renderWindow, renderScale,
+                                  srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
+                                  dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
+    } else if (!unpremult && premult && !maskmix) {
+        copyWith<PremultCopier>(time, maskMixOrig, renderWindow, renderScale,
+                                srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
+                                dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
+    } else if (!unpremult && !premult && maskmix) {
+        copyWith<MaskMixCopier>(time, maskMixOrig, renderWindow, renderScale,
+                                srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
+                                dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
+    } else if (!unpremult && premult && maskmix) {
+        copyWith<PremultMaskMixCopier>(time, maskMixOrig, renderWindow, renderScale,
+                                       srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
+                                       dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
+    } else {
+        // (render() never asks for both an unpremult and a premult)
+        assert(false);
+        throwSuiteStatusException(kOfxStatFailed);
+    }
+} // OCIOPluginBase::copyPixelData
+
+void
+OCIOPluginBase::apply(double time,
+                      const OfxRectI& renderWindow,
+                      const OfxPointD& renderScale,
+                      float* pixelData,
+                      const OfxRectI& bounds,
+                      PixelComponentEnum pixelComponents,
+                      int pixelComponentCount,
+                      int rowBytes)
+{
+    // (render() checked the render window; OCIOProcessor::preProcess() checks the components)
+    const OCIO::ConstProcessorRcPtr proc = getProcessor(time);
+    if (!proc) {
+        return; // the identity
+    }
+
+    OCIOProcessor processor(*this);
+    // set the images
+    processor.setDstImg(pixelData, bounds, pixelComponents, pixelComponentCount, eBitDepthFloat, rowBytes);
+
+    processor.setProcessor(proc);
+
+    // set the render window
+    processor.setRenderWindow(renderWindow, renderScale);
+
+    // Call the base class process member, this will call the derived templated process code
+    processor.process();
+}
+
+#if defined(OFX_SUPPORTS_OPENGLRENDER)
+
+/*
+ * Action called when an effect has just been attached to an OpenGL
+ * context.
+ *
+ * The purpose of this action is to allow a plugin to set up any data it may need
+ * to do OpenGL rendering in an instance. For example...
+ *  - allocate a lookup table on a GPU,
+ *  - create an openCL or CUDA context that is bound to the host's OpenGL
+ *    context so it can share buffers.
+ */
+void*
+OCIOPluginBase::contextAttached(bool createContextData)
+{
+#ifdef DEBUG
+    if (getImageEffectHostDescription()->isNatron && !createContextData) {
+        std::printf("ERROR: Natron did not ask to create context data\n");
+    }
+#endif
+    if (createContextData) {
+        // This will load OpenGL functions the first time it is executed (thread-safe)
+        return new OCIOOpenGLContextData;
+    } else {
+        if (_openGLContextData) {
+#ifdef DEBUG
+            std::printf("ERROR: contextAttached() called but context already attached\n");
+#endif
+            contextDetached(nullptr);
+        }
+        _openGLContextData = new OCIOOpenGLContextData;
+    }
+
+    return nullptr;
+}
+
+/*
+ * Action called when an effect is about to be detached from an
+ * OpenGL context
+ *
+ * The purpose of this action is to allow a plugin to deallocate any resource
+ * allocated in \ref ::kOfxActionOpenGLContextAttached just before the host
+ * decouples a plugin from an OpenGL context.
+ * The host must call this with the same OpenGL context active as it
+ * called with the corresponding ::kOfxActionOpenGLContextAttached.
+ */
+void
+OCIOPluginBase::contextDetached(void* contextData)
+{
+    if (contextData) {
+        OCIOOpenGLContextData* myData = (OCIOOpenGLContextData*)contextData;
+        delete myData;
+    } else {
+        if (!_openGLContextData) {
+#ifdef DEBUG
+            std::printf("ERROR: contextDetached() called but no context attached\n");
+#endif
+        }
+        delete _openGLContextData;
+        _openGLContextData = nullptr;
+    }
+}
+
+void
+OCIOPluginBase::renderGPU(const RenderArguments& args)
+{
+    std::unique_ptr<Texture> srcImg(_srcClip->loadTexture(args.time));
+    if (!srcImg.get()) {
+        throwSuiteStatusException(kOfxStatFailed);
+
+        return;
+    }
+
+    checkBadRenderScaleOrField(srcImg, args);
+
+    std::unique_ptr<Texture> dstImg(_dstClip->loadTexture(args.time));
+    if (!dstImg.get()) {
+        throwSuiteStatusException(kOfxStatFailed);
+
+        return;
+    }
+    checkBadRenderScaleOrField(dstImg, args);
+
+    BitDepthEnum srcBitDepth = srcImg->getPixelDepth();
+    PixelComponentEnum srcComponents = srcImg->getPixelComponents();
+    BitDepthEnum dstBitDepth = dstImg->getPixelDepth();
+    PixelComponentEnum dstComponents = dstImg->getPixelComponents();
+    OfxRectI dstBounds = dstImg->getBounds();
+    checkRenderImages(srcBitDepth, srcComponents, dstBitDepth, dstComponents, args.renderWindow, dstBounds);
+
+    OCIOOpenGLContextData* contextData = nullptr;
+    if (getImageEffectHostDescription()->isNatron && !args.openGLContextData) {
+#ifdef DEBUG
+        std::printf("ERROR: Natron did not provide the contextData pointer to the OpenGL render func.\n");
+#endif
+    }
+    if (args.openGLContextData) {
+        // host provided kNatronOfxImageEffectPropOpenGLContextData,
+        // which was returned by kOfxActionOpenGLContextAttached
+        contextData = (OCIOOpenGLContextData*)args.openGLContextData;
+    } else {
+        if (!_openGLContextData) {
+            // Sony Catalyst Edit never calls kOfxActionOpenGLContextAttached
+#ifdef DEBUG
+            std::printf(("ERROR: OpenGL render() called without calling contextAttached() first. Calling it now.\n"));
+#endif
+            contextAttached(false);
+            assert(_openGLContextData);
+        }
+        contextData = _openGLContextData;
+    }
+    if (!contextData) {
+        throwSuiteStatusException(kOfxStatFailed);
+    }
+    // (setSupportsOpenGLAndTileInfo_internal() turns the OpenGL render off then, also while Mix or Apply Mask has keys:
+    // this is the backstop for what the plug-in can't see, e.g. a Natron expression on Mix)
+    if (maskMixActive(args.time, /*keyed=*/false)) {
+        persistentErrorAndThrow(*this, "The GPU render applies neither the mix nor the mask: uncheck \"Enable GPU Render\", or set Mix to 1 and apply no mask.");
+    }
+
+    OCIO::ConstProcessorRcPtr proc = getProcessor(args.time);
+    if (!proc) {
+        // the identity: draw the source as is, as the CPU render copies it
+        proc = processorOrFail([] {
+            static const OCIO::ConstProcessorRcPtr identity = OCIO::Config::CreateRaw()->getProcessor(OCIO::MatrixTransform::Create());
+
+            return identity;
+        });
+    }
+
+    GenericOCIO::applyGL(srcImg.get(), proc, contextData);
+} // renderGPU
+
+#endif // defined(OFX_SUPPORTS_OPENGLRENDER)
+
+void
+OCIOPluginBase::render(const RenderArguments& args)
+{
+    if (!_srcClip || !_dstClip) {
+        throwSuiteStatusException(kOfxStatFailed);
+
+        return;
+    }
+
+#if defined(OFX_SUPPORTS_OPENGLRENDER)
+    if (args.openGLEnabled) {
+        renderGPU(args);
+
+        return;
+    }
+#endif
+
+    std::unique_ptr<const Image> srcImg(_srcClip->fetchImage(args.time));
+    if (!srcImg.get()) {
+        throwSuiteStatusException(kOfxStatFailed);
+
+        return;
+    }
+    checkBadRenderScaleOrField(srcImg, args);
+
+    BitDepthEnum srcBitDepth = srcImg->getPixelDepth();
+    PixelComponentEnum srcComponents = srcImg->getPixelComponents();
+
+    std::unique_ptr<Image> dstImg(_dstClip->fetchImage(args.time));
+    if (!dstImg.get()) {
+        throwSuiteStatusException(kOfxStatFailed);
+
+        return;
+    }
+    checkBadRenderScaleOrField(dstImg, args);
+
+    BitDepthEnum dstBitDepth = dstImg->getPixelDepth();
+    PixelComponentEnum dstComponents = dstImg->getPixelComponents();
+    OfxRectI dstBounds = dstImg->getBounds();
+    checkRenderImages(srcBitDepth, srcComponents, dstBitDepth, dstComponents, args.renderWindow, dstBounds);
+
+    const void* srcPixelData = nullptr;
+    OfxRectI bounds;
+    PixelComponentEnum pixelComponents;
+    BitDepthEnum bitDepth;
+    int srcRowBytes;
+    getImageData(srcImg.get(), &srcPixelData, &bounds, &pixelComponents, &bitDepth, &srcRowBytes);
+    int pixelComponentCount = srcImg->getPixelComponentCount();
+
+    void* dstPixelData;
+    OfxRectI dstImgBounds;
+    PixelComponentEnum dstPixelComponents;
+    BitDepthEnum dstPixelDepth;
+    int dstRowBytes;
+    getImageData(dstImg.get(), &dstPixelData, &dstImgBounds, &dstPixelComponents, &dstPixelDepth, &dstRowBytes);
+    int dstPixelComponentCount = dstImg->getPixelComponentCount();
+
+    // allocate temporary image
+    int pixelBytes = pixelComponentCount * getComponentBytes(srcBitDepth);
+    int tmpRowBytes = (args.renderWindow.x2 - args.renderWindow.x1) * pixelBytes;
+    size_t memSize = (size_t)(args.renderWindow.y2 - args.renderWindow.y1) * (size_t)tmpRowBytes;
+    ImageMemory mem(memSize, this);
+    float* tmpPixelData = (float*)mem.lock();
+    bool premult = getPremultValueAtTime(args.time);
+
+    // copy renderWindow to the temporary image
+    copyPixelData(premult, false, nullptr, args.time, args.renderWindow, args.renderScale, srcPixelData, bounds, pixelComponents, pixelComponentCount, bitDepth, srcRowBytes, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, bitDepth, tmpRowBytes);
+
+    /// do the color-space conversion
+    apply(args.time, args.renderWindow, args.renderScale, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, tmpRowBytes);
+
+    // copy the color-converted window, and apply the mask and the mix (if the plug-in has them)
+    copyPixelData(false, premult, _mix ? srcImg.get() : nullptr, args.time, args.renderWindow, args.renderScale, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, bitDepth, tmpRowBytes, dstPixelData, dstImgBounds, dstPixelComponents, dstPixelComponentCount, dstPixelDepth, dstRowBytes);
+} // OCIOPluginBase::render
 
 NAMESPACE_OFX_IO_EXIT
 NAMESPACE_OFX_EXIT

@@ -22,6 +22,10 @@
  * file's grade; the CCC Id selects a grade of a .ccc file (and a wrong one is an error); a missing
  * file that appears is read by the next render, without Reload (failures are not cached).
  *
+ * Also the render path that the six OCIO plug-ins share (OCIOPluginBase): premult, a source with alpha < 1, Mix 0.5
+ * and a Mask, checked pixel by pixel; and, in a host with OpenGL render (test-ocio-cdl-gl), that the OpenGL render is
+ * off while Mix is not 1 or has keys, or a Mask is connected (the GPU render applies neither).
+ *
  * The plug-in is linked directly and driven through the OFX actions by the in-process host
  * of ofx_test_host.h; the exported file is read back by an OCIO FileTransform.
  *
@@ -751,6 +755,144 @@ testPremultFromInput(OfxPlugin* p)
     check(connect(false, true, true, nullptr) == true, "a loaded project with premult set by the user, opaque input connected: premult stays checked");
 }
 
+// The render path that the OCIO plug-ins share (OCIOPluginBase): with premult checked, a premultiplied source with
+// alpha < 1 is unpremultiplied, graded, premultiplied again, then mixed with the source by Mix times the Mask. Each
+// pixel has its own alpha and mask value, so a wrong source, mask or mix in the final copy changes the output. In a
+// host with OpenGL render (OFX14_GL, test-ocio-cdl-gl), Enable GPU Render is not used while Mix is not 1 or a mask is
+// connected: the GPU render applies neither.
+void
+testMaskMix(OfxPlugin* p)
+{
+    std::printf("==== Shared render: premult, alpha < 1, Mix 0.5 and a Mask ====\n");
+    Effect ctx, inst;
+    PropSet inArgs;
+    pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
+    if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
+        check(false, "describeInContext");
+
+        return;
+    }
+    const double kMix = 0.5;
+    setOverrideDoubles(&ctx, "slope", { kSlope[0], kSlope[1], kSlope[2] });
+    setOverrideDoubles(&ctx, "offset", { kOffset[0], kOffset[1], kOffset[2] });
+    setOverrideDoubles(&ctx, "power", { kPower[0], kPower[1], kPower[2] });
+    setOverrideDoubles(&ctx, "saturation", { kSaturation });
+    setOverrideInt(&ctx, "premult", 1);
+    setOverrideInt(&ctx, "premultSet", 1);
+    setOverrideInt(&ctx, "enableGPU", 1);
+    setOverrideInt(&ctx, "maskInvert", 0);
+    setOverrideInt(&ctx, "mask", 1); // Apply Mask (if the host has it)
+    inst.delegate = &ctx;
+    setInstanceProps(inst, kW, kH, 1, kOfxImageEffectContextFilter);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+        check(false, "createInstance");
+
+        return;
+    }
+    struct Destroy {
+        OfxPlugin* p;
+        Effect& inst;
+        ~Destroy() { p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr); }
+    } destroy { p, inst };
+    // the OpenGL render support of the instance ("" if the host has no OpenGL render)
+    auto glSupported = [&inst]() -> std::string {
+        const char* v = nullptr;
+        return (pGetString(PH(&inst.props), kOfxImageEffectPropOpenGLRenderSupported, 0, &v) == kOfxStatOK && v) ? v : "";
+    };
+    if (gOpenGLRender) {
+        setOverrideInt(&ctx, "premult", 0);
+        instanceChanged(p, inst, "premult");
+        check(glSupported() == "true", "premult off, Mix 1, no mask: OpenGL render supported (got \"%s\")", glSupported().c_str());
+        setOverrideDoubles(&ctx, "mix", { kMix });
+        instanceChanged(p, inst, "mix");
+        check(glSupported() == "false", "Mix %g: OpenGL render not supported (got \"%s\")", kMix, glSupported().c_str());
+        setOverrideDoubles(&ctx, "mix", { 1. });
+        instanceChanged(p, inst, "mix");
+        check(glSupported() == "true", "Mix 1 again: OpenGL render supported (got \"%s\")", glSupported().c_str());
+        // Mix keyed 1 at frame 1 and 0.5 at frame 10, edited at frame 1: the OpenGL render support (an instance
+        // property) holds at every frame, so it is off
+        ParamRec& mix = ctx.params["mix"];
+        mix.numKeys = 2;
+        mix.numberAtTime = [](double t) { return (t < 10.) ? 1. : 0.5; };
+        instanceChanged(p, inst, "mix");
+        check(glSupported() == "false", "Mix keyed (1 at the edit, 0.5 later): OpenGL render not supported (got \"%s\")", glSupported().c_str());
+        mix.numKeys = 0;
+        mix.numberAtTime = nullptr;
+        instanceChanged(p, inst, "mix");
+        check(glSupported() == "true", "Mix not keyed again: OpenGL render supported (got \"%s\")", glSupported().c_str());
+    }
+    setOverrideInt(&ctx, "premult", 1);
+    setOverrideDoubles(&ctx, "mix", { kMix });
+    instanceChanged(p, inst, "premult");
+    instanceChanged(p, inst, "mix");
+
+    Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
+    Clip* dst = ctx.clips[kOfxImageEffectOutputClipName];
+    Clip* mask = ctx.clips["Mask"];
+    if (!mask) {
+        check(false, "the plug-in has a Mask clip");
+
+        return;
+    }
+    src->connected = true;
+    dst->connected = true;
+    mask->connected = true;
+    setupClipImage(src, kW, kH, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+    setupClipImage(dst, kW, kH, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+    setupClipImage(mask, kW, kH, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+    if (gOpenGLRender) {
+        setOverrideDoubles(&ctx, "mix", { 1. });
+        setOverrideInt(&ctx, "premult", 0);
+        mask->connected = false;
+        setupClipImage(mask, kW, kH, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+        instanceChanged(p, inst, "premult");
+        instanceChanged(p, inst, "mix");
+        check(glSupported() == "true", "premult off, Mix 1, no Mask: OpenGL render supported (got \"%s\")", glSupported().c_str());
+        mask->connected = true;
+        setupClipImage(mask, kW, kH, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+        instanceChanged(p, inst, "Mask", kOfxChangeUserEdited, kOfxTypeClip);
+        check(glSupported() == "false", "a Mask connected: OpenGL render not supported (got \"%s\")", glSupported().c_str());
+        setOverrideInt(&ctx, "premult", 1);
+        setOverrideDoubles(&ctx, "mix", { kMix });
+        instanceChanged(p, inst, "premult");
+        instanceChanged(p, inst, "mix");
+    }
+    const float kAlpha[kW * kH] = { 1.f, 0.5f, 0.25f, 0.75f, 0.5f, 1.f, 0.125f, 0.5f };
+    const float kMaskValue[kW * kH] = { 1.f, 1.f, 0.5f, 0.f, 0.25f, 0.f, 1.f, 0.75f };
+    float* s = reinterpret_cast<float*>(src->buffer.data());
+    float* m = reinterpret_cast<float*>(mask->buffer.data());
+    for (int i = 0; i < kW * kH; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            s[4 * i + c] = kInputRGB[c] * kAlpha[i];
+        }
+        s[4 * i + 3] = kAlpha[i];
+        m[i] = kMaskValue[i];
+    }
+    fillUnwritten(reinterpret_cast<float*>(dst->buffer.data()), (size_t)4 * kW * kH);
+    gPersistentError.clear();
+    PropSet a = makeRenderInArgs(1., kW, kH);
+    const OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+    check(ok(st), "render returns OK (status %d, error \"%s\")", st, gPersistentError.c_str());
+
+    float graded[3] = { kInputRGB[0], kInputRGB[1], kInputRGB[2] };
+    applyGrade(kGrade, graded);
+    const float* d = reinterpret_cast<const float*>(dst->buffer.data());
+    for (int i = 0; i < kW * kH; ++i) {
+        const float k = (float)kMix * kMaskValue[i];
+        float expected[4];
+        for (int c = 0; c < 3; ++c) {
+            expected[c] = s[4 * i + c] * (1.f - k) + graded[c] * kAlpha[i] * k;
+        }
+        expected[3] = kAlpha[i];
+        bool same = true;
+        for (int c = 0; c < 4; ++c) {
+            same = same && !isUnwritten(&d[4 * i + c]) && std::fabs(d[4 * i + c] - expected[c]) <= 1e-5;
+        }
+        check(same, "pixel %d (alpha %g, mask %g): (%g %g %g %g), expected (%g %g %g %g)", i, kAlpha[i], kMaskValue[i],
+              d[4 * i], d[4 * i + 1], d[4 * i + 2], d[4 * i + 3], expected[0], expected[1], expected[2], expected[3]);
+    }
+}
+
 } // namespace
 
 int
@@ -812,6 +954,7 @@ main(int, char**)
     testCCC(p, dir);
     testFileAppears(p, dir);
     testPremultFromInput(p);
+    testMaskMix(p);
 
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
