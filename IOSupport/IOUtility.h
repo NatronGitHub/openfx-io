@@ -50,6 +50,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility> // std::move
 
 #include <cfloat> // DBL_MAX
 #ifndef _WIN32
@@ -310,6 +311,30 @@ persistentErrorAndThrow(OFX::ImageEffect& effect,
 }
 
 /**
+ * @brief Fails the render (action names it in the message, e.g. "Premultiplying") unless the premultiplication and
+ * unpremultiplication of GenericReader and GenericWriter can process these images: float RGBA (and rgbaSupported),
+ * the same for the source and the destination. Their callers only pass such images, so it is a sanity check; it is an
+ * error, not an assert, so that a release build never uses an unprocessed buffer.
+ **/
+inline void
+checkPremultImages(OFX::ImageEffect& effect,
+                   const char* action,
+                   bool rgbaSupported,
+                   OFX::PixelComponentEnum srcPixelComponents,
+                   OFX::BitDepthEnum srcPixelDepth,
+                   OFX::PixelComponentEnum dstPixelComponents,
+                   OFX::BitDepthEnum dstBitDepth)
+{
+    if ((dstBitDepth == OFX::eBitDepthFloat) && (dstPixelComponents == OFX::ePixelComponentRGBA) && rgbaSupported
+        && (srcPixelDepth == dstBitDepth) && (srcPixelComponents == dstPixelComponents)) {
+        return;
+    }
+    persistentErrorAndThrow(effect, std::string(action) + ": the images must be 32-bit float RGBA images (source: " + OFX::mapBitDepthEnumToStr(srcPixelDepth) + ' '
+                                + OFX::mapPixelComponentEnumToStr(srcPixelComponents) + ", output: " + OFX::mapBitDepthEnumToStr(dstBitDepth) + ' '
+                                + OFX::mapPixelComponentEnumToStr(dstPixelComponents) + ").");
+}
+
+/**
  * @brief Fails a render action whose Choice param has a value that is not one of its options, as a project, a script
  * or a host can set (any int), e.g. WritePNG's "Depth: the value 2 is not one of its options (0 to 1)." The render
  * must not render or write another option in its place; the other actions use a default option (ofxsChoiceToEnum()).
@@ -380,6 +405,34 @@ displayFrame(const OFX::Clip& outputClip,
 
     return ss.str();
 }
+
+// Calls a function when it goes out of scope, unless release() was called: the cleanup of a function that has many
+// exits, including exceptions (C++ Core Guidelines E.6, E.19):
+// https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#re-raii
+// https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#re-finally
+template <class F>
+class ScopeExit
+{
+public:
+    explicit ScopeExit(F f)
+        : _f(std::move(f))
+    {
+    }
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+    ~ScopeExit()
+    {
+        if (_active) {
+            _f();
+        }
+    }
+
+    void release() { _active = false; }
+
+private:
+    F _f;
+    bool _active = true;
+};
 
 /**
  * @brief Helper class to make fast buffers that are ensured to be deallocated in a RAII style

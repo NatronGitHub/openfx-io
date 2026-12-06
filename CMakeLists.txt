@@ -217,9 +217,10 @@ if(OFX_IO_WITH_OIIO AND NOT CMAKE_DISABLE_FIND_PACKAGE_OpenImageIO AND NOT TARGE
   endif()
 endif()
 
-# LibRaw (thread-safe libraw_r), for ReadOIIO's RAW options: PkgConfig::LIBRAW
+# LibRaw 0.19 or later (thread-safe libraw_r), for ReadOIIO's RAW options: PkgConfig::LIBRAW (an older one is not
+# found, and ReadOIIO is built without them; ReadOIIO.cpp also stops the build with one)
 if(OFX_IO_WITH_LIBRAW AND NOT CMAKE_DISABLE_FIND_PACKAGE_LibRaw AND PKG_CONFIG_FOUND)
-  pkg_check_modules(LIBRAW QUIET IMPORTED_TARGET libraw_r)
+  pkg_check_modules(LIBRAW QUIET IMPORTED_TARGET "libraw_r>=0.19")
 endif()
 
 # LittleCMS 2, for the ICC profiles that WriteOIIO and WritePNG generate from the OCIO colour space (#82):

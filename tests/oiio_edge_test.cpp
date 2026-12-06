@@ -4,6 +4,9 @@
  *
  *  - render an empty source image (0x0) into a 32x32 output, with the "default" filter: it must not crash (it
  *    segfaulted in ImageBufAlgo::resize()), and the output must be black.
+ *  - the filtered resize, down (lanczos3) and up (blackman-harris), a regression check: the output keeps its reference
+ *    checksums, measured with the Filter2D* form of ImageBufAlgo::resize() (OpenImageIO 3 builds use its form with
+ *    keyword arguments, which must give the same image).
  *  - getRegionOfDefinition, type Size with Preserve PAR, for a source RoD of +-DBL_MAX or +-inf: the coordinates of
  *    the source are clamped to +-5e289, so that the sizes and ratios are finite (inf / inf gave NaN, converted to int),
  *    and the RoD is the expected one; a size above INT_MAX (an infinite x and y 0..3e9) gives the same RoD as before.
@@ -149,6 +152,64 @@ testEmptySource(OfxPlugin* p)
     PropSet a3 = makeRenderInArgs(1., 0, 0);
     st = p->mainEntry(kOfxImageEffectActionRender, EH(r.inst), PH(&a3), nullptr);
     check(ok(st), "empty output image: render = %d", st);
+}
+
+// The filtered resize (ImageBufAlgo::resize() with the Filter2D that OIIOResize builds, also through the KWArgs
+// "filterptr" form on OpenImageIO >= 3.0): a 16x16 source with a non-constant pattern, downscaled to 8x8 (the default
+// filter is then lanczos3) and upscaled to 32x32 (blackman-harris). The output must be the one of the reference
+// checksums, measured with the Filter2D* form (OpenImageIO 3.1.17), to 1e-5 relative.
+void
+testFilteredOutput(OfxPlugin* p)
+{
+    const struct {
+        int size;
+        double sum, weighted; // the reference checksums
+        const char* label;
+    } cases[] = {
+        { 8, 125.350821, 499.571703, "16x16 to 8x8, default filter (lanczos3)" },
+        { 32, 1994.08989, 7974.85042, "16x16 to 32x32, default filter (blackman-harris)" },
+    };
+    for (const auto& c : cases) {
+        std::printf("==== the filtered resize: %s ====\n", c.label);
+        Resize r(p);
+        if (!r.created) {
+            check(false, "CreateInstance");
+
+            return;
+        }
+        const int sw = 16, sh = 16, w = c.size, h = c.size;
+        Clip* src = r.src();
+        Clip* dst = r.dst();
+        src->connected = true;
+        dst->connected = true;
+        setupClipImage(src, sw, sh, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        float* s = reinterpret_cast<float*>(src->buffer.data());
+        for (int y = 0; y < sh; ++y) {
+            for (int x = 0; x < sw; ++x) {
+                for (int k = 0; k < 4; ++k) {
+                    s[4 * (y * sw + x) + k] = float((x * 7 + y * 3 + k * 5) % 11) / 10.f;
+                }
+            }
+        }
+        setupClipImage(dst, w, h, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        setOverrideInt(&r.ctx, "type", 1); // Size
+        r.ctx.params["size"].hasOv = true;
+        r.ctx.params["size"].ov.i = { w, h };
+        gPersistentError.clear();
+        PropSet a = makeRenderInArgs(1., w, h);
+        const OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(r.inst), PH(&a), nullptr);
+        const float* d = reinterpret_cast<const float*>(dst->buffer.data());
+        double sum = 0., weighted = 0.;
+        for (int i = 0; i < w * h * 4; ++i) {
+            sum += d[i];
+            weighted += d[i] * (1 + i % 7);
+        }
+        std::printf("  checksums %.9g %.9g\n", sum, weighted);
+        const auto within = [](double v, double ref) { return std::fabs(v - ref) <= 1e-5 * std::fabs(ref); };
+        check(ok(st) && gPersistentError.empty() && within(sum, c.sum) && within(weighted, c.weighted),
+              "render = %d, checksums %.9g %.9g (expected %.9g %.9g)%s%s", st, sum, weighted, c.sum, c.weighted,
+              gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+    }
 }
 
 // a non-empty source and an empty output image (and render window): nothing is rendered (master crashed: a stack
@@ -498,6 +559,7 @@ main()
     }
     testEmptySource(p);
     testEmptyOutput(p);
+    testFilteredOutput(p);
     testPreserveParHugeRoD(p);
     testChangedClipInfiniteRoD(p);
     testResizeBadImages(p);
