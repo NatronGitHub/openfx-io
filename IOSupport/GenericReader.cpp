@@ -1315,7 +1315,7 @@ setupAndProcess(PixelProcessorFilterBase& processor,
     assert(srcPixelData && dstPixelData);
 
     // unPremultPixelData() and premultPixelData() checked that the bit depths and components are the same
-    // (isPremultSupported())
+    // (checkPremultImages())
     assert((srcPixelDepth == dstPixelDepth) && (srcPixelComponents == dstPixelComponents));
 
     // set the images
@@ -1333,15 +1333,22 @@ setupAndProcess(PixelProcessorFilterBase& processor,
 
 // unPremultPixelData() and premultPixelData() take float RGBA images, with the same components and bit depth for the
 // source and the destination (as GenericWriter's). The callers only pass RGBA images (render(): mustPremult, and the
-// unpremultiplication of RGBA files), so the failure is a sanity check.
-bool
-GenericReaderPlugin::isPremultSupported(PixelComponentEnum srcPixelComponents,
+// unpremultiplication of RGBA files), so the failure is a sanity check: it fails the render with a message that starts
+// with action (e.g. "Premultiplying").
+void
+GenericReaderPlugin::checkPremultImages(const char* action,
+                                        PixelComponentEnum srcPixelComponents,
                                         BitDepthEnum srcPixelDepth,
                                         PixelComponentEnum dstPixelComponents,
-                                        BitDepthEnum dstBitDepth) const
+                                        BitDepthEnum dstBitDepth)
 {
-    return (dstBitDepth == eBitDepthFloat) && (dstPixelComponents == ePixelComponentRGBA) && _supportsRGBA
-        && (srcPixelDepth == dstBitDepth) && (srcPixelComponents == dstPixelComponents);
+    if ((dstBitDepth == eBitDepthFloat) && (dstPixelComponents == ePixelComponentRGBA) && _supportsRGBA
+        && (srcPixelDepth == dstBitDepth) && (srcPixelComponents == dstPixelComponents)) {
+        return;
+    }
+    persistentErrorAndThrow(*this, string(action) + ": the images must be 32-bit float RGBA images (source: " + mapBitDepthEnumToStr(srcPixelDepth) + ' '
+                                + mapPixelComponentEnumToStr(srcPixelComponents) + ", output: " + mapBitDepthEnumToStr(dstBitDepth) + ' '
+                                + mapPixelComponentEnumToStr(dstPixelComponents) + ").");
 }
 
 void
@@ -1363,11 +1370,7 @@ GenericReaderPlugin::unPremultPixelData(const OfxRectI& renderWindow,
     assert(srcPixelData && dstPixelData);
 
     // do the rendering (only RGBA images are unpremultiplied)
-    if (!isPremultSupported(srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth)) {
-        persistentErrorAndThrow(*this, string("Unpremultiplying: the images must be 32-bit float RGBA images (source: ") + mapBitDepthEnumToStr(srcPixelDepth) + ' '
-                                    + mapPixelComponentEnumToStr(srcPixelComponents) + ", output: " + mapBitDepthEnumToStr(dstBitDepth) + ' '
-                                    + mapPixelComponentEnumToStr(dstPixelComponents) + ").");
-    }
+    checkPremultImages("Unpremultiplying", srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth);
     PixelCopierUnPremult<float, 4, 1, float, 4, 1> fred(*this);
     setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
 }
@@ -1391,11 +1394,7 @@ GenericReaderPlugin::premultPixelData(const OfxRectI& renderWindow,
     assert(srcPixelData && dstPixelData);
 
     // do the rendering (only RGBA images are premultiplied)
-    if (!isPremultSupported(srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth)) {
-        persistentErrorAndThrow(*this, string("Premultiplying: the images must be 32-bit float RGBA images (source: ") + mapBitDepthEnumToStr(srcPixelDepth) + ' '
-                                    + mapPixelComponentEnumToStr(srcPixelComponents) + ", output: " + mapBitDepthEnumToStr(dstBitDepth) + ' '
-                                    + mapPixelComponentEnumToStr(dstPixelComponents) + ").");
-    }
+    checkPremultImages("Premultiplying", srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth);
     PixelCopierPremult<float, 4, 1, float, 4, 1> fred(*this);
     setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
 }
