@@ -4104,7 +4104,7 @@ int testWriteOIIOEXRZipFallback(const std::string& outFile, const std::string& c
     std::printf("==== WriteOIIO EXR, compression %s: a warning if the file is not %s (issue #171) ====\n", codec.c_str(), codec.c_str());
     const int ver = OIIO::openimageio_version();
     std::printf("  OpenImageIO %d.%d.%d, libraries: %s\n", ver / 10000, (ver / 100) % 100, ver % 100,
-                OIIO::get_string_attribute("library_list").c_str());
+                std::string(OIIO::get_string_attribute("library_list")).c_str());
     std::remove(file.c_str());
     {
         std::lock_guard<std::mutex> lock(gMessagesMutex);
@@ -5058,7 +5058,7 @@ int testWriteOIIOInteropColorSpace(const std::string& outFile)
     in->close();
     int cicp[4] = { -1, -1, -1, -1 };
     const bool hasCICP = spec.getattribute("CICP", OIIO::TypeDesc(OIIO::TypeDesc::INT, 4), cicp);
-    std::printf("  oiio:ColorSpace \"%s\", CICP %s%d,%d,%d,%d\n", spec.get_string_attribute("oiio:ColorSpace").c_str(),
+    std::printf("  oiio:ColorSpace \"%s\", CICP %s%d,%d,%d,%d\n", std::string(spec.get_string_attribute("oiio:ColorSpace")).c_str(),
                 hasCICP ? "" : "(none) ", cicp[0], cicp[1], cicp[2], cicp[3]);
     if (!hasCICP || (cicp[0] != 12) || (cicp[1] != 13)) {
         std::printf("  FAIL: expected the cICP chunk of Display P3 (12, 13, 0, 1)\n");
@@ -5380,9 +5380,10 @@ static int testICCProfileGenerator(const std::string& configFile, const std::str
 
 // Whether the TIFF files a and b have the same image (size, channels, format and pixels), and b has no ICC profile.
 // Not their bytes or all their metadata: OpenImageIO's TIFF writer stores the write time, in the DateTime tag and in
-// its XMP packet (v3.2.2.0 tiffoutput.cpp:863-873 and :948-950), and the files of CI's Windows job (OpenImageIO
-// 3.2.2) also differed in metadata other than DateTime. What matters here is that None writes the same image without a
-// profile; the metadata that differ are printed as a NOTE.
+// its XMP packet (v3.2.2.0 tiffoutput.cpp:863-873 and :948-950). What matters here is that None writes the same image
+// without a profile; the metadata that differ are printed as a NOTE, except oiio:SourcePath, the name of the file read,
+// which an ImageBuf of OpenImageIO 3.2.2 sets on its spec (v3.2.2.0 src/doc/stdmetadata.md,
+// https://github.com/AcademySoftwareFoundation/OpenImageIO/pull/5511): it always differs.
 static bool sameTIFFImageWithoutProfile(const std::string& a, const std::string& b)
 {
     OIIO::ImageBuf ia(a), ib(b);
@@ -5391,6 +5392,7 @@ static bool sameTIFFImageWithoutProfile(const std::string& a, const std::string&
     const OIIO::ImageSpec& sb = ib.spec();
     std::string differ;
     for (const OIIO::ParamValue& p : sa.extra_attribs) {
+        if (p.name() == "oiio:SourcePath") continue;
         const OIIO::ParamValue* q = sb.find_attribute(p.name());
         if (!q || (q->get_string() != p.get_string())) differ += " " + std::string(p.name().string());
     }

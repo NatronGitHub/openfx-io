@@ -21,7 +21,7 @@
 # message of the plug-in (OfxMessageError, OfxMessageFatal), on a timeout, if an output frame of hostDemo is missing,
 # if a writer's file is missing or empty, or if a reader's images differ from its writer's. A reader whose input file
 # was not written (its writer failed, or is not in the bundle) fails too.
-# Not tested: ReadOIIO's RAW support (see below).
+# ReadOIIO's RAW support (LibRaw) is tested by test-raw-unload (see below).
 #
 # Usage: tests/hostdemo/run.sh <hostDemo or hostdemo-inprocess> <IO.ofx.bundle> <verify_plugin_loads> [work dir]
 # (hostdemo-inprocess: with OFXHOST_PYTHON, the Python of the ofxh module, and the module on PYTHONPATH)
@@ -339,9 +339,8 @@ while IFS=: read -r w size windows rod; do
 done <<< "$EXRWIN"
 # the movie's frames 1 and 2 (its time domain) are the writer's renders at t=0 and 1, left view (compare.py --movie)
 FRAMES="1 2" read_ ReadFFmpeg $P.ReadFFmpeg movie.mov WriteFFmpeg "$LOSSY --movie" --frames 1,2
-# Not tested: ReadOIIO's RAW support (LibRaw). No writer makes a camera RAW file that LibRaw reads, so none can be
-# generated at test time, and real camera RAW or DNG files are far larger than the few KB a test file may take.
-echo "SKIP: ReadOIIO-raw: no RAW input (none can be generated at test time, and real RAW files are too large to commit)"
+# ReadOIIO's RAW support (LibRaw): not here, but in test-raw-unload (hostdemo/raw_unload.sh), which renders the DNG
+# file that raw_unload --write-dng writes and checks that LibRaw demosaiced it.
 
 # filters, with default parameters, on hostDemo's default input (OCIO: the config in $OCIO)
 WRITTEN=""

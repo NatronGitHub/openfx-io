@@ -1136,8 +1136,7 @@ ReadEXRPlugin::decodeView(const string& filename,
     }
     if (failed) {
         // the image is incomplete: the render fails
-        setPersistentMessage(Message::eMessageError, "", Exr::openEXRErrorMessage(filename, error));
-        throwSuiteStatusException(kOfxStatFailed);
+        persistentErrorAndThrow(*this, Exr::openEXRErrorMessage(filename, error));
     }
 } // ReadEXRPlugin::decodeView
 

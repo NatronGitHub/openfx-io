@@ -757,10 +757,7 @@ ReadPNGPlugin::metadata(const string& filename)
     string error;
     const bool opened = f.open(filename, &error);
     if (!f.file) {
-        setPersistentMessage(Message::eMessageError, "", string("ReadPNG: cannot open file ") + filename);
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return string();
+        persistentErrorAndThrow(*this, string("ReadPNG: cannot open file ") + filename);
     }
 
     stringstream ss;
@@ -1148,19 +1145,13 @@ ReadPNGPlugin::decode(const string& filename,
     if ((pixelComponents != ePixelComponentRGBA) && (pixelComponents != ePixelComponentRGB) && (pixelComponents != ePixelComponentXY) && (pixelComponents != ePixelComponentAlpha)) {
         // (the failures of decode() post a message and return kOfxStatFailed, the code that the OFX spec lists for
         // render, #494)
-        setPersistentMessage(Message::eMessageError, "", "ReadPNG: can only read RGBA, RGB, XY or Alpha components images");
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*this, "ReadPNG: can only read RGBA, RGB, XY or Alpha components images");
     }
 
     PNGReadFile f; // closed and freed on every path
     string error;
     if (!f.open(filename, &error)) {
-        setPersistentMessage(Message::eMessageError, "", error);
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*this, error);
     }
 
     int x1, y1, width, height;
@@ -1171,10 +1162,7 @@ ReadPNGPlugin::decode(const string& filename,
     double par;
     int interlaceType = PNG_INTERLACE_NONE;
     if (!getPNGInfo(f.png, f.info, f.file, &x1, &y1, &width, &height, &par, &nChannels, &bitdepth, &realbitdepth, &colorType, 0, 0, &interlaceType, 0, 0, 0, 0, 0, 0, 0, 0)) {
-        setPersistentMessage(Message::eMessageError, "", "ReadPNG: cannot read " + filename + ": " + f.error.text());
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*this, "ReadPNG: cannot read " + filename + ": " + f.error.text());
     }
 
     PixelComponentEnum srcComponents;
@@ -1192,10 +1180,7 @@ ReadPNGPlugin::decode(const string& filename,
         srcComponents = ePixelComponentRGBA;
         break;
     default:
-        setPersistentMessage(Message::eMessageError, "", "This plug-in only supports images with 1 to 4 channels");
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*this, "This plug-in only supports images with 1 to 4 channels");
     }
 
     // The render window may be any part of bounds, and may not be in srcBounds if the file changed since
@@ -1238,10 +1223,7 @@ ReadPNGPlugin::decode(const string& filename,
     }
 
     if (!readPNGRows(f.png, interlaced, interlaced ? &row_pointers[0] : NULL, tmpData, firstRow, lastRow, pngRowBytes)) {
-        setPersistentMessage(Message::eMessageError, "", "ReadPNG: cannot read " + filename + ": " + f.error.text());
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
+        persistentErrorAndThrow(*this, "ReadPNG: cannot read " + filename + ": " + f.error.text());
     }
     f.close();
 
