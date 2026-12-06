@@ -813,8 +813,7 @@ SeNoisePlugin::setupAndProcess(SeNoiseProcessorBase& processor,
     BitDepthEnum dstBitDepth = dst->getPixelDepth();
     PixelComponentEnum dstComponents = dst->getPixelComponents();
     if ((dstBitDepth != _dstClip->getPixelDepth()) || (dstComponents != _dstClip->getPixelComponents())) {
-        setPersistentMessage(Message::eMessageError, "", "OFX Host gave image with wrong depth or components");
-        throwSuiteStatusException(kOfxStatFailed);
+        OFX::IO::persistentErrorAndThrow(*this, "OFX Host gave image with wrong depth or components");
     }
     checkBadRenderScaleOrField(dst, args);
     std::unique_ptr<const Image> src((_srcClip && _srcClip->isConnected()) ? _srcClip->fetchImage(time) : nullptr);
