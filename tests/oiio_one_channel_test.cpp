@@ -30,12 +30,13 @@
  * For each file: the components of getClipPreferences (as guessed when the file is set), the pixels of a render with
  * them, and the pixels of renders as RGBA and as Alpha (Output Components set by the user). Grey TIFF files whose
  * PhotometricInterpretation is MinIsWhite (0 is white) are read inverted, in 8, 16 and 32 bits, and their alpha is not
- * (#595: OpenImageIO 2.5 to 3.2 inverts only 8-bit files, alpha included); a floating-point one is read as it is. A
- * one-channel layer next to another layer (Y and Z, R and Z) is read as its layer, in both hosts. In a Natron-like host
- * (`--multiplane`: dynamic choices and the plane suite), also the first option of the Output Layer menu, a layer picked
- * in that menu (depth.Z of an RGBA and Z file: RGB, grey), and a Read restored from a Natron 2.5.0 project (Output
- * Layer "Color.Alpha" and Output Components Alpha: RGB for a Y file, unchanged for an alpha file or after a file
- * change).
+ * (#595: OpenImageIO 2.5 to 3.2 inverts only 8-bit files, alpha included; ReadOIIO works around what it finds that the
+ * running OpenImageIO does, so these checks hold with and without the bugs, and the test prints what OpenImageIO does);
+ * a floating-point one is read as it is, and in a JPEG-compressed one ReadOIIO inverts nothing. A one-channel layer
+ * next to another layer (Y and Z, R and Z) is read as its layer, in both hosts. In a Natron-like host (`--multiplane`:
+ * dynamic choices and the plane suite), also the first option of the Output Layer menu, a layer picked in that menu
+ * (depth.Z of an RGBA and Z file: RGB, grey), and a Read restored from a Natron 2.5.0 project (Output Layer
+ * "Color.Alpha" and Output Components Alpha: RGB for a Y file, unchanged for an alpha file or after a file change).
  *
  * Usage: oiio_one_channel_test <scratch dir> [--multiplane]   (needs $OCIO, see tests/CMakeLists.txt)
  * Exit status: 0 = all checks passed.
@@ -155,6 +156,33 @@ writePBM(const std::string& path)
     f.write(rows.data(), (std::streamsize)rows.size());
 
     return (bool)f;
+}
+
+// prints (does not check) what OpenImageIO itself does to the samples of the MinIsWhite TIFF file path, whose grey is
+// grey and alpha (if any) kAlpha, as stored: ReadOIIO works around what it finds (#595), so the result holds either
+// way, and the CI log shows which branch of the workaround ran
+void
+printOiioMinIsWhiteReading(const std::string& path, float grey)
+{
+    OIIO::ImageSpec config;
+    config.attribute("oiio:UnassociatedAlpha", 1); // (as ReadOIIO reads it: not premultiplied)
+    auto in = OIIO::ImageInput::open(path, &config);
+    std::vector<float> px; // (the first scanline)
+    if (in) {
+        px.resize((size_t)in->spec().width * in->spec().nchannels);
+    }
+    if (!in || (in->spec().nchannels > 2) || !in->read_scanline(0, 0, OIIO::TypeDesc::FLOAT, px.data())) {
+        std::printf("  OpenImageIO: cannot read %s\n", path.c_str());
+        (void)OIIO::geterror();
+
+        return;
+    }
+    auto inverted = [](float v, float stored) { return std::fabs(v - (1.f - stored)) < std::fabs(v - stored) ? "yes" : "no"; };
+    std::printf("  OpenImageIO inverts the grey: %s", inverted(px[0], grey));
+    if (in->spec().nchannels == 2) {
+        std::printf(", the alpha: %s", inverted(px[1], kAlpha));
+    }
+    std::printf("\n");
 }
 
 struct Case {
@@ -334,6 +362,9 @@ testCase(OfxPlugin* p, const std::string& dir, const Case& c, bool multiplane)
 
         return;
     }
+    if (c.minIsWhite && !c.type.is_floating_point()) {
+        printOiioMinIsWhiteReading(path, written);
+    }
     // the PBM file is white; a MinIsWhite TIFF file is inverted, if it has a largest value (not a float file)
     const float color = c.names.empty() ? 1.f : ((c.minIsWhite && !c.type.is_floating_point()) ? 1.f - written : written);
     Effect ctx, inst;
@@ -496,6 +527,98 @@ testRestoreOldProject(OfxPlugin* p, const std::string& dir, const char* file, co
 
 } // namespace
 
+// A MinIsWhite grey and alpha TIFF file, JPEG-compressed, 8x4 (kW x kH), grey stored 0.8 (kMinIsWhiteGrey) and alpha
+// 0.4 (kAlpha); OpenImageIO can't write JPEG in TIFF, so it is made with libtiff 4.7.2's tools:
+//   oiiotool --nosoftwareattrib --pattern constant:color=0.8,0.4 8x4 2 --chnames Y,A -d uint8 --eraseattrib ".*" \
+//       --compression none -o a.tif
+//   tiffcp -c jpeg:95 a.tif b.tif; tiffset -s 262 0 b.tif; tiffset -u 306 b.tif; tiffcp b.tif jpeg.tif; xxd -i jpeg.tif
+const unsigned char kMinIsWhiteJpegTif[] = {
+    0x49, 0x49, 0x2a, 0x00, 0x2c, 0x00, 0x00, 0x00, 0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0e, 0x08, 0x00, 0x04, 0x00, 0x08, 0x02,
+    0x00, 0x11, 0x00, 0x01, 0x11, 0x00, 0xff, 0xda, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xf4, 0xca,
+    0xc5, 0xaf, 0xff, 0xd9, 0x0e, 0x00, 0x00, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x01,
+    0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x01, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00,
+    0x08, 0x00, 0x03, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x06, 0x01, 0x03, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x12, 0x01,
+    0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00,
+    0x00, 0x00, 0x16, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x17, 0x01, 0x04, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x24, 0x00, 0x00, 0x00, 0x1c, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x52, 0x01,
+    0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x53, 0x01, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x01, 0x00, 0x5b, 0x01, 0x07, 0x00, 0x21, 0x01, 0x00, 0x00, 0xda, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xd8,
+    0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08, 0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0a, 0x0c,
+    0x14, 0x0d, 0x0c, 0x0b, 0x0b, 0x0c, 0x19, 0x12, 0x13, 0x0f, 0x14, 0x1d, 0x1a, 0x1f, 0x1e, 0x1d, 0x1a, 0x1c, 0x1c, 0x20,
+    0x24, 0x2e, 0x27, 0x20, 0x22, 0x2c, 0x23, 0x1c, 0x1c, 0x28, 0x37, 0x29, 0x2c, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1f, 0x27,
+    0x39, 0x3d, 0x38, 0x32, 0x3c, 0x2e, 0x33, 0x34, 0x32, 0xff, 0xc4, 0x00, 0x1f, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+    0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05, 0x04, 0x04, 0x00,
+    0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22,
+    0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82,
+    0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a,
+    0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66,
+    0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
+    0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3,
+    0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5,
+    0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5,
+    0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xd9
+};
+
+// OpenImageIO reads a JPEG TIFF file of other than 3 channels through libtiff's TIFFReadRGBAImage(), which applies
+// MinIsWhite to the grey (and not to the alpha), so ReadOIIO must invert nothing (#595): the first channel is 1 - 0.8,
+// and ReadOIIO renders the channels as OpenImageIO reads them. Today OpenImageIO names them R and G and reads the grey
+// in both (it copies the first two channels of libtiff's RGBA, #595), so ReadOIIO renders (grey, grey, 0, 1); if
+// OpenImageIO names them Y and A, (grey, grey, grey, alpha).
+void
+testMinIsWhiteJpeg(OfxPlugin* p, const std::string& dir)
+{
+    std::printf("==== MinIsWhite TIFF, grey and alpha, JPEG (miwAjpeg.tif) ====\n");
+    const std::string path = dir + "/miwAjpeg.tif";
+    const ScopedRemove remove({ path });
+    {
+        std::ofstream f(path, std::ios::binary);
+        f.write((const char*)kMinIsWhiteJpegTif, (std::streamsize)sizeof(kMinIsWhiteJpegTif));
+        if (!f) {
+            check(false, "write the file");
+
+            return;
+        }
+    }
+    std::vector<float> oiio((size_t)kW * 2, -1.f); // the first scanline, as OpenImageIO reads it
+    bool hasAlpha = false;
+    {
+        OIIO::ImageSpec config;
+        config.attribute("oiio:UnassociatedAlpha", 1);
+        auto in = OIIO::ImageInput::open(path, &config);
+        const bool read = in && (in->spec().width == kW) && (in->spec().nchannels == 2)
+            && in->read_scanline(0, 0, OIIO::TypeDesc::FLOAT, oiio.data());
+        check(read, "OpenImageIO reads the file");
+        if (!read) {
+            (void)OIIO::geterror();
+
+            return;
+        }
+        hasAlpha = (in->spec().alpha_channel == 1);
+    }
+    const float grey = 1.f - kMinIsWhiteGrey;
+    check(std::fabs(oiio[0] - grey) <= 2.f / 255, "OpenImageIO reads the grey %g (expected %g)", oiio[0], grey);
+    Effect ctx, inst;
+    if (!describeReader(p, ctx) || !createReader(p, path, ctx, inst)) {
+        return;
+    }
+    Clip* out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
+    if (out && ok(instanceChanged(p, inst, kOfxImageEffectFileParamName))) {
+        out->connected = true;
+        setOverrideInt(&ctx, "filePremult", 1);
+        setOverrideInt(&ctx, "outputPremult", 1);
+        setOverrideInt(&ctx, "outputComponents", 0); // RGBA
+        const float want[4] = { oiio[0], hasAlpha ? oiio[0] : oiio[1], hasAlpha ? oiio[0] : 0.f, hasAlpha ? oiio[1] : 1.f };
+        float px[4] = { 0.f, 0.f, 0.f, 0.f };
+        const bool rendered = renderPixel(p, inst, out, kOfxImageComponentRGBA, px);
+        check(rendered && samePixel(px, want, 2.f / 255), "RGBA render: (%g, %g, %g, %g) (expected (%g, %g, %g, %g))", px[0], px[1], px[2], px[3], want[0], want[1], want[2], want[3]);
+    } else {
+        check(false, "set the file: %s", persistentError().c_str());
+    }
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+}
+
 int
 main(int argc,
      char** argv)
@@ -559,10 +682,12 @@ main(int argc,
         { "MinIsWhite TIFF, float (as it is)", "miwf.tif", { "Y" }, f32, -1, rgb, { eColor, eColor, eColor, eOne }, "Color.Y", false, 1e-3f, true },
         { "MinIsWhite TIFF, grey and alpha, 8 bits", "miwA8.tif", { "Y", "A" }, u8, 1, rgba, { eColor, eColor, eColor, eAlpha }, "Color.YA", true, 1e-3f, true },
         { "MinIsWhite TIFF, grey and alpha, 16 bits", "miwA16.tif", { "Y", "A" }, u16, 1, rgba, { eColor, eColor, eColor, eAlpha }, "Color.YA", true, 1e-3f, true },
+        { "MinIsWhite TIFF, grey and alpha, 32 bits", "miwA32.tif", { "Y", "A" }, u32, 1, rgba, { eColor, eColor, eColor, eAlpha }, "Color.YA", true, 1e-3f, true },
     };
     for (const Case& c : cases) {
         testCase(p, dir, c, multiplane);
     }
+    testMinIsWhiteJpeg(p, dir);
     if (multiplane) {
         testLayerPick(p, dir);
         testRestoreOldProject(p, dir, "one_Y.exr", { "Y" }, -1, kOfxImageComponentRGB, "Color.Y", nullptr);
