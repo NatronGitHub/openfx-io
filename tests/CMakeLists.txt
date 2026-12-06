@@ -339,12 +339,15 @@ if(TARGET io_tests_ofx)
     # Windows, where it would always be skipped)
     io_render_test(test-writeffmpeg-encode-failure-disk-full --encode-failure-disk-full
                    OUT "${B}/.render_out.mov.i288-disk-full.mov" TIMEOUT 300)
-    # test-writeoiio-disk-full (#292, #362): WriteOIIO, the file can not grow beyond 16 KB (RLIMIT_FSIZE, as on a full
-    # disk): the render fails, and the process survives (not on MS Windows)
+    # test-writeoiio-disk-full (#292, #362, #378): WriteOIIO, the file can not grow beyond 16 KB (RLIMIT_FSIZE, as on a
+    # full disk): the render fails, and the process survives, also with a tiled EXR file (which hung), an EXR texture
+    # (refused at once) and a JPEG 2000 file written by OpenJPH (which throws) (not on MS Windows)
     io_render_test(test-writeoiio-disk-full --writeoiio-disk-full OUT "${B}/.render_out.i292")
   endif()
   # test-writeoiio-files (#362, #171, #476, #81, #82): WriteOIIO, a 2-view multi-part EXR and an htj2k JPEG 2000
-  # (OpenJPH), which OpenImageIO writes by name, are written and read back; a zstd EXR must warn if the file is not
+  # (OpenJPH), which OpenImageIO writes by name, are written and read back, also with Tile Size 64 (#378: the JPEG 2000
+  # writer wrote only the headers of a tiled file); tiled EXR and TIFF files have the pixels of their scan-line files,
+  # and an IFF file (tiled by its writer) is written (#378); a zstd EXR must warn if the file is not
   # zstd; a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
   # lossless; EXR and TIFF textures with their Wrap Mode (#81); a Display P3 PNG has its cICP chunk (#82)
   io_render_test(test-writeoiio-files --writeoiio-files OUT "${B}/.render_out.i362")
@@ -403,6 +406,12 @@ if(TARGET io_tests_ofx)
   # fail with an error message, getRegionOfDefinition fails without one; endSequenceRender succeeds, and ends a
   # WriteFFmpeg movie
   io_render_test(test-writer-render-scale --writer-render-scale)
+  if(NOT WIN32)
+    # test-writer-umask (#458): with umask 000 (DaVinci Resolve), the files that WriteOIIO, WritePFM, WritePNG and
+    # WriteFFmpeg write are 0644, not writable by everyone, also over an existing 0666 file; with umask 002 they are
+    # 0664; an existing file that a render keeps (Overwrite unchecked) keeps its mode
+    io_render_test(test-writer-umask --writer-umask)
+  endif()
   # test-writer-no-overwrite (#470): WriteFFmpeg with "Overwrite" unchecked writes a new movie; for an existing one,
   # beginSequenceRender fails with an error, and the movie is kept
   io_render_test(test-writer-no-overwrite --writer-no-overwrite)

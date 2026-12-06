@@ -801,27 +801,6 @@ GenericWriterPlugin::getPackingOptions(bool* allCheckboxHidden,
 }
 
 namespace {
-// What render() compares to know whether a render changed a file: whether it exists, and its device, inode, size,
-// modification time and status change time (nanoseconds where POSIX gives them). The image writers remove the
-// previous file and create a new one, so a partial file differs, even within the same second (MS Windows has no
-// inodes, _wstat64() gives 0, and its times are in seconds).
-struct FileStamp {
-    bool exists = false;
-    uint64_t device = 0;
-    uint64_t inode = 0;
-    int64_t size = 0;
-    int64_t mtime = 0;
-    int64_t mtimeNsec = 0;
-    int64_t ctime = 0;
-
-    friend bool operator==(const FileStamp& a, const FileStamp& b) noexcept
-    {
-        return (a.exists == b.exists) && (a.device == b.device) && (a.inode == b.inode) && (a.size == b.size)
-            && (a.mtime == b.mtime) && (a.mtimeNsec == b.mtimeNsec) && (a.ctime == b.ctime);
-    }
-    friend bool operator!=(const FileStamp& a, const FileStamp& b) noexcept { return !(a == b); }
-};
-
 FileStamp
 fileStamp(const string& filename)
 {
@@ -850,6 +829,23 @@ fileStamp(const string& filename)
     stamp.ctime = static_cast<int64_t>(sb.st_ctime);
 
     return stamp;
+}
+
+// #458: removes the write permission of the group and the others from filename, if this render wrote it with a umask
+// of 000 (see removeWritePermissionOfAllFromNewFile()): if its stamp changed since before, the same test as render()'s
+// for a file to remove after a failure. Not only a new inode: a writer may truncate the file in place, and a file
+// system may give a new file the inode number of the one just removed (ext4, XFS). A file that the render left as it
+// was keeps its mode (e.g. an existing image file, which a render with
+// "Overwrite" unchecked keeps). The cost: an existing file of mode 0666 that a render rewrites becomes 0644, under a
+// umask that makes every new file 0666 anyway.
+void
+removeWritePermissionOfAll(const string& filename,
+                           const FileStamp& before)
+{
+    const FileStamp after = fileStamp(filename);
+    if (after.exists && (after != before)) {
+        removeWritePermissionOfAllFromNewFile(filename);
+    }
 }
 } // namespace
 
@@ -944,6 +940,8 @@ GenericWriterPlugin::render(const RenderArguments& args)
     }
     if (abort()) {
         onFailure();
+    } else if (!movie) {
+        removeWritePermissionOfAll(filename, before);
     }
 }
 
@@ -1922,8 +1920,14 @@ GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& arg
         OfxRectI rodPixel;
         Coords::toPixelEnclosing(rod, args.renderScale, par, &rodPixel);
 
+        const FileStamp before = movie ? fileStamp(filename) : FileStamp();
         beginEncode(filename, rodPixel, par, args);
         release.dismiss();
+        if (movie) {
+            IOAutoMutex lock(_sequenceArgsMutex);
+            _movieFile = filename;
+            _movieStamp = before;
+        }
     } catch (const OFX::Exception::Suite& e) {
         noteFailedBegin(claimed, sequenceArgs, e.status());
         throw;
@@ -1963,6 +1967,38 @@ GenericWriterPlugin::endSequenceRender(const EndSequenceRenderArguments& args)
         }
     }
     const ClearOnExit release(&_sequenceRenderActive);
+    // #458: the movie of the render that ends, taken now, so that a later end can't find it again: once endEncode(),
+    // which may write the movie or rename a temporary file to it, has returned or thrown, the write permission of
+    // all is removed from it (if it is a movie that this render wrote, see removeWritePermissionOfAll())
+    string movieFile;
+    FileStamp movieStamp;
+    {
+        IOAutoMutex lock(_sequenceArgsMutex);
+        movieFile.swap(_movieFile);
+        movieStamp = _movieStamp;
+    }
+    class FixMovieMode {
+    public:
+        FixMovieMode(const string& file,
+                     const FileStamp& before)
+            : _file(file)
+            , _before(before)
+        {
+        }
+        FixMovieMode(const FixMovieMode&) = delete;
+        FixMovieMode& operator=(const FixMovieMode&) = delete;
+        ~FixMovieMode()
+        {
+            if (!_file.empty()) {
+                removeWritePermissionOfAll(_file, _before);
+            }
+        }
+
+    private:
+        const string& _file;
+        const FileStamp& _before;
+    };
+    const FixMovieMode fixMovieMode(movieFile, movieStamp);
 
     // Any render scale: this action fetches no image (as isIdentity, #194), and endEncode() frees the resources of the
     // sequence render (e.g. WriteFFmpeg's open movie, or those of a begin that failed in beginEncode()), which a

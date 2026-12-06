@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring> // std::memcpy()
+#include <filesystem> // std::filesystem::space()
 #include <iterator> // std::size()
 #include <limits>
 #include <list>
@@ -41,6 +42,9 @@
 #include <set>
 #include <sstream>
 #include <system_error> // std::generic_category()
+#ifndef _WIN32
+#include <sys/resource.h> // getrlimit()
+#endif
 
 #include "ofxsMacros.h"
 
@@ -60,6 +64,7 @@ GCC_DIAG_ON(unused-parameter)
 #include "ICCProfile.h"
 
 #include <ofxsCoords.h>
+#include <ofxsFileOpen.h> // utf8_to_utf16()
 #include <ofxsMultiPlane.h>
 
 using namespace OFX;
@@ -498,6 +503,22 @@ private:
     [[noreturn]] void reportOutputError(const WriteOIIOEncodePlanesData& data);
     // Sets "Cannot write filename: error" as the persistent message, and fails the render.
     [[noreturn]] void reportWriteError(const string& filename, const string& error);
+    // #378: returns call(), a call to OpenImageIO that writes filename; if it throws a std::exception, sets its message
+    // as the persistent message and fails the render. OpenImageIO's JPEG 2000 writer, with OpenJPH (htj2k compressions,
+    // and .j2c files), lets OpenJPH's std::runtime_error ("ojph error") through on a write error, e.g. a full disk
+    // (OpenImageIO 3.1.17 jpeg2000output.cpp:386-392, OpenJPH 0.33.0 ojph_codestream_local.cpp:1174), and when the
+    // file can't be created (jpeg2000output.cpp:818-819). Uncaught, it failed the render without a message, or ended a
+    // host that doesn't catch it (oiiotool aborts).
+    template <class Call>
+    bool callOIIO(const string& filename,
+                  Call&& call)
+    {
+        try {
+            return call();
+        } catch (const std::exception& e) {
+            reportWriteError(filename, e.what());
+        }
+    }
 
     ChoiceParam* _bitDepth;
     IntParam* _quality;
@@ -676,9 +697,10 @@ WriteOIIOPlugin::changedParam(const InstanceChangedArgs& args,
 {
     if (paramName == kParamLibraryInfo) {
         sendMessage(Message::eMessageMessage, "", oiioLibraryInfo());
-    } else if (((paramName == kParamOutputCompression) && (args.reason == eChangeUserEdit)) || (paramName == kParamOutputTextureformat)) {
-        // (the Wrap Mode is shown with a Texture Format, whoever sets it; the constructor sets it for a new or loaded
-        // instance)
+    } else if ((paramName == kParamOutputCompression) || (paramName == kParamOutputTextureformat)) {
+        // (the params of the compression, e.g. Quality, are shown with it, and the Wrap Mode with a Texture Format,
+        // whoever sets them: a user edit, or a script, whose change is a plug-in edit in Natron; the constructor sets
+        // them for a new or loaded instance)
         string filename;
         _fileParam->getValue(filename);
         refreshParamsVisibility(filename);
@@ -1026,13 +1048,25 @@ isQualityFormat(const char* formatName)
     return false;
 }
 
+// Whether output writes the tiles of a tiled spec. OpenImageIO's JPEG 2000 writer says that it supports tiles, but it
+// only keeps them in a buffer, which its close() never writes: close() returns at once while the stream of the file
+// is not open (OpenImageIO 3.1.17 jpeg2000output.cpp:349-358), so that the file had only its headers (121 bytes, or
+// none) and close() succeeded; with OpenJPH (htj2k), the render crashed. Its files are written by scan lines (the
+// tiles of a JPEG 2000 file are its own, not those of the ImageSpec). A named format: OpenImageIO has no query for a
+// writer that only emulates tiles (#335).
+static bool
+writesTiles(const ImageOutput& output)
+{
+    return output.supports("tiles") && (strcmp(output.format_name(), "jpeg2000") != 0);
+}
+
 // Whether ImageBufAlgo::make_texture() can write a texture in the format of output (#81): a tiled file, with its MIP
 // levels as MIP levels or as subimages (as TIFF does), which make_texture() checks with the same queries (OpenImageIO
 // 3.1.17 maketexture.cpp:716 and :1212)
 static bool
 supportsTextureOutput(const ImageOutput& output)
 {
-    return output.supports("tiles") && (output.supports("mipmap") || output.supports("multiimage"));
+    return writesTiles(output) && (output.supports("mipmap") || output.supports("multiimage"));
 }
 
 // The formats whose OpenImageIO writer embeds the "ICCProfile" attribute of the spec in the file, and whose reader
@@ -1468,7 +1502,7 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
 {
     std::unique_ptr<ImageOutput> output = createFormatOutput(filename);
     if (output) {
-        _tileSize->setIsSecretAndDisabled(!output->supports("tiles"));
+        _tileSize->setIsSecretAndDisabled(!writesTiles(*output));
         //_outputLayers->setIsSecretAndDisabled(!output->supports("nchannels"));
 
         // hasQuality: see kQualityFormats
@@ -1738,7 +1772,7 @@ WriteOIIOPlugin::setPartWindows(const ImageOutput& output,
         spec.full_width = (int)fullWidth;
         spec.full_height = (int)fullHeight;
     }
-    if (output.supports("tiles")) {
+    if (writesTiles(output)) {
         EParamTileSize tileSizeE = eParamTileSizeScanLineBased;
         (void)ofxsChoiceToEnum(_tileSize->getValue(), eParamTileSize512, &tileSizeE);
         switch (tileSizeE) {
@@ -2387,7 +2421,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     }
     // Some formats only support opening all subimages at once.
     // See https://openimageio.readthedocs.io/en/stable/imageoutput.html
-    if (!data->output->open(filename, data->specs.size(), &data->specs.front())) {
+    if (!callOIIO(filename, [&] { return data->output->open(filename, data->specs.size(), &data->specs.front()); })) {
         reportOutputError(*data);
     }
 } // WriteOIIOPlugin::beginEncodeParts
@@ -2408,6 +2442,88 @@ WriteOIIOPlugin::reportWriteError(const string& filename,
                                   const string& error)
 {
     persistentErrorAndThrow(*this, "Cannot write " + filename + (error.empty() ? string() : ": " + error));
+}
+
+// #378: writes the image of a tiled spec by rows of tiles, as ImageOutput::write_image() does, but stops at the first
+// row that fails. write_image() goes on with the next rows (OpenImageIO 3.1.17 imageoutput.cpp:658-668, "ok &="), and
+// OpenEXR's TiledOutputFile::writeTiles() then waits forever for the tile buffer that the failed write left locked
+// (OpenEXR 3.5.5 ImfTiledOutputFile.cpp:1288-1308: no post() when bufferedTileWrite() throws), so that a tiled EXR
+// file hung the render on a full disk. firstRow is the first row of the image, ystride may be negative.
+static bool
+writeTileRows(ImageOutput& output,
+              TypeDesc format,
+              const char* firstRow,
+              stride_t xstride,
+              stride_t ystride)
+{
+    const ImageSpec& spec = output.spec();
+    assert(spec.tile_height > 0);
+    for (int y = 0; y < spec.height; y += spec.tile_height) {
+        const int yend = (std::min)(y + spec.tile_height, spec.height);
+        if (!output.write_tiles(spec.x, spec.x + spec.width, spec.y + y, spec.y + yend, spec.z, spec.z + 1, format,
+                                firstRow + (ptrdiff_t)y * ystride, xstride, ystride, AutoStride)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// #378: an upper bound of the size of the file of a MIP-mapped texture whose level 0 has the size, channels, data
+// format and tiles of spec: its uncompressed pixels (OpenEXR stores a chunk uncompressed when compression would make it
+// larger), each level half the size of the previous one, rounded up, plus 64 bytes per tile (its offset and chunk
+// header) and 1 MiB of headers. make_texture() may write the display window rather than the data window: the larger
+// of each is taken.
+static uint64_t
+textureSizeBound(const ImageSpec& spec)
+{
+    const uint64_t pixelBytes = (uint64_t)spec.nchannels * (uint64_t)spec.format.size();
+    const uint64_t tileW = (uint64_t)(std::max)(1, spec.tile_width);
+    const uint64_t tileH = (uint64_t)(std::max)(1, spec.tile_height);
+    uint64_t w = (uint64_t)(std::max)({ 1, spec.width, spec.full_width });
+    uint64_t h = (uint64_t)(std::max)({ 1, spec.height, spec.full_height });
+    uint64_t bytes = uint64_t(1) << 20;
+    for (;;) {
+        bytes += w * h * pixelBytes + ((w + tileW - 1) / tileW) * ((h + tileH - 1) / tileH) * 64;
+        if ((w == 1) && (h == 1)) {
+            break;
+        }
+        w = (w + 1) / 2;
+        h = (h + 1) / 2;
+    }
+
+    return bytes;
+}
+
+// #378: the bytes that a new file next to filename can still hold: the space available on its file system, and the
+// file size limit of the process (RLIMIT_FSIZE, POSIX). UINT64_MAX if unknown. A file system whose capacity is 0
+// (some FUSE and SMB file systems report no sizes to statvfs()) gives no limit on the space.
+static uint64_t
+writableBytes(const string& filename)
+{
+    uint64_t bytes = std::numeric_limits<uint64_t>::max();
+    string dir = Filesystem::parent_path(filename);
+    if (dir.empty()) {
+        dir = ".";
+    }
+#ifdef _WIN32
+    const std::filesystem::path path(OFX::utf8_to_utf16(dir));
+#else
+    const std::filesystem::path path(dir);
+#endif
+    std::error_code ec;
+    const std::filesystem::space_info space = std::filesystem::space(path, ec);
+    if (!ec && (space.capacity > 0)) {
+        bytes = (std::min)(bytes, (uint64_t)space.available);
+    }
+#ifndef _WIN32
+    struct rlimit limit;
+    if ((::getrlimit(RLIMIT_FSIZE, &limit) == 0) && (limit.rlim_cur != RLIM_INFINITY)) {
+        bytes = (std::min)(bytes, (uint64_t)limit.rlim_cur);
+    }
+#endif
+
+    return bytes;
 }
 
 void
@@ -2452,6 +2568,22 @@ WriteOIIOPlugin::encodePart(void* user_data,
         }
         // (make_texture() writes the "wrapmodes" of config, OpenImageIO 3.1.17 maketexture.cpp:1604-1605)
         config.attribute("wrapmodes", data->textureWrapModes);
+        // #378: an EXR texture that can't be written whole fails here, before make_texture(): on a write error, it
+        // hangs. make_texture() writes each MIP level with ImageOutput::write_image() (maketexture.cpp:791,
+        // imagebuf.cpp:1621), which goes on with the next row of tiles after a failed one (imageoutput.cpp:658-668),
+        // and OpenEXR then waits forever for the tile buffer that the failed write left locked (OpenEXR 3.5.5
+        // ImfTiledOutputFile.cpp:1288-1308), as for the tiled images that writeTileRows() writes. The bound is that of
+        // the uncompressed texture, so a texture that would fit once compressed may be refused (maintainer decision);
+        // a disk that fills during the write still hangs. Only the OpenEXR writer hangs (the TIFF writer fails).
+        if (isOpenEXROutput(*data->output)) {
+            const uint64_t needed = textureSizeBound(config);
+            const uint64_t writable = writableBytes(filename);
+            if (needed > writable) {
+                persistentErrorAndThrow(*this, "Cannot write " + filename + ": the texture may need up to "
+                                            + std::to_string(needed) + " bytes, and only " + std::to_string(writable)
+                                            + " bytes can be written (free disk space, or the file size limit).");
+            }
+        }
         std::stringstream err;
         (void)OIIO::geterror(); // clear any stale error message, which would be reported if make_texture fails
         if (!ImageBufAlgo::make_texture(data->textureMode, src, filename, config, &err)) {
@@ -2466,7 +2598,8 @@ WriteOIIOPlugin::encodePart(void* user_data,
         return;
     }
     if (planeIndex != 0) {
-        if (!data->output->open(filename, data->specs[planeIndex], ImageOutput::AppendSubimage)) {
+        const ImageSpec& partSpec = data->specs[planeIndex];
+        if (!callOIIO(filename, [&] { return data->output->open(filename, partSpec, ImageOutput::AppendSubimage); })) {
             reportOutputError(*data);
         }
     }
@@ -2475,18 +2608,25 @@ WriteOIIOPlugin::encodePart(void* user_data,
 
     // do not use auto-stride as the buffer may have more components that what we want to write
     std::size_t xStride = format.size() * pixelDataNComps;
+    // (the tiles of the opened output: a writer may make tiles, e.g. IFF's in OpenImageIO 3.1, iffoutput.cpp:194-197,
+    // whose write_scanline() fails, :336)
+    const ImageSpec& outSpec = data->output->spec();
+    const bool written = callOIIO(filename, [&] {
+        if ((outSpec.tile_width > 0) && (outSpec.tile_height > 0)) {
+            return writeTileRows(*data->output, format, firstRow, xStride, -rowBytes);
+        }
 #if OIIO_VERSION < 30201
-    // #476: before OpenImageIO 3.2.1, write_image() writes a scanline file in chunks of about 64 MiB, each with a
-    // write_scanlines() call, and a writer that reverses the rows of each call (PNMOutput::write_scanlines(), for PFM,
-    // which is stored bottom row first) writes the rows of a larger file rotated. One write_scanlines() call for the
-    // whole image has no chunks. Fixed in OpenImageIO 3.2.1 by AcademySoftwareFoundation/OpenImageIO#5492 and #5644.
-    // (Not a format-specific case: every scanline file is written so; tiled files still use write_image().)
-    const bool written = (spec.tile_width > 0)
-        ? data->output->write_image(format, firstRow, xStride, -rowBytes, AutoStride)
-        : data->output->write_scanlines(spec.y, spec.y + spec.height, spec.z, format, firstRow, xStride, -rowBytes);
+        // #476: before OpenImageIO 3.2.1, write_image() writes a scanline file in chunks of about 64 MiB, each with a
+        // write_scanlines() call, and a writer that reverses the rows of each call (PNMOutput::write_scanlines(), for
+        // PFM, which is stored bottom row first) writes the rows of a larger file rotated. One write_scanlines() call
+        // for the whole image has no chunks. Fixed in OpenImageIO 3.2.1 by AcademySoftwareFoundation/OpenImageIO#5492
+        // and #5644. (Not a format-specific case: every scanline file is written so.)
+        return data->output->write_scanlines(spec.y, spec.y + spec.height, spec.z, format, firstRow, xStride,
+                                             -rowBytes);
 #else
-    const bool written = data->output->write_image(format, firstRow, xStride, -rowBytes, AutoStride);
+        return data->output->write_image(format, firstRow, xStride, -rowBytes, AutoStride);
 #endif
+    });
     // A failed write (e.g. a full disk) must fail the render, or the host reports a truncated file as written (#292).
     if (!written) {
         reportOutputError(*data);
@@ -2502,7 +2642,7 @@ WriteOIIOPlugin::endEncodeParts(void* user_data)
         // Many formats only write (or flush) the file when it is closed (#292).
         // Not ImageOutput::has_error(): OpenImageIO 3.1's TIFF writer records an error for the Exif directory of files
         // without Exif metadata ("failed TIFFWriteCustomDirectory() of the Exif data"), and close() succeeds.
-        if (!data->output->close()) {
+        if (!callOIIO(data->filename, [&] { return data->output->close(); })) {
             reportOutputError(*data);
         }
         // Clear that error: OIIO keeps the errors of each ImageOutput in a thread_local map, from which ~ImageOutput()
