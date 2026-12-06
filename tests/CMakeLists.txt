@@ -293,6 +293,14 @@ if(TARGET io_tests_ofx)
   endfunction()
   # test-dnxhr444-noise (#267): DNxHR 444 on binary RGB noise, FFmpeg's dnxhd encoder must not abort
   io_render_test(test-dnxhr444-noise --dnxhr444-noise OUT "${B}/.render_out.mov.i267.dnxhr444.mov")
+  # test-writeffmpeg-encoder-corrections (#389, #330, #269, #255): Codec Options that FFmpeg's encoders mishandle (bf
+  # without AV_CODEC_CAP_DELAY, a dnxhd qmax above 256, dnxhd mbd=rd in 10 bits) are corrected with a warning, and the
+  # timecode track of FFmpeg 9.1's mov muxer at a rate that is neither an integer nor x/1001 is warned about (the
+  # libavformat version is set by OFX_IO_TEST_AVFORMAT_VERSION, through an avformat_version() defined in ofx_render_test,
+  # which, as its avcodec_find_encoder_by_name(), needs shared FFmpeg libraries: with static ones, ofx_render_test fails
+  # to link); also, a private encoder option in Codec Options still applies, and a refused render keeps the existing
+  # movie
+  io_render_test(test-writeffmpeg-encoder-corrections --encoder-corrections OUT "${B}/.render_out.corrections")
   # test-writeffmpeg-begin-failure (#289): a beginSequenceRender that fails after a render of the same instance, then
   # endSequenceRender: no crash, and the next render works
   io_render_test(test-writeffmpeg-begin-failure --begin-failure)
