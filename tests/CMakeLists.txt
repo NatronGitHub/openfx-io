@@ -143,13 +143,17 @@ function(io_test_program name)
   target_link_libraries(${name} PRIVATE ${P_LIBS})
 endfunction()
 
-# io_test(<name> [DIR <work directory>] [TIMEOUT <seconds>] [ENV <var=value>...] COMMAND <program> [<arguments>...])
+# io_test(<name> [PARALLEL] [DIR <work directory>] [TIMEOUT <seconds>] [ENV <var=value>...] COMMAND <program>
+#         [<arguments>...])
 # A ctest test, run in build/tests. DIR: removed and created again before the run (tests/run_test.cmake), which fails
 # on any non-zero exit status, so that a DIR test can't be skipped with SKIP_RETURN_CODE (77 fails too). TIMEOUT
-# (default IO_TESTS_TIMEOUT): a hung test fails instead of running into the CI job's time limit.
-set(IO_TESTS_TIMEOUT 1800 CACHE STRING "Time limit of each test-* ctest test, in seconds (test-ffmpeg: twice as much)")
+# (default IO_TESTS_TIMEOUT): a hung test fails instead of running into the CI job's time limit. Under ctest -j, only
+# the PARALLEL tests (which write only to their own temporary directory) run at the same time as other tests: the
+# others share the RESOURCE_LOCK openfx-io-serial (also the tests of the top-level CMakeLists.txt), and run one at a
+# time, as in a serial ctest run (several of them write the same files, e.g. the default OUT of io_render_test()).
+set(IO_TESTS_TIMEOUT 1800 CACHE STRING "Time limit of each test-* ctest test, in seconds")
 function(io_test name)
-  cmake_parse_arguments(PARSE_ARGV 1 P "" "DIR;TIMEOUT" "ENV;COMMAND")
+  cmake_parse_arguments(PARSE_ARGV 1 P "PARALLEL" "DIR;TIMEOUT" "ENV;COMMAND")
   if(NOT P_TIMEOUT)
     set(P_TIMEOUT ${IO_TESTS_TIMEOUT})
   endif()
@@ -160,6 +164,9 @@ function(io_test name)
     add_test(NAME ${name} COMMAND ${P_COMMAND} WORKING_DIRECTORY "${B}")
   endif()
   set_tests_properties(${name} PROPERTIES TIMEOUT ${P_TIMEOUT})
+  if(NOT P_PARALLEL)
+    set_tests_properties(${name} PROPERTIES RESOURCE_LOCK openfx-io-serial)
+  endif()
   if(P_ENV)
     set_tests_properties(${name} PROPERTIES ENVIRONMENT "${P_ENV}")
   endif()
@@ -180,7 +187,7 @@ endif()
 set(_io_tsan_env "TSAN_OPTIONS=${_io_tsan_options} $ENV{TSAN_OPTIONS}")
 find_program(IO_BASH NAMES bash)
 
-# ---- test-ffmpeg: the FFmpeg reader-core harness (FFmpegFile.cpp), on clips that the ffmpeg CLI generates
+# ---- test-ffmpeg-read-*: the FFmpeg reader-core harness (FFmpegFile.cpp), on clips that the ffmpeg CLI generates
 if(_io_t_ffmpeg)
   # (the sources, includes and libraries of ffmpeg_read_test, and of ffmpeg_read_test_asan below)
   set(_io_ffmpeg_read_test_args
@@ -190,17 +197,27 @@ if(_io_t_ffmpeg)
     LIBS PkgConfig::FFMPEG)
   io_test_program(ffmpeg_read_test ${_io_ffmpeg_read_test_args})
   if(IO_BASH)
-    # (900 to 1200 s on the Linux, macOS and MS Windows runners of CI, 2026-12-05: the longest test by far)
-    math(EXPR _io_t "${IO_TESTS_TIMEOUT} * 2")
     # IO_TEST_PAFF_DIR: the field-coded H.264 files of its PAFF checks, made by tests/make_paff_ramp.sh (CI runs it
     # before ctest); without them, these checks are skipped
     set(IO_TEST_PAFF_DIR "${B}/paff-assets" CACHE PATH
-        "Directory of the field-coded H.264 test files of test-ffmpeg (bash tests/make_paff_ramp.sh DIR makes them)")
-    io_test(test-ffmpeg TIMEOUT ${_io_t} ENV "FFMPEG_READ_TEST_BIN=$<TARGET_FILE:ffmpeg_read_test>"
-            "IO_TEST_PAFF_DIR=${IO_TEST_PAFF_DIR}"
-            COMMAND "${IO_BASH}" "${T}/run_ffmpeg_read_test.sh")
+        "Directory of the field-coded H.264 test files of test-ffmpeg-read-* (bash tests/make_paff_ramp.sh DIR makes them)")
+    # one test per part of run_ffmpeg_read_test.sh (its "if part NAME; then" lines), PARALLEL: each part makes its clips
+    # in its own temporary directory. COST: under ctest -j, the longest tests start first.
+    set(_io_s "${T}/run_ffmpeg_read_test.sh")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_io_s}")
+    file(STRINGS "${_io_s}" _io_parts REGEX "^if part [a-z0-9-]+; then$")
+    list(TRANSFORM _io_parts REPLACE "^if part ([a-z0-9-]+); then$" "\\1")
+    if(NOT _io_parts)
+      message(FATAL_ERROR "no \"if part NAME; then\" line (NAME: [a-z0-9-]+) in ${_io_s}")
+    endif()
+    foreach(_p IN LISTS _io_parts)
+      io_test(test-ffmpeg-read-${_p} PARALLEL ENV "FFMPEG_READ_TEST_BIN=$<TARGET_FILE:ffmpeg_read_test>"
+              "IO_TEST_PAFF_DIR=${IO_TEST_PAFF_DIR}"
+              COMMAND "${IO_BASH}" "${_io_s}" ${_p})
+      set_tests_properties(test-ffmpeg-read-${_p} PROPERTIES COST 1000)
+    endforeach()
     # test-ffmpeg-strict: its strict mode (FFMPEG_READ_TEST_STRICT, #198), with ffmpeg stubs (no clip, a few seconds)
-    io_test(test-ffmpeg-strict COMMAND "${IO_BASH}" "${T}/ffmpeg_read_strict_test.sh")
+    io_test(test-ffmpeg-strict PARALLEL COMMAND "${IO_BASH}" "${T}/ffmpeg_read_strict_test.sh")
     # test-ffmpeg-leaks-asan (#519): the AddressSanitizer harness reads one clip with LeakSanitizer on, which the other
     # ASan tests turn off (_io_asan_env). Linux only: Apple clang's AddressSanitizer has no LeakSanitizer ("detect_leaks
     # is not supported on this platform"), and MinGW has no sanitizer runtime.
@@ -215,7 +232,7 @@ if(_io_t_ffmpeg)
 endif()
 
 if(NOT IO_BASH AND _io_t_ffmpeg)
-  message(STATUS "bash not found: no test-ffmpeg tests")
+  message(STATUS "bash not found: no test-ffmpeg-* tests")
 endif()
 
 # ---- test-sequence-parsing: SequenceParsing's own test (patterns, views, UTF-8 file names, negative frames, %d,
