@@ -165,25 +165,33 @@ def get_deps_for_binary(binary_path, search_directories):
     return ret
 
 
-def get_all_deps_for_binary(binary_key_name, deps_dict):
-    """Returns the set of the direct and indirect dependencies of binary_key_name (None if it is not in deps_dict)."""
-    if binary_key_name not in deps_dict["binary_deps"]:
+def get_all_deps_for_binary(binary_key_name, binary_deps):
+    """Returns the direct and indirect dependencies of a binary.
+
+    Args:
+        binary_key_name: the binary's name, a key of binary_deps.
+        binary_deps: the direct dependencies (a list of names, each also a key) of every binary, by name.
+
+    Returns:
+        The set of the names of its direct and indirect dependencies, or None if binary_key_name is not in binary_deps.
+    """
+    if binary_key_name not in binary_deps:
         return None
 
     ret = set()
-    deps_list = deps_dict["binary_deps"][binary_key_name].copy()
+    deps_list = binary_deps[binary_key_name].copy()
     while len(deps_list) > 0:
         dep = deps_list.pop()
         if dep not in ret:
             ret.add(dep)
-            deps_list += deps_dict["binary_deps"][dep]
+            deps_list += binary_deps[dep]
     return ret
 
 
 def main():
     parser = argparse.ArgumentParser(
                     prog='find_and_copy_deps',
-                    description='Finds all the library dependencies of a executable \
+                    description='Finds all the library dependencies of an executable \
                     or shared library and copies them to a specified directory.')
     parser.add_argument('--sources')
     parser.add_argument('--manifest')
@@ -257,12 +265,7 @@ def main():
 
             binary_deps[x] = sorted(deps_for_this_library)
 
-        deps_dict = {
-            "binary_deps": binary_deps,
-            "binary_locations": binary_name_to_location_map,
-        }
-
-        full_deps_list = sorted(get_all_deps_for_binary(binary_key_name, deps_dict))
+        full_deps_list = sorted(get_all_deps_for_binary(binary_key_name, binary_deps))
 
         for x in full_deps_list:
             src = binary_name_to_location_map[x]
