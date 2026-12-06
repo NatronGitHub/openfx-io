@@ -20,9 +20,9 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 # the sections of run_ffmpeg_read_test.sh today (the VideoToolbox one only runs on macOS); raise it with new sections
-MIN_SKIPS=230
+MIN_SKIPS=269
 if [ "$(uname -s)" = Darwin ]; then
-    MIN_SKIPS=231
+    MIN_SKIPS=270
 fi
 
 mkdir "$work/bin"
