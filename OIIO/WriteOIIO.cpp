@@ -294,6 +294,18 @@ enum EParamTileSize {
     eParamTileSize512
 };
 
+#define kParamOutputRoundingmode "roundingmode"
+#define kParamOutputRoundingmodeLabel "Rounding Mode"
+#define kParamOutputRoundingmodeHint  "the MIPmap rounding mode of the file. "    
+
+#define kParamOutputRoundingmodeOptionrounddown "Round Down", "", "RoundDown"
+#define kParamOutputRoundingmodeOptionroundup "Round Up", "", "RoundUp"
+
+enum EParamRoundingmode {
+    eParamRoundingmodeRoundDown = 0,
+    eParamRoundingmodeRoundUp,
+};
+
 #define kParamOutputTextureformat "textureFormat"
 #define kParamOutputTextureformatLabel "Texture Format"
 #define kParamOutputTextureformatHint                                                                                      \
@@ -547,6 +559,7 @@ private:
     ChoiceParam* _compression;
     ChoiceParam* _textureformat;
     ChoiceParam* _wrapMode;
+    ChoiceParam* _roundingmode;
     StringParam* _metadata;
     ChoiceParam* _tileSize;
     ChoiceParam* _outputLayers;
@@ -575,6 +588,7 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     , _compression(NULL)
     , _textureformat(NULL)
     , _wrapMode(NULL)
+    , _roundingmode(NULL)
     , _metadata(NULL)
     , _tileSize(NULL)
     , _outputLayers(NULL)
@@ -600,6 +614,7 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     _lineOrder = fetchChoiceParam(kParamOutputLineOrder);
     _textureformat = fetchChoiceParam(kParamOutputTextureformat);
     _wrapMode = fetchChoiceParam(kParamOutputWrapMode);
+    _roundingmode = fetchChoiceParam(kParamOutputRoundingmode);
     _metadata = fetchStringParam(kParamOutputMetadata);
     _tileSize = fetchChoiceParam(kParamTileSize);
     if (gIsMultiplanarV2) {
@@ -1557,6 +1572,9 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         if (_lineOrder) {
             _lineOrder->setIsSecretAndDisabled(!isEXR);
         }
+        if (_roundingmode) {
+            _roundingmode->setIsSecretAndDisabled(!isEXR);
+        }
         const bool hasTexture = supportsTextureOutput(*output);
         if (_textureformat) {
             _textureformat->setIsSecretAndDisabled(!hasTexture);
@@ -1581,6 +1599,9 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         }
         if (_lineOrder) {
             _lineOrder->setIsSecretAndDisabled(true);
+        }
+        if (_roundingmode) {
+            _roundingmode->setIsSecretAndDisabled(true);
         }
         if (_textureformat) {
             _textureformat->setIsSecretAndDisabled(true);
@@ -2145,6 +2166,9 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     spec.attribute("Orientation", static_cast<int>(orientation) + 1);
     if (isEXR && !lineOrder.empty()) {
         spec.attribute("openexr:lineOrder", lineOrder);
+    }
+    if (isEXR && !roundingmode.empty()) {
+        spec.attribute("openexr:roundingmode", RoundingMode);
     }
     if (!compression.empty()) { // some formats have a good value for the default compression
         spec.attribute("compression", compression);
@@ -3026,6 +3050,19 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         assert(param->getNOptions() == eParamCompressionLJ2K);
         param->appendOption(kParamOutputCompressionOptionLJ2K);
         param->setDefault(eParamCompressionAuto);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+        {
+        ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamOutputroundingmode);
+        param->setLabel(kParamOutputroundingmodeLabel);
+        param->setHint(kParamOutputroundingmodeHint);
+        assert(param->getNOptions() == eParamroundingmodeRoundDown);
+        param->appendOption(kParamOutputCompressionOptionRoundDown);
+        assert(param->getNOptions() == eParamroundingmodeRoundUp);
+        param->appendOption(kParamOutputroundingmodeOptionRoundUp);
+        param->setDefault(eParamroundingmodeRoundDown);
         if (page) {
             page->addChild(*param);
         }
