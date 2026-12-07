@@ -169,8 +169,9 @@ codecPixelFormats(const AVCodec* codec)
 //   them), and which the demuxer gives back to the rawvideo decoder.
 //   All the formats of these lists were checked to round-trip exactly with FFmpeg 9.
 // - The other muxers of the Container menu (FFmpegFile::isFormatAllowedForWriting()) whose own codec_tag tables
-//   (AVOutputFormat::codec_tag) map rawvideo tags, i.e. AVI and Matroska (#344): the pixel formats that FFmpeg::rawvideoPixelFormatsOfMuxer() computes from those tables, in WriteFFmpeg's
-//   order of preference (PixelFormat.cpp). Matroska writes them as the ColourSpace of the V_UNCOMPRESSED codec
+//   (AVOutputFormat::codec_tag) map rawvideo tags, i.e. AVI and Matroska (#344): the pixel formats that
+//   FFmpeg::rawvideoPixelFormatsOfMuxer() computes from those tables, in WriteFFmpeg's order of preference
+//   (PixelFormat.cpp). Matroska writes them as the ColourSpace of the V_UNCOMPRESSED codec
 //   (libavformat/matroskaenc.c:1921-1925 in n9.0.2), AVI in the BITMAPINFOHEADER, and AVI also has BI_RGB (BGR24 and
 //   BGRA, tag 0, whose rows the muxer writes bottom-up, avienc.c:788-797).
 // The mov and NUT muxers are named: mov tags rawvideo with its own table (mov_pix_fmt_tags), which is not public and
@@ -215,8 +216,9 @@ rawvideoPixelFormats(const AVOutputFormat* fmt)
         return nutFormats;
     }
     // The other muxers, computed once (the pixel formats and the tag tables of an FFmpeg build do not change), when
-    // first used (thread-safe: C++ Core Guidelines I.22, https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#ri-global-init).
-    // Never freed, so that no static destructor runs when the plug-in is unloaded (see #503).
+    // first used (thread-safe: C++ Core Guidelines I.22,
+    // https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#ri-global-init). Never freed, so that no static
+    // destructor runs when the plug-in is unloaded (see #503).
     static const std::map<const AVOutputFormat*, vector<AVPixelFormat>>* const kMuxerFormats = [] {
         auto* formats = new std::map<const AVOutputFormat*, vector<AVPixelFormat>>();
         void* opaque = nullptr;
@@ -388,7 +390,8 @@ rawvideoFallbackMessage(const AVOutputFormat* fmt,
                         "width works), and does not decode v308 and v408 (FFmpeg reads all of them).\n"                        \
                         "Please refer to the FFmpeg documentation http://ffmpeg.org/ffmpeg-codecs.html for codec options."
 
-// a string param holding the short name of the codec (used to disambiguiate the codec choice when using different versions of FFmpeg)
+// a string param holding the short name of the codec (used to disambiguiate the codec choice when using different
+// versions of FFmpeg)
 #define kParamCodecShortName "codecShortName"
 #define kParamCodecShortNameLabel "Codec Name"
 #define kParamCodecShortNameHint "The codec used when the writer was configured. If this parameter is visible, this means that this codec may not be supported by this version of the plugin."
@@ -1000,8 +1003,8 @@ enum HapFormatEnum {
 #define STR(x) STR_HELPER(x)
 
 // A bitrate in Mbit/s (a param, at least 0) in bit/s, as an int64_t (AVCodecContext::bit_rate, rc_max_rate), clamped to
-// [0, INT_MAX kbit/s] before the conversion: some encoders (e.g. libx264) take the bitrate in kbit/s as an int, and fail
-// ("Invalid argument") above.
+// [0, INT_MAX kbit/s] before the conversion: some encoders (e.g. libx264) take the bitrate in kbit/s as an int, and
+// fail ("Invalid argument") above.
 static int64_t
 bitrateToInt64(double mbps)
 {
@@ -1042,14 +1045,14 @@ frameRateFromFps(double fps)
     return frame_rate;
 }
 
-// #255: since FFmpeg 9.1 (commit 30359442a7; 63.7.100 is the first libavformat version after it), the timescale of the timecode (tmcd) track of the
-// mov muxer is the rounded frame rate of a non-drop-frame timecode whose avg_frame_rate has a denominator other than 1
-// and 1001 (n9.1 libavformat/movenc.c:8044-8049, still in master), and its frame duration is that timescale times
-// den / num, rounded (:3214), so 1: the track runs at the rounded rate, e.g. 13 fps for 12.5 fps (25/2), and the
-// timecode drifts. FFmpeg 9.0 copies the timescale of the video track, which is right. No avg_frame_rate avoids it:
-// frameRateFromFps() already gives the NTSC rates as x/1001, and the other ones have no such form.
-// Returns the rate of the tmcd track if it is wrong (the timecode's own rounding, libavutil/timecode.c:189-194), or 0.
-// Once upstream fixes it, apply this only below that LIBAVFORMAT_VERSION.
+// #255: since FFmpeg 9.1 (commit 30359442a7; 63.7.100 is the first libavformat version after it), the timescale of the
+// timecode (tmcd) track of the mov muxer is the rounded frame rate of a non-drop-frame timecode whose avg_frame_rate
+// has a denominator other than 1 and 1001 (n9.1 libavformat/movenc.c:8044-8049, still in master), and its frame
+// duration is that timescale times den / num, rounded (:3214), so 1: the track runs at the rounded rate, e.g. 13 fps
+// for 12.5 fps (25/2), and the timecode drifts. FFmpeg 9.0 copies the timescale of the video track, which is right. No
+// avg_frame_rate avoids it: frameRateFromFps() already gives the NTSC rates as x/1001, and the other ones have no such
+// form. Returns the rate of the tmcd track if it is wrong (the timecode's own rounding, libavutil/timecode.c:189-194),
+// or 0. Once upstream fixes it, apply this only below that LIBAVFORMAT_VERSION.
 static int
 wrongTimecodeTrackRate(AVRational rate,
                        bool dropFrame)
@@ -1237,10 +1240,10 @@ codecMenuDescription(const AVCodec* codec)
     return codec->long_name ? codec->long_name : codec->name;
 }
 
-// The label of an encoder in the Codec menu (#344): the FourCC of its codec in QuickTime, or else in AVI (the tag tables
-// of the mov and avi muxers, FFmpeg n9.0.2 libavformat/isom_tags.c:370 and riff.c:649), a tab, its description and its
-// name in brackets, e.g. "avc1\tlibx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 [libx264]". A codec with no tag in
-// either table gets no FourCC.
+// The label of an encoder in the Codec menu (#344): the FourCC of its codec in QuickTime, or else in AVI (the tag
+// tables of the mov and avi muxers, FFmpeg n9.0.2 libavformat/isom_tags.c:370 and riff.c:649), a tab, its description
+// and its name in brackets, e.g. "avc1\tlibx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 [libx264]". A codec with no
+// tag in either table gets no FourCC.
 static string
 codecMenuLabel(const AVCodec* codec)
 {
@@ -1572,33 +1575,6 @@ public:
 
 private:
     AVDictionary* _dict = nullptr;
-};
-
-// Calls a function when it goes out of scope, unless release() was called: the cleanup of a function that has many
-// exits, including exceptions (C++ Core Guidelines E.6, E.19):
-// https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#re-raii
-// https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#re-finally
-template <class F>
-class ScopeExit {
-public:
-    explicit ScopeExit(F f)
-        : _f(std::move(f))
-    {
-    }
-    ScopeExit(const ScopeExit&) = delete;
-    ScopeExit& operator=(const ScopeExit&) = delete;
-    ~ScopeExit()
-    {
-        if (_active) {
-            _f();
-        }
-    }
-
-    void release() { _active = false; }
-
-private:
-    F _f;
-    bool _active = true;
 };
 
 static bool
@@ -2015,7 +1991,8 @@ private:
     FieldOrderEnum fieldOrderOption() const;
     DNxHDCodecProfileEnum dnxhdCodecProfileOption() const;
     CRFEnum crfOption() const;
-    /** @brief The sync private data action, called when the effect needs to sync any private data to persistent parameters */
+    /** @brief The sync private data action, called when the effect needs to sync any private data to persistent
+     * parameters */
     virtual void syncPrivateData(void) OVERRIDE FINAL
     {
         updateVisibility();
@@ -2027,7 +2004,8 @@ private:
      **/
     virtual bool supportsAlpha(const std::string&) const OVERRIDE FINAL;
 
-    /** @brief the effect is about to be actively edited by a user, called when the first user interface is opened on an instance */
+    /** @brief the effect is about to be actively edited by a user, called when the first user interface is opened on an
+     * instance */
     virtual void beginEdit(void) OVERRIDE FINAL;
     // The render sets and clears the persistent message from beginSequenceRender to endSequenceRender, also in
     // GenericWriterPlugin (e.g. "Another render is currently active"): see _shownSettingsMessage.
@@ -2491,8 +2469,8 @@ codecNotInContainerError(const AVCodec* codec,
         msg += ": a rawvideo stream needs a container that can store its pixel format";
     } else {
         // avformat_query_codec() (libavformat/mux_utils.c:32-68 in FFmpeg n9.0.2) is 0 if the muxer can not store the
-        // codec, and negative if the muxer can not tell (it has no query_codec and no codec_tag table): codecCompatible()
-        // then only accepts the codecs that are known to work in it
+        // codec, and negative if the muxer can not tell (it has no query_codec and no codec_tag table):
+        // codecCompatible() then only accepts the codecs that are known to work in it
         const int query = avformat_query_codec(ofmt, codec->id, FF_COMPLIANCE_NORMAL);
         if (query == 0) {
             msg += string(": the ") + ofmt->name + " muxer can not store it";
@@ -2647,8 +2625,8 @@ WriteFFmpegPlugin::isPalFormat(const AVRational& displayRatio) const
 
 // Set the color tags of the video stream, once its pixel format is known. configureVideoStream() set the primaries
 // and transfer function of the OCIO output colorspace (getColorInfo()), which are kept.
-// - For a Y'CbCr pixel format (#340: from its descriptor, FFmpeg::pixelFormatIsYUV(), not from a list of encoders, which
-//   missed e.g. libx264 and libx265), if getColorInfo() does not know the OCIO colorspace (the
+// - For a Y'CbCr pixel format (#340: from its descriptor, FFmpeg::pixelFormatIsYUV(), not from a list of encoders,
+//   which missed e.g. libx264 and libx265), if getColorInfo() does not know the OCIO colorspace (the
 //   transfer function is unspecified), the primaries and transfer function are those of the usual video formats:
 //   BT.709 primaries for HD, EBU 3213 (BT.470BG) for PAL and SMPTE C (SMPTE 170M) for other SD formats, and the BT.709
 //   transfer function. If it knows the colorspace but not its primaries (e.g. ACES or ACEScg), they stay
@@ -2955,11 +2933,11 @@ struct EncoderRateControl {
 
 // The lossy encoders that are not in this table and not mpegvideo encoders get RateControl::eBitrate |
 // RateControl::eQRange. This is wrong for snow (mpegvideo rate control without mpv_flags, FFmpeg n9.1
-// libavcodec/snowenc.c:236 and :1833), asv1/asv2 (global_quality, asvenc.c:384-388) and a64multi (a64multienc.c:217-220),
-// which are not in the Codec menu (FFmpegFile.cpp's allowlist). Only the mpegvideo encoders (ratecontrol.c:994) and
-// libxavs (libxavs.c:320) read bit_rate_tolerance; libopenh264 reads bit_rate, qmax and qmin (libopenh264enc.c:142-148).
-// svq1, jpeg2000, cinepak and libxvid read Global Quality from the quality of each frame (AVFrame.quality), which
-// encode() copies from global_quality, as fftools does (fftools/ffmpeg_enc.c:887).
+// libavcodec/snowenc.c:236 and :1833), asv1/asv2 (global_quality, asvenc.c:384-388) and a64multi
+// (a64multienc.c:217-220), which are not in the Codec menu (FFmpegFile.cpp's allowlist). Only the mpegvideo encoders
+// (ratecontrol.c:994) and libxavs (libxavs.c:320) read bit_rate_tolerance; libopenh264 reads bit_rate, qmax and qmin
+// (libopenh264enc.c:142-148). svq1, jpeg2000, cinepak and libxvid read Global Quality from the quality of each frame
+// (AVFrame.quality), which encode() copies from global_quality, as fftools does (fftools/ffmpeg_enc.c:887).
 const EncoderRateControl kEncoderRateControl[] = {
     { "svq1", RateControl::eQScale }, // svq1enc.c:641 (svq1 has its own AVClass, without mpv_flags, svq1enc.c:700)
     { "jpeg2000", RateControl::eQScale }, // j2kenc.c:1487
@@ -3394,16 +3372,16 @@ correctEncoderSettings(AVCodecContext* ctx,
         // Two bugs of FFmpeg's dnxhd encoder (still in n9.1), which no option of the encoder avoids:
         // - #267, #330: it stores the qscale of each macroblock in a uint8_t (n9.0.2 libavcodec/dnxhdenc.h:101,
         //   mb_qscale), but its default qmax is 1024 (dnxhdenc.c:1340): a qscale above 255 wraps, the slices overflow,
-        //   and libavcodec aborts (put_bits.h assertion) on high-entropy images (e.g. binary noise in DNxHR 444), or with
-        //   mbd=rd in 10 bits. Its rate control keeps the qscale below qmax (dnxhdenc.c:1001, 1022 and 1119), so 256 is
-        //   the largest safe qmax. A frame that needs a qscale near 255 or more then fails cleanly ("Cannot encode
-        //   frame"). Natron's FFmpeg port carries a local fix (mb_qscale in 16 bits, not upstream yet), with which a
-        //   higher qmax would be safe, but it can not be detected at run time, and the other FFmpeg builds abort the
-        //   host. Once upstream fixes it, apply this only below that LIBAVCODEC_VERSION.
+        //   and libavcodec aborts (put_bits.h assertion) on high-entropy images (e.g. binary noise in DNxHR 444), or
+        //   with mbd=rd in 10 bits. Its rate control keeps the qscale below qmax (dnxhdenc.c:1001, 1022 and 1119), so
+        //   256 is the largest safe qmax. A frame that needs a qscale near 255 or more then fails cleanly ("Cannot
+        //   encode frame"). Natron's FFmpeg port carries a local fix (mb_qscale in 16 bits, not upstream yet), with
+        //   which a higher qmax would be safe, but it can not be detected at run time, and the other FFmpeg builds
+        //   abort the host. Once upstream fixes it, apply this only below that LIBAVCODEC_VERSION.
         // - #269: in 10 bits (the only depth above 8 of the encoder's pixel formats), the rate-distortion macroblock
-        //   decision (mbd=rd) badly damages the image (its distortion estimate in dnxhd_calc_bits_thread() is wrong, and
-        //   overflows 32 bits in dnxhd_encode_rdo(), dnxhdenc.c:1025): the default decision is used instead. In 8 bits,
-        //   it is fine.
+        //   decision (mbd=rd) badly damages the image (its distortion estimate in dnxhd_calc_bits_thread() is wrong,
+        //   and overflows 32 bits in dnxhd_encode_rdo(), dnxhdenc.c:1025): the default decision is used instead. In 8
+        //   bits, it is fine.
         if (ctx->qmax > kDNxHDMaxQmax) {
             if (user.qmax) {
                 warnings += string("qmax=") + std::to_string(ctx->qmax) + " in " + kParamCodecOptionsLabel + " is reduced to "
@@ -3457,13 +3435,13 @@ openEncoder(AVCodecContext* ctx,
 }
 
 // Whether the encoder can be opened with this pixel format and these AVCodecContext flags (on a small image, with the
-// user's Codec Options, #149). Encoders may list pixel formats that they can not encode, e.g. libx265 lists yuva420p if FFmpeg was built
-// with a libx265 that has alpha support, but fails in avcodec_open2() with "Loaded libx265 does not support
-// alpha layer encoding" if the libx265 loaded at run time does not have it. The result is cached for the process, by
-// encoder, pixel format, flags and Codec Options (codecOptions, the param's string: an option string with a syntax error
-// is probed without options, and fails at render), so it grows with each Codec Options string that is probed.
-// The encoder is opened outside of a render, on the main thread, with the user's Codec Options: an option that makes
-// the encoder create a file when it opens (e.g. x265-params=csv=... or pass=1:stats=...) creates it then too.
+// user's Codec Options, #149). Encoders may list pixel formats that they can not encode, e.g. libx265 lists yuva420p if
+// FFmpeg was built with a libx265 that has alpha support, but fails in avcodec_open2() with "Loaded libx265 does not
+// support alpha layer encoding" if the libx265 loaded at run time does not have it. The result is cached for the
+// process, by encoder, pixel format, flags and Codec Options (codecOptions, the param's string: an option string with a
+// syntax error is probed without options, and fails at render), so it grows with each Codec Options string that is
+// probed. The encoder is opened outside of a render, on the main thread, with the user's Codec Options: an option that
+// makes the encoder create a file when it opens (e.g. x265-params=csv=... or pass=1:stats=...) creates it then too.
 // The probe is silent (#149): its av_log() messages get a log level offset that hides them (log_level_offset, which
 // av_vlog() adds, FFmpeg n9.0.2 libavutil/log.c:465-467), and an encoder with an "x265-params" option (libx265, which
 // logs through x265's own logger, at the level that get_x265_log_level() derives from the same offset, in the other
@@ -3796,7 +3774,8 @@ WriteFFmpegPlugin::getPixelFormatsFromList(const AVOutputFormat* fmt,
         if (prefFound || depthFound) {
             outTargetPixelFormat = selectedFormat;
         } else {
-            // gather the formats that have the target BPP (avcodec_find_best_pix_fmt_of_list doesn't do the best job: it prefers yuv422p over yuv422p10)
+            // gather the formats that have the target BPP (avcodec_find_best_pix_fmt_of_list doesn't do the best job:
+            // it prefers yuv422p over yuv422p10)
             vector<AVPixelFormat> bestFormats;
             currPixFormat = pixFormats;
             while (*currPixFormat != -1) {
@@ -3870,7 +3849,8 @@ WriteFFmpegPlugin::getPixelFormatsFromList(const AVOutputFormat* fmt,
         }
 
         // Unlike the other cases, we're now done figuring out all aspects, so return.
-        // return; // don't return, avcodec_find_best_pix_fmt_of_list may have returned a lower bitdepth than infoBitDepth
+        // (no return here: avcodec_find_best_pix_fmt_of_list may have returned a lower bitdepth than
+        // infoBitDepth)
     } else {
         // Lowest common denominator defaults.
         outTargetPixelFormat = AV_PIX_FMT_YUV420P;
@@ -3910,7 +3890,8 @@ WriteFFmpegPlugin::GetCodecSupportedParams(const AVCodec* codec)
         return p;
     }
 
-    // ProRes and DNxHD are profile-based: they do not use the rate control params (https://trac.ffmpeg.org/wiki/Encode/VFX)
+    // ProRes and DNxHD are profile-based: they do not use the rate control params
+    // (https://trac.ffmpeg.org/wiki/Encode/VFX)
     const bool profileBased = (codec->id == AV_CODEC_ID_PRORES) || (codec->id == AV_CODEC_ID_DNXHD);
     const bool lossy = !profileBased && (codecDesc->props & AV_CODEC_PROP_LOSSY);
     const string codecShortName = codec->name;
@@ -3934,9 +3915,9 @@ WriteFFmpegPlugin::GetCodecSupportedParams(const AVCodec* codec)
     }
     // the encoders that have a "crf" option, e.g. libx264.c:1544, libx265.c:1047, libvpxenc.c:2011, libaomenc.c:1599
     p.crf = (encoderOption(codec, "crf") != nullptr);
-    // CRF 0 may be lossless if the encoder has a "lossless" option (libvpxenc.c:2049, which configureVideoStream() sets),
-    // or if the codec has a lossless mode (e.g. H.264; HEVC and AV1 since FFmpeg 9); not with libvpx (VP8) or libxavs,
-    // where it may fail (openCodec() then says it)
+    // CRF 0 may be lossless if the encoder has a "lossless" option (libvpxenc.c:2049, which configureVideoStream()
+    // sets), or if the codec has a lossless mode (e.g. H.264; HEVC and AV1 since FFmpeg 9); not with libvpx (VP8) or
+    // libxavs, where it may fail (openCodec() then says it)
     p.crfLossless = p.crf && (encoderOption(codec, "lossless") || (codecDesc->props & AV_CODEC_PROP_LOSSLESS));
     // the encoders that have a "preset" string option take the names of the x264 and x265 presets (libx264.c:1535,
     // libx265.c:1050), which the Encoding Speed sets; the other "preset" options are integers, with other names
@@ -4057,7 +4038,8 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
          * We use a slightly wider than "subjectively sane range" according
          * to https://trac.ffmpeg.org/wiki/Encode/H.264#a1.ChooseaCRFvalue
          */
-        // default is CRF=23 (see http://git.videolan.org/?p=x264.git;a=blob;f=common/common.c;h=14d4670e0e095f161e7a690b40b035eca8c01fc5;hb=HEAD#l105)
+        // default is CRF=23 (see
+        // http://git.videolan.org/?p=x264.git;a=blob;f=common/common.c;h=14d4670e0e095f161e7a690b40b035eca8c01fc5;hb=HEAD#l105)
 
         // (the value that activeRateControl() read: the param may change meanwhile)
         int crf = 23; // eCRFMedium, the default of x264
@@ -4288,7 +4270,8 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     // and use the reasonable number as the numerator for the timebase.
     // Timebase is not the frame rate; it's the inverse of the framerate
     // So instead of doing 1/fps, we just set the numerator and denominator of the timebase directly.
-    // The upshot is that this allows ffmpeg to properly do framerates of 23.78 (or 23.796, which is what the user really wants when they put that in).
+    // The upshot is that this allows ffmpeg to properly do framerates of 23.78 (or 23.796, which is what the user
+    // really wants when they put that in).
     //
     // The code was this:
     //_streamVideo.codec->time_base = av_d2q(1.0 / fps_, 100);
@@ -4349,8 +4332,8 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     }
 
     // The Field Order (#332). The 'fiel' atom of QuickTime and the field order of the other containers are written from
-    // field_order: AV_FIELD_TB or AV_FIELD_BT, the interleaved fields of one picture. fftools gives MJPEG AV_FIELD_TT or
-    // AV_FIELD_BB instead (FFmpeg n9.0.2 fftools/ffmpeg_enc.c:285-294), which movenc writes as QuickTime's separated
+    // field_order: AV_FIELD_TB or AV_FIELD_BT, the interleaved fields of one picture. fftools gives MJPEG AV_FIELD_TT
+    // or AV_FIELD_BB instead (FFmpeg n9.0.2 fftools/ffmpeg_enc.c:285-294), which movenc writes as QuickTime's separated
     // fields (the fiel_data array, libavformat/movenc.c:2229-2231), but FFmpeg's mjpeg encoder can not code fields
     // (setFieldCoding()): it codes the interleaved image as one picture. beginEncode() then sets the flags of field
     // coding, if the encoder takes them (setFieldCoding()), and writeVideo() marks the frames interlaced.
@@ -4619,7 +4602,8 @@ WriteFFmpegPlugin::openCodec(AVFormatContext* avFormatContext,
             string msg = string("Could not open video codec: ") + avErrorString(error);
             const CodecParams p = GetCodecSupportedParams(avCodec);
             if (p.crf && !p.crfLossless && (crfOption() == eCRFLossless)) {
-                // e.g. libvpx (VP8), whose CRF 0 is out of its quantizer range (FFmpeg n9.1 libavcodec/libvpxenc.c:1145)
+                // e.g. libvpx (VP8), whose CRF 0 is out of its quantizer range (FFmpeg n9.1
+                // libavcodec/libvpxenc.c:1145)
                 msg += string("\nThe ") + kParamCRFLabel + " Lossless (CRF 0) may not be available with the " + avCodec->name
                        + " encoder: it has no lossless mode. Choose another " + kParamCRFLabel + ".";
             }
@@ -5725,8 +5709,8 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     }
 
     // From here on, any failure (also an exception, e.g. from configureVideoStream()) frees the format and codec
-    // contexts and closes the AVIOContext (and removes a temporary file, see below), so that endEncode() has nothing to finish
-    // and the next render can begin (#289).
+    // contexts and closes the AVIOContext (and removes a temporary file, see below), so that endEncode() has nothing to
+    // finish and the next render can begin (#289).
     ScopeExit freeFormatOnFailure([this] { freeFormat(); });
 
     // A local movie is written to a temporary file next to it, which endEncode() renames to the file once the movie is
@@ -5734,8 +5718,8 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     // refuse the Format Options, or a frame) keeps an existing movie of the same name, and leaves no partial movie. The
     // temporary file is the url of the muxer (see temporaryOutputPath()). A muxer that opens its files itself
     // (AVFMT_NOFILE) and the other protocols write to the file param directly, as before.
-    // The paths are canonical (canonicalLocalPath()), as _openPath: the movie is renamed into the directory where it was
-    // written, even if a symbolic link in the file param is retargeted during the render (#140).
+    // The paths are canonical (canonicalLocalPath()), as _openPath: the movie is renamed into the directory where it
+    // was written, even if a symbolic link in the file param is retargeted during the render (#140).
     assert(!_formatContext && _tempPath.empty());
     string writeUrl = filename;
     if (!(avOutputFormat->flags & AVFMT_NOFILE)) {
@@ -5880,11 +5864,11 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
         }
     }
     // #449: FFmpeg's prores_ks takes the width of the 4:2:2 chroma planes as width >> 1, rounded down (n9.0.2
-    // libavcodec/proresenc_kostya.c:363 and 593, still in n9.1 and master), so the last chroma sample of an odd width is
-    // outside of the planes that it reads. At other odd widths its edge emulation repeats the previous sample
+    // libavcodec/proresenc_kostya.c:363 and 593, still in n9.1 and master), so the last chroma sample of an odd width
+    // is outside of the planes that it reads. At other odd widths its edge emulation repeats the previous sample
     // (proresenc_kostya.c:84-90), but when the width is 16n+1 that sample starts a new 8-sample macroblock, which it
-    // codes as zeroes (:67-70): the last column of the movie is green. No option avoids it, and padding would change the
-    // size of the movie. ProRes 4444 is 4:4:4, and not affected.
+    // codes as zeroes (:67-70): the last column of the movie is green. No option avoids it, and padding would change
+    // the size of the movie. ProRes 4444 is 4:4:4, and not affected.
     if (!std::strcmp(videoCodec->name, kProresCodec)) {
         const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(targetPixelFormat);
         if (desc && (desc->log2_chroma_w == 1) && (avCodecContext->width % 16 == 1)) {
@@ -6004,9 +5988,10 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
         setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
     }
 
-    // If the file exists (which means "overwrite" was checked), it is replaced (https://github.com/NatronGitHub/Natron/issues/666):
-    // when the movie is complete, if it is written to a temporary file (endEncode()), else now, after every check that
-    // may refuse the render (e.g. the image size, the codec and its options).
+    // If the file exists (which means "overwrite" was checked), it is replaced
+    // (https://github.com/NatronGitHub/Natron/issues/666): when the movie is complete, if it is written to a temporary
+    // file (endEncode()), else now, after every check that may refuse the render (e.g. the image size, the codec and
+    // its options).
     if (_tempPath.empty() && OFX::exists_utf8(filename.c_str())) {
         OFX::remove_utf8(filename.c_str());
     }
@@ -6334,7 +6319,8 @@ WriteFFmpegPlugin::encode(const string& filename,
         } catch (...) {
             // this frame will never be encoded: the threads that wait for the next ones fail (#288)
             _nextFrameToEncode = INT_MIN;
-            // the exception itself, not a copy (C++ Core Guidelines E.15, https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#re-exception-ref)
+            // the exception itself, not a copy (C++ Core Guidelines E.15,
+            // https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#re-exception-ref)
             throw;
         }
     } // std::unique_lock<std::mutex> guard(_nextFrameToEncodeMutex);
@@ -6957,8 +6943,10 @@ ffmpeg_versions()
     oss << LIBAVFORMAT_VERSION_MAJOR << '.' << LIBAVFORMAT_VERSION_MINOR << '.' << LIBAVFORMAT_VERSION_MICRO << " / ";
     oss << (avformat_version() >> 16) << '.' << (avformat_version() >> 8 & 0xff) << '.' << (avformat_version() & 0xff) << std::endl;
     // oss << "libavdevice ";
-    // oss << LIBAVDEVICE_VERSION_MAJOR << '.' << LIBAVDEVICE_VERSION_MINOR << '.' << LIBAVDEVICE_VERSION_MICRO << " / ";
-    // oss << avdevice_version() >> 16 << '.' << avdevice_version() >> 8 & 0xff << '.' << avdevice_version() & 0xff << std::endl;
+    // oss << LIBAVDEVICE_VERSION_MAJOR << '.' << LIBAVDEVICE_VERSION_MINOR << '.' << LIBAVDEVICE_VERSION_MICRO
+    //     << " / ";
+    // oss << avdevice_version() >> 16 << '.' << avdevice_version() >> 8 & 0xff << '.' << avdevice_version() & 0xff
+    //     << std::endl;
     oss << "libavcodec ";
     oss << LIBAVCODEC_VERSION_MAJOR << '.' << LIBAVCODEC_VERSION_MINOR << '.' << LIBAVCODEC_VERSION_MICRO << " / ";
     oss << (avcodec_version() >> 16) << '.' << (avcodec_version() >> 8 & 0xff) << '.' << (avcodec_version() & 0xff) << std::endl;

@@ -1837,30 +1837,6 @@ GenericWriterPlugin::interleavePixelBuffers(const OfxRectI& renderWindow,
     }
 }
 
-namespace {
-// Clears an atomic flag when it goes out of scope, unless dismissed (a final_action, C++ Core Guidelines E.19)
-class ClearOnExit
-{
-public:
-    explicit ClearOnExit(std::atomic<bool>* flag)
-        : _flag(flag)
-    {
-    }
-    ClearOnExit(const ClearOnExit&) = delete;
-    ClearOnExit& operator=(const ClearOnExit&) = delete;
-    ~ClearOnExit()
-    {
-        if (_flag) {
-            *_flag = false;
-        }
-    }
-    void dismiss() { _flag = nullptr; }
-
-private:
-    std::atomic<bool>* _flag;
-};
-} // namespace
-
 void
 GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& args)
 {
@@ -1902,7 +1878,11 @@ GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& arg
             persistentErrorAndThrow(*this, "Another render is currently active");
         }
         claimed = movie;
-        ClearOnExit release(movie ? &_sequenceRenderActive : nullptr); // dismissed once beginEncode() succeeded
+        ScopeExit clearActive([this, movie] {
+            if (movie) {
+                _sequenceRenderActive = false;
+            }
+        }); // released once beginEncode() succeeded
 
         // #470: with "Overwrite" unchecked, a sequence render of an existing movie fails, before beginEncode(), which
         // removes or truncates the file it opens (e.g. WriteFFmpeg's): the file is not changed. Unlike an image
@@ -1922,7 +1902,7 @@ GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& arg
 
         const FileStamp before = movie ? fileStamp(filename) : FileStamp();
         beginEncode(filename, rodPixel, par, args);
-        release.dismiss();
+        clearActive.release();
         if (movie) {
             IOAutoMutex lock(_sequenceArgsMutex);
             _movieFile = filename;
@@ -1966,7 +1946,7 @@ GenericWriterPlugin::endSequenceRender(const EndSequenceRenderArguments& args)
             }
         }
     }
-    const ClearOnExit release(&_sequenceRenderActive);
+    const ScopeExit clearActive([this] { _sequenceRenderActive = false; });
     // #458: the movie of the render that ends, taken now, so that a later end can't find it again: once endEncode(),
     // which may write the movie or rename a temporary file to it, has returned or thrown, the write permission of
     // all is removed from it (if it is a movie that this render wrote, see removeWritePermissionOfAll())
@@ -2018,7 +1998,9 @@ GenericWriterPlugin::noteFailedBegin(bool claimed,
         _errorPending = true;
     }
     if (claimed) {
-        return; // (ClearOnExit released the flag: no render is active, and its end calls endEncode(), as before, #289)
+        // (beginSequenceRender()'s ScopeExit cleared the flag: no render is active, and its end calls endEncode(), as
+        // before, #289)
+        return;
     }
     IOAutoMutex lock(_sequenceArgsMutex);
     if (_rejected.size() >= kMaxRejected) {
@@ -2078,19 +2060,6 @@ setupAndProcess(PixelProcessorFilterBase& processor,
     processor.process();
 }
 
-// unPremultPixelData() and premultPixelData() take float RGBA, RGB or Alpha, with the same components and bit depth for
-// the source and the destination
-static bool
-isPremultSupported(PixelComponentEnum srcPixelComponents,
-                   BitDepthEnum srcPixelDepth,
-                   PixelComponentEnum dstPixelComponents,
-                   BitDepthEnum dstBitDepth)
-{
-    return (dstBitDepth == eBitDepthFloat)
-        && ((dstPixelComponents == ePixelComponentRGBA) || (dstPixelComponents == ePixelComponentRGB) || (dstPixelComponents == ePixelComponentAlpha))
-        && (srcPixelDepth == dstBitDepth) && (srcPixelComponents == dstPixelComponents);
-}
-
 void
 GenericWriterPlugin::unPremultPixelData(const OfxRectI& renderWindow,
                                         const OfxPointD& renderScale,
@@ -2109,17 +2078,9 @@ GenericWriterPlugin::unPremultPixelData(const OfxRectI& renderWindow,
 {
     assert(srcPixelData && dstPixelData);
 
-    // do the rendering
-    if (!isPremultSupported(srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth)) {
-        persistentErrorAndThrow(*this, "Unpremultiply: unsupported pixel format");
-    }
-    if (dstPixelComponents == ePixelComponentRGBA) {
-        PixelCopierUnPremult<float, 4, 1, float, 4, 1> fred(*this);
-        setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-    } else {
-        /// other pixel components means you want to copy only...
-        assert(false);
-    }
+    checkPremultImages(*this, "Unpremultiplying", /*rgbaSupported=*/true, srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth);
+    PixelCopierUnPremult<float, 4, 1, float, 4, 1> fred(*this);
+    setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
 }
 
 void
@@ -2140,18 +2101,9 @@ GenericWriterPlugin::premultPixelData(const OfxRectI& renderWindow,
 {
     assert(srcPixelData && dstPixelData);
 
-    // do the rendering
-    if (!isPremultSupported(srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth)) {
-        persistentErrorAndThrow(*this, "Premultiply: unsupported pixel format");
-    }
-
-    if (dstPixelComponents == ePixelComponentRGBA) {
-        PixelCopierPremult<float, 4, 1, float, 4, 1> fred(*this);
-        setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-    } else {
-        /// other pixel components means you want to copy only...
-        assert(false);
-    }
+    checkPremultImages(*this, "Premultiplying", /*rgbaSupported=*/true, srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth);
+    PixelCopierPremult<float, 4, 1, float, 4, 1> fred(*this);
+    setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
 }
 
 void

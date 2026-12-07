@@ -59,7 +59,7 @@ to checkout a given tag.
 - [OpenColorIO](https://opencolorio.org) 2.5 or later (the build stops with an older one)
 - [OpenImageIO](https://github.com/AcademySoftwareFoundation/OpenImageIO) 2.5.3 or later (the build stops with an
   older one; 2.5.3 is the first with `default_thread_pool_shutdown()`, and 2.5.4.0 the first 2.5 release), with
-  [LibRaw](https://www.libraw.org) for the RAW formats
+  [LibRaw](https://www.libraw.org) 0.19 or later for the RAW formats
 - [OpenEXR](https://openexr.com) and [Imath](https://github.com/AcademySoftwareFoundation/Imath)
 - [LittleCMS](https://www.littlecms.com) 2 (lcms2, optional): the ICC profiles that WriteOIIO and WritePNG generate
   from the OCIO colour space. Without it, "From OCIO Colour Space" fails the render with a message

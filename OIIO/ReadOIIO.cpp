@@ -75,15 +75,16 @@ GCC_DIAG_ON(deprecated-declarations)
     LIBRAW_MAKE_VERSION(LIBRAW_MAJOR_VERSION, LIBRAW_MINOR_VERSION, \
                         LIBRAW_PATCH_VERSION)
 #endif // OFX_IO_USING_LIBRAW
-// LibRaw 0.18.x reports the GPL2/GPL3 demosaic packs through libraw_capabilities().
-// LibRaw >= 0.19 dropped the packs; a patched LibRaw (e.g. Natron's MacPorts port
-// with the gpl2/gpl3 variants) restores them and defines LIBRAW_HAS_DEMOSAIC_GPL_CAPS
-// (in libraw_const.h). In both cases availability is detected at runtime.
-#if defined(OFX_IO_USING_LIBRAW) && (defined(LIBRAW_HAS_DEMOSAIC_GPL_CAPS) || (LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 18, 0) && LIBRAW_VERSION < LIBRAW_MAKE_VERSION(0, 19, 0)))
+// LibRaw >= 0.19 dropped the GPL2/GPL3 demosaic packs; a patched LibRaw (e.g. Natron's MacPorts port with the gpl2/gpl3
+// variants) restores them and defines LIBRAW_HAS_DEMOSAIC_GPL_CAPS (in libraw_const.h): their availability is then
+// detected at runtime. Without them, the menu hints of these algorithms say that AHD is used instead (WARN_DEMOSAIC).
+#ifdef OFX_IO_USING_LIBRAW
+#if LIBRAW_VERSION < LIBRAW_MAKE_VERSION(0, 19, 0)
+#error "ReadOIIO requires LibRaw 0.19 or later"
+#endif
+#ifdef LIBRAW_HAS_DEMOSAIC_GPL_CAPS
 #define OFX_IO_LIBRAW_RUNTIME_DEMOSAIC_CAPS
 #endif
-#if LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 19, 0) && !defined(OFX_IO_LIBRAW_RUNTIME_DEMOSAIC_CAPS)
-#pragma message WARN("ReadOIIO will not support advanced demosaicing options (AHD-Mod, AFD, VCD, Mixed, LMMSE, AMaZE), because LibRaw is more recent than 0.18 and does not provide the GPL demosaic packs.")
 #endif
 
 #include <ofxNatron.h>
@@ -181,9 +182,7 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kParamRawOutputColorWide "Wide", "Wide-gamut RGB color space (or Adobe Wide Gamut RGB)", "wide"
 #define kParamRawOutputColorProPhoto "ProPhoto", "Kodak ProPhoto RGB (or ROMM RGB)", "prophoto"
 #define kParamRawOutputColorXYZ "XYZ", "CIE XYZ", "xyz"
-#if LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 18, 0)
 #define kParamRawOutputColorACES "ACES", "AMPAS ACES", "aces"
-#endif
 enum RawOutputColorEnum {
     eRawOutputColorRaw = 0,
     eRawOutputColorSRGB,
@@ -191,12 +190,8 @@ enum RawOutputColorEnum {
     eRawOutputColorWide,
     eRawOutputColorProPhoto,
     eRawOutputColorXYZ,
-#if LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 18, 0)
     eRawOutputColorACES,
     eRawOutputColorLast = eRawOutputColorACES, // (the last option, for ofxsChoiceToEnum())
-#else
-    eRawOutputColorLast = eRawOutputColorXYZ,
-#endif
 };
 
 #define kParamRawAber "rawAber"
@@ -245,7 +240,7 @@ enum RawHighlightModeEnum {
 #define kParamRawDemosaicAHD "AHD", "AHD interpolation.", "ahd"
 #define kParamRawDemosaicDCB "DCB", "DCB interpolation.", "dcb"
 #define kParamRawDemosaicAHDMod "AHD-Mod", "Modified AHD interpolation by Paul Lee.", "ahdmod"
-#if LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 19, 0) && !defined(OFX_IO_LIBRAW_RUNTIME_DEMOSAIC_CAPS)
+#ifndef OFX_IO_LIBRAW_RUNTIME_DEMOSAIC_CAPS
 #define WARN_DEMOSAIC " Not available with this version of LibRaw (" LIBRAW_VERSION_STR "), AHD will be used instead."
 #else
 #define WARN_DEMOSAIC
@@ -255,10 +250,8 @@ enum RawHighlightModeEnum {
 #define kParamRawDemosaicMixed "Mixed", "Mixed VCD/Modified AHD interpolation." WARN_DEMOSAIC, "mixed"
 #define kParamRawDemosaicLMMSE "LMMSE", "LMMSE interpolation." WARN_DEMOSAIC, "lmmse"
 #define kParamRawDemosaicAMaZE "AMaZE", "AMaZE interpolation." WARN_DEMOSAIC, "amaze"
-#if LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 16, 0)
 #define kParamRawDemosaicDHT "DHT", "DHT interpolation.", "dht"
 #define kParamRawDemosaicAAHD "AAHD", "Modified AHD interpolation by Anton Petrusevich.", "aahd"
-#endif
 enum RawDemosaicEnum {
     eRawDemosaicNone = 0,
     eRawDemosaicLinear,
@@ -272,10 +265,8 @@ enum RawDemosaicEnum {
     eRawDemosaicMixed,
     eRawDemosaicLMMSE,
     eRawDemosaicAMaZE,
-#if LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 16, 0)
     eRawDemosaicDHT,
     eRawDemosaicAAHD,
-#endif
     eRawDemosaicCount
 };
 
@@ -291,12 +282,9 @@ getLibRawDemosaicCaps(bool* gpl2,
     unsigned caps = libraw_capabilities();
     *gpl2 = (caps & LIBRAW_CAPS_DEMOSAICSGPL2) != 0;
     *gpl3 = (caps & LIBRAW_CAPS_DEMOSAICSGPL3) != 0;
-#elif LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 19, 0)
+#else
     *gpl2 = false;
     *gpl3 = false;
-#else
-    *gpl2 = true;
-    *gpl3 = true;
 #endif
 }
 
@@ -927,8 +915,8 @@ getSpecsFromImageInput(ImageInput& img,
         fileSubimages->clear();
     }
     int subImageIndex = 0;
-    ImageSpec spec;
-    while (img.seek_subimage(subImageIndex, 0, spec)) {
+    while (img.seek_subimage(subImageIndex, 0)) {
+        const ImageSpec& spec = img.spec();
         if ((subImageIndex == 0) || isLayerSubimage(spec)) {
             subimages->push_back(spec);
             if (fileSubimages) {
@@ -1470,11 +1458,9 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
     case eRawOutputColorXYZ:
         cs = "XYZ";
         break;
-#if LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 18, 0)
     case eRawOutputColorACES:
         cs = "ACES";
         break;
-#endif
     }
     if (cs != NULL) {
         config->attribute("raw:ColorSpace", cs);
@@ -1543,8 +1529,8 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
     // Interpolation quality
     // note: LibRaw must be compiled with demosaic pack GPL2 to use demosaic
     // algorithms 5-9. It must be compiled with demosaic pack GPL3 for
-    // algorithm 10 (AMAzE). These packs exist for LibRaw <= 0.18, or for a
-    // newer LibRaw patched to restore them (LIBRAW_HAS_DEMOSAIC_GPL_CAPS).
+    // algorithm 10 (AMAzE). These packs exist only for a LibRaw
+    // patched to restore them (LIBRAW_HAS_DEMOSAIC_GPL_CAPS).
     // The menu only lists algorithms reported as available by
     // getLibRawDemosaicCaps(); if LibRaw is asked for one it lacks anyway, it
     // will silently use option 3 - AHD.
@@ -1591,14 +1577,12 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
     case eRawDemosaicAMaZE:
         d = "AMaZE";
         break;
-#if LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 16, 0)
     case eRawDemosaicDHT:
         d = "DHT";
         break;
     case eRawDemosaicAAHD:
         d = "AAHD";
         break;
-#endif
     }
     if (d != NULL) {
         config->attribute("raw:Demosaic", d);
@@ -2209,7 +2193,7 @@ ReadOIIOPlugin::decodePlane(const string& filename,
                             float* pixelData,
                             const OfxRectI& bounds,
                             PixelComponentEnum pixelComponents,
-                            PixelComponentEnum remappedComponents,
+                            PixelComponentEnum /*remappedComponents*/,
                             int pixelComponentCount,
                             const string& rawComponents,
                             int rowBytes)
@@ -2394,11 +2378,10 @@ ReadOIIOPlugin::decodePlane(const string& filename,
     }
 #endif
 
-    // (into a local spec: subimages must stay the specs of all the subimages, see getFrameBoundsOfSpecs() below)
-    // the subimage of the file that is read
+    // the subimage of the file that is read (its header, as the seek read it, is img->spec(); subimages stays the specs
+    // of all the subimages, see getFrameBoundsOfSpecs() below)
     const int fileSubimage = fileSubimages[subImageIndex];
-    ImageSpec seekSpec;
-    if (!img->seek_subimage(fileSubimage, 0, seekSpec)) {
+    if (!img->seek_subimage(fileSubimage, 0)) {
         stringstream ss;
         ss << "Cannot seek subimage " << fileSubimage << " in " << filename;
         setPersistentMessage(Message::eMessageError, "", ss.str());
@@ -2410,7 +2393,7 @@ ReadOIIOPlugin::decodePlane(const string& filename,
     // the last subimage in getSpecsFromImageInput()): if the file was rewritten in place since openFile(), the header
     // is not the one that subimages, and thus the windows, buffers and channels below, come from, and reading would
     // write out of them (#242).
-    if (!sameLayout(seekSpec, subimages[subImageIndex])) {
+    if (!sameLayout(img->spec(), subimages[subImageIndex])) {
         setPersistentMessage(Message::eMessageError, "", string("File changed while it was read: ") + filename);
         throwSuiteStatusException(kOfxStatFailed);
 
@@ -3013,10 +2996,8 @@ ReadOIIOPluginFactory::load()
         if (libraw_gpl3) {
             libraw_demosaic[i++] = eRawDemosaicAMaZE;
         }
-#if LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 16, 0)
         libraw_demosaic[i++] = eRawDemosaicDHT;
         libraw_demosaic[i++] = eRawDemosaicAAHD;
-#endif
         // Indices past the end of the menu can come from a project saved with a
         // LibRaw build that had more options (e.g. with the GPL demosaic packs):
         // fall back on AHD rather than eRawDemosaicNone (zero-initialized).
@@ -3221,10 +3202,8 @@ ReadOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
                 param->appendOption(kParamRawOutputColorProPhoto);
                 assert(param->getNOptions() == eRawOutputColorXYZ);
                 param->appendOption(kParamRawOutputColorXYZ);
-#if LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 18, 0)
                 assert(param->getNOptions() == eRawOutputColorACES);
                 param->appendOption(kParamRawOutputColorACES);
-#endif
                 param->setDefault(eRawOutputColorSRGB);
                 param->setAnimates(false);
                 if (group) {
@@ -3334,12 +3313,10 @@ ReadOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
                     assert(libraw_demosaic[param->getNOptions()] == eRawDemosaicAMaZE);
                     param->appendOption(kParamRawDemosaicAMaZE);
                 }
-#if LIBRAW_VERSION >= LIBRAW_MAKE_VERSION(0, 16, 0)
                 assert(libraw_demosaic[param->getNOptions()] == eRawDemosaicDHT);
                 param->appendOption(kParamRawDemosaicDHT);
                 assert(libraw_demosaic[param->getNOptions()] == eRawDemosaicAAHD);
                 param->appendOption(kParamRawDemosaicAAHD);
-#endif
                 param->setDefault(eRawDemosaicAHD);
                 param->setAnimates(false);
                 if (group) {

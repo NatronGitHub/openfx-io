@@ -1177,6 +1177,10 @@ test depend on the network.
 
 * **OIIOResize, empty source**: an empty (0x0) source image resized to 32x32 with the default filter renders black
   (it segfaulted in `ImageBufAlgo::resize()`).
+* **OIIOResize, filtered resize** (a regression check): a 16x16 source with a non-constant pattern resized to 8x8
+  (the default filter is then lanczos3) and to 32x32 (blackman-harris) keeps the checksums measured with the
+  `Filter2D*` form of `ImageBufAlgo::resize()`, to 1e-5 relative. OpenImageIO 3 builds use its form with keyword
+  arguments, which must give the same image.
 * **OIIOResize, Preserve PAR**: the coordinates of a source RoD of +-DBL_MAX or +-inf are clamped to +-5e289 before
   the sizes and ratios (inf / inf was NaN, converted to int): 100x100, and 100x0 for DBL_MAX x 10; sizes above INT_MAX
   give the same RoD as before (an infinite x and y 0..3e9: 100x69); 200x100 into 100x100 gives 100x50.

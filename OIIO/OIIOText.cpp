@@ -66,12 +66,11 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 1 // Increment this when you have fixed a bug or made it faster.
 
+// The tiles support is buggy: it is only enabled in Debug builds
 #ifdef DEBUG
 #define kSupportsTiles 1
-#pragma message WARN("TextOIIO: tiles support is buggy - enabled in DEBUG mode")
 #else
 #define kSupportsTiles 0
-#pragma message WARN("TextOIIO: tiles support is buggy - disabled in  RELEASE mode")
 #endif
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
@@ -425,7 +424,7 @@ OIIOTextPlugin::render(const RenderArguments& args)
     }
     assert(tmpSpec.width == args.renderWindow.x2 - args.renderWindow.x1);
     assert(tmpSpec.height == args.renderWindow.y2 - args.renderWindow.y1);
-    OIIO::ImageBuf tmpBuf("tmp", tmpSpec, tmpPixelData);
+    OIIO::ImageBuf tmpBuf(tmpSpec, tmpPixelData);
 
     // do we have to flip the image?
     if (!srcImg.get()) {

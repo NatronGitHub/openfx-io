@@ -143,6 +143,20 @@ inline constexpr const char* kOIIOAndPFMExtensions[] = {
 
 #define OFX_FFMPEG_MAX_THREADS 16 // MAX_AUTO_THREADS in libavcodec/pthread_internal.h. 32 in libavcodec/mpegvideo.h, 16 in libavcodec/hevcdec.h, 8 in libavcodec/vp8.h
 
+// The timestamp of a packet in decoding order: its DTS, else its PTS (AV_NOPTS_VALUE if it has neither)
+inline int64_t
+DecodingTs(const AVPacket& pkt)
+{
+    return (pkt.dts != int64_t(AV_NOPTS_VALUE)) ? pkt.dts : pkt.pts;
+}
+
+// The timestamp of a packet in presentation order: its PTS, else its DTS (AV_NOPTS_VALUE if it has neither)
+inline int64_t
+PresentationTs(const AVPacket& pkt)
+{
+    return (pkt.pts != int64_t(AV_NOPTS_VALUE)) ? pkt.pts : pkt.dts;
+}
+
 namespace OFX {
 class ImageEffect;
 }
@@ -359,7 +373,8 @@ private:
             _lookahead.push_back({ std::move(p), atEnd, false });
             return true;
         }
-        // the DTS (else PTS) of the last packet that readDecodePacket() gave (AV_NOPTS_VALUE if none since the last seek)
+        // the DTS (else PTS) of the last packet that readDecodePacket() gave (AV_NOPTS_VALUE if none since the last
+        // seek)
         int64_t _lastDeliveredTs;
         // A packet of a stream without timestamps: its byte position, and the rank of its frame (0-based, in decoding
         // order, from the first keyframe; the two fields of a frame have the same rank)
@@ -374,8 +389,8 @@ private:
         std::vector<UntimedPacket> _untimedPackets;
         int64_t _untimedFrames; // the number of frames of _untimedPackets (0 if empty)
         // The index of the stream cannot be used to seek (set at open: the seek to its last keyframe failed, see
-        // getStreamFrames(), or the stream has no timestamps): FFmpegFile::seek() then decodes from the start of the file
-        // if a seek fails.
+        // getStreamFrames(), or the stream has no timestamps): FFmpegFile::seek() then decodes from the start of the
+        // file if a seek fails.
         bool _seekFallsBackToStart;
         // A packet of a stream whose packets are the bytes of the file, back to back: its byte position, size and DTS
         // (as read from the start of the file)
@@ -391,7 +406,8 @@ private:
         // of the packet at or before its target, instead of decoding from the start of the file (issue #491).
         std::vector<BytePacket> _bytePackets;
         // The shift of the timestamps of the packets of the stream read since the last seek, if it was to a byte
-        // position of _bytePackets (0 otherwise): libavformat counts them again from the start (see FFmpegFile::seek()).
+        // position of _bytePackets (0 otherwise): libavformat counts them again from the start (see
+        // FFmpegFile::seek()).
         int64_t _byteSeekShift;
         int64_t _seekTargetTs; // the timestamp of the last seek (see armResync())
         int64_t _seekFirstTs; // the timestamp (PTS, else DTS, else _seekTargetTs) of the first packet read since the last
@@ -696,8 +712,8 @@ private:
         // only output once "recovered" by an IDR frame or a recovery point (libavcodec/h264_slice.c:1374-1384,
         // 1665-1681, h264dec.c:927-929 in FFmpeg 9.0.2, with AV_CODEC_FLAG_OUTPUT_CORRUPT and AV_CODEC_FLAG2_SHOW_ALL
         // off, their defaults, libavcodec/options_table.h:56): without a flush, frame_recovered stays set, and
-        // the decoder outputs the frames that reference the damage as if they were good. With frame threads, the error of a packet
-        // comes with up to thread_count packets sent after it: these are taken as damaged too.
+        // the decoder outputs the frames that reference the damage as if they were good. With frame threads, the error
+        // of a packet comes with up to thread_count packets sent after it: these are taken as damaged too.
         // Some packets have no PTS (e.g. AVI): the taint is by position, not by timestamp (see demuxAndDecode())
         bool positionTaint() const
         {
@@ -754,10 +770,10 @@ private:
             return _damageSeen && (_nonKeyFrames == 0) && (_keyFrames >= kMinKeyframesAllIntra);
         }
 
-        // Each frame is decoded from its own packet: an intra-only codec, or a stream whose frames decoded so far without
-        // an error are all keyframes (e.g. all-intra H.264, -g 1), once damage was found: each frame is then decoded from
-        // the previous keyframes (the back-off of decode(), bounded), instead of restarting the decoder at each keyframe
-        // and decoding from the start of the file.
+        // Each frame is decoded from its own packet: an intra-only codec, or a stream whose frames decoded so far
+        // without an error are all keyframes (e.g. all-intra H.264, -g 1), once damage was found: each frame is then
+        // decoded from the previous keyframes (the back-off of decode(), bounded), instead of restarting the decoder at
+        // each keyframe and decoding from the start of the file.
         bool decodesAsIntraOnly() const
         {
             return _intraOnlyCodec || allKeyframesAfterDamage();
@@ -802,8 +818,8 @@ private:
             return true;
         }
 
-        // Flush the decoder: it gets the palette again with the next packet (see attachPalette()). This is defensive: no
-        // palette decoder of FFmpeg n9.0.2 clears its palette when flushed (rawdec has no flush callback, and
+        // Flush the decoder: it gets the palette again with the next packet (see attachPalette()). This is defensive:
+        // no palette decoder of FFmpeg n9.0.2 clears its palette when flushed (rawdec has no flush callback, and
         // msrle_decode_flush(), libavcodec/msrle.c:142-147, and qtrle_decode_flush(), qtrle.c:566-571, only unref the
         // frame), but opening the decoder again (FFmpegFile::flushDecoder()) does.
         // A decoder may still return frames that it output before the flush: they are dropped. E.g. the HEVC decoder
@@ -876,7 +892,7 @@ private:
                 // (not a packet whose frame libavcodec drops: AV_PKT_FLAG_DISCARD, see checkSeekFrame())
                 _seekFramePts = pts;
                 _seekFrameKey = key;
-                armResync((pts != int64_t(AV_NOPTS_VALUE)) ? pts : pkt.dts);
+                armResync(PresentationTs(pkt));
                 const bool discard = (pkt.flags & AV_PKT_FLAG_DISCARD) != 0;
                 _seekFrameCheck = ((pts == int64_t(AV_NOPTS_VALUE)) || discard) ? SeekFrameCheck::eNone : SeekFrameCheck::eAwaitFrame;
             }
@@ -1001,22 +1017,22 @@ private:
             return _timestampsMayShift ? av_sat_sub64(ts, secondsToTicks(kSeekBackSeconds)) : ts;
         }
 
-        // A decoded frame of a stream whose timestamps may shift, with its timestamp pts: returns its timestamp, or nothing
-        // if it is not used (in the window after a seek, see armResync()).
-        // In presentation order, a frame whose end the parser found in the next demuxer packet gets the PTS of the first
-        // frame that starts in that packet, and the frames after it get timestamps counted from it, up to the next PTS
-        // (see FFmpegFile::timestampsMayShift()):
+        // A decoded frame of a stream whose timestamps may shift, with its timestamp pts: returns its timestamp, or
+        // nothing if it is not used (in the window after a seek, see armResync()).
+        // In presentation order, a frame whose end the parser found in the next demuxer packet gets the PTS of the
+        // first frame that starts in that packet, and the frames after it get timestamps counted from it, up to the
+        // next PTS (see FFmpegFile::timestampsMayShift()):
         // - If that frame is displayed before it (a B-frame, e.g. in a VOB with B-frames), the timestamps are too low:
         //   a frame whose timestamp is before the frame after the previous one (_nextDecodedPts) is that frame, as a
         //   frame without a timestamp is (and as the ffmpeg CLI fills in a missing timestamp, fftools/ffmpeg_dec.c:
         //   405-408 in FFmpeg 9.0.2, 410-413 in 8.0.1).
         // - If it is displayed after it (e.g. an MPEG-1 PS without B-frames), the timestamps are too high: the first
-        //   one skips a frame time, and the next PTS gives a timestamp before _nextDecodedPts. Those frames were already
-        //   output: within kResyncSeconds after a skipped frame time (_lastGapPts), a timestamp before _nextDecodedPts is
-        //   kept, so that the frames after it are not all shifted by one frame.
-        // A run of rewritten frames is bounded by kResyncSeconds too (_rewriteStartPts), since a PTS comes every 0.7 s at
-        // most: e.g. a variable frame rate, whose frames come closer than the frame rate, is shifted for at most that
-        // long.
+        //   one skips a frame time, and the next PTS gives a timestamp before _nextDecodedPts. Those frames were
+        //   already output: within kResyncSeconds after a skipped frame time (_lastGapPts), a timestamp before
+        //   _nextDecodedPts is kept, so that the frames after it are not all shifted by one frame.
+        // A run of rewritten frames is bounded by kResyncSeconds too (_rewriteStartPts), since a PTS comes every 0.7 s
+        // at most: e.g. a variable frame rate, whose frames come closer than the frame rate, is shifted for at most
+        // that long.
         // The first frame used after the window keeps its timestamp: the timestamps are counted from a PTS read after
         // the seek by then.
         std::optional<int64_t> placeShiftedFrame(int64_t pts)
@@ -1059,7 +1075,7 @@ private:
         static constexpr int kMaxReorderFrames = 16;
         void trackReadPosition(const AVPacket& pkt)
         {
-            const int64_t ts = (pkt.pts != int64_t(AV_NOPTS_VALUE)) ? pkt.pts : pkt.dts;
+            const int64_t ts = PresentationTs(pkt);
             if (ts != int64_t(AV_NOPTS_VALUE)) {
                 if ((_maxReadTs == int64_t(AV_NOPTS_VALUE)) || (ts > _maxReadTs)) {
                     _maxReadTs = ts;
@@ -1114,8 +1130,8 @@ private:
 
         // The timestamp from which to decode again, at the retry-th retry (from 1), when a backward seek to the 0-based
         // frame landed after it or not on a restart point: the keyframe of the index before the one that the seek finds
-        // (or the one before that, twoKeyframesBack; first retry only), or without an index to trust a timestamp earlier
-        // by 2^retry times forwardWindow(); AV_NOPTS_VALUE if none (see FFmpegFile.cpp).
+        // (or the one before that, twoKeyframesBack; first retry only), or without an index to trust a timestamp
+        // earlier by 2^retry times forwardWindow(); AV_NOPTS_VALUE if none (see FFmpegFile.cpp).
         int64_t earlierRestartTs(int frame, int retry, bool twoKeyframesBack) const;
 
         // Whether the keyframe of the index at or before ts and the one before it are at most one frame apart: every
@@ -1239,15 +1255,16 @@ private:
         // |reset| forces recalculation of cached context.
         SwsContext* getConvertCtx(AVPixelFormat srcPixelFormat, int srcWidth, int srcHeight, int srcColorRange, int srcColorSpace, AVPixelFormat dstPixelFormat, int dstWidth, int dstHeight);
 
-        // The Y'CbCr coefficient table (SWS_CS_*) for a frame with the given matrix (AVFrame.colorspace), see getConvertCtx()
+        // The Y'CbCr coefficient table (SWS_CS_*) for a frame with the given matrix (AVFrame.colorspace), see
+        // getConvertCtx()
         int getSwsColorspace(int frameColorSpace);
 
         // The source range for sws_setColorspaceDetails() (0 = video, 1 = full) for a frame with the given pixel
         // format and range (AVFrame.color_range), see getConvertCtx()
         int getSwsSrcRange(AVPixelFormat srcPixelFormat, int frameColorRange) const;
 
-        // Return the number of input frames needed by this stream's codec before it can produce output. We expect to have to
-        // wait this many frames to receive output; any more and a decode stall is detected.
+        // Return the number of input frames needed by this stream's codec before it can produce output. We expect to
+        // have to wait this many frames to receive output; any more and a decode stall is detected.
         // Frame-threaded decoding delays the output by one frame per thread (n8.0 libavcodec/avcodec.h:1565,
         // pthread_frame.c:959 sets AVCodecContext.delay to thread_count - 1), so the thread count is added too.
         int getCodecDelay() const
@@ -1283,9 +1300,9 @@ private:
 
 #ifdef OFX_IO_MT_FFMPEG
     // _lock guards the decoding state: _context (demuxing, seeking), _demuxedStream, the state of every Stream
-    // (codec context, held frames, conversion context, color overrides), _seekCount, _startSeekCount and _packetsEnd. decode()
-    // holds it from the choice of the stream (the view) to the end of the decode, so that concurrent renders of
-    // different views do not decode each other's stream (#291).
+    // (codec context, held frames, conversion context, color overrides), _seekCount, _startSeekCount and _packetsEnd.
+    // decode() holds it from the choice of the stream (the view) to the end of the decode, so that concurrent renders
+    // of different views do not decode each other's stream (#291).
     // _invalidStateLock guards _invalidState. _errorMsg is written with both locks held (decode() holds _lock), and
     // read under either one.
     // Lock order: _lock, then _invalidStateLock (decode() sets errors). FFmpegFileManager's lock is taken before
@@ -1562,11 +1579,13 @@ private:
     // Whether pkt continues the packets of the stream streamIdx that are the bytes of the file (see FFmpegFile.cpp)
     static bool ContinuesBytePackets(const std::vector<Stream::BytePacket>& packets, const AVPacket& pkt, int streamIdx);
 
-    // decodeAsIntraOnly: each frame is decoded from its own packet, as for an intra-only codec (IsIntraOnly()), or for a
-    // stream found to be all keyframes after damage (Stream::allKeyframesAfterDamage(), e.g. all-intra H.264): no taint,
-    // a held frame that conceals damage may be displayed in a timestamp gap, and decoding stops at damaged packets.
+    // decodeAsIntraOnly: each frame is decoded from its own packet, as for an intra-only codec (IsIntraOnly()), or for
+    // a stream found to be all keyframes after damage (Stream::allKeyframesAfterDamage(), e.g. all-intra H.264): no
+    // taint, a held frame that conceals damage may be displayed in a timestamp gap, and decoding stops at damaged
+    // packets.
     // damagedFrom: intra-only, the first frame of the frames up to the requested one known to be damaged (-1 if none)
-    // attempt: the attempt of decode() (the intra-only back-off of decode() decodes from earlier points, Attempt::eEarlier)
+    // attempt: the attempt of decode() (the intra-only back-off of decode() decodes from earlier points,
+    // Attempt::eEarlier)
     bool demuxAndDecode(Stream* stream, AVFrame* avFrameOut, int64_t frame, bool decodeAsIntraOnly, Attempt attempt, int damagedFrom = -1);
     // Updates _packetsEnd with a packet read by demuxAndDecode() for stream (with _lock held).
     void notePacketEnd(const Stream& stream, const AVPacket& pkt);

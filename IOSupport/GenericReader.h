@@ -580,14 +580,6 @@ private:
                         const OfxRectI& dstBounds,
                         int dstRowBytes);
 
-    // Fails the render (action names it in the message) unless premultPixelData() and unPremultPixelData() can process
-    // these images: float RGBA, the same for the source and the destination
-    void checkPremultImages(const char* action,
-                            OFX::PixelComponentEnum srcPixelComponents,
-                            OFX::BitDepthEnum srcPixelDepth,
-                            OFX::PixelComponentEnum dstPixelComponents,
-                            OFX::BitDepthEnum dstBitDepth);
-
     void premultPixelData(const OfxRectI& renderWindow,
                           const OfxPointD& renderScale,
                           const void* srcPixelData,
