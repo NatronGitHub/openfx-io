@@ -455,10 +455,9 @@ OCIODisplayPlugin::getProcessor(OfxTime time)
 
     _ocio->getInputColorspaceAtTime(time, inputSpace);
     // (the render fails on a Choice value out of range, rather than apply another option)
-    ChannelSelectorEnum channel = eChannelSelectorRGB;
     const int channel_i = _channel->getValueAtTime(time);
     checkChoiceValue(*this, *_channel, channel_i);
-    (void)ofxsChoiceToEnum(channel_i, eChannelSelectorLuminance, &channel);
+    const ChannelSelectorEnum channel = ofxsChoiceToEnum(channel_i, eChannelSelectorLuminance).value_or(eChannelSelectorRGB);
     string display;
     _display->getValueAtTime(time, display);
     string view;

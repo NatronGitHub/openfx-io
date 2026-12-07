@@ -752,8 +752,8 @@ WritePNGPlugin::encode(const string& filename,
         break;
     }
 
-    PNGBitDepthEnum pngDepth = ePNGBitDepthUByte; // (checkChoiceParams() checked the value, read the same way)
-    (void)ofxsChoiceToEnum(_bitdepth->getValueAtTime(time), ePNGBitDepthUShort, &pngDepth);
+    // (checkChoiceParams() checked the value, read the same way)
+    const PNGBitDepthEnum pngDepth = ofxsChoiceToEnum(_bitdepth->getValueAtTime(time), ePNGBitDepthUShort).value_or(ePNGBitDepthUByte);
     string ocioColorspace;
 #ifdef OFX_IO_USING_OCIO
     _ocio->getOutputColorspace(ocioColorspace);
@@ -849,8 +849,8 @@ WritePNGPlugin::onOutputFileChanged(const string& /*filename*/,
                                     bool setColorSpace)
 {
     if (setColorSpace) {
-        PNGBitDepthEnum bitdepth = ePNGBitDepthUByte; // (the default, for a value out of range)
-        (void)ofxsChoiceToEnum(_bitdepth->getValue(), ePNGBitDepthUShort, &bitdepth);
+        // (the default, for a value out of range)
+        const PNGBitDepthEnum bitdepth = ofxsChoiceToEnum(_bitdepth->getValue(), ePNGBitDepthUShort).value_or(ePNGBitDepthUByte);
 #ifdef OFX_IO_USING_OCIO
         switch (bitdepth) {
         case ePNGBitDepthUByte: {

@@ -944,8 +944,8 @@ WriteOIIOPlugin::onOutputFileChanged(const string& filename,
 {
     if (setColorSpace) {
 #ifdef OFX_IO_USING_OCIO
-        ETuttlePluginBitDepth bitDepth = eTuttlePluginBitDepthAuto; // (the default, for a value out of range)
-        (void)ofxsChoiceToEnum(_bitDepth->getValue(), eTuttlePluginBitDepth64f, &bitDepth);
+        // (the default, for a value out of range)
+        const ETuttlePluginBitDepth bitDepth = ofxsChoiceToEnum(_bitDepth->getValue(), eTuttlePluginBitDepth64f).value_or(eTuttlePluginBitDepthAuto);
         ETuttlePluginBitDepth finalBitDepth = getDefaultBitDepth(filename, bitDepth);
 
         // no colorspace... we'll probably have to try something else, then.
@@ -1535,8 +1535,8 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         // (the compression names of the TIFF writer: OpenImageIO has no query for them either)
         bool isTIFF = strcmp(output->format_name(), "tiff") == 0;
         if (isEXR || isTIFF) {
-            EParamCompression compression = eParamCompressionAuto; // (the default, for a value out of range)
-            (void)ofxsChoiceToEnum(_compression->getValue(), eParamCompressionLJ2K, &compression);
+            // (the default, for a value out of range)
+            const EParamCompression compression = ofxsChoiceToEnum(_compression->getValue(), eParamCompressionLJ2K).value_or(eParamCompressionAuto);
             hasQuality = (compression == eParamCompressionJPEG);
             hasZIP = (compression == eParamCompressionZip);
             if (isEXR) {
@@ -1798,8 +1798,7 @@ WriteOIIOPlugin::setPartWindows(const ImageOutput& output,
         spec.full_height = (int)fullHeight;
     }
     if (writesTiles(output)) {
-        EParamTileSize tileSizeE = eParamTileSizeScanLineBased;
-        (void)ofxsChoiceToEnum(_tileSize->getValue(), eParamTileSize512, &tileSizeE);
+        const EParamTileSize tileSizeE = ofxsChoiceToEnum(_tileSize->getValue(), eParamTileSize512).value_or(eParamTileSizeScanLineBased);
         switch (tileSizeE) {
         case eParamTileSize64:
             spec.tile_width = (std::min)(64, spec.full_width);
@@ -1870,8 +1869,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     int bitsPerSample = 0;
     // (checkChoiceParams() checked the values, read the same way: the defaults below are for an edit since, on another
     // thread)
-    ETuttlePluginBitDepth bitDepth = eTuttlePluginBitDepthAuto;
-    (void)ofxsChoiceToEnum(_bitDepth->getValue(), eTuttlePluginBitDepth64f, &bitDepth);
+    const ETuttlePluginBitDepth bitDepth = ofxsChoiceToEnum(_bitDepth->getValue(), eTuttlePluginBitDepth64f).value_or(eTuttlePluginBitDepthAuto);
     ETuttlePluginBitDepth finalBitDepth = getDefaultBitDepth(filename, bitDepth);
 
     switch (finalBitDepth) {
@@ -1975,13 +1973,10 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     if (!_lj2kQuality->getIsSecret()) {
         _lj2kQuality->getValue(lj2kQuality);
     }
-    EOutputOrientation orientation = eOutputOrientationNormal;
-    (void)ofxsChoiceToEnum(_orientation->getValue(), eOutputOrientationR90CounterClockwise, &orientation);
-    EParamCompression compressionE = eParamCompressionAuto;
-    (void)ofxsChoiceToEnum(_compression->getValue(), eParamCompressionLJ2K, &compressionE);
+    const EOutputOrientation orientation = ofxsChoiceToEnum(_orientation->getValue(), eOutputOrientationR90CounterClockwise).value_or(eOutputOrientationNormal);
+    const EParamCompression compressionE = ofxsChoiceToEnum(_compression->getValue(), eParamCompressionLJ2K).value_or(eParamCompressionAuto);
     string compression;
-    EParamLineOrder lineOrderE = eParamLineOrderIncreasingY;
-    (void)ofxsChoiceToEnum(_lineOrder->getValue(), eParamLineOrderDecreasingY, &lineOrderE);
+    const EParamLineOrder lineOrderE = ofxsChoiceToEnum(_lineOrder->getValue(), eParamLineOrderDecreasingY).value_or(eParamLineOrderIncreasingY);
     string lineOrder;
 
     switch (compressionE) {
@@ -2413,10 +2408,9 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             persistentErrorAndThrow(*this, err);
         }
     }
-    EParamTextureformat textureformat = eParamTextureformatNone;
-    if (supportsTextureOutput(*data->output)) {
-        (void)ofxsChoiceToEnum(_textureformat->getValue(), eParamTextureformatShadow, &textureformat);
-    }
+    const EParamTextureformat textureformat = supportsTextureOutput(*data->output)
+        ? ofxsChoiceToEnum(_textureformat->getValue(), eParamTextureformatShadow).value_or(eParamTextureformatNone)
+        : eParamTextureformatNone;
     if (textureformat != eParamTextureformatNone) {
         // Textures are written by ImageBufAlgo::make_texture() in encodePart(), which
         // creates the tiled, MIP-mapped file itself.

@@ -4155,10 +4155,9 @@ SeExprPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
     }
     case eRegionOfDefinitionOptionFormat: {
         // format (no PAR for a value out of range)
-        EParamFormat format;
-        if ( ofxsChoiceToEnum(_format->getValue(), static_cast<EParamFormat>(eParamFormatCount - 1), &format) ) {
+        if (const std::optional<EParamFormat> format = ofxsChoiceToEnum(_format->getValue(), static_cast<EParamFormat>(eParamFormatCount - 1))) {
             int w, h;
-            getFormatResolution(format, &w, &h, &par);
+            getFormatResolution(*format, &w, &h, &par);
         }
         break;
     }
@@ -4520,11 +4519,10 @@ SeExprPlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
         // format
 
         // (the project, below, for a value out of range: render() fails on it)
-        EParamFormat format;
-        if ( ofxsChoiceToEnum(_format->getValueAtTime(time), static_cast<EParamFormat>(eParamFormatCount - 1), &format) ) {
+        if (const std::optional<EParamFormat> format = ofxsChoiceToEnum(_format->getValueAtTime(time), static_cast<EParamFormat>(eParamFormatCount - 1))) {
             double par = -1;
             int w = 0, h = 0;
-            getFormatResolution(format, &w, &h, &par);
+            getFormatResolution(*format, &w, &h, &par);
             assert(par != -1);
             rod.x1 = rod.y1 = 0;
             rod.x2 = w;

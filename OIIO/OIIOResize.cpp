@@ -280,8 +280,7 @@ OIIOResizePlugin::~OIIOResizePlugin()
 ResizeTypeEnum
 OIIOResizePlugin::typeOption() const
 {
-    ResizeTypeEnum type = eResizeTypeFormat;
-    (void)ofxsChoiceToEnum(_type->getValue(), eResizeTypeScale, &type);
+    const ResizeTypeEnum type = ofxsChoiceToEnum(_type->getValue(), eResizeTypeScale).value_or(eResizeTypeFormat);
 
     return type;
 }
@@ -289,8 +288,7 @@ OIIOResizePlugin::typeOption() const
 EParamFormat
 OIIOResizePlugin::formatOption() const
 {
-    EParamFormat format = eParamFormatPCVideo;
-    (void)ofxsChoiceToEnum(_format->getValue(), static_cast<EParamFormat>(eParamFormatCount - 1), &format);
+    const EParamFormat format = ofxsChoiceToEnum(_format->getValue(), static_cast<EParamFormat>(eParamFormatCount - 1)).value_or(eParamFormatPCVideo);
 
     return format;
 }
