@@ -2197,7 +2197,8 @@ GenericWriterPlugin::getOutputRoD(OfxTime time,
             *rod = _inputClip->getRegionOfDefinition(time, view);
         }
         if (par) {
-            *par = _inputClip->getPixelAspectRatio();
+            // (a PAR of 0 or less from the host is invalid, as in getSelectedOutputFormat())
+            *par = validPixelAspectRatio(_inputClip->getPixelAspectRatio());
         }
     } else {
         OfxRectI format;

@@ -1928,8 +1928,8 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     // The display window of every part (setPartWindows()): OpenEXR refuses a multi-part file whose parts have different
     // display windows, a shared attribute (MultiPartOutputFile, overrideSharedAttributes false by default, OpenEXR
     // ImfMultiPartOutputFile.h). With Clip To RoD, the bounds are the input RoDs and the display window is the format
-    // selected by the user; else it is the union of the bounds of the views (their formats: with Format Input in a host
-    // without the clip format, each view's format is its own RoD).
+    // selected by the user, in the source's pixels; else it is the union of the bounds of the views (their formats:
+    // with Format Input in a host without the clip format, each view's format is its own RoD).
     OfxRectI display = firstBounds;
     for (map<int, OfxRectI>::const_iterator it = viewsBounds.begin(); it != viewsBounds.end(); ++it) {
         Coords::rectBoundingBox(display, it->second, &display);
@@ -1940,8 +1940,14 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             _clipToRoD->getValue(clipToRoD);
         }
         if (clipToRoD) {
+            // The file has the source's pixels and PAR (pixelAspectRatio, see getOutputRoD()): the format, in
+            // canonical coordinates, is converted to them, to the nearest pixel (toPixelNearest()), so that the file is
+            // consistent when the format has another PAR (PAL from a source of PAR 2: 784.8 / 2 = 392 pixels, not 720).
+            OfxRectI format;
             double formatPar;
-            getSelectedOutputFormat(time, viewsToRender.begin()->first, &display, &formatPar);
+            getSelectedOutputFormat(time, viewsToRender.begin()->first, &format, &formatPar);
+            const OfxPointD rs1 = { 1., 1. };
+            Coords::toPixelNearest(Coords::formatToCanonical(format, formatPar), rs1, pixelAspectRatio, &display);
         }
     }
     {

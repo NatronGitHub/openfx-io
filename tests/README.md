@@ -96,7 +96,7 @@ test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be writte
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
 test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; Clip To RoD shown in a format with a display window, any Format Type (#593)
-test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
+test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the PixelAspectRatio of the output format (Input, Project, Fixed) in EXR, TIFF and DPX, and with Clip To RoD the display window in the source's pixels; the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
 test-writer-remove-partial-file # a failed or aborted render of an image file leaves no partial file (#251; the WritePNG part: not on MS Windows, needs libpng)
@@ -588,6 +588,16 @@ window to x >= 0 and y >= 0 before moving it to the display window's origin, whi
 format left of and above (0,0), and at a positive offset it kept the format's x offset. Without Clip To RoD (EXR, Clip
 To RoD set to 0), where the data window is the display window, the windows are moved by the offset: that path is
 unchanged, and the case is a guard that passes on master too.
+Then it writes a frame to EXR, TIFF and DPX files (each skipped if OpenImageIO has no writer for it), from a 48x32
+source, with Clip To RoD off: with Format Type Input, a source of PAR 2 (a canonical RoD 96 wide) and one of PAR 1;
+with Project, a project of PAR 3 (144x32 canonical) and a source of PAR 2; with Fixed, PAL (720x576, PAR 1.09) and a
+source of PAR 2. The output RoD must be the format in canonical coordinates (96x32, 48x32, 144x32, 784.8x576), and the
+file read back must have the PAR of the output format as its `PixelAspectRatio` attribute (2, then 3, then 1.09; for
+PAR 1, no attribute or 1) and the format's size in pixels (48x32, then 720x576). The test host sets no
+`kOfxImageClipPropFormat`, so Format Type Input takes the format from the source RoD (the fallback for OFX 1.4
+hosts), divided by the PAR. With Clip To RoD (EXR and DPX; it is hidden for TIFF, which has no display window),
+Fixed PAL and a source of PAR 2, the file has the source's PAR (2) and RoD (48x32), and its display window is PAL in
+the source's pixels, 392x576 (784.8 / 2): it was PAL's 720x576 pixels, 1440 canonical units wide at the file's PAR.
 Then it writes EXR and TIFF files, and an EXR texture, with the Metadata param: in EXR, `take = 3` must be an int,
 `gain = 1.5` a float, `shot = sh010` and `string takeName = 42` strings (not named `version`, OpenEXR's required int
 header attribute), and the `matrix`, `vector` and `rational` lines (`24000/1001` and `4 3`) those types with their

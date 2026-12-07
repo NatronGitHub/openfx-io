@@ -382,9 +382,10 @@ if(TARGET io_tests_ofx)
   # test-writeoiio-windows-metadata (#81, #558): WriteOIIO, Clip To RoD writes the data and display windows in DPX
   # and RLA (not only in the tiled formats) and EXR, cropped to x >= 0, y >= 0 in DPX; a TIFF of a format at a
   # negative offset moved to (0,0); a project format not at (0,0), with Clip To RoD: the windows of the format at
-  # (0,0), moved by the offset where the format holds negative origins (#558); the Metadata param's typed and guessed
-  # attributes in EXR, TIFF and a texture, its SMPTE timecode and keycode in EXR and DPX, and its refused and invalid
-  # lines
+  # (0,0), moved by the offset where the format holds negative origins (#558); the PAR of the output format (Input,
+  # Project, Fixed) as the PixelAspectRatio of EXR, TIFF and DPX files, and with Clip To RoD the display window in
+  # the source's pixels; the Metadata param's typed and guessed attributes in EXR, TIFF and a texture, its SMPTE
+  # timecode and keycode in EXR and DPX, and its refused and invalid lines
   io_render_test(test-writeoiio-windows-metadata --writeoiio-windows-metadata OUT "${B}/.render_out.i81")
   # test-writeoiio-clip-prefs (#536): WriteOIIO in a multi-planar host, Writer and General contexts: the
   # getClipPreferences that finds the output plane again shows Output Components and sets the clip components and the
