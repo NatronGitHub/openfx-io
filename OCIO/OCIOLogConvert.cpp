@@ -53,8 +53,11 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginDescription "Use OpenColorIO to convert from SCENE_LINEAR to COMPOSITING_LOG (or back)."
 
 #define kPluginIdentifier "fr.inria.openfx.OCIOLogConvert"
-#define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 2 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
+#define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
+// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete, kept
+// so that old projects render as before) doesn't.
+#define kPluginVersionMinorV1 2 // the minor version of version 1
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -72,7 +75,7 @@ static bool gWasOCIOEnvVarFound = false;
 class OCIOLogConvertPlugin
     : public OCIOPluginBase {
 public:
-    OCIOLogConvertPlugin(OfxImageEffectHandle handle);
+    OCIOLogConvertPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp);
 
     virtual ~OCIOLogConvertPlugin();
 
@@ -117,8 +120,9 @@ private:
 
 };
 
-OCIOLogConvertPlugin::OCIOLogConvertPlugin(OfxImageEffectHandle handle)
-    : OCIOPluginBase(handle, /*maskMix=*/true)
+OCIOLogConvertPlugin::OCIOLogConvertPlugin(OfxImageEffectHandle handle,
+                                           MaskClampEnum maskClamp)
+    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp)
     , _ocioConfigFileName()
     , _ocioConfigFile(NULL)
     , _mode(NULL)
@@ -291,12 +295,14 @@ OCIOLogConvertPlugin::changedParam(const InstanceChangedArgs& args,
     }
 } // OCIOLogConvertPlugin::changedParam
 
-mDeclarePluginFactory(OCIOLogConvertPluginFactory, { ofxsThreadSuiteCheck(); }, {});
+mDeclarePluginFactoryVersioned(OCIOLogConvertPluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
 /** @brief The basic describe function, passed a plugin descriptor */
+template <unsigned int majorVersion>
 void
-OCIOLogConvertPluginFactory::describe(ImageEffectDescriptor& desc)
+OCIOLogConvertPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
 {
+    desc.setIsObsolete(majorVersion < kPluginVersionMajor);
     // basic labels
     desc.setLabel(kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
@@ -316,9 +322,10 @@ OCIOLogConvertPluginFactory::describe(ImageEffectDescriptor& desc)
 }
 
 /** @brief The describe in context function, passed a plugin descriptor and a context */
+template <unsigned int majorVersion>
 void
-OCIOLogConvertPluginFactory::describeInContext(ImageEffectDescriptor& desc,
-                                               ContextEnum context)
+OCIOLogConvertPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                             ContextEnum context)
 {
     // Source clip only in the filter context
     // create the mandated source clip
@@ -422,15 +429,18 @@ OCIOLogConvertPluginFactory::describeInContext(ImageEffectDescriptor& desc,
 } // OCIOLogConvertPluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */
+template <unsigned int majorVersion>
 ImageEffect*
-OCIOLogConvertPluginFactory::createInstance(OfxImageEffectHandle handle,
-                                            ContextEnum /*context*/)
+OCIOLogConvertPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                          ContextEnum /*context*/)
 {
-    return new OCIOLogConvertPlugin(handle);
+    return new OCIOLogConvertPlugin(handle, (majorVersion < kPluginVersionMajor) ? MaskClampEnum::eMaskClampNone : MaskClampEnum::eMaskClampWeight);
 }
 
-static OCIOLogConvertPluginFactory p(kPluginIdentifier, kPluginVersionMajor, kPluginVersionMinor);
+static OCIOLogConvertPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);
 mRegisterPluginFactoryInstance(p)
+static OCIOLogConvertPluginFactory<1> p1(kPluginIdentifier, kPluginVersionMinorV1);
+mRegisterPluginFactoryInstance(p1)
 
     OFXS_NAMESPACE_ANONYMOUS_EXIT
 

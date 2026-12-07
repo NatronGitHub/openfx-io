@@ -55,23 +55,11 @@ int poolSize() { return OIIO::default_thread_pool()->size(); }
 // (all the cores), i.e. a pool of hardware_concurrency() - 1 threads (the calling thread is the other one).
 int expectedPoolSize() { return (int)OIIO::Sysutil::hardware_concurrency() - 1; }
 
-OfxPlugin* findPluginVersion(const char* id, int major)
-{
-    int n = OfxGetNumberOfPlugins();
-    for (int i = 0; i < n; ++i) {
-        OfxPlugin* p = OfxGetPlugin(i);
-        if (p && p->pluginIdentifier && !std::strcmp(p->pluginIdentifier, id) && (int)p->pluginVersionMajor == major) {
-            return p;
-        }
-    }
-    return nullptr;
-}
-
 // OfxGetPlugin()'s plug-in, which the Support library deletes when it is unloaded: fetch it again to reload it,
 // as a host does after it reloads the binary
 OfxPlugin* readOIIO() { return findPlugin("fr.inria.openfx.ReadOIIO"); }
 OfxPlugin* writeOIIO() { return findPlugin("fr.inria.openfx.WriteOIIO"); }
-OfxPlugin* resizeOIIO(int major) { return findPluginVersion("fr.inria.openfx.OIIOResize", major); }
+OfxPlugin* resizeOIIO(int major) { return findPlugin("fr.inria.openfx.OIIOResize", major); }
 
 bool unload(OfxPlugin* p) { return ok(p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr)); }
 

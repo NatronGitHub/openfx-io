@@ -285,7 +285,7 @@ private:
 };
 
 OCIODisplayPlugin::OCIODisplayPlugin(OfxImageEffectHandle handle)
-    : OCIOPluginBase(handle, /*maskMix=*/false)
+    : OCIOPluginBase(handle, /*maskMix=*/false, MaskClampEnum::eMaskClampNone)
     , _display(NULL)
     , _view(NULL)
     , _displayChoice(NULL)

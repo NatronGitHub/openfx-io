@@ -31,6 +31,11 @@
  *    writers) cleared OCIO's file caches but not the processor caches of its config and its instance. Then the main
  *    thread purges the caches while 3 threads render (ctest test-ocio-processor-cache-tsan checks the data races).
  *
+ * 5. The mask clamp follows the version (OCIOPluginBase): OCIOCDLTransform, OCIOColorSpace, OCIOFileTransform,
+ *    OCIOLogConvert and OCIOLookTransform, each with a transform that doubles the input, render with Premult off, Mix
+ *    0.5 and a mask of 2, 4, -1 and 0.5: version 2 clamps the weight of the effect, Mix times the mask, to [0, 1] (as
+ *    the reference host), version 1 (kept for old projects) doesn't (a mask of 4 gives a weight of 2).
+ *
  * The test writes its OCIO configs and CDL files in <dir> and sets $OCIO to the first config.
  * The plug-ins are linked directly and driven through the OFX actions by the in-process host of ofx_test_host.h.
  * Usage: ocio_processor_cache_test [--no-purge-during-renders] <dir>
@@ -47,6 +52,7 @@
 
 #include <OpenColorIO/OpenColorIO.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -166,9 +172,11 @@ struct Instance {
     Effect describe, ctx, inst;
 
     // (a failure is a FAIL)
-    bool load(const char* id)
+    // (the major version major, or by default the highest)
+    bool load(const char* id,
+              int major = -1)
     {
-        OfxPlugin* plugin = findPlugin(id);
+        OfxPlugin* plugin = findPlugin(id, major);
         if (!plugin) {
             check(false, std::string("plugin ") + id + " found");
 
@@ -460,6 +468,58 @@ str(float v)
     return buf;
 }
 
+// 5. The mask clamp: in, a loaded instance whose transform doubles the input (kInput), not yet created, renders with
+// Premult off, Mix 0.5 and an Alpha mask of kMaskValues; each output pixel is kInput plus the weight Mix times the
+// mask times the effect (kInput), the weight clamped to [0, 1] if clamp
+void
+testMaskClamp(const std::string& what,
+              Instance& in,
+              bool clamp)
+{
+    const float kMaskValues[4] = { 2.f, 4.f, -1.f, 0.5f };
+    const double kMix = 0.5;
+    setInt(in.ctx, "premult", 0);
+    setInt(in.ctx, "premultSet", 1);
+    setDoubles(in.ctx, "mix", { kMix });
+    setInt(in.ctx, "maskInvert", 0);
+    setOverrideInt(&in.ctx, "mask", 1); // Apply Mask (if the host has it)
+    Clip* mask = in.ctx.clips["Mask"];
+    if (!mask) {
+        check(false, what + ": a Mask clip");
+
+        return;
+    }
+    mask->connected = true;
+    setupClipImage(mask, kW, kThreads, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+    float* m = reinterpret_cast<float*>(mask->buffer.data());
+    for (int i = 0; i < kW * kThreads; ++i) {
+        m[i] = kMaskValues[i % 4];
+    }
+    if (!in.create()) {
+        check(false, what + ": create instance");
+
+        return;
+    }
+    float* d = reinterpret_cast<float*>(in.ctx.clips.at(kOfxImageEffectOutputClipName)->buffer.data());
+    fillUnwritten(d, (size_t)4 * kW * kThreads);
+    PropSet a = makeRenderInArgs(1., kW, kThreads);
+    if (!ok(in.p->mainEntry(kOfxImageEffectActionRender, EH(in.inst), PH(&a), nullptr))) {
+        check(false, what + ": render");
+
+        return;
+    }
+    for (int i = 0; i < kW * kThreads; ++i) {
+        const float w = (float)kMix * kMaskValues[i % 4];
+        const float k = clamp ? (std::max)(0.f, (std::min)(w, 1.f)) : w;
+        const float expected = kInput + k * kInput; // (the effect doubles kInput)
+        bool same = true;
+        for (int c = 0; c < 3; ++c) {
+            same = same && !isUnwritten(&d[4 * i + c]) && (std::fabs(d[4 * i + c] - expected) <= 1e-5f);
+        }
+        check(same, what + ", mask " + str(kMaskValues[i % 4]) + ": " + str(d[4 * i]) + ", expected " + str(expected));
+    }
+}
+
 } // namespace
 
 int
@@ -688,6 +748,51 @@ main(int argc,
                 testPurgeDuringRenders(name, in, 3. * look);
             } else {
                 std::printf("  (%s: no purge during renders: --no-purge-during-renders)\n", name.c_str());
+            }
+        }
+    }
+
+    std::printf("==== 5. the mask clamp follows the version (Premult off, Mix 0.5, a mask outside [0, 1]) ====\n");
+    for (const int major : { 2, 1 }) {
+        const bool clamp = (major == 2);
+        const std::string v = std::string(" ") + std::to_string(major) + (clamp ? " (clamped)" : " (not clamped)");
+        {
+            Instance in;
+            if (in.load("fr.inria.openfx.OCIOCDLTransform", major)) {
+                setDoubles(in.ctx, "slope", { 2., 2., 2. });
+                testMaskClamp("OCIOCDLTransform" + v, in, clamp);
+            }
+        }
+        {
+            Instance in;
+            if (in.load("fr.inria.openfx.OCIOColorSpace", major)) {
+                setString(in.ctx, "ocioInputSpace", "x2");
+                setString(in.ctx, "ocioOutputSpace", "x1");
+                testMaskClamp("OCIOColorSpace" + v, in, clamp);
+            }
+        }
+        {
+            Instance in;
+            if (in.load("fr.inria.openfx.OCIOFileTransform", major)) {
+                setString(in.ctx, "file", cc); // (a slope of 2)
+                testMaskClamp("OCIOFileTransform" + v, in, clamp);
+            }
+        }
+        {
+            Instance in;
+            if (in.load("fr.inria.openfx.OCIOLogConvert", major)) {
+                setInt(in.ctx, "operation", 0); // log2lin: x2 to x1
+                testMaskClamp("OCIOLogConvert" + v, in, clamp);
+            }
+        }
+        {
+            Instance in;
+            if (in.load("fr.inria.openfx.OCIOLookTransform", major)) {
+                setInt(in.ctx, "singleLook", 1);
+                setInt(in.ctx, "lookChoice", 0); // "double"
+                setString(in.ctx, "ocioInputSpace", "x1");
+                setString(in.ctx, "ocioOutputSpace", "x1");
+                testMaskClamp("OCIOLookTransform" + v, in, clamp);
             }
         }
     }

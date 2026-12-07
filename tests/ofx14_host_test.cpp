@@ -13,7 +13,9 @@
  * (and the overlay's), GetClipPreferences, GetTimeDomain, GetRegionOfDefinition, GetRegionsOfInterest,
  * GetFramesNeeded, IsIdentity, BeginSequenceRender, Render of one frame, EndSequenceRender, DestroyInstance, Unload.
  * Each action must succeed, the plug-in must post no error message, and:
- *   - the obsolete plug-ins (ReadEXR, WriteEXR, OIIOText, OIIOResize v1) must set kOfxImageEffectPluginPropObsolete
+ *   - the obsolete plug-ins (ReadEXR, WriteEXR, OIIOText, and every major version that has a higher one with the same
+ *     id: OIIOResize v1, and the versions of the masked plug-ins that don't clamp the mask weight) must set
+ *     kOfxImageEffectPluginPropObsolete
  *     to 1 (not in the OFX 1.4-only host, which doesn't know it);
  *   - a filter or reader must write its whole output image;
  *   - a writer writes a file (in the work directory), which the readers then read: WritePNG -> ReadPNG and ReadOIIO,
@@ -1119,12 +1121,18 @@ testPlugin(OfxPlugin* p,
     }
     {
         // obsolete plug-ins (#237): kOfxImageEffectPluginPropObsolete (next OFX release, after 1.5.1), which the
-        // OFX 1.4-only host rejects as unknown (the plug-in must still describe)
+        // OFX 1.4-only host rejects as unknown (the plug-in must still describe). An older major version, kept for
+        // old projects (OIIOResize 1, and the masked plug-ins' versions that don't clamp the mask weight): the
+        // bundle has a higher major version of the same id
         const char* id = p->pluginIdentifier;
+        bool olderMajor = false;
+        for (int i = 0; i < OfxGetNumberOfPlugins(); ++i) {
+            const OfxPlugin* q = OfxGetPlugin(i);
+            olderMajor = olderMajor || (q && q->pluginIdentifier && !std::strcmp(q->pluginIdentifier, id) && (q->pluginVersionMajor > p->pluginVersionMajor));
+        }
         const bool expected = !gOfx14Only
                               && (!std::strcmp(id, "fr.inria.openfx.ReadEXR") || !std::strcmp(id, "fr.inria.openfx.WriteEXR")
-                                  || !std::strcmp(id, "fr.inria.openfx.OIIOText")
-                                  || (!std::strcmp(id, "fr.inria.openfx.OIIOResize") && p->pluginVersionMajor < 2));
+                                  || !std::strcmp(id, "fr.inria.openfx.OIIOText") || olderMajor);
         auto it = desc.props.props.find(kOfxImageEffectPluginPropObsolete);
         const bool obsolete = it != desc.props.props.end() && !it->second.i.empty() && it->second.i[0];
         if (obsolete != expected) {

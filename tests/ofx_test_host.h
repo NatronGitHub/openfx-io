@@ -831,11 +831,20 @@ inline bool isUnwritten(const float* p)
 inline bool hasBits(const float* p, uint32_t bits) { return !std::memcmp(p, &bits, sizeof(bits)); }
 
 // ------------------------------------------------------------------ test helpers
-OfxPlugin* findPlugin(const char* id)
+// The plug-in with identifier id and major version major, or, if major < 0, its highest major version (the others are
+// kept for old projects); nullptr if there is none
+OfxPlugin* findPlugin(const char* id, int major = -1)
 {
+    OfxPlugin* best = nullptr;
     int n = OfxGetNumberOfPlugins();
-    for (int i = 0; i < n; ++i) { OfxPlugin* p = OfxGetPlugin(i); if (p && p->pluginIdentifier && !std::strcmp(p->pluginIdentifier, id)) return p; }
-    return nullptr;
+    for (int i = 0; i < n; ++i) {
+        OfxPlugin* p = OfxGetPlugin(i);
+        if (p && p->pluginIdentifier && !std::strcmp(p->pluginIdentifier, id)
+            && ((major < 0) ? (!best || p->pluginVersionMajor > best->pluginVersionMajor) : (p->pluginVersionMajor == (unsigned int)major))) {
+            best = p;
+        }
+    }
+    return best;
 }
 
 // The host's value of the string param name (instead of its default), which getValue returns

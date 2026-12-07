@@ -49,8 +49,11 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginGrouping "Color/OCIO"
 #define kPluginDescription "ColorSpace transformation using OpenColorIO configuration file."
 #define kPluginIdentifier "fr.inria.openfx.OCIOColorSpace"
-#define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 4 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
+#define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
+// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete, kept
+// so that old projects render as before) doesn't.
+#define kPluginVersionMinorV1 4 // the minor version of version 1
 
 // the entries of the colorspace menus (of the GenericOCIO and of its descriptors): with the named transforms (since
 // version 1.4, #354), which the processor, a ColorSpaceTransform, applies
@@ -64,7 +67,7 @@ constexpr OCIOColorspaceMenu kColorspaceMenu = OCIOColorspaceMenu::withNamedTran
 class OCIOColorSpacePlugin
     : public OCIOPluginBase {
 public:
-    OCIOColorSpacePlugin(OfxImageEffectHandle handle);
+    OCIOColorSpacePlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp);
 
     virtual ~OCIOColorSpacePlugin();
 
@@ -91,8 +94,9 @@ private:
     std::unique_ptr<GenericOCIO> _ocio;
 };
 
-OCIOColorSpacePlugin::OCIOColorSpacePlugin(OfxImageEffectHandle handle)
-    : OCIOPluginBase(handle, /*maskMix=*/true)
+OCIOColorSpacePlugin::OCIOColorSpacePlugin(OfxImageEffectHandle handle,
+                                           MaskClampEnum maskClamp)
+    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp)
     , _ocio() // (set in the constructor body, #549)
 {
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
@@ -168,12 +172,14 @@ OCIOColorSpacePlugin::changedParam(const InstanceChangedArgs& args,
     return _ocio->changedParam(args, paramName);
 }
 
-mDeclarePluginFactory(OCIOColorSpacePluginFactory, { ofxsThreadSuiteCheck(); }, {});
+mDeclarePluginFactoryVersioned(OCIOColorSpacePluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
 /** @brief The basic describe function, passed a plugin descriptor */
+template <unsigned int majorVersion>
 void
-OCIOColorSpacePluginFactory::describe(ImageEffectDescriptor& desc)
+OCIOColorSpacePluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
 {
+    desc.setIsObsolete(majorVersion < kPluginVersionMajor);
     // basic labels
     desc.setLabel(kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
@@ -197,9 +203,10 @@ OCIOColorSpacePluginFactory::describe(ImageEffectDescriptor& desc)
 }
 
 /** @brief The describe in context function, passed a plugin descriptor and a context */
+template <unsigned int majorVersion>
 void
-OCIOColorSpacePluginFactory::describeInContext(ImageEffectDescriptor& desc,
-                                               ContextEnum context)
+OCIOColorSpacePluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                             ContextEnum context)
 {
     // Source clip only in the filter context
     // create the mandated source clip
@@ -252,15 +259,18 @@ OCIOColorSpacePluginFactory::describeInContext(ImageEffectDescriptor& desc,
 } // OCIOColorSpacePluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */
+template <unsigned int majorVersion>
 ImageEffect*
-OCIOColorSpacePluginFactory::createInstance(OfxImageEffectHandle handle,
-                                            ContextEnum /*context*/)
+OCIOColorSpacePluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                          ContextEnum /*context*/)
 {
-    return new OCIOColorSpacePlugin(handle);
+    return new OCIOColorSpacePlugin(handle, (majorVersion < kPluginVersionMajor) ? MaskClampEnum::eMaskClampNone : MaskClampEnum::eMaskClampWeight);
 }
 
-static OCIOColorSpacePluginFactory p(kPluginIdentifier, kPluginVersionMajor, kPluginVersionMinor);
+static OCIOColorSpacePluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);
 mRegisterPluginFactoryInstance(p)
+static OCIOColorSpacePluginFactory<1> p1(kPluginIdentifier, kPluginVersionMinorV1);
+mRegisterPluginFactoryInstance(p1)
 
     OFXS_NAMESPACE_ANONYMOUS_EXIT
 

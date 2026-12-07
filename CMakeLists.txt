@@ -673,9 +673,10 @@ endif()
 if(BUILD_TESTING)
   enable_testing()
 
-  # the number of plug-ins of each group
+  # the number of plug-ins of each group, each kept major version counted (OCIO: 6 plug-ins and the older major of the
+  # 5 masked ones; SeExpr: 4 plug-ins, each with an older major)
   set(_io_nplugins 2) # PFM
-  foreach(_g "OCIO:6" "EXR:2" "FFmpeg:2" "OIIO:5" "PNG:2" "SeExpr:4" "RunScript:1")
+  foreach(_g "OCIO:11" "EXR:2" "FFmpeg:2" "OIIO:5" "PNG:2" "SeExpr:8" "RunScript:1")
     string(REPLACE ":" ";" _g "${_g}")
     list(GET _g 0 _name)
     list(GET _g 1 _n)

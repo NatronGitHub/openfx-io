@@ -31,6 +31,10 @@
  *    step): the EditBlock was an unnamed temporary, which ended the block before the params were set. After the user
  *    moved the center, Reset Center also clears the hidden "center changed" flag in that block (#351): it was cleared
  *    after the block, so undoing a Reset Center left it false, and the next source reconnection re-centred again.
+ *  - the mask clamp: SeExpr and SeExprSimple 3, SeGrain and SeNoise 2 clamp the weight of the effect, Mix times the
+ *    mask, to [0, 1], as the reference host (with Mix 0.5, a mask of 2 or more applies the effect fully, a negative
+ *    mask not at all); their versions 2 (SeExpr, SeExprSimple) and 1 (SeGrain, SeNoise), kept for old projects, don't
+ *    (a mask of 4 with Mix 0.5 extrapolates the effect, with a weight of 2).
  *
  * Exit status: 0 = all checks passed.
  */
@@ -613,6 +617,143 @@ testSeNoise()
     notFinite = countNotFinite(pixels);
     check(ok(st) && notFinite == 0, "render = %d, %d values that are not finite (expected 0)", st, notFinite);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+}
+
+// The mask clamp test: an image of kMaskW x kMaskH pixels, and the values of its mask, some outside [0, 1]
+const int kMaskW = 4, kMaskH = 2;
+const float kMaskValues[kMaskW * kMaskH] = { 1.f, 2.f, 0.5f, 4.f, 0.25f, 0.f, -1.f, 0.75f };
+
+// The source pixel i, component c, of the mask clamp test
+float
+maskTestSource(int i,
+               int c)
+{
+    return (c == 3) ? 1.f : 0.2f + 0.05f * i + 0.1f * c;
+}
+
+// The output of a render of p (described) in the filter context, with the string and integer params, Mix mix and, if
+// masked, an Alpha Mask of kMaskValues, into *pixels. Returns the render status.
+OfxStatus
+renderMasked(OfxPlugin* p,
+             const std::vector<std::pair<const char*, std::string>>& strings,
+             const std::vector<std::pair<const char*, int>>& ints,
+             double mix,
+             bool masked,
+             std::vector<float>* pixels)
+{
+    Effect ctx;
+    PropSet inArgs;
+    pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
+    if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
+        return kOfxStatFailed;
+    }
+    for (const auto& sv : strings) {
+        setOverrideString(&ctx, sv.first, sv.second);
+    }
+    for (const auto& iv : ints) {
+        setOverrideInt(&ctx, iv.first, iv.second);
+    }
+    ctx.params["mix"].hasOv = true;
+    ctx.params["mix"].ov.d = { mix };
+    setOverrideInt(&ctx, "maskInvert", 0);
+    setOverrideInt(&ctx, "mask", 1); // Apply Mask (if the host has it)
+    Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
+    Clip* out = ctx.clips[kOfxImageEffectOutputClipName];
+    Clip* mask = ctx.clips["Mask"];
+    if (!src || !out || !mask) {
+        std::printf("  no Source, Output or Mask clip\n");
+
+        return kOfxStatFailed;
+    }
+    src->connected = true;
+    out->connected = true;
+    mask->connected = masked;
+    setupClipImage(src, kMaskW, kMaskH, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+    setupClipImage(out, kMaskW, kMaskH, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+    setupClipImage(mask, kMaskW, kMaskH, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+    float* sp = reinterpret_cast<float*>(src->buffer.data());
+    float* mp = reinterpret_cast<float*>(mask->buffer.data());
+    for (int i = 0; i < kMaskW * kMaskH; ++i) {
+        for (int c = 0; c < 4; ++c) {
+            sp[4 * i + c] = maskTestSource(i, c);
+        }
+        mp[i] = kMaskValues[i];
+    }
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, kMaskW, kMaskH, 100, kOfxImageEffectContextFilter);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+        return kOfxStatFailed;
+    }
+    PropSet a = makeRenderInArgs(1., kMaskW, kMaskH);
+    OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+    const float* px = reinterpret_cast<const float*>(out->buffer.data());
+    pixels->assign(px, px + (size_t)kMaskW * kMaskH * 4);
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+
+    return st;
+}
+
+// The mask clamp: with Mix 0.5 and a mask m, the output is the source plus w times the effect (the output with Mix 1
+// and no mask, minus the source), where w is 0.5 m clamped to [0, 1] in the current major version, and 0.5 m in the
+// one before it
+void
+testMaskClamp()
+{
+    const struct {
+        const char* id;
+        unsigned int major; // the current major version
+        std::vector<std::pair<const char*, std::string>> strings;
+        std::vector<std::pair<const char*, int>> ints;
+    } plugins[] = {
+        { kPluginIdentifier, 3, { { "script", "[0.9, 0.1, 0.3]" } }, { { "validate", 1 } } },
+        { "fr.inria.openfx.SeExprSimple", 3, { { "rExpr", "0.9" }, { "gExpr", "0.1" }, { "bExpr", "0.3" } }, { { "validate", 1 } } },
+        { kPluginIdentifierSeGrain, 2, {}, {} },
+        { kPluginIdentifierSeNoise, 2, {}, {} },
+    };
+    const double kMix = 0.5;
+    for (const auto& pl : plugins) {
+        for (const unsigned int major : { pl.major, pl.major - 1 }) {
+            const bool clamp = (major == pl.major);
+            std::printf("==== %s %u: Mix %g and a mask outside [0, 1], the mask weight %s ====\n", pl.id, major, kMix,
+                        clamp ? "clamped" : "not clamped");
+            OfxPlugin* p = findPlugin(pl.id, (int)major);
+            if (!p) {
+                check(false, "%s %u not found", pl.id, major);
+                continue;
+            }
+            Effect describeEffect;
+            p->setHost(&gOfxHost);
+            if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(describeEffect), nullptr, nullptr))) {
+                check(false, "load/describe");
+                continue;
+            }
+            std::vector<float> full, masked;
+            const OfxStatus st1 = renderMasked(p, pl.strings, pl.ints, 1., false, &full);
+            const OfxStatus st2 = renderMasked(p, pl.strings, pl.ints, kMix, true, &masked);
+            check(ok(st1) && ok(st2), "renders = %d, %d", st1, st2);
+            if (ok(st1) && ok(st2)) {
+                // does the effect change the pixels of mask 4 and -1 (else the test checks nothing there)?
+                bool changed4 = false, changedNegative = false;
+                for (int i = 0; i < kMaskW * kMaskH; ++i) {
+                    const float w = (float)kMix * kMaskValues[i];
+                    const float k = clamp ? (std::max)(0.f, (std::min)(w, 1.f)) : w;
+                    for (int c = 0; c < 4; ++c) {
+                        const float s = maskTestSource(i, c);
+                        const float effect = full[4 * i + c] - s;
+                        changed4 = changed4 || ((kMaskValues[i] == 4.f) && (std::fabs(effect) > 1e-3f));
+                        changedNegative = changedNegative || ((kMaskValues[i] < 0.f) && (std::fabs(effect) > 1e-3f));
+                        const float expected = s + k * effect;
+                        check(std::fabs(masked[4 * i + c] - expected) <= 1e-5f, "pixel %d (mask %g), channel %d: %g, expected %g", i,
+                              kMaskValues[i], c, masked[4 * i + c], expected);
+                    }
+                }
+                check(changed4, "the effect changes the pixel of mask 4");
+                check(changedNegative, "the effect changes the pixel of mask -1");
+            }
+            p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        }
+    }
 }
 
 int
@@ -1238,6 +1379,7 @@ main(int /*argc*/,
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 
     testSeNoise();
+    testMaskClamp();
 
     std::printf("Result: failures=%d\n", gFailures);
     std::printf(gFailures == 0 ? "PASS\n" : "FAIL\n");

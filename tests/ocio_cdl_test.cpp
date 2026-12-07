@@ -24,7 +24,10 @@
  *
  * Also the render path that the six OCIO plug-ins share (OCIOPluginBase): premult, a source with alpha < 1, Mix 0.5
  * and a Mask, checked pixel by pixel; and, in a host with OpenGL render (test-ocio-cdl-gl), that the OpenGL render is
- * off while Mix is not 1 or has keys, or a Mask is connected (the GPU render applies neither).
+ * off while Mix is not 1 or has keys, or a Mask is connected (the GPU render applies neither). The mask has values
+ * outside [0, 1]: version 2 clamps the weight of the effect, Mix times the mask, to [0, 1] (as the reference host;
+ * a mask of 2 or more with Mix 0.5 applies it fully, a negative mask not at all); version 1, kept for old projects,
+ * doesn't (a mask of 4 with Mix 0.5 extrapolates the effect, with a weight of 2).
  *
  * The plug-in is linked directly and driven through the OFX actions by the in-process host
  * of ofx_test_host.h; the exported file is read back by an OCIO FileTransform.
@@ -36,6 +39,7 @@
 
 #include <OpenColorIO/OpenColorIO.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <chrono>
@@ -759,11 +763,14 @@ testPremultFromInput(OfxPlugin* p)
 // alpha < 1 is unpremultiplied, graded, premultiplied again, then mixed with the source by Mix times the Mask. Each
 // pixel has its own alpha and mask value, so a wrong source, mask or mix in the final copy changes the output. In a
 // host with OpenGL render (OFX14_GL, test-ocio-cdl-gl), Enable GPU Render is not used while Mix is not 1 or a mask is
-// connected: the GPU render applies neither.
+// connected: the GPU render applies neither. With clamp (version 2), the weight Mix times the mask is clamped to [0, 1];
+// without it (version 1), it is not.
 void
-testMaskMix(OfxPlugin* p)
+testMaskMix(OfxPlugin* p,
+            bool clamp)
 {
-    std::printf("==== Shared render: premult, alpha < 1, Mix 0.5 and a Mask ====\n");
+    std::printf("==== Shared render, version %u: premult, alpha < 1, Mix 0.5 and a Mask (%s) ====\n", p->pluginVersionMajor,
+                clamp ? "the mask weight clamped" : "the mask weight not clamped");
     Effect ctx, inst;
     PropSet inArgs;
     pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
@@ -858,7 +865,7 @@ testMaskMix(OfxPlugin* p)
         instanceChanged(p, inst, "mix");
     }
     const float kAlpha[kW * kH] = { 1.f, 0.5f, 0.25f, 0.75f, 0.5f, 1.f, 0.125f, 0.5f };
-    const float kMaskValue[kW * kH] = { 1.f, 1.f, 0.5f, 0.f, 0.25f, 0.f, 1.f, 0.75f };
+    const float kMaskValue[kW * kH] = { 1.f, 2.f, 0.5f, 4.f, 0.25f, 0.f, -1.f, 0.75f };
     float* s = reinterpret_cast<float*>(src->buffer.data());
     float* m = reinterpret_cast<float*>(mask->buffer.data());
     for (int i = 0; i < kW * kH; ++i) {
@@ -878,7 +885,8 @@ testMaskMix(OfxPlugin* p)
     applyGrade(kGrade, graded);
     const float* d = reinterpret_cast<const float*>(dst->buffer.data());
     for (int i = 0; i < kW * kH; ++i) {
-        const float k = (float)kMix * kMaskValue[i];
+        const float w = (float)kMix * kMaskValue[i];
+        const float k = clamp ? (std::max)(0.f, (std::min)(w, 1.f)) : w;
         float expected[4];
         for (int c = 0; c < 3; ++c) {
             expected[c] = s[4 * i + c] * (1.f - k) + graded[c] * kAlpha[i] * k;
@@ -954,7 +962,18 @@ main(int, char**)
     testCCC(p, dir);
     testFileAppears(p, dir);
     testPremultFromInput(p);
-    testMaskMix(p);
+    testMaskMix(p, /*clamp=*/true);
+    {
+        // version 1, kept for old projects
+        OfxPlugin* p1 = findPlugin(kPluginIdentifier, 1);
+        Effect describeEffect1, ctx1;
+        if (!p1 || (loadAndDescribe(p1, describeEffect1, ctx1, kOfxImageEffectContextFilter) != 0)) {
+            check(false, "version 1 of %s: found, loaded and described", kPluginIdentifier);
+        } else {
+            testMaskMix(p1, /*clamp=*/false);
+            p1->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        }
+    }
 
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);

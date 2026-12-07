@@ -48,7 +48,8 @@ NAMESPACE_OFX_IO_ENTER
 #endif
 
 OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle,
-                               bool maskMix)
+                               bool maskMix,
+                               MaskClampEnum maskClamp)
     : ImageEffect(handle)
     , _dstClip(nullptr)
     , _srcClip(nullptr)
@@ -56,6 +57,7 @@ OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle,
     , _mix(nullptr)
     , _maskApply(nullptr)
     , _maskInvert(nullptr)
+    , _maskClamp(maskClamp)
     , _premult(fetchBooleanParam(kParamPremult))
     , _premultSet(fetchBooleanParam(kParamPremultSet))
     , _premultChannel(fetchChoiceParam(kParamPremultChannel))
@@ -357,7 +359,7 @@ OCIOPluginBase::setupAndCopy(PixelProcessorFilterBase& processor,
         bool maskInvert;
         _maskInvert->getValueAtTime(time, maskInvert);
         processor.doMasking(true);
-        processor.setMaskImg(mask.get(), maskInvert);
+        processor.setMaskImg(mask.get(), maskInvert, /*maskFringe=*/false, _maskClamp);
     }
 
     // set the images
