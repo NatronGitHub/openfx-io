@@ -42,6 +42,7 @@
 #include "ofxsLog.h"
 
 #include "ofxsMultiPlane.h"
+#include "ofxsRGBAProcessing.h" // ofxsPremultDescribeParamChanged
 
 #ifdef OFX_EXTENSIONS_TUTTLE
 #include <tuttle/ofxReadWrite.h>
@@ -2612,14 +2613,7 @@ GenericWriterPlugin::changedParam(const InstanceChangedArgs& args,
     } else if (paramName == kParamOutputFormat) {
         // the host does not handle the format itself, do it ourselves
         // (a value out of range sets nothing: the Fixed format keeps its size and PAR)
-        if (const std::optional<EParamFormat> format = ofxsChoiceToEnum(_outputFormat->getValue(), static_cast<EParamFormat>(eParamFormatCount - 1))) {
-            int w = 0, h = 0;
-            double par = -1;
-            getFormatResolution(*format, &w, &h, &par);
-            assert(par != -1);
-            _outputFormatPar->setValue(par);
-            _outputFormatSize->setValue(w, h);
-        }
+        setFormatSizeAndPar(_outputFormat->getValue(), *_outputFormatSize, *_outputFormatPar);
     } else if ((paramName == kParamClipInfo) && (args.reason == eChangeUserEdit)) {
         string msg;
         msg += "Input: ";
@@ -3188,14 +3182,7 @@ GenericWriterDescribeInContextBegin(ImageEffectDescriptor& desc,
         }
     }
     {
-        BooleanParamDescriptor* param = desc.defineBooleanParam(kParamInputPremultSet);
-        param->setEvaluateOnChange(false);
-        param->setAnimates(false);
-        param->setIsSecretAndDisabled(true);
-        param->setDefault(false);
-        if (page) {
-            page->addChild(*param);
-        }
+        ofxsPremultDescribeParamChanged(desc, kParamInputPremultSet, page);
     }
 
     {

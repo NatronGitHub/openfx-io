@@ -95,6 +95,7 @@ extern "C" {
 #include "IOUtility.h"
 #include "ofxsFileOpen.h"
 #include "ofxsMacros.h"
+#include "ofxsRGBAProcessing.h" // ofxsPremultDescribeParamChanged
 
 #ifdef OFX_IO_USING_OCIO
 #include "GenericOCIO.h"
@@ -7562,14 +7563,7 @@ WriteFFmpegPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         }
     }
     {
-        BooleanParamDescriptor* param = desc.defineBooleanParam(kParamFPSSet);
-        param->setEvaluateOnChange(false);
-        param->setAnimates(false);
-        param->setIsSecretAndDisabled(true);
-        param->setDefault(false);
-        if (page) {
-            page->addChild(*param);
-        }
+        ofxsPremultDescribeParamChanged(desc, kParamFPSSet, page);
     }
     {
         ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamFieldOrder);

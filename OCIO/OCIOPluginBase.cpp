@@ -27,6 +27,7 @@
 #include "ofxsCopier.h"
 #include "ofxsImageEffect.h"
 #include "ofxsMaskMix.h"
+#include "ofxsRGBAProcessing.h" // ofxsPremultDescribeParamChanged
 
 namespace OCIO = OCIO_NAMESPACE;
 
@@ -164,14 +165,7 @@ OCIOPluginBase::defineEnableGPUParam(ImageEffectDescriptor& desc, PageParamDescr
 void
 OCIOPluginBase::definePremultSetParam(ImageEffectDescriptor& desc, PageParamDescriptor* page)
 {
-    BooleanParamDescriptor* param = desc.defineBooleanParam(kParamPremultSet);
-    param->setEvaluateOnChange(false);
-    param->setAnimates(false);
-    param->setIsSecretAndDisabled(true);
-    param->setDefault(false);
-    if (page) {
-        page->addChild(*param);
-    }
+    ofxsPremultDescribeParamChanged(desc, kParamPremultSet, page);
 }
 
 void

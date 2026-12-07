@@ -142,7 +142,7 @@ test-oiio-threads-tsan # the same with ThreadSanitizer (instances counted from s
 test-exit-without-unload # a host renders ReadOIIO, destroys the instance and exits without kOfxActionUnload (10 times)
 test-raw-unload # a host renders a DNG file with ReadOIIO (LibRaw, OpenMP), unloads IO.ofx, keeps running, exits (5 times)
 test-sequence-parsing # SequenceParsing: its own test (patterns, views, UTF-8, negative frames, %d, padding, int limits) and UTF-8 cases (UBSan)
-test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images and render windows they can't render fail with kOfxStatFailed and a message (#494, #545); OIIOResize keeps a Type, Size or Format set before the Source is connected (#523)
+test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images and render windows they can't render fail with kOfxStatFailed and a message (#494, #545); OIIOResize keeps a Type, Size or Format set before the Source is connected (#523), and selects the source's format on the first connection (square_2K included)
 test-exr      # ReadEXR: pixels, data/display windows, UINT, truncated file, concurrent renders, layers, views
 test-exr-tsan # test-exr, built with ThreadSanitizer
 test-exr-ubsan # test-exr, built with UndefinedBehaviorSanitizer
@@ -1196,6 +1196,8 @@ test depend on the network.
   ([#523](https://github.com/NatronGitHub/openfx-io/issues/523)): the user sets one of them (a user edit), then
   connects an 8x8 Source: the Type, the Size (100x50) and the Format are kept; they were replaced by the source's. Without
   such an edit, the first connection still sets the Size to the source's.
+* **OIIOResize, the source's format on the first connection**: an HD Source sets Type Format and HD, and a
+  2048x2048 Source Type Format and square_2K (the search stopped before the last format, so it set Type Size).
 
 OIIOText needs one of OpenImageIO's default fonts (DroidSans, cour, Courier New or FreeMono; on Ubuntu:
 `fonts-freefont-ttf`), or a directory with one of them in `OPENIMAGEIO_FONTS` (OpenImageIO only searches the system
