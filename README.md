@@ -306,9 +306,11 @@ SDK of the platform:
   [`linux-sdk`](https://github.com/NatronGitHub/Natron/releases/tag/linux-sdk) release, found and downloaded by Natron's
   [`sdk_release.sh`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/.github/workflows/sdk_release.sh) in the
   `natron-sdks` job, unpacked into `/opt/Natron-sdk`, whose `natron-sdk-setup.sh` installs the image's packages):
-  FFmpeg 9, OpenImageIO, OpenColorIO, LibRaw, SeExpr 2.11. The job loads the build-tree `IO.ofx` (`io-load`,
-  `io-icons`, with the SDK's `LD_LIBRARY_PATH`), and loads and renders every plug-in of the self-contained bundle with
-  openfx's C++ hostDemo ([`tests/hostdemo/run.sh`](tests/hostdemo/run.sh)), without `LD_LIBRARY_PATH`.
+  FFmpeg 9, OpenImageIO, OpenColorIO, LibRaw (the SDK's GPL build that its OpenImageIO uses: `libraw-gpl2`, or
+  `libraw-gpl3` with the GPL 3.0 AMaZE demosaic pack), SeExpr 2.11. The job loads the build-tree
+  `IO.ofx` (`io-load`, `io-icons`, with the SDK's `LD_LIBRARY_PATH`), and loads and renders every plug-in of the
+  self-contained bundle with openfx's C++ hostDemo ([`tests/hostdemo/run.sh`](tests/hostdemo/run.sh)), without
+  `LD_LIBRARY_PATH`.
 - Linux, for hosts built on Ubuntu 24.04 (`ubuntu_24`): Natron's Linux CI builds Natron with Ubuntu's own libraries
   (Qt, cairo, fontconfig, GLib, libpng...), which are loaded when it loads `IO.ofx`. The `rocky9` bundle doesn't load
   there: a library whose soname the process has already loaded is not loaded again, and the libraries of Natron's
@@ -330,8 +332,9 @@ SDK of the platform:
 - Windows: [MSYS2](https://www.msys2.org) UCRT64 with Natron's package repository (`natron_package_repo-<version>.zip`
   on Natron's [`windows-mingw-package-repo`](https://github.com/NatronGitHub/Natron/releases/tag/windows-mingw-package-repo)
   release, at the version that Natron pins in `tools/MINGW-packages/windows_pacman_repo_version.txt`), downloaded and
-  installed by Natron's `install_natron_pacman_repo.sh`: Natron's OpenImageIO, GPL FFmpeg 9 and LibRaw, and
-  SeExpr 2.11.
+  installed by Natron's `install_natron_pacman_repo.sh`: Natron's OpenImageIO, GPL FFmpeg 9 and LibRaw (the one
+  that Natron's OpenImageIO depends on: `natron_libraw-gpl2`, or `natron_libraw-gpl3` with the GPL 3.0 AMaZE
+  demosaic pack), and SeExpr 2.11.
 - macOS (arm64): macOS 15 targeting macOS 14.0, with Natron's macOS SDK (the newest
   `natron-sdk-macos-arm64-<key>.tar.zst` on Natron's `macos-sdk` release, downloaded and unpacked into `/opt/local` by
   Natron's `macos_sdk.sh`). Without one, the `macos-natron` job is skipped. Natron's CI uses no macOS bundle.
@@ -347,6 +350,10 @@ kept as a fallback (no weekly run deletes it): to go back to it, download it and
 Natron unzips each asset into its `Plugins` directory: the zip holds `IO.ofx.bundle` (with its libraries) and a
 `README.txt` at its root.
 
+openfx-io is licensed under the GPL 2.0 or later, so it can be distributed under the GPL 3.0. Every testing bundle
+also carries libraries under licences that are compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO:
+Apache 2.0; libheif: LGPL 3.0; a LibRaw with the AMaZE demosaic pack: GPL 3.0), so each bundle is distributed under the
+GPL 3.0 as a whole, and says so in its `README.txt`.
 Each testing bundle carries the licences of its libraries in `IO.ofx.bundle/Contents/Resources/Licenses`, where
 `LIBRARIES.txt` gives the package and version of each library. Natron's
 [`collect_bundled_licenses.sh`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/.github/workflows/collect_bundled_licenses.sh)
@@ -370,7 +377,7 @@ gives them), which are not every library's own notice (e.g. FFmpeg's, LibRaw's, 
   no licence file: MSYS2's ffmpeg and giflib, Natron's FFmpeg, LibRaw and SeExpr, for instance, get Natron's texts of
   their component, and also, in `spdx`, the texts of the licences that they declare as SPDX ids (`spdx:` in
   `pacman -Qi`), which can differ from their component's (MSYS2's ffmpeg declares GPL-3.0-or-later); a licence
-  declared by a legacy name (Natron's LibRaw `GPL2`, SeExpr `Apache2`) gets no SPDX text; the others (gmp, gnutls, lz4...:
+  declared by a legacy name (Natron's LibRaw `GPL2` or `GPL3`, SeExpr `Apache2`) gets no SPDX text; the others (gmp, gnutls, lz4...:
   `NO_LICENCE_FILE_PACKAGES` in `check_bundled_licenses.sh`) get, in `spdx`, the texts of the SPDX ids that pacman
   reports (or of the legacy names that map to them, from
   [SPDX's licence list](https://github.com/spdx/license-list-data)), but not the projects' copyright notices;

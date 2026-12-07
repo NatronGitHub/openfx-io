@@ -348,6 +348,9 @@ jobs:
             "The licences of the bundled libraries are in IO.ofx.bundle/Contents/Resources/Licenses: the Debian" \
             "copyright file of each package, and the licences they refer to in common-licenses (LIBRARIES.txt: the" \
             "package of each library). Release builds target Rocky Linux 9." \
+            "openfx-io is licensed under the GPL 2.0 or later. This bundle also carries libraries under licences" \
+            "compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO: Apache 2.0; libheif: LGPL 3.0;" \
+            "a LibRaw with the AMaZE demosaic pack: GPL 3.0), so it is distributed under the GPL 3.0 as a whole." \
             > TestingBundle/README.txt
           BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64
           # Its libraries (from SeExprBuild and Ubuntu) and their licences, checked (see the script)
@@ -916,6 +919,9 @@ jobs:
             "the pacman information (PACKAGE-INFO.txt) of each MSYS2 package, and for the packages that have no" \
             "licence file, Natron's licence texts of their component or, in spdx, the texts of their licences" \
             "(LIBRARIES.txt: the package of each DLL)." \
+            "openfx-io is licensed under the GPL 2.0 or later. This bundle also carries libraries under licences" \
+            "compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO: Apache 2.0; libheif: LGPL 3.0;" \
+            "a LibRaw with the AMaZE demosaic pack: GPL 3.0), so it is distributed under the GPL 3.0 as a whole." \
             > TestingBundle/README.txt
           BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Win64
           python3 .github/workflows/find_and_copy_deps.py --manifest=IO.manifest --sources=bundle-sources.txt \
@@ -1020,9 +1026,9 @@ jobs:
       SDK: ${{ needs.natron-sdks.outputs.linux }}
       SDK_HOME: /opt/Natron-sdk
       # The SDK's GPL FFmpeg and LibRaw, in their own prefixes, as Natron's GPL builds use them (FFMPEG_PATH and
-      # LIBRAW_PATH in Natron's tools/jenkins/common.sh)
+      # LIBRAW_PATH in Natron's tools/jenkins/common.sh). LIBRAW_PATH depends on the SDK: it is set when the SDK is
+      # unpacked.
       FFMPEG_PATH: /opt/Natron-sdk/ffmpeg-gpl2
-      LIBRAW_PATH: /opt/Natron-sdk/libraw-gpl2
       # (no OFX_ABI_*: linuxCheckBundle.sh's defaults are Rocky Linux 9's symbol version limits)
     defaults:
       run:
@@ -1076,6 +1082,18 @@ jobs:
           df -h / "$RUNNER_TEMP"
           cat "$SDK_HOME/natron-sdk.txt"
           test "$(sed -n 's/^hash //p' "$SDK_HOME/natron-sdk.txt")" = "${SDK#natron-sdk-linux-x86_64-}"
+          # The SDK's GPL LibRaw, the one that its OpenImageIO is built with and its environment (natron-sdk-env.sh)
+          # has: libraw-gpl2 in the older SDKs, libraw-gpl3 (with the GPL 3.0 AMaZE demosaic pack) in those made
+          # after https://github.com/NatronGitHub/Natron/pull/2553. Not the first that exists: the older SDKs may have a
+          # libraw-gpl3 that their OpenImageIO doesn't use.
+          libraw=$(. "$SDK_HOME/natron-sdk-env.sh"; tr ':' '\n' <<< "$LD_LIBRARY_PATH" |
+            sed -n "s|^\($SDK_HOME/libraw-gpl[0-9]*\)/lib\$|\1|p" | sort -u)
+          if [ "$(grep -c . <<< "$libraw")" != 1 ] || [ ! -d "$libraw/lib" ]; then
+            echo "::error::expected one libraw-gpl* directory of the SDK in natron-sdk-env.sh's LD_LIBRARY_PATH, got: '${libraw//$'\n'/ }'"
+            exit 1
+          fi
+          echo "LibRaw: $libraw"
+          echo "LIBRAW_PATH=$libraw" >> "$GITHUB_ENV"
       - name: Install the SDK's system packages (natron-sdk-setup.sh)
         run: |
           # The SDK's own setup script: EPEL, CRB, and the packages of the SDK image (natron-sdk-rpms.txt), at their
@@ -1195,6 +1213,9 @@ jobs:
             "of any Rocky Linux package, and for the SDK's libraries (natron-sdk), which have no licence file of" \
             "their own in the SDK, Natron's licence texts of their components (not every library's own notice) and" \
             "the SDK's natron-sdk.txt (LIBRARIES.txt: the package of each library)." \
+            "openfx-io is licensed under the GPL 2.0 or later. This bundle also carries libraries under licences" \
+            "compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO: Apache 2.0; libheif: LGPL 3.0;" \
+            "a LibRaw with the AMaZE demosaic pack: GPL 3.0), so it is distributed under the GPL 3.0 as a whole." \
             > TestingBundle/README.txt
           BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64
           # Its libraries and their licences, checked (see the script). ldd resolves them with the SDK's
@@ -1473,6 +1494,9 @@ jobs:
             "copyright file of each Ubuntu package, and the licences they refer to in common-licenses, and the licence" \
             "files of FFmpeg, OpenColorIO, OpenImageIO and SeExpr (LIBRARIES.txt: the package of each library)." \
             "Release builds target Rocky Linux 9." \
+            "openfx-io is licensed under the GPL 2.0 or later. This bundle also carries libraries under licences" \
+            "compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO: Apache 2.0; libheif: LGPL 3.0;" \
+            "a LibRaw with the AMaZE demosaic pack: GPL 3.0), so it is distributed under the GPL 3.0 as a whole." \
             > TestingBundle/README.txt
           BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64
           # Its libraries (from the prefixes of ubuntu24_libs_build.sh, SeExprBuild and Ubuntu) and their licences,
@@ -1628,19 +1652,32 @@ jobs:
           repo="$(cygpath -u "$RUNNER_TEMP")/natron_pacman_repo"
           NATRON_REPO_NO_LOCAL_BUILD=1 bash natron-ci/.github/workflows/install_natron_pacman_repo.sh natron-ci "$repo"
           test -f "$repo/natron.db.tar.gz"
-          # the openfx-io dependencies of natron-build-deps-common (Natron's tools/MINGW-packages), GPL ones
-          pkgs=$(printf "${MINGW_PACKAGE_PREFIX}-%s " natron_openimageio natron_ffmpeg-gpl2 natron_libraw-gpl2 \
+          # the openfx-io dependencies of natron-build-deps-common (Natron's tools/MINGW-packages), GPL ones, but
+          # LibRaw: see below
+          pkgs=$(printf "${MINGW_PACKAGE_PREFIX}-%s " natron_openimageio natron_ffmpeg-gpl2 \
             natron_seexpr-git opencolorio openexr imath fmt lcms2 libpng expat)
           # shellcheck disable=SC2086 # one package per word
           pacman -S --needed --noconfirm $pkgs
           # (pacman --noconfirm skips a target whose dependencies can't be resolved, and exits 0)
           # shellcheck disable=SC2086
           pacman -Q $pkgs
+          # Natron's GPL LibRaw, the one that natron_openimageio depends on, so that both use the same:
+          # natron_libraw-gpl2 in the older repositories, natron_libraw-gpl3 (with the GPL 3.0 AMaZE demosaic pack,
+          # which replaces and conflicts with natron_libraw-gpl2) since
+          # https://github.com/NatronGitHub/Natron/pull/2553. The steps below use its prefix,
+          # $MINGW_PREFIX/$NATRON_LIBRAW.
+          libraw=$(pacman -Qq | sed -n "s/^${MINGW_PACKAGE_PREFIX}-natron_\(libraw-gpl[0-9]*\)$/\1/p")
+          if [ "$(grep -c . <<< "$libraw")" != 1 ] || [ ! -f "$MINGW_PREFIX/$libraw/lib/pkgconfig/libraw_r.pc" ]; then
+            echo "::error::expected one installed natron_libraw-gpl* package, with its libraw_r.pc, got: '${libraw//$'\n'/ }'"
+            exit 1
+          fi
+          echo "LibRaw: natron_$libraw"
+          echo "NATRON_LIBRAW=$libraw" >> "$GITHUB_ENV"
       - name: Build (release, C++17, CMake)
         run: |
           # Natron's GPL FFmpeg and LibRaw, in their own prefixes, as Natron's GPL builds (tools/jenkins/common.sh and
           # build-plugins.sh). cmake.exe is a native program: pass Windows paths
-          ffmpeg=$MINGW_PREFIX/ffmpeg-gpl2 libraw=$MINGW_PREFIX/libraw-gpl2
+          ffmpeg=$MINGW_PREFIX/ffmpeg-gpl2 libraw=$MINGW_PREFIX/$NATRON_LIBRAW
           export PKG_CONFIG_PATH="$libraw/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           "$ffmpeg/bin/ffmpeg" -version | sed -n 1p | tee ffmpeg-version.txt
           grep -q -E '^ffmpeg version n?9\.' ffmpeg-version.txt || { echo "::error::Natron's FFmpeg is not FFmpeg 9"; exit 1; }
@@ -1654,7 +1691,7 @@ jobs:
       - name: Load the build-tree IO.ofx (ctest io-load, io-icons)
         run: |
           # the DLLs of Natron's FFmpeg and LibRaw are in their prefixes' bin directories
-          export PATH="$MINGW_PREFIX/ffmpeg-gpl2/bin:$MINGW_PREFIX/libraw-gpl2/bin:$PATH"
+          export PATH="$MINGW_PREFIX/ffmpeg-gpl2/bin:$MINGW_PREFIX/$NATRON_LIBRAW/bin:$PATH"
           ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons)$'
       - name: Generate testing bundle
         run: |
@@ -1662,7 +1699,7 @@ jobs:
           set -eo pipefail
           # (the output, also in the weekly package's -tests.txt)
           {
-          export PATH="$MINGW_PREFIX/ffmpeg-gpl2/bin:$MINGW_PREFIX/libraw-gpl2/bin:$PATH"
+          export PATH="$MINGW_PREFIX/ffmpeg-gpl2/bin:$MINGW_PREFIX/$NATRON_LIBRAW/bin:$PATH"
           cp -r Bundle TestingBundle
           printf '%s\n' "Windows (MSYS2 UCRT64) testing build ($(cat ffmpeg-version.txt), Natron's package repository $(cat natron-ci/tools/MINGW-packages/windows_pacman_repo_version.txt)), not a release." \
             "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
@@ -1670,10 +1707,13 @@ jobs:
             "the pacman information (PACKAGE-INFO.txt) of each MSYS2 or Natron package, and for the packages that have" \
             "no licence file, Natron's licence texts of their component or, in spdx, the texts of their licences" \
             "(LIBRARIES.txt: the package of each DLL)." \
+            "openfx-io is licensed under the GPL 2.0 or later. This bundle also carries libraries under licences" \
+            "compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO: Apache 2.0; libheif: LGPL 3.0;" \
+            "a LibRaw with the AMaZE demosaic pack: GPL 3.0), so it is distributed under the GPL 3.0 as a whole." \
             > TestingBundle/README.txt
           BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Win64
           python3 .github/workflows/find_and_copy_deps.py --manifest=IO.manifest --sources=bundle-sources.txt \
-            ${BINARY_PATH}/IO.ofx ${BINARY_PATH} "$MINGW_PREFIX/ffmpeg-gpl2/bin" "$MINGW_PREFIX/libraw-gpl2/bin" "$MINGW_PREFIX/bin"
+            ${BINARY_PATH}/IO.ofx ${BINARY_PATH} "$MINGW_PREFIX/ffmpeg-gpl2/bin" "$MINGW_PREFIX/$NATRON_LIBRAW/bin" "$MINGW_PREFIX/bin"
           for l in avformat avcodec avutil swscale; do
             ls ${BINARY_PATH}/${l}-*.dll > /dev/null || { echo "${l} is not in the bundle"; exit 1; }
           done
@@ -1845,6 +1885,9 @@ jobs:
             "The licences of the bundled libraries are in IO.ofx.bundle/Contents/Resources/Licenses: the licence files" \
             "of each MacPorts port, or its port information (PORT-INFO.txt), and Natron's licence texts of its" \
             "component (LIBRARIES.txt: the port of each library)." \
+            "openfx-io is licensed under the GPL 2.0 or later. This bundle also carries libraries under licences" \
+            "compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO: Apache 2.0; libheif: LGPL 3.0;" \
+            "a LibRaw with the AMaZE demosaic pack: GPL 3.0), so it is distributed under the GPL 3.0 as a whole." \
             > TestingBundle/README.txt
           # The licences of the bundled libraries (their ports' licence files, found by name below the SDK's
           # /opt/local, and Natron's texts), in Contents/Resources/Licenses (Natron's collect_bundled_licenses.sh;
