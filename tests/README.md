@@ -129,9 +129,9 @@ test-readffmpeg-views-concurrent # ReadFFmpeg: concurrent renders of the views o
 test-readffmpeg-views-concurrent-tsan # the same with ThreadSanitizer
 test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs); a multiView attribute that is not an array of strings is ignored (#557); which subimages are layers, and their indexes in the file (#563)
 test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile() hooks (#96, #163, #232); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568)
-test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457)
+test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457); the mask weight clamped in version 2, not in version 1
 test-ocio-filetransform # OCIOFileTransform's CCC Id param, with AddressSanitizer
-test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402)
+test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402); the mask clamp of each masked OCIO plug-in, in both versions
 test-ocio-processor-cache-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-ocio-v2 # OCIO 2 features (tests/v2.ocio): OCIODisplay's View menu follows the viewing rules, a view transform renders, named transforms in OCIOColorSpace's menus; the Display menu follows a new config (#354)
 test-ocio-v2-cascading # the same program, in a host with cascading menus: the named transforms' entries are family/name (#354)
@@ -158,7 +158,7 @@ test-ofx14-scan # the same after a plug-in scan (Load, Describe, then Unload of 
 test-ofx14-scan-asan # the same, built with AddressSanitizer
 test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow and enum checks (#456)
 test-ofx14-choices # every Choice param of every plug-in out of its range (-1, its number of options, INT_MAX), with ASan and UBSan's enum check: no crash; the render fails with an error where the option selects what is rendered or written (WritePNG's Bit Depth crashed, #299)
-test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers
+test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
 
@@ -994,6 +994,10 @@ of `ofx_test_host.h`, in the Filter context:
   connected with a user edit, as some hosts do when they load a project (#457): on a new instance,
   it follows the premultiplication of the input; once the user set it, or in an instance created
   with the saved `premultSet` of a project in which the user set it, it is kept.
+* the shared render (premult, a source with alpha < 1, Mix 0.5 and a Mask), pixel by pixel, with mask values outside
+  [0, 1] (2, 4, -1): version 2 clamps the weight of the effect, Mix times the mask, to [0, 1], as the reference host
+  (a mask of 2 or 4 applies the effect fully, -1 not at all); version 1, kept for old projects, doesn't (a mask of 4
+  gives a weight of 2).
 
 The test itself needs OCIO >= 2 (it reads the file back with `Processor::createGroupTransform()`).
 
@@ -1043,6 +1047,10 @@ It writes its own OCIO configs and CDL files in its directory, and sets `$OCIO` 
   (also used by the readers and writers) didn't clear the processor caches of its config and instance. Then the
   main thread purges the caches while 3 threads render: every row must have the new slope (and
   `test-ocio-processor-cache-tsan` must report no data race).
+- The mask clamp follows the version: OCIOCDLTransform, OCIOColorSpace, OCIOFileTransform, OCIOLogConvert and
+  OCIOLookTransform, each with a transform that doubles its input, render with Premult off, Mix 0.5 and a mask of 2,
+  4, -1 and 0.5. Version 2 clamps the weight of the effect, Mix times the mask, to [0, 1], as the reference host;
+  version 1, kept for old projects, doesn't (a mask of 4 gives a weight of 2).
 
 ### 1d4. `test-ocio-v2` — the OpenColorIO 2 features of the OCIO plug-ins (#354)
 
@@ -1686,6 +1694,10 @@ with the SeExpr of the CMake build), in the Filter context:
   Reset Center sets the center and the translation, and clears the flag, all inside one
   `paramEditBegin`/`paramEditEnd` block, so that undo restores the flag too
   ([#351](https://github.com/NatronGitHub/openfx-io/issues/351)).
+* **mask clamp**: SeExpr and SeExprSimple 3, SeGrain and SeNoise 2, with Mix 0.5 and a mask of 1, 2, 0.5, 4, 0.25,
+  0, -1 and 0.75, give the source plus the effect (the output with Mix 1 and no mask, minus the source) times Mix
+  times the mask clamped to [0, 1], as the reference host; SeExpr and SeExprSimple 2, SeGrain and SeNoise 1, kept for
+  old projects, don't clamp it.
 
 It also passes when built with `-O3 -ffast-math` and with `-fsanitize=undefined,float-cast-overflow`.
 
@@ -2359,7 +2371,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `reader_hooks_test.cpp`     | GenericReader's `isOutputFrameVarying()`, `getRenderTime()`, `refreshFrameBounds()` and `clipToFile()` hooks, on test readers. |
 | `sequence_parsing_utf8_test.cpp` | SequenceParsing on UTF-8 file names, the cases that SequenceParsing's own test (built as `sequence_parsing_test`) doesn't cover: 3-byte characters, `%v` of an empty view name, `%V` (`test-sequence-parsing`). With UBSan except on MS Windows, for SequenceParsing's arithmetic: UBSan can't detect #357. |
 | `ocio_cdl_test.cpp`         | OCIOCDLTransform's Export param: the .cc file it writes is read back by OCIO. |
-| `ocio_processor_cache_test.cpp` | The OCIO plug-ins' processor caches: concurrent renders with an animated param, a changed config or context, Reload and purge caches (`test-ocio-processor-cache`, `test-ocio-processor-cache-tsan`). |
+| `ocio_processor_cache_test.cpp` | The OCIO plug-ins' processor caches: concurrent renders with an animated param, a changed config or context, Reload and purge caches, and the mask clamp of both versions (`test-ocio-processor-cache`, `test-ocio-processor-cache-tsan`). |
 | `ocio_filetransform_test.cpp` | OCIOFileTransform's CCC Id param, shown only for .cdl/.cc/.ccc files, with AddressSanitizer (`test-ocio-filetransform`). |
 | `exr_read_test.cpp`         | ReadEXR (`test-exr`, `test-exr-tsan`, `test-exr-ubsan`, `test-exr-tsan-debug`, `test-exr-multiplanar`, `-tsan`, `-ubsan`, `bench-exr`): pixels, windows, UINT, luminance/chroma, a truncated file, concurrent renders, layers and views (the same planes as ReadOIIO, `--multiplanar`), and timings. |
 | `reader_window_test.cpp`    | ReadOIIO, ReadPFM and ReadPNG (`test-reader-window`): narrow render windows, windows out of the RoD, render scale 1/2, scales that are not a power of two (#194), PNG offsets near the int limits at scales 1/2 and 1/4, rewritten files, with ASan, UBSan (signed-integer-overflow) and guard pages. |

@@ -128,8 +128,11 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 // version 1.0: initial version
 // version 1.1: the default of Size is in canonical coordinates in every host (Nuke defaults XY params to normalised);
 //              the default Center is the project centre in hosts that ignore normalised defaults (OFX 1.1, Resolve)
-#define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 1 // Increment this when you have fixed a bug or made it faster.
+// version 2.0: the weight of the mask is clamped to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete)
+//              is kept, so that old projects render as before
+#define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
+#define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinorV1 1 // the minor version of version 1
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -280,6 +283,7 @@ protected:
     bool _doMasking;
     double _mix;
     bool _maskInvert;
+    MaskClampEnum _maskClamp;
     bool _processR, _processG, _processB, _processA;
     // plugin parameter values
     bool _replace;
@@ -310,6 +314,7 @@ public:
         , _doMasking(false)
         , _mix(1.)
         , _maskInvert(false)
+        , _maskClamp(MaskClampEnum::eMaskClampNone)
         , _processR(false)
         , _processG(false)
         , _processB(false)
@@ -339,10 +344,12 @@ public:
     void setSrcImg(const Image* v) { _srcImg = v; }
 
     void setMaskImg(const Image* v,
-                    bool maskInvert)
+                    bool maskInvert,
+                    MaskClampEnum maskClamp)
     {
         _maskImg = v;
         _maskInvert = maskInvert;
+        _maskClamp = maskClamp;
     }
 
     void doMasking(bool v) { _doMasking = v; }
@@ -538,7 +545,7 @@ public:
                 // coverity[dead_error_line]
                 tmpPix[3] = processA ? t_a * (1. - result.a) + rampColor.a * result.a : unpPix[3];
 
-                ofxsMaskMixPix<PIX, nComponents, maxValue, true>(tmpPix, x, y, srcPix, _doMasking, _maskImg, (float)_mix, _maskInvert, dstPix);
+                ofxsMaskMixPix<PIX, nComponents, maxValue, true>(tmpPix, x, y, srcPix, _doMasking, _maskImg, (float)_mix, _maskInvert, dstPix, /*maskFringe=*/false, _maskClamp);
                 dstPix += nComponents;
             }
         }
@@ -551,7 +558,7 @@ class SeNoisePlugin
     : public ImageEffect {
 public:
     /** @brief ctor */
-    SeNoisePlugin(OfxImageEffectHandle handle)
+    SeNoisePlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp)
         : ImageEffect(handle)
         , _dstClip(NULL)
         , _srcClip(NULL)
@@ -564,6 +571,7 @@ public:
         , _mix(NULL)
         , _maskApply(NULL)
         , _maskInvert(NULL)
+        , _maskClamp(maskClamp)
         , _noiseType(NULL)
         , _noiseColored(NULL)
         , _noiseSize(NULL)
@@ -749,6 +757,7 @@ private:
     DoubleParam* _mix;
     BooleanParam* _maskApply;
     BooleanParam* _maskInvert;
+    const MaskClampEnum _maskClamp; // eMaskClampNone in version 1
     ChoiceParam* _noiseType;
     BooleanParam* _noiseColored;
     Double2DParam* _noiseSize;
@@ -836,7 +845,7 @@ SeNoisePlugin::setupAndProcess(SeNoiseProcessorBase& processor,
         bool maskInvert;
         _maskInvert->getValueAtTime(time, maskInvert);
         processor.doMasking(true);
-        processor.setMaskImg(mask.get(), maskInvert);
+        processor.setMaskImg(mask.get(), maskInvert, _maskClamp);
     }
 
     processor.setDstImg(dst.get());
@@ -1277,11 +1286,13 @@ class SeNoiseOverlayDescriptorV2
     : public DefaultEffectOverlayDescriptorV2<SeNoiseOverlayDescriptorV2, OverlayInteractFromHelpers2<TransformInteractHelper, RampInteractHelper>> {
 };
 
-mDeclarePluginFactory(SeNoisePluginFactory, { ofxsThreadSuiteCheck(); }, {});
+mDeclarePluginFactoryVersioned(SeNoisePluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
+template <unsigned int majorVersion>
 void
-SeNoisePluginFactory::describe(ImageEffectDescriptor& desc)
+SeNoisePluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
 {
+    desc.setIsObsolete(majorVersion < kPluginVersionMajor);
     // std::cout << "describe!\n";
     //  basic labels
     desc.setLabel(kPluginName);
@@ -1313,9 +1324,10 @@ SeNoisePluginFactory::describe(ImageEffectDescriptor& desc)
     // std::cout << "describe! OK\n";
 }
 
+template <unsigned int majorVersion>
 void
-SeNoisePluginFactory::describeInContext(ImageEffectDescriptor& desc,
-                                        ContextEnum context)
+SeNoisePluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                      ContextEnum context)
 {
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
 
@@ -1639,14 +1651,17 @@ SeNoisePluginFactory::describeInContext(ImageEffectDescriptor& desc,
     // std::cout << "describeInContext! OK\n";
 } // SeNoisePluginFactory::describeInContext
 
+template <unsigned int majorVersion>
 ImageEffect*
-SeNoisePluginFactory::createInstance(OfxImageEffectHandle handle,
-                                     ContextEnum /*context*/)
+SeNoisePluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                   ContextEnum /*context*/)
 {
-    return new SeNoisePlugin(handle);
+    return new SeNoisePlugin(handle, (majorVersion < kPluginVersionMajor) ? MaskClampEnum::eMaskClampNone : MaskClampEnum::eMaskClampWeight);
 }
 
-static SeNoisePluginFactory p(kPluginIdentifier, kPluginVersionMajor, kPluginVersionMinor);
+static SeNoisePluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);
 mRegisterPluginFactoryInstance(p)
+static SeNoisePluginFactory<1> p1(kPluginIdentifier, kPluginVersionMinorV1);
+mRegisterPluginFactoryInstance(p1)
 
     OFXS_NAMESPACE_ANONYMOUS_EXIT

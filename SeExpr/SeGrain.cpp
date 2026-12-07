@@ -96,8 +96,11 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginIdentifier "net.sf.openfx.SeGrain"
 // History:
 // version 1.0: initial version
-#define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
+// version 2.0: the weight of the mask is clamped to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete)
+//              is kept, so that old projects render as before
+#define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinorV1 0 // the minor version of version 1
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -241,6 +244,7 @@ protected:
     bool _doMasking;
     double _mix;
     bool _maskInvert;
+    MaskClampEnum _maskClamp;
     OfxPointD _renderScale;
     double _time;
     double _seed;
@@ -261,6 +265,7 @@ public:
         , _doMasking(false)
         , _mix(1.)
         , _maskInvert(false)
+        , _maskClamp(MaskClampEnum::eMaskClampNone)
         , _renderScale(OFX::IO::validRenderScale(args.renderScale))
         , _time(args.time)
         , _seed(0.)
@@ -271,10 +276,12 @@ public:
     void setSrcImg(const Image* v) { _srcImg = v; }
 
     void setMaskImg(const Image* v,
-                    bool maskInvert)
+                    bool maskInvert,
+                    MaskClampEnum maskClamp)
     {
         _maskImg = v;
         _maskInvert = maskInvert;
+        _maskClamp = maskClamp;
     }
 
     void doMasking(bool v) { _doMasking = v; }
@@ -371,7 +378,7 @@ public:
                 for (int c = 0; c < 3; ++c) {
                     unpPix[c] = (std::max)(_minimum[c], unpPix[c] + result[c] * (unpPix[c] * _intensity[c] + _black[c]));
                 }
-                ofxsMaskMixPix<PIX, nComponents, maxValue, true>(unpPix, x, y, srcPix, _doMasking, _maskImg, (float)_mix, _maskInvert, dstPix);
+                ofxsMaskMixPix<PIX, nComponents, maxValue, true>(unpPix, x, y, srcPix, _doMasking, _maskImg, (float)_mix, _maskInvert, dstPix, /*maskFringe=*/false, _maskClamp);
                 dstPix += nComponents;
             }
         }
@@ -384,7 +391,7 @@ class SeGrainPlugin
     : public ImageEffect {
 public:
     /** @brief ctor */
-    SeGrainPlugin(OfxImageEffectHandle handle)
+    SeGrainPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp)
         : ImageEffect(handle)
         , _dstClip(NULL)
         , _srcClip(NULL)
@@ -392,6 +399,7 @@ public:
         , _mix(NULL)
         , _maskApply(NULL)
         , _maskInvert(NULL)
+        , _maskClamp(maskClamp)
     {
 
         _dstClip = fetchClip(kOfxImageEffectOutputClipName);
@@ -472,6 +480,7 @@ private:
     DoubleParam* _mix;
     BooleanParam* _maskApply;
     BooleanParam* _maskInvert;
+    const MaskClampEnum _maskClamp; // eMaskClampNone in version 1
     DoubleParam* _seed;
     BooleanParam* _staticSeed;
     ChoiceParam* _presets;
@@ -528,7 +537,7 @@ SeGrainPlugin::setupAndProcess(SeGrainProcessorBase& processor,
         bool maskInvert;
         _maskInvert->getValueAtTime(time, maskInvert);
         processor.doMasking(true);
-        processor.setMaskImg(mask.get(), maskInvert);
+        processor.setMaskImg(mask.get(), maskInvert, _maskClamp);
     }
 
     processor.setDstImg(dst.get());
@@ -698,11 +707,13 @@ SeGrainPlugin::changedParam(const InstanceChangedArgs& args,
     }
 }
 
-mDeclarePluginFactory(SeGrainPluginFactory, { ofxsThreadSuiteCheck(); }, {});
+mDeclarePluginFactoryVersioned(SeGrainPluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
+template <unsigned int majorVersion>
 void
-SeGrainPluginFactory::describe(ImageEffectDescriptor& desc)
+SeGrainPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
 {
+    desc.setIsObsolete(majorVersion < kPluginVersionMajor);
     // std::cout << "describe!\n";
     //  basic labels
     desc.setLabel(kPluginName);
@@ -735,9 +746,10 @@ SeGrainPluginFactory::describe(ImageEffectDescriptor& desc)
     // std::cout << "describe! OK\n";
 }
 
+template <unsigned int majorVersion>
 void
-SeGrainPluginFactory::describeInContext(ImageEffectDescriptor& desc,
-                                        ContextEnum context)
+SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                      ContextEnum context)
 {
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
 
@@ -1049,14 +1061,17 @@ SeGrainPluginFactory::describeInContext(ImageEffectDescriptor& desc,
     // std::cout << "describeInContext! OK\n";
 } // SeGrainPluginFactory::describeInContext
 
+template <unsigned int majorVersion>
 ImageEffect*
-SeGrainPluginFactory::createInstance(OfxImageEffectHandle handle,
-                                     ContextEnum /*context*/)
+SeGrainPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                   ContextEnum /*context*/)
 {
-    return new SeGrainPlugin(handle);
+    return new SeGrainPlugin(handle, (majorVersion < kPluginVersionMajor) ? MaskClampEnum::eMaskClampNone : MaskClampEnum::eMaskClampWeight);
 }
 
-static SeGrainPluginFactory p(kPluginIdentifier, kPluginVersionMajor, kPluginVersionMinor);
+static SeGrainPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);
 mRegisterPluginFactoryInstance(p)
+static SeGrainPluginFactory<1> p1(kPluginIdentifier, kPluginVersionMinorV1);
+mRegisterPluginFactoryInstance(p1)
 
     OFXS_NAMESPACE_ANONYMOUS_EXIT

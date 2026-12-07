@@ -45,23 +45,6 @@
 
 namespace {
 
-// the highest version of OIIOResize
-OfxPlugin*
-findResize()
-{
-    OfxPlugin* best = nullptr;
-    int n = OfxGetNumberOfPlugins();
-    for (int i = 0; i < n; ++i) {
-        OfxPlugin* p = OfxGetPlugin(i);
-        if (p && p->pluginIdentifier && !std::strcmp(p->pluginIdentifier, "fr.inria.openfx.OIIOResize")
-            && (!best || p->pluginVersionMajor > best->pluginVersionMajor)) {
-            best = p;
-        }
-    }
-
-    return best;
-}
-
 // An OIIOResize instance in the Filter context
 struct Resize {
     OfxPlugin* p;
@@ -579,7 +562,7 @@ int
 main()
 {
     initHost();
-    OfxPlugin* p = findResize();
+    OfxPlugin* p = findPlugin("fr.inria.openfx.OIIOResize"); // its highest version
     if (!p) {
         std::printf("FAIL: OIIOResize not found\n");
 

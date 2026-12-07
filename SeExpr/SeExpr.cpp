@@ -283,8 +283,9 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 
 #define kPluginIdentifier "fr.inria.openfx.SeExpr"
 #define kPluginIdentifierSimple "fr.inria.openfx.SeExprSimple"
-#define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 1 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMajor 3 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
+#define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinorV2 1 // the minor version of version 2
 // History:
 // version 1: initial version
 // version 2: $scale replaced with $scalex, $scaley; added $par, $cx, $cy; getPixel replaced by cpixel/apixel
@@ -292,6 +293,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //   or beyond 1e100 give black (#489); their interp numbers select the filters of the help (1 was Box, which gave
 //   black; 2 to 8 gave the filter documented one lower); impulse takes a position within 1e-9 pixel of a pixel edge
 //   as on the edge (NatronGitHub/openfx-misc#492)
+// version 3: the weight of the mask is clamped to [0, 1] (MaskClampEnum::eMaskClampWeight); version 2 (obsolete) is
+//   kept, so that old projects render as before
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -601,7 +604,7 @@ class SeExprPlugin
     : public ImageEffect {
 public:
     /** @brief ctor */
-    SeExprPlugin(OfxImageEffectHandle handle, bool simple);
+    SeExprPlugin(OfxImageEffectHandle handle, bool simple, MaskClampEnum maskClamp);
 
     /* Override the render */
     virtual void render(const RenderArguments& args) OVERRIDE FINAL;
@@ -653,6 +656,7 @@ private:
     int boundingBoxOption(int value) const;
 
     const bool _simple;
+    const MaskClampEnum _maskClamp; // eMaskClampNone in version 2
     Clip* _srcClip[kSourceClipCount]{};
     Clip* _maskClip;
     Clip* _dstClip;
@@ -729,6 +733,7 @@ protected:
     const Image* _maskImg;
     bool _doMasking;
     double _mix;
+    MaskClampEnum _maskClamp;
 
     // <clipIndex, <time, image> >
     typedef map<OfxTime, const Image*> FetchedImagesForClipMap;
@@ -751,10 +756,12 @@ public:
     }
 
     void setMaskImg(const Image* v,
-                    bool maskInvert)
+                    bool maskInvert,
+                    MaskClampEnum maskClamp)
     {
         _maskImg = v;
         _maskInvert = maskInvert;
+        _maskClamp = maskClamp;
     }
 
     void doMasking(bool v) { _doMasking = v; }
@@ -3283,6 +3290,7 @@ SeExprProcessorBase::SeExprProcessorBase(SeExprPlugin* instance)
     , _maskImg(NULL)
     , _doMasking(false)
     , _mix(0.)
+    , _maskClamp(MaskClampEnum::eMaskClampNone)
     , _images()
 {
     for (int i = 0; i < kSourceClipCount; ++i) {
@@ -3609,7 +3617,7 @@ private:
                     }
                 }
 
-                ofxsMaskMixPix<PIX, nComponents, maxValue, true>(tmpPix, x, y, srcPixels[0], _doMasking, _maskImg, (float)_mix, _maskInvert, dstPix);
+                ofxsMaskMixPix<PIX, nComponents, maxValue, true>(tmpPix, x, y, srcPixels[0], _doMasking, _maskImg, (float)_mix, _maskInvert, dstPix, /*maskFringe=*/false, _maskClamp);
 
                 // increment the dst pixel
                 dstPix += nComponents;
@@ -3619,9 +3627,11 @@ private:
 };
 
 SeExprPlugin::SeExprPlugin(OfxImageEffectHandle handle,
-                           bool simple)
+                           bool simple,
+                           MaskClampEnum maskClamp)
     : ImageEffect(handle)
     , _simple(simple)
+    , _maskClamp(maskClamp)
 {
     // the inputs, defined in every context (describeInContext), the generator context included
     for (int i = 0; i < kSourceClipCount; ++i) {
@@ -3795,7 +3805,7 @@ SeExprPlugin::setupAndProcess(SeExprProcessorBase& processor,
         processor.doMasking(true);
 
         // Set it in the processor
-        processor.setMaskImg(mask.get(), maskInvert);
+        processor.setMaskImg(mask.get(), maskInvert, _maskClamp);
     }
 
     OfxPointI inputSizes[kSourceClipCount];
@@ -4733,14 +4743,13 @@ class SeExprOverlayDescriptorV2
 
 // mDeclarePluginFactory(SeExprPluginFactory, {ofxsThreadSuiteCheck();}, {});
 
-template <bool simple>
+template <bool simple, unsigned int majorVersion>
 class SeExprPluginFactory
-    : public PluginFactoryHelper<SeExprPluginFactory<simple>> {
+    : public PluginFactoryHelper<SeExprPluginFactory<simple, majorVersion>> {
 public:
     SeExprPluginFactory(const string& id,
-                        unsigned int verMaj,
                         unsigned int verMin)
-        : PluginFactoryHelper<SeExprPluginFactory>(id, verMaj, verMin)
+        : PluginFactoryHelper<SeExprPluginFactory>(id, majorVersion, verMin)
     {
     }
 
@@ -4750,10 +4759,11 @@ public:
     virtual ImageEffect* createInstance(OfxImageEffectHandle handle, ContextEnum context) OVERRIDE FINAL;
 };
 
-template <bool simple>
+template <bool simple, unsigned int majorVersion>
 void
-SeExprPluginFactory<simple>::describe(ImageEffectDescriptor& desc)
+SeExprPluginFactory<simple, majorVersion>::describe(ImageEffectDescriptor& desc)
 {
+    desc.setIsObsolete(majorVersion < kPluginVersionMajor);
     // basic labels
     desc.setLabel(simple ? kPluginNameSimple : kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
@@ -4789,10 +4799,10 @@ SeExprPluginFactory<simple>::describe(ImageEffectDescriptor& desc)
     ofxsSetOverlayInteractDescriptorV2(desc, new SeExprOverlayDescriptorV2);
 } // >::describe
 
-template <bool simple>
+template <bool simple, unsigned int majorVersion>
 void
-SeExprPluginFactory<simple>::describeInContext(ImageEffectDescriptor& desc,
-                                               ContextEnum context)
+SeExprPluginFactory<simple, majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                             ContextEnum context)
 {
     const ImageEffectHostDescription& gHostDescription = *getImageEffectHostDescription();
 
@@ -5330,17 +5340,21 @@ SeExprPluginFactory<simple>::describeInContext(ImageEffectDescriptor& desc,
     ofxsMaskMixDescribeParams(desc, page);
 } // >::describeInContext
 
-template <bool simple>
+template <bool simple, unsigned int majorVersion>
 ImageEffect*
-SeExprPluginFactory<simple>::createInstance(OfxImageEffectHandle handle,
-                                            ContextEnum /*context*/)
+SeExprPluginFactory<simple, majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                          ContextEnum /*context*/)
 {
-    return new SeExprPlugin(handle, simple);
+    return new SeExprPlugin(handle, simple, (majorVersion < kPluginVersionMajor) ? MaskClampEnum::eMaskClampNone : MaskClampEnum::eMaskClampWeight);
 }
 
-static SeExprPluginFactory<false> p1(kPluginIdentifier, kPluginVersionMajor, kPluginVersionMinor);
-static SeExprPluginFactory<true> p2(kPluginIdentifierSimple, kPluginVersionMajor, kPluginVersionMinor);
+static SeExprPluginFactory<false, kPluginVersionMajor> p1(kPluginIdentifier, kPluginVersionMinor);
+static SeExprPluginFactory<true, kPluginVersionMajor> p2(kPluginIdentifierSimple, kPluginVersionMinor);
+static SeExprPluginFactory<false, 2> p1v2(kPluginIdentifier, kPluginVersionMinorV2);
+static SeExprPluginFactory<true, 2> p2v2(kPluginIdentifierSimple, kPluginVersionMinorV2);
 mRegisterPluginFactoryInstance(p1)
-    mRegisterPluginFactoryInstance(p2)
+mRegisterPluginFactoryInstance(p2)
+mRegisterPluginFactoryInstance(p1v2)
+mRegisterPluginFactoryInstance(p2v2)
 
         OFXS_NAMESPACE_ANONYMOUS_EXIT

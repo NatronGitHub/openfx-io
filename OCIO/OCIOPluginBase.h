@@ -27,6 +27,7 @@
 #include "GenericOCIO.h"
 #include "IOUtility.h"
 #include "ofxsImageEffect.h"
+#include "ofxsMaskMix.h" // MaskClampEnum
 
 NAMESPACE_OFX_ENTER
 NAMESPACE_OFX_IO_ENTER
@@ -52,7 +53,9 @@ public:
 
 protected:
     // maskMix: the plug-in has a Mask clip (Brush in the paint context) and the params of ofxsMaskMixDescribeParams().
-    OCIOPluginBase(OfxImageEffectHandle handle, bool maskMix);
+    // maskClamp: the clamp of the mask weight (ofxsMaskMix.h): eMaskClampWeight in the versions that clamp it, the
+    // released versions keep eMaskClampNone, so that old projects render as before (eMaskClampNone without maskMix).
+    OCIOPluginBase(OfxImageEffectHandle handle, bool maskMix, MaskClampEnum maskClamp);
     virtual ~OCIOPluginBase() override;
 
     // The processor that render() applies at time, or a null pointer if the transform is the identity there (the
@@ -122,6 +125,7 @@ protected:
     DoubleParam* _mix; // (nullptr without maskMix)
     BooleanParam* _maskApply; // (nullptr without maskMix, or if the host has no kParamMaskApply)
     BooleanParam* _maskInvert; // (nullptr without maskMix)
+    const MaskClampEnum _maskClamp;
 
 private:
     void setSupportsOpenGLAndTileInfo_internal(bool premult, bool enableGPU, bool maskMix);

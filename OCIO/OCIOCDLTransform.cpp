@@ -75,8 +75,11 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //, and saved to a .cc file."
 
 #define kPluginIdentifier "fr.inria.openfx.OCIOCDLTransform"
-#define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 2 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
+#define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
+// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete, kept
+// so that old projects render as before) doesn't.
+#define kPluginVersionMinorV1 2 // the minor version of version 1
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -211,7 +214,7 @@ createCDLTransform(const CDLGrade& grade,
 class OCIOCDLTransformPlugin
     : public OCIOPluginBase {
 public:
-    OCIOCDLTransformPlugin(OfxImageEffectHandle handle);
+    OCIOCDLTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp);
 
     virtual ~OCIOCDLTransformPlugin();
 
@@ -302,8 +305,9 @@ private:
     OCIOProcessorCache<ProcKey> _procCache;
 };
 
-OCIOCDLTransformPlugin::OCIOCDLTransformPlugin(OfxImageEffectHandle handle)
-    : OCIOPluginBase(handle, /*maskMix=*/true)
+OCIOCDLTransformPlugin::OCIOCDLTransformPlugin(OfxImageEffectHandle handle,
+                                               MaskClampEnum maskClamp)
+    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp)
     , _slope(NULL)
     , _offset(NULL)
     , _power(NULL)
@@ -636,12 +640,14 @@ OCIOCDLTransformPlugin::changedParam(const InstanceChangedArgs& args,
     }
 } // OCIOCDLTransformPlugin::changedParam
 
-mDeclarePluginFactory(OCIOCDLTransformPluginFactory, { ofxsThreadSuiteCheck(); }, {});
+mDeclarePluginFactoryVersioned(OCIOCDLTransformPluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
 /** @brief The basic describe function, passed a plugin descriptor */
+template <unsigned int majorVersion>
 void
-OCIOCDLTransformPluginFactory::describe(ImageEffectDescriptor& desc)
+OCIOCDLTransformPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
 {
+    desc.setIsObsolete(majorVersion < kPluginVersionMajor);
     // basic labels
     desc.setLabel(kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
@@ -665,9 +671,10 @@ OCIOCDLTransformPluginFactory::describe(ImageEffectDescriptor& desc)
 }
 
 /** @brief The describe in context function, passed a plugin descriptor and a context */
+template <unsigned int majorVersion>
 void
-OCIOCDLTransformPluginFactory::describeInContext(ImageEffectDescriptor& desc,
-                                                 ContextEnum context)
+OCIOCDLTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
+                                                               ContextEnum context)
 {
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
     // Source clip only in the filter context
@@ -824,15 +831,18 @@ OCIOCDLTransformPluginFactory::describeInContext(ImageEffectDescriptor& desc,
 } // OCIOCDLTransformPluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */
+template <unsigned int majorVersion>
 ImageEffect*
-OCIOCDLTransformPluginFactory::createInstance(OfxImageEffectHandle handle,
-                                              ContextEnum /*context*/)
+OCIOCDLTransformPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                            ContextEnum /*context*/)
 {
-    return new OCIOCDLTransformPlugin(handle);
+    return new OCIOCDLTransformPlugin(handle, (majorVersion < kPluginVersionMajor) ? MaskClampEnum::eMaskClampNone : MaskClampEnum::eMaskClampWeight);
 }
 
-static OCIOCDLTransformPluginFactory p(kPluginIdentifier, kPluginVersionMajor, kPluginVersionMinor);
+static OCIOCDLTransformPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);
 mRegisterPluginFactoryInstance(p)
+static OCIOCDLTransformPluginFactory<1> p1(kPluginIdentifier, kPluginVersionMinorV1);
+mRegisterPluginFactoryInstance(p1)
 
     OFXS_NAMESPACE_ANONYMOUS_EXIT
 
