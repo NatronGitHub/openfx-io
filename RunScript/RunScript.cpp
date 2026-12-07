@@ -653,8 +653,8 @@ RunScriptPlugin::changedParam(const InstanceChangedArgs& args,
     }
 
     for (int i = 0; i < param_count; ++i) {
-        ERunScriptPluginParamType t = eRunScriptPluginParamTypeFilename; // (a value out of range: the default)
-        (void)ofxsChoiceToEnum(_type[i]->getValue(), eRunScriptPluginParamTypeInteger, &t);
+        // (a value out of range: the default)
+        const ERunScriptPluginParamType t = ofxsChoiceToEnum(_type[i]->getValue(), eRunScriptPluginParamTypeInteger).value_or(eRunScriptPluginParamTypeFilename);
         ValueParam* p = NULL;
         switch (t) {
         case eRunScriptPluginParamTypeFilename: {

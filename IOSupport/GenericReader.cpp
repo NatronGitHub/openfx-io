@@ -121,8 +121,7 @@ enum FrameModeEnum {
 static FrameModeEnum
 frameModeOption(int value)
 {
-    FrameModeEnum frameMode = eFrameModeStartingTime;
-    (void)ofxsChoiceToEnum(value, eFrameModeTimeOffset, &frameMode);
+    const FrameModeEnum frameMode = ofxsChoiceToEnum(value, eFrameModeTimeOffset).value_or(eFrameModeStartingTime);
 
     return frameMode;
 }
@@ -131,8 +130,7 @@ frameModeOption(int value)
 static GenericReaderPlugin::BeforeAfterEnum
 beforeAfterOption(int value)
 {
-    GenericReaderPlugin::BeforeAfterEnum choice = GenericReaderPlugin::eBeforeAfterHold;
-    (void)ofxsChoiceToEnum(value, GenericReaderPlugin::eBeforeAfterError, &choice);
+    const GenericReaderPlugin::BeforeAfterEnum choice = ofxsChoiceToEnum(value, GenericReaderPlugin::eBeforeAfterError).value_or(GenericReaderPlugin::eBeforeAfterHold);
 
     return choice;
 }
@@ -141,8 +139,7 @@ beforeAfterOption(int value)
 static PreMultiplicationEnum
 premultOption(int value)
 {
-    PreMultiplicationEnum premult = eImagePreMultiplied;
-    (void)ofxsChoiceToEnum(value, eImageUnPreMultiplied, &premult);
+    const PreMultiplicationEnum premult = ofxsChoiceToEnum(value, eImageUnPreMultiplied).value_or(eImagePreMultiplied);
 
     return premult;
 }
@@ -776,8 +773,8 @@ GenericReaderPlugin::getFilenameAtSequenceTime(double time,
 {
     GetFilenameRetCodeEnum ret;
     // kParamOnMissingFrame animates: evaluate it at the host time, not at the sequence time
-    MissingEnum missingFrame = eMissingError; // (the default, for a value out of range: checkChoiceParams())
-    (void)ofxsChoiceToEnum(_missingFrameParam->getValueAtTime(time), eMissingBlack, &missingFrame);
+    // (the default, for a value out of range: checkChoiceParams())
+    const MissingEnum missingFrame = ofxsChoiceToEnum(_missingFrameParam->getValueAtTime(time), eMissingBlack).value_or(eMissingError);
     string filename0;
     bool filenameGood = true;
     int offset = 0;

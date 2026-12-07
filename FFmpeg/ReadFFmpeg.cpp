@@ -271,10 +271,8 @@ ReadFFmpegPlugin::checkChoiceParams(double time)
 void
 ReadFFmpegPlugin::setColorOverrides(FFmpegFile& file) const
 {
-    FFmpegFile::ColorMatrixEnum colorMatrix = FFmpegFile::eColorMatrixAuto;
-    (void)ofxsChoiceToEnum(_colorMatrix->getValue(), FFmpegFile::eColorMatrixRec2020, &colorMatrix);
-    FFmpegFile::ColorRangeEnum colorRange = FFmpegFile::eColorRangeAuto;
-    (void)ofxsChoiceToEnum(_colorRange->getValue(), FFmpegFile::eColorRangeFull, &colorRange);
+    const FFmpegFile::ColorMatrixEnum colorMatrix = ofxsChoiceToEnum(_colorMatrix->getValue(), FFmpegFile::eColorMatrixRec2020).value_or(FFmpegFile::eColorMatrixAuto);
+    const FFmpegFile::ColorRangeEnum colorRange = ofxsChoiceToEnum(_colorRange->getValue(), FFmpegFile::eColorRangeFull).value_or(FFmpegFile::eColorRangeAuto);
     file.setColorOverrides(colorMatrix, colorRange);
 }
 

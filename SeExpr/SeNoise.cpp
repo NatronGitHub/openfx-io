@@ -866,7 +866,7 @@ SeNoisePlugin::setupAndProcess(SeNoiseProcessorBase& processor,
         int voronoiType_i;
         _voronoiType->getValueAtTime(time, voronoiType_i);
         OFX::IO::checkChoiceValue(*this, *_voronoiType, voronoiType_i);
-        (void)ofxsChoiceToEnum(voronoiType_i, eVoronoiType5, &voronoiType);
+        voronoiType = ofxsChoiceToEnum(voronoiType_i, eVoronoiType5).value_or(eVoronoiTypeCell);
         _jitter->getValueAtTime(time, jitter);
         _fbmScale->getValueAtTime(time, fbmScale);
     }
@@ -890,8 +890,7 @@ SeNoisePlugin::setupAndProcess(SeNoiseProcessorBase& processor,
     int type_i;
     _type->getValueAtTime(time, type_i);
     OFX::IO::checkChoiceValue(*this, *_type, type_i);
-    RampTypeEnum type = eRampTypeLinear;
-    (void)ofxsChoiceToEnum(type_i, eRampTypeNone, &type);
+    const RampTypeEnum type = ofxsChoiceToEnum(type_i, eRampTypeNone).value_or(eRampTypeLinear);
     OfxPointD point0;
     _point0->getValueAtTime(time, point0.x, point0.y);
     OfxRGBAColourD color0;

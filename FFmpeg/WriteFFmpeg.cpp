@@ -2973,8 +2973,7 @@ WriteFFmpegPlugin::checkChoiceParams(std::optional<double> time)
 FieldOrderEnum
 WriteFFmpegPlugin::fieldOrderOption() const
 {
-    FieldOrderEnum fieldOrder = eFieldOrderProgressive;
-    (void)ofxsChoiceToEnum(_fieldOrder->getValue(), eFieldOrderBFF, &fieldOrder);
+    const FieldOrderEnum fieldOrder = ofxsChoiceToEnum(_fieldOrder->getValue(), eFieldOrderBFF).value_or(eFieldOrderProgressive);
 
     return fieldOrder;
 }
@@ -2982,8 +2981,7 @@ WriteFFmpegPlugin::fieldOrderOption() const
 DNxHDCodecProfileEnum
 WriteFFmpegPlugin::dnxhdCodecProfileOption() const
 {
-    DNxHDCodecProfileEnum profile = eDNxHDCodecProfileHR444;
-    (void)ofxsChoiceToEnum(_dnxhdCodecProfile->getValue(), eDNxHDCodecProfileHR444YUV, &profile);
+    const DNxHDCodecProfileEnum profile = ofxsChoiceToEnum(_dnxhdCodecProfile->getValue(), eDNxHDCodecProfileHR444YUV).value_or(eDNxHDCodecProfileHR444);
 
     return profile;
 }
@@ -2991,8 +2989,7 @@ WriteFFmpegPlugin::dnxhdCodecProfileOption() const
 CRFEnum
 WriteFFmpegPlugin::crfOption() const
 {
-    CRFEnum crf = eCRFMedium;
-    (void)ofxsChoiceToEnum(_crf->getValue(), eCRFLowest, &crf);
+    const CRFEnum crf = ofxsChoiceToEnum(_crf->getValue(), eCRFLowest).value_or(eCRFMedium);
 
     return crf;
 }
@@ -3297,10 +3294,8 @@ WriteFFmpegPlugin::getPixelPreferences(FFmpeg::PixelCodingEnum* pixelCoding,
     // (a render that no main thread action preceded, #398)
     const std::optional<MissingCodecReplacement> replacement = selectedCodec().replacement;
     // (a value out of range is the default, ePrefPixelCodingYUV422, and ePrefBitDepth8 below)
-    PrefPixelCodingEnum prefPixelCoding = ePrefPixelCodingYUV422;
-    (void)ofxsChoiceToEnum(_prefPixelCoding->getValue(), ePrefPixelCodingXYZ, &prefPixelCoding);
-    PrefBitDepthEnum prefBitDepth = ePrefBitDepth8;
-    (void)ofxsChoiceToEnum(_prefBitDepth->getValue(), ePrefBitDepth16, &prefBitDepth);
+    const PrefPixelCodingEnum prefPixelCoding = ofxsChoiceToEnum(_prefPixelCoding->getValue(), ePrefPixelCodingXYZ).value_or(ePrefPixelCodingYUV422);
+    const PrefBitDepthEnum prefBitDepth = ofxsChoiceToEnum(_prefBitDepth->getValue(), ePrefBitDepth16).value_or(ePrefBitDepth8);
     switch (replacement ? replacement->pixelCoding : prefPixelCoding) {
     case ePrefPixelCodingYUV420:
         *pixelCoding = FFmpeg::ePixelCodingYUV420;
@@ -4086,8 +4081,7 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
             av_opt_set_int(avCodecContext->priv_data, "lossless", 1, 0);
         }
         if (p.x26xSpeed) {
-            X26xSpeedEnum e = eX26xSpeedMedium;
-            (void)ofxsChoiceToEnum(_x26xSpeed->getValue(), eX26xSpeedVeryslow, &e);
+            const X26xSpeedEnum e = ofxsChoiceToEnum(_x26xSpeed->getValue(), eX26xSpeedVeryslow).value_or(eX26xSpeedMedium);
             const char* preset = nullptr;
             switch (e) {
             case eX26xSpeedUltrafast:
@@ -4423,8 +4417,7 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     }
 
     if (AV_CODEC_ID_HAP == avCodecContext->codec_id) {
-        HapFormatEnum hapFormat = eHapFormatHap;
-        (void)ofxsChoiceToEnum(_hapFormat->getValue(), eHapFormatHapQ, &hapFormat);
+        const HapFormatEnum hapFormat = ofxsChoiceToEnum(_hapFormat->getValue(), eHapFormatHapQ).value_or(eHapFormatHap);
         switch (hapFormat) {
         case eHapFormatHap:
             av_opt_set(avCodecContext->priv_data, "format", "hap", 0);

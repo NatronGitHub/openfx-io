@@ -31,6 +31,7 @@
 #include <cstring> // memset
 #include <locale>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <sys/types.h>
 #include <sys/stat.h> // stat, _wstat64
@@ -259,8 +260,8 @@ GenericWriterPlugin::GenericWriterPlugin(OfxImageEffectHandle handle,
         _firstFrame->setIsSecretAndDisabled(true);
         _lastFrame->setIsSecretAndDisabled(true);
     }
-    FormatTypeEnum outputFormat = eFormatTypeProject; // (the default, for a value out of range)
-    (void)ofxsChoiceToEnum(_outputFormatType->getValue(), eFormatTypeFixed, &outputFormat);
+    // (the default, for a value out of range)
+    const FormatTypeEnum outputFormat = ofxsChoiceToEnum(_outputFormatType->getValue(), eFormatTypeFixed).value_or(eFormatTypeProject);
     {
         string filename;
         _fileParam->getValue(filename);
@@ -993,8 +994,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
     getOutputRoD(time, args.renderView, 0, &pixelAspectRatio);
 
     /// This is automatically the same generally as inputClip premultiplication but can differ is the user changed it.
-    PreMultiplicationEnum userPremult = eImagePreMultiplied;
-    (void)ofxsChoiceToEnum(_premult->getValueAtTime(time), eImageUnPreMultiplied, &userPremult); // (checked above)
+    const PreMultiplicationEnum userPremult = ofxsChoiceToEnum(_premult->getValueAtTime(time), eImageUnPreMultiplied).value_or(eImagePreMultiplied); // (checked above)
 
     /// This is what the plug-in expects to be passed to the encode function.
     PreMultiplicationEnum pluginExpectedPremult = getExpectedInputPremultiplication();
@@ -2112,8 +2112,8 @@ GenericWriterPlugin::getSelectedOutputFormat(OfxTime time,
                                              OfxRectI* format,
                                              double* par)
 {
-    FormatTypeEnum formatType = eFormatTypeProject; // (the default, for a value out of range: checkChoiceParams())
-    (void)ofxsChoiceToEnum(_outputFormatType->getValue(), eFormatTypeFixed, &formatType);
+    // (the default, for a value out of range: checkChoiceParams())
+    const FormatTypeEnum formatType = ofxsChoiceToEnum(_outputFormatType->getValue(), eFormatTypeFixed).value_or(eFormatTypeProject);
 
     switch (formatType) {
     case eFormatTypeInput: {
@@ -2597,8 +2597,8 @@ GenericWriterPlugin::changedParam(const InstanceChangedArgs& args,
         // ocioOutputSpaceSet keeps the output colorspace).
         _inputPremultSet->setValue(true);
     } else if (paramName == kParamFormatType) {
-        FormatTypeEnum type = eFormatTypeProject; // (the default, for a value out of range)
-        (void)ofxsChoiceToEnum(_outputFormatType->getValue(), eFormatTypeFixed, &type);
+        // (the default, for a value out of range)
+        const FormatTypeEnum type = ofxsChoiceToEnum(_outputFormatType->getValue(), eFormatTypeFixed).value_or(eFormatTypeProject);
         {
             string filename;
             _fileParam->getValue(filename);
@@ -2612,11 +2612,10 @@ GenericWriterPlugin::changedParam(const InstanceChangedArgs& args,
     } else if (paramName == kParamOutputFormat) {
         // the host does not handle the format itself, do it ourselves
         // (a value out of range sets nothing: the Fixed format keeps its size and PAR)
-        EParamFormat format;
-        if (ofxsChoiceToEnum(_outputFormat->getValue(), static_cast<EParamFormat>(eParamFormatCount - 1), &format)) {
+        if (const std::optional<EParamFormat> format = ofxsChoiceToEnum(_outputFormat->getValue(), static_cast<EParamFormat>(eParamFormatCount - 1))) {
             int w = 0, h = 0;
             double par = -1;
-            getFormatResolution(format, &w, &h, &par);
+            getFormatResolution(*format, &w, &h, &par);
             assert(par != -1);
             _outputFormatPar->setValue(par);
             _outputFormatSize->setValue(w, h);

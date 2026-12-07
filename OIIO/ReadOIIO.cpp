@@ -1436,8 +1436,7 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
     const char* cs = NULL;
     // (these fixed menus use their defaults for a value out of range, rather than fail the render: they apply only to
     // raw files, and are visible for every file)
-    RawOutputColorEnum rawOutputColor = eRawOutputColorSRGB;
-    (void)ofxsChoiceToEnum(_rawOutputColor->getValue(), eRawOutputColorLast, &rawOutputColor);
+    const RawOutputColorEnum rawOutputColor = ofxsChoiceToEnum(_rawOutputColor->getValue(), eRawOutputColorLast).value_or(eRawOutputColorSRGB);
     switch (rawOutputColor) {
     case eRawOutputColorRaw:
         cs = "raw";
@@ -1472,8 +1471,7 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
     //    (always), for other files only if use_camera_wb is set.
     // 3: use embedded color data (if present) regardless of white
     //    balance setting.
-    RawUseCameraMatrixEnum rawUseCameraMatrix = eRawUseCameraMatrixDefault;
-    (void)ofxsChoiceToEnum(_rawUseCameraMatrix->getValue(), eRawUseCameraMatrixForce, &rawUseCameraMatrix);
+    const RawUseCameraMatrixEnum rawUseCameraMatrix = ofxsChoiceToEnum(_rawUseCameraMatrix->getValue(), eRawUseCameraMatrixForce).value_or(eRawUseCameraMatrixDefault);
     switch (rawUseCameraMatrix) {
     case eRawUseCameraMatrixNone:
         config->attribute("raw:use_camera_matrix", 0);
@@ -1514,8 +1512,7 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
     // This is possible because the blue pixels tends to saturate less quickly than the greens and the reds. digiKam/dcraw will try to reconstruct the missing green and red colors from the remaining none saturated blue pixels. Of course here everything is a question of tradeoff between how much color or white you want.
 
     // If you select Reconstruct as the option, you will be given the choice to set a level. A value of 3 is a compromise and can/should be adapted on a per image basis.
-    RawHighlightModeEnum rawHighlightMode = eRawHighlightModeClip;
-    (void)ofxsChoiceToEnum(_rawHighlightMode->getValue(), eRawHighlightModeRebuild, &rawHighlightMode);
+    const RawHighlightModeEnum rawHighlightMode = ofxsChoiceToEnum(_rawHighlightMode->getValue(), eRawHighlightModeRebuild).value_or(eRawHighlightModeClip);
     if (rawHighlightMode != eRawHighlightModeClip) {
         if (rawHighlightMode != eRawHighlightModeRebuild) {
             config->attribute("raw:HighlightMode", (int)rawHighlightMode);
@@ -2427,9 +2424,8 @@ ReadOIIOPlugin::decodePlane(const string& filename,
         // The image of this file is its frame bounds, as getFrameBounds() computes them, which include the black
         // padding (that black is in the RoD: for an Opaque file, its alpha is 1, as elsewhere in the RoD). Out of
         // them, e.g. if the file was rewritten smaller since getFrameBounds(), the black is transparent.
-        EdgePixelsEnum edgePixelsMode = eEdgePixelsAuto;
         // (checkChoiceParams() checked it, read the same way: the default is for an edit since, on another thread)
-        (void)ofxsChoiceToEnum(_edgePixels->getValue(), eEdgePixelsBlack, &edgePixelsMode);
+        const EdgePixelsEnum edgePixelsMode = ofxsChoiceToEnum(_edgePixels->getValue(), eEdgePixelsBlack).value_or(eEdgePixelsAuto);
         OfxRectI fileBounds, fileFormat;
         getFrameBoundsOfSpecs(subimages, offsetNegativeDisplayWindow, edgePixelsMode, &fileBounds, &fileFormat);
         OfxRectI fileWindow;
@@ -2741,8 +2737,7 @@ ReadOIIOPlugin::getFrameBounds(const string& filename,
     bool offsetNegativeDisplayWindow;
     _offsetNegativeDispWindow->getValue(offsetNegativeDisplayWindow);
 
-    EdgePixelsEnum edgePixelsMode = eEdgePixelsAuto;
-    (void)ofxsChoiceToEnum(_edgePixels->getValue(), eEdgePixelsBlack, &edgePixelsMode); // (a value out of range: the default)
+    const EdgePixelsEnum edgePixelsMode = ofxsChoiceToEnum(_edgePixels->getValue(), eEdgePixelsBlack).value_or(eEdgePixelsAuto); // (a value out of range: the default)
 
     const string windowsError = subimagesWindowsError(specs, offsetNegativeDisplayWindow, filename);
     if (!windowsError.empty()) {
