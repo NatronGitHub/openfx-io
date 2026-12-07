@@ -666,7 +666,9 @@ check_damaged_av1() {
     fi
     local decoders
     decoders="$(ffmpeg -hide_banner -decoders 2>/dev/null || true)"
-    if ! echo "$decoders" | grep -q " libdav1d "; then
+    # A pattern match, not `echo | grep -q`: with pipefail, echo gets SIGPIPE when grep -q exits first (see
+    # have_encoder), which skipped this clip at random under ctest -j.
+    if [[ "$decoders" != *" libdav1d "* ]]; then
         skip "no libdav1d decoder"
         return
     fi
@@ -1220,7 +1222,7 @@ run_forward() {
         # shellcheck disable=SC2086
         if ! FFMPEG_READ_TEST_THREADS=$threads "$bin" "$tmp/$name" --order "$order" --order-seek "$seek" ${noseek:+--order-no-seek "$noseek"} \
             "$@" ${FFMPEG_READ_TEST_ARGS:-} >"$tmp/$name.out" 2>/dev/null; then
-            grep -E '^  (ORDER|MISMATCH|CONTENT|OUT-OF-ORDER)' "$tmp/$name.out" | head -5
+            grep -E '^  (ORDER|MISMATCH|CONTENT|OUT-OF-ORDER)' "$tmp/$name.out" | head -5 || true
             echo "FAIL (with $threads decoder threads)"
             rc=1
             return
@@ -1367,7 +1369,7 @@ check_open_gop_seek() {
             # shellcheck disable=SC2086
             if ! FFMPEG_READ_TEST_THREADS=$threads "$bin" "$tmp/$name" --order "$order" $checks --tol 1 --frames 96 \
                 ${FFMPEG_READ_TEST_ARGS:-} >"$tmp/$name.out" 2>/dev/null; then
-                grep -E '^  (ORDER|MISMATCH|CONTENT|OUT-OF-ORDER)' "$tmp/$name.out" | head -5
+                grep -E '^  (ORDER|MISMATCH|CONTENT|OUT-OF-ORDER)' "$tmp/$name.out" | head -5 || true
                 echo "FAIL (order ${order:0:40}, with $threads decoder threads)"
                 rc=1
                 return
@@ -2327,14 +2329,21 @@ elif [ ! -s "$tmp/damaged_jpeg2000.mkv" ]; then
     echo "FAIL: no damaged_jpeg2000.mkv (made above)"
     rc=1
 else
+    jpeg2000_ok=1
     for threads in 1 8; do
         # shellcheck disable=SC2086
-        FFMPEG_READ_TEST_THREADS=$threads "$bin" "$tmp/damaged_jpeg2000.mkv" --frames 48 --verbose ${FFMPEG_READ_TEST_ARGS:-} 2>/dev/null |
-            grep -oE 'frame [0-9]+ sig=[0-9.]+' > "$tmp/jpeg2000_sigs_$threads.txt"
+        if ! FFMPEG_READ_TEST_THREADS=$threads "$bin" "$tmp/damaged_jpeg2000.mkv" --frames 48 --verbose ${FFMPEG_READ_TEST_ARGS:-} \
+            > "$tmp/jpeg2000_$threads.out" 2>/dev/null; then
+            echo "FAIL: ffmpeg_read_test failed with $threads decoder threads"
+            jpeg2000_ok=0
+        fi
+        grep -oE 'frame [0-9]+ sig=[0-9.]+' "$tmp/jpeg2000_$threads.out" > "$tmp/jpeg2000_sigs_$threads.txt" || true
     done
-    if [ ! -s "$tmp/jpeg2000_sigs_1.txt" ] || ! cmp -s "$tmp/jpeg2000_sigs_1.txt" "$tmp/jpeg2000_sigs_8.txt"; then
-        echo "FAIL: the frames differ between 1 and 8 decoder threads:"
-        diff "$tmp/jpeg2000_sigs_1.txt" "$tmp/jpeg2000_sigs_8.txt" | head -8
+    if [ "$jpeg2000_ok" = 0 ]; then
+        rc=1
+    elif [ "$(wc -l < "$tmp/jpeg2000_sigs_1.txt")" -ne 48 ] || ! cmp -s "$tmp/jpeg2000_sigs_1.txt" "$tmp/jpeg2000_sigs_8.txt"; then
+        echo "FAIL: not 48 frame signatures, or the frames differ between 1 and 8 decoder threads:"
+        diff "$tmp/jpeg2000_sigs_1.txt" "$tmp/jpeg2000_sigs_8.txt" | head -8 || true
         rc=1
     else
         echo "PASS"
