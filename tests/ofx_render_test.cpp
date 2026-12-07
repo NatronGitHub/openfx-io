@@ -212,6 +212,10 @@
  *       RLA, which OpenImageIO writes without tiles, had no window), with the pixels of the frame without Clip To
  *       RoD; a RoD past the format's left and top edges is cropped to x >= 0, y >= 0 in DPX (no negative origin)
  *     - without Clip To RoD, a TIFF file of a format at a negative offset is the whole image at (0,0)
+ *     - the PAR of the output format (Format Type Input: the source's, 2 or 1; Project: the project's, 3; Fixed:
+ *       PAL's, 1.09) is the PixelAspectRatio of EXR, TIFF and DPX files (none, or 1, for 1), which have the size of
+ *       the output RoD in pixels; with Clip To RoD (EXR, DPX), the source's PAR, and the display window is the
+ *       format in the source's pixels (PAL from a source of PAR 2: 392x576)
  *     - the Metadata param: typed and guessed attributes in EXR, ImageDescription and Artist in TIFF, the attributes
  *       of a texture; the invalid and refused lines show their error when the param changes and fail the render
  *     - the Metadata param's SMPTE timecode (hh:mm:ss:ff, hh:mm:ss;ff) and keycode in EXR and DPX, read back as
@@ -4736,6 +4740,98 @@ int testWriteOIIOFormatOffsetWindows(const std::string& outFile)
             }
             if (images[0] != images[1]) {
                 std::printf("  FAIL: %s: the pixels differ from those of the format at (0,0)\n", label);
+                ++failures;
+            }
+        }
+    }
+    if (!failures)
+        std::printf("  PASS\n");
+    return failures;
+}
+
+// WriteOIIO writes the PAR of the output format (GenericWriterPlugin::getOutputRoD()) as the PixelAspectRatio
+// attribute, only when it isn't 1 (EXR always has one), in EXR, TIFF and DPX: with Format Type Input, the PAR of the
+// source clip; with Project, the project's (3); with Fixed, the format's (PAL, 1.09), whatever the source's. The output
+// RoD is the format in canonical coordinates (W * PAR wide), and the file is W x H. The test host sets no
+// kOfxImageClipPropFormat, so Format Type Input takes the format from the source RoD (the OFX 1.4 fallback): the
+// 48-pixel source of PAR 2 has a canonical RoD 96 wide. With Clip To RoD (in the formats with a display window), the
+// file has the source's PAR and RoD, and its display window is the format in the source's pixels: PAL from a source of
+// PAR 2 is 392x576 (784.8 / 2), not 720x576, which was 1440 canonical units wide at that PAR.
+int testWriteOIIOPixelAspectRatio(const std::string& outFile)
+{
+    std::printf("==== WriteOIIO: the PixelAspectRatio of the output format in EXR, TIFF and DPX ====\n");
+    struct Case {
+        const char* label;
+        int formatType;     // 0: Input Format, 1: Project Format, 2: Fixed Format (PAL)
+        bool clipToRoD;
+        double sourcePar;   // the source is 48x32 pixels
+        double expectedPar; // in the file (1: no attribute, or 1)
+        int W, H;           // the file (its data window), in pixels
+        int fullW, fullH;   // its display window
+    };
+    const Case cases[] = {
+        { "Input", 0, false, 2., 2., 48, 32, 48, 32 },
+        { "Input", 0, false, 1., 1., 48, 32, 48, 32 },
+        { "Project (PAR 3)", 1, false, 2., 3., 48, 32, 48, 32 },
+        { "Fixed PAL", 2, false, 2., 1.09, 720, 576, 720, 576 },
+        { "Fixed PAL, Clip To RoD", 2, true, 2., 2., 48, 32, 392, 576 },
+    };
+    const int SW = 48, SH = 32; // the source
+    int failures = 0;
+    for (const char* ext : { "exr", "tif", "dpx" }) {
+        if (!std::unique_ptr<OIIO::ImageOutput>(OIIO::ImageOutput::create(ext))) {
+            (void)OIIO::geterror();
+            std::printf("  SKIP: %s: OpenImageIO has no writer for it\n", ext);
+            continue;
+        }
+        for (const Case& c : cases) {
+            char label[80];
+            std::snprintf(label, sizeof(label), "%s, %s, source PAR %g", ext, c.label, c.sourcePar);
+            const std::string file = outFile + ".par." + ext;
+            const ScopedRemove removeFile { file };
+            WriterSession s;
+            // (the render window, W x H, is the output RoD in pixels, which is checked below)
+            if (s.create(file, c.W, c.H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+            if (c.clipToRoD && paramIsSecret(s, "clipToRoD")) {
+                std::printf("  SKIP: %s: Clip To RoD is hidden (no display window)\n", label);
+                continue;
+            }
+            s.setInt("clipToRoD", c.clipToRoD ? 1 : 0);
+            s.setInt("formatType", c.formatType);
+            bool set = ok(s.instanceChanged(kOfxTypeParameter, "formatType"));
+            if (c.formatType == 1) {
+                s.setProject(OfxPointD { SW * c.expectedPar, (double)SH }, OfxPointD { 0., 0. }, c.expectedPar);
+            } else if (c.formatType == 2) {
+                set = set && s.setChoice(kNatronParamFormatChoice, "PAL 720x576 1.09")
+                      && ok(s.instanceChanged(kOfxTypeParameter, kNatronParamFormatChoice));
+            }
+            if (!set) { std::printf("  FAIL: %s: the Format Type or the format can not be set\n", label); ++failures; continue; }
+            s.setSourcePar(c.sourcePar);
+            const int bounds[4] = { 0, 0, SW, SH };
+            pSetIntN(PH(&s.source().image), kOfxImagePropBounds, 4, bounds);
+            pSetIntN(PH(&s.source().image), kOfxImagePropRegionOfDefinition, 4, bounds);
+            const double srcRoD[4] = { 0., 0., SW * c.sourcePar, (double)SH };
+            pSetDoubleN(PH(&s.source().props), kOfxImageEffectPropRegionOfDefinition, 4, srcRoD);
+            OfxRectD rod;
+            if (!ok(s.regionOfDefinition(1., &rod)) || (std::abs(rod.x1) > 1e-6) || (std::abs(rod.y1) > 1e-6)
+                || (std::abs(rod.x2 - c.W * c.expectedPar) > 1e-6) || (std::abs(rod.y2 - c.H) > 1e-6)) {
+                std::printf("  FAIL: %s: the output RoD is (%g,%g)-(%g,%g), expected (0,0)-(%g,%d)\n", label, rod.x1, rod.y1, rod.x2, rod.y2,
+                            c.W * c.expectedPar, c.H);
+                ++failures;
+                continue;
+            }
+            if (s.renderAll(1)) { std::printf("  FAIL: %s: the render: \"%s\"\n", label, persistentError().c_str()); ++failures; continue; }
+            OIIO::ImageSpec spec;
+            if (readPixelsOIIO<float>(file, &spec).empty()) { ++failures; continue; }
+            const OIIO::ParamValue* attr = spec.find_attribute("PixelAspectRatio");
+            const float par = attr ? attr->get_float() : 1.f;
+            std::printf("  %s: %dx%d, display window %dx%d, PixelAspectRatio %s%g\n", label, spec.width, spec.height, spec.full_width,
+                        spec.full_height, attr ? "" : "(none) ", par);
+            // (the attribute is a float, compared with a double)
+            if ((std::abs(par - c.expectedPar) > 1e-4) || (spec.width != c.W) || (spec.height != c.H) || (spec.full_width != c.fullW)
+                || (spec.full_height != c.fullH)) {
+                std::printf("  FAIL: %s: expected %dx%d, the display window %dx%d and the PAR %g\n", label, c.W, c.H, c.fullW, c.fullH,
+                            c.expectedPar);
                 ++failures;
             }
         }
@@ -10301,7 +10397,7 @@ main(int argc, char** argv)
             failures = testWriteOIIODiskFull(outFile);
         } else if (mode == "--writeoiio-windows-metadata") {
             failures = testWriteOIIOClipToRoDWindows(outFile) + testWriteOIIONegativeFormatOffset(outFile) + testWriteOIIOFormatOffsetWindows(outFile)
-                + testWriteOIIOMetadata(outFile) + testWriteOIIOMetadataTimecode(outFile);
+                + testWriteOIIOPixelAspectRatio(outFile) + testWriteOIIOMetadata(outFile) + testWriteOIIOMetadataTimecode(outFile);
         } else if (mode == "--writeoiio-views-rod") {
             failures = testWriteOIIOViewsRoD(outFile) + testWriterClipToRoDVisibility(outFile);
         } else if (mode == "--writeoiio-files") {
