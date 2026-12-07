@@ -24,12 +24,18 @@
 #include <stdexcept>
 #include <string>
 
+#include "GenericOCIO.h"
 #include "IOUtility.h"
 #include "ofxsImageEffect.h"
 
 NAMESPACE_OFX_ENTER
 NAMESPACE_OFX_IO_ENTER
 
+// The base of the OCIO plug-ins (OCIOCDLTransform, OCIOColorSpace, OCIODisplay, OCIOFileTransform, OCIOLogConvert,
+// OCIOLookTransform). It owns their clips, the premult, mix and mask params, and their render: the source is
+// unpremultiplied (if premult is checked) into a temporary image, the processor of getProcessor() is applied there, and
+// the result is premultiplied, masked and mixed with the source into the output; or, with OpenGL, the processor is
+// applied by GenericOCIO::applyGL().
 class OCIOPluginBase : public ImageEffect {
 public:
     // Defines enableGPU param in |desc| and adds it as a child of |page|.
@@ -39,19 +45,33 @@ public:
     // and adds it as a child of |page|.
     static void definePremultSetParam(ImageEffectDescriptor& desc, PageParamDescriptor* page);
 
+    virtual void render(const RenderArguments& args) OVERRIDE FINAL;
+
+    // sets the premult checkbox from the source (see changedSrcClip()), and the OpenGL render support from the mask
+    virtual void changedClip(const InstanceChangedArgs& args, const std::string& clipName) OVERRIDE FINAL;
+
 protected:
-    OCIOPluginBase(OfxImageEffectHandle handle);
+    // maskMix: the plug-in has a Mask clip (Brush in the paint context) and the params of ofxsMaskMixDescribeParams().
+    OCIOPluginBase(OfxImageEffectHandle handle, bool maskMix);
     virtual ~OCIOPluginBase() override;
+
+    // The processor that render() applies at time, or a null pointer if the transform is the identity there (the
+    // source is then copied). On error, sets a persistent message and throws kOfxStatFailed. Called on render threads.
+    virtual OCIO_NAMESPACE::ConstProcessorRcPtr getProcessor(double time) = 0;
 
     bool getPremultValueAtTime(double time) { return _premult->getValueAtTime(time); }
     void getPremultAndPremultChannelAtTime(double time, bool& premult, int& premultChannel);
+
+    // The identity of isIdentity() that comes from the mix and the mask (always false without maskMix): mix 0, or a
+    // mask that is not inverted and doesn't intersect the render window. Sets identityClip to the source then.
+    bool isMaskMixIdentity(const IsIdentityArguments& args, Clip*& identityClip) const;
 
     // Returns true if |paramName| is the name of a parameter that influences the
     // value of the SupportsOpenGLRender & SupportsTiles properties.
     bool paramEffectsOpenGLAndTileSupport(const std::string& paramName);
 
     // Sets SupportsOpenGLRender & SupportsTiles properties based on the
-    // values of premult and enableGPU parameters.
+    // values of premult and enableGPU parameters, the mix and the mask (renderGPU() applies neither).
     void setSupportsOpenGLAndTileInfo();
     void setSupportsOpenGLAndTileInfoAtTime(double time);
 
@@ -69,7 +89,7 @@ protected:
     // - checkCopyImage(): a float RGBA, RGB or Alpha image (copyPixelData()).
     // - checkSameImages(): the source and output images have the same depth and components (setupAndCopy()).
     // - checkRenderWindow(): the render window is in the image (bounds).
-    // - checkProcessorComponents(): an RGBA or RGB image, the images that OCIOProcessor takes (apply()).
+    // (OCIOProcessor::preProcess() checks that the image that apply() processes is RGBA or RGB.)
     void checkRenderImages(BitDepthEnum srcBitDepth,
                            PixelComponentEnum srcComponents,
                            BitDepthEnum dstBitDepth,
@@ -82,7 +102,6 @@ protected:
                          BitDepthEnum dstBitDepth,
                          PixelComponentEnum dstComponents);
     void checkRenderWindow(const OfxRectI& renderWindow, const OfxRectI& bounds);
-    void checkProcessorComponents(PixelComponentEnum components);
 
     // The processor that makeProcessor() returns, or, if it throws a std::runtime_error (an OCIO::Exception is one;
     // not OFX::Exception::Suite), persistentErrorAndThrow() with its message.
@@ -96,8 +115,97 @@ protected:
         }
     }
 
+    // do not need to delete these, the ImageEffect is managing them for us
+    Clip* _dstClip;
+    Clip* _srcClip; // (nullptr in the generator context)
+    Clip* _maskClip; // (nullptr without maskMix)
+    DoubleParam* _mix; // (nullptr without maskMix)
+    BooleanParam* _maskApply; // (nullptr without maskMix, or if the host has no kParamMaskApply)
+    BooleanParam* _maskInvert; // (nullptr without maskMix)
+
 private:
-    void setSupportsOpenGLAndTileInfo_internal(bool premult, bool enableGPU);
+    void setSupportsOpenGLAndTileInfo_internal(bool premult, bool enableGPU, bool maskMix);
+
+    // Is the mask applied (connected, and "Apply mask" checked, if the host has it), at time, or now without a time?
+    // keyed: also if "Apply mask" has keys (the OpenGL render support, an instance property, holds at every time).
+    bool maskApplied(std::optional<double> time, bool keyed = false) const;
+    // Does the render mix with the source (Mix is not 1) or apply the mask? keyed: also if Mix has keys (see maskApplied()).
+    bool maskMixActive(std::optional<double> time, bool keyed) const;
+
+#if defined(OFX_SUPPORTS_OPENGLRENDER)
+    /* The purpose of this action is to allow a plugin to set up any data it may need
+       to do OpenGL rendering in an instance. */
+    virtual void* contextAttached(bool createContextData) OVERRIDE FINAL;
+    /* The purpose of this action is to allow a plugin to deallocate any resource
+       allocated in \ref ::kOfxActionOpenGLContextAttached just before the host
+       decouples a plugin from an OpenGL context. */
+    virtual void contextDetached(void* contextData) OVERRIDE FINAL;
+
+    void renderGPU(const RenderArguments& args);
+#endif
+
+    // Copies the render window of the source to the destination: unpremultiplied (unpremult), or premultiplied
+    // (premult) and, if maskMixOrig is not nullptr (only with the mask and mix params), masked and mixed with
+    // maskMixOrig, the source image; or as is.
+    void copyPixelData(bool unpremult,
+                       bool premult,
+                       const Image* maskMixOrig,
+                       double time,
+                       const OfxRectI& renderWindow,
+                       const OfxPointD& renderScale,
+                       const void* srcPixelData,
+                       const OfxRectI& srcBounds,
+                       PixelComponentEnum srcPixelComponents,
+                       int srcPixelComponentCount,
+                       BitDepthEnum srcBitDepth,
+                       int srcRowBytes,
+                       void* dstPixelData,
+                       const OfxRectI& dstBounds,
+                       PixelComponentEnum dstPixelComponents,
+                       int dstPixelComponentCount,
+                       BitDepthEnum dstBitDepth,
+                       int dstRowBytes);
+
+    // copyPixelData() with Copier<4>, Copier<3> or Copier<1>, for an RGBA, RGB or Alpha destination
+    template <template <int> class Copier>
+    void copyWith(double time,
+                  const Image* maskMixOrig,
+                  const OfxRectI& renderWindow,
+                  const OfxPointD& renderScale,
+                  const void* srcPixelData,
+                  const OfxRectI& srcBounds,
+                  PixelComponentEnum srcPixelComponents,
+                  int srcPixelComponentCount,
+                  BitDepthEnum srcBitDepth,
+                  int srcRowBytes,
+                  void* dstPixelData,
+                  const OfxRectI& dstBounds,
+                  PixelComponentEnum dstPixelComponents,
+                  int dstPixelComponentCount,
+                  BitDepthEnum dstBitDepth,
+                  int dstRowBytes);
+
+    // set up and run a copy processor (with the mix and the mask if maskMixOrig is not nullptr)
+    void setupAndCopy(PixelProcessorFilterBase& processor,
+                      double time,
+                      const Image* maskMixOrig,
+                      const OfxRectI& renderWindow,
+                      const OfxPointD& renderScale,
+                      const void* srcPixelData,
+                      const OfxRectI& srcBounds,
+                      PixelComponentEnum srcPixelComponents,
+                      int srcPixelComponentCount,
+                      BitDepthEnum srcPixelDepth,
+                      int srcRowBytes,
+                      void* dstPixelData,
+                      const OfxRectI& dstBounds,
+                      PixelComponentEnum dstPixelComponents,
+                      int dstPixelComponentCount,
+                      BitDepthEnum dstPixelDepth,
+                      int dstRowBytes);
+
+    // applies getProcessor(time) to the float image pixelData, in place
+    void apply(double time, const OfxRectI& renderWindow, const OfxPointD& renderScale, float* pixelData, const OfxRectI& bounds, PixelComponentEnum pixelComponents, int pixelComponentCount, int rowBytes);
 
     BooleanParam* _premult;
     BooleanParam* _premultSet;
@@ -105,6 +213,7 @@ private:
 
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     BooleanParam* _enableGPU;
+    OCIOOpenGLContextData* _openGLContextData; // (OpenGL-only) - the single openGL context, in case the host does not support kNatronOfxImageEffectPropOpenGLContextData
 #endif
 };
 

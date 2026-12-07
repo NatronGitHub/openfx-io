@@ -499,6 +499,8 @@ if(TARGET io_tests_ofx)
   io_test_program(ocio_cdl_test OFX SOURCES ${T}/ocio_cdl_test.cpp ${_io_ocio_cdl_srcs}
                   DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
   io_test(test-ocio-cdl ENV "${_io_ocio_env}" COMMAND ocio_cdl_test)
+  # the same in a host with OpenGL render: the OpenGL render support follows Mix and the Mask
+  io_test(test-ocio-cdl-gl ENV "${_io_ocio_env}" OFX14_GL=1 COMMAND ocio_cdl_test)
 
   # test-ocio-filetransform: OCIOFileTransform's CCC Id param, with AddressSanitizer
   set(_io_srcs ${_io_ocio_cdl_srcs})

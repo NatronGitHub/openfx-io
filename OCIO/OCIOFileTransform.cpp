@@ -35,19 +35,16 @@
 #ifdef DEBUG
 #include <cstdio>
 #endif
-#include <memory>
 #include <stdexcept> // std::runtime_error
 #include <tuple> // std::tie
 
 #include "GenericOCIO.h"
 #include "IOUtility.h"
 #include "OCIOPluginBase.h"
+#include "ofxsMaskMix.h"
 #include "OCIOProcessorCache.h"
 #include "ofxNatron.h"
-#include "ofxsCoords.h"
-#include "ofxsCopier.h"
 #include "ofxsMacros.h"
-#include "ofxsProcessing.H"
 #include "ofxsThreadSuite.h"
 
 namespace OCIO = OCIO_NAMESPACE;
@@ -119,17 +116,12 @@ public:
     virtual ~OCIOFileTransformPlugin();
 
 private:
-    /* Override the render */
-    virtual void render(const RenderArguments& args) OVERRIDE FINAL;
-
     /* override is identity */
     virtual bool isIdentity(const IsIdentityArguments& args, Clip*& identityClip, double& identityTime, int& view, std::string& plane) OVERRIDE FINAL;
 
     /* override changedParam */
     virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
 
-    /* override changed clip */
-    virtual void changedClip(const InstanceChangedArgs& args, const string& clipName) OVERRIDE FINAL;
 
     // override the rod call
     // virtual bool getRegionOfDefinition(const RegionOfDefinitionArguments &args, OfxRectD &rod) OVERRIDE FINAL;
@@ -137,104 +129,17 @@ private:
     // override the roi call
     // virtual void getRegionsOfInterest(const RegionsOfInterestArguments &args, RegionOfInterestSetter &rois) OVERRIDE FINAL;
 
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    /* The purpose of this action is to allow a plugin to set up any data it may need
-       to do OpenGL rendering in an instance. */
-    virtual void* contextAttached(bool createContextData) OVERRIDE FINAL;
-    /* The purpose of this action is to allow a plugin to deallocate any resource
-       allocated in \ref ::kOfxActionOpenGLContextAttached just before the host
-       decouples a plugin from an OpenGL context. */
-    virtual void contextDetached(void* contextData) OVERRIDE FINAL;
-
-    void renderGPU(const RenderArguments& args);
-#endif
-
-    OCIO::ConstProcessorRcPtr getProcessor(OfxTime time);
+    virtual OCIO::ConstProcessorRcPtr getProcessor(OfxTime time) OVERRIDE FINAL;
 
     void updateCCCId();
 
-    void copyPixelData(bool unpremult,
-                       bool premult,
-                       bool maskmix,
-                       double time,
-                       const OfxRectI& renderWindow,
-                       const OfxPointD& renderScale,
-                       const void* srcPixelData,
-                       const OfxRectI& srcBounds,
-                       PixelComponentEnum srcPixelComponents,
-                       int srcPixelComponentCount,
-                       BitDepthEnum srcBitDepth,
-                       int srcRowBytes,
-                       Image* dstImg)
-    {
-        void* dstPixelData;
-        OfxRectI dstBounds;
-        PixelComponentEnum dstPixelComponents;
-        BitDepthEnum dstBitDepth;
-        int dstRowBytes;
-
-        getImageData(dstImg, &dstPixelData, &dstBounds, &dstPixelComponents, &dstBitDepth, &dstRowBytes);
-        int dstPixelComponentCount = dstImg->getPixelComponentCount();
-        copyPixelData(unpremult,
-                      premult,
-                      maskmix,
-                      time,
-                      renderWindow, renderScale,
-                      srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
-                      dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-    }
-
-    void copyPixelData(bool unpremult,
-                       bool premult,
-                       bool maskmix,
-                       double time,
-                       const OfxRectI& renderWindow,
-                       const OfxPointD& renderScale,
-                       const void* srcPixelData,
-                       const OfxRectI& srcBounds,
-                       PixelComponentEnum srcPixelComponents,
-                       int srcPixelComponentCount,
-                       BitDepthEnum srcPixelDepth,
-                       int srcRowBytes,
-                       void* dstPixelData,
-                       const OfxRectI& dstBounds,
-                       PixelComponentEnum dstPixelComponents,
-                       int dstPixelComponentCount,
-                       BitDepthEnum dstBitDepth,
-                       int dstRowBytes);
-
-    void apply(double time, const OfxRectI& renderWindow, const OfxPointD& renderScale, float* pixelData, const OfxRectI& bounds, PixelComponentEnum pixelComponents, int pixelComponentCount, int rowBytes);
-
-    void setupAndCopy(PixelProcessorFilterBase& processor,
-                      double time,
-                      const OfxRectI& renderWindow,
-                      const OfxPointD& renderScale,
-                      const void* srcPixelData,
-                      const OfxRectI& srcBounds,
-                      PixelComponentEnum srcPixelComponents,
-                      int srcPixelComponentCount,
-                      BitDepthEnum srcPixelDepth,
-                      int srcRowBytes,
-                      void* dstPixelData,
-                      const OfxRectI& dstBounds,
-                      PixelComponentEnum dstPixelComponents,
-                      int dstPixelComponentCount,
-                      BitDepthEnum dstPixelDepth,
-                      int dstRowBytes);
-
 private:
     // do not need to delete these, the ImageEffect is managing them for us
-    Clip* _dstClip;
-    Clip* _srcClip;
-    Clip* _maskClip;
     StringParam* _file;
     IntParam* _version;
     StringParam* _cccid;
     ChoiceParam* _direction;
     ChoiceParam* _interpolation;
-    DoubleParam* _mix;
-    BooleanParam* _maskApply;
-    BooleanParam* _maskInvert;
 
     // everything that the processor depends on
     struct ProcKey {
@@ -250,44 +155,22 @@ private:
     };
     OCIOProcessorCache<ProcKey> _procCache; // (render threads)
 
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    OCIOOpenGLContextData* _openGLContextData; // (OpenGL-only) - the single openGL context, in case the host does not support kNatronOfxImageEffectPropOpenGLContextData
-#endif
 };
 
 OCIOFileTransformPlugin::OCIOFileTransformPlugin(OfxImageEffectHandle handle)
-    : OCIOPluginBase(handle)
-    , _dstClip(NULL)
-    , _srcClip(NULL)
-    , _maskClip(NULL)
+    : OCIOPluginBase(handle, /*maskMix=*/true)
     , _file(NULL)
     , _version(NULL)
     , _cccid(NULL)
     , _direction(NULL)
     , _interpolation(NULL)
-    , _mix(NULL)
-    , _maskApply(NULL)
-    , _maskInvert(NULL)
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    , _openGLContextData(NULL)
-#endif
 {
-    _dstClip = fetchClip(kOfxImageEffectOutputClipName);
-    assert(_dstClip && (!_dstClip->isConnected() || _dstClip->getPixelComponents() == ePixelComponentRGBA || _dstClip->getPixelComponents() == ePixelComponentRGB));
-    _srcClip = getContext() == eContextGenerator ? NULL : fetchClip(kOfxImageEffectSimpleSourceClipName);
-    assert((!_srcClip && getContext() == eContextGenerator) || (_srcClip && (!_srcClip->isConnected() || _srcClip->getPixelComponents() == ePixelComponentRGBA || _srcClip->getPixelComponents() == ePixelComponentRGB)));
-    _maskClip = fetchClip(getContext() == eContextPaint ? "Brush" : "Mask");
-    assert(!_maskClip || !_maskClip->isConnected() || _maskClip->getPixelComponents() == ePixelComponentAlpha);
     _file = fetchStringParam(kParamFile);
     _version = fetchIntParam(kParamVersion);
     _cccid = fetchStringParam(kParamCCCID);
     _direction = fetchChoiceParam(kParamDirection);
     _interpolation = fetchChoiceParam(kParamInterpolation);
     assert(_file && _version && _cccid && _direction && _interpolation);
-    _mix = fetchDoubleParam(kParamMix);
-    _maskApply = paramExists(kParamMaskApply) ? fetchBooleanParam(kParamMaskApply) : 0;
-    _maskInvert = fetchBooleanParam(kParamMaskInvert);
-    assert(_mix && _maskInvert);
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     setSupportsOpenGLAndTileInfo();
 #endif
@@ -298,143 +181,6 @@ OCIOFileTransformPlugin::OCIOFileTransformPlugin(OfxImageEffectHandle handle)
 OCIOFileTransformPlugin::~OCIOFileTransformPlugin()
 {
 }
-
-/* set up and run a copy processor */
-void
-OCIOFileTransformPlugin::setupAndCopy(PixelProcessorFilterBase& processor,
-                                      double time,
-                                      const OfxRectI& renderWindow,
-                                      const OfxPointD& renderScale,
-                                      const void* srcPixelData,
-                                      const OfxRectI& srcBounds,
-                                      PixelComponentEnum srcPixelComponents,
-                                      int srcPixelComponentCount,
-                                      BitDepthEnum srcPixelDepth,
-                                      int srcRowBytes,
-                                      void* dstPixelData,
-                                      const OfxRectI& dstBounds,
-                                      PixelComponentEnum dstPixelComponents,
-                                      int dstPixelComponentCount,
-                                      BitDepthEnum dstPixelDepth,
-                                      int dstRowBytes)
-{
-    assert(srcPixelData && dstPixelData);
-
-    checkSameImages(srcPixelDepth, srcPixelComponents, dstPixelDepth, dstPixelComponents);
-
-    std::unique_ptr<const Image> orig((_srcClip && _srcClip->isConnected()) ? _srcClip->fetchImage(time) : nullptr);
-
-    bool doMasking = ((!_maskApply || _maskApply->getValueAtTime(time)) && _maskClip && _maskClip->isConnected());
-    std::unique_ptr<const Image> mask(doMasking ? _maskClip->fetchImage(time) : nullptr);
-    if (doMasking) {
-        bool maskInvert;
-        _maskInvert->getValueAtTime(time, maskInvert);
-        processor.doMasking(true);
-        processor.setMaskImg(mask.get(), maskInvert);
-    }
-
-    // set the images
-    assert(orig.get() && dstPixelData && srcPixelData);
-    processor.setOrigImg(orig.get());
-    processor.setDstImg(dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstPixelDepth, dstRowBytes);
-    processor.setSrcImg(srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, 0);
-
-    // set the render window
-    processor.setRenderWindow(renderWindow, renderScale);
-
-    bool premult;
-    int premultChannel;
-    getPremultAndPremultChannelAtTime(time, premult, premultChannel);
-    double mix;
-    _mix->getValueAtTime(time, mix);
-    processor.setPremultMaskMix(premult, premultChannel, mix);
-
-    // Call the base class process member, this will call the derived templated process code
-    processor.process();
-}
-
-void
-OCIOFileTransformPlugin::copyPixelData(bool unpremult,
-                                       bool premult,
-                                       bool maskmix,
-                                       double time,
-                                       const OfxRectI& renderWindow,
-                                       const OfxPointD& renderScale,
-                                       const void* srcPixelData,
-                                       const OfxRectI& srcBounds,
-                                       PixelComponentEnum srcPixelComponents,
-                                       int srcPixelComponentCount,
-                                       BitDepthEnum srcBitDepth,
-                                       int srcRowBytes,
-                                       void* dstPixelData,
-                                       const OfxRectI& dstBounds,
-                                       PixelComponentEnum dstPixelComponents,
-                                       int dstPixelComponentCount,
-                                       BitDepthEnum dstBitDepth,
-                                       int dstRowBytes)
-{
-    assert(srcPixelData && dstPixelData);
-    // do the rendering
-    checkCopyImage(dstBitDepth, dstPixelComponents);
-    if (!unpremult && !premult && !maskmix) {
-        copyPixels(*this, renderWindow, renderScale,
-                   srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
-                   dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-    } else if (unpremult && !premult && !maskmix) {
-        if (dstPixelComponents == ePixelComponentRGBA) {
-            PixelCopierUnPremult<float, 4, 1, float, 4, 1> fred(*this);
-            setupAndCopy(fred, time, renderWindow, renderScale,
-                         srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
-                         dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-        } else if (dstPixelComponents == ePixelComponentRGB) {
-            PixelCopierUnPremult<float, 3, 1, float, 3, 1> fred(*this);
-            setupAndCopy(fred, time, renderWindow, renderScale,
-                         srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
-                         dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-        } else if (dstPixelComponents == ePixelComponentAlpha) {
-            PixelCopierUnPremult<float, 1, 1, float, 1, 1> fred(*this);
-            setupAndCopy(fred, time, renderWindow, renderScale,
-                         srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
-                         dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-        } // switch
-    } else if (!unpremult && !premult && maskmix) {
-        if (dstPixelComponents == ePixelComponentRGBA) {
-            PixelCopierMaskMix<float, 4, 1, true> fred(*this);
-            setupAndCopy(fred, time, renderWindow, renderScale,
-                         srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
-                         dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-        } else if (dstPixelComponents == ePixelComponentRGB) {
-            PixelCopierMaskMix<float, 3, 1, true> fred(*this);
-            setupAndCopy(fred, time, renderWindow, renderScale,
-                         srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
-                         dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-        } else if (dstPixelComponents == ePixelComponentAlpha) {
-            PixelCopierMaskMix<float, 1, 1, true> fred(*this);
-            setupAndCopy(fred, time, renderWindow, renderScale,
-                         srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
-                         dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-        } // switch
-    } else if (!unpremult && premult && maskmix) {
-        if (dstPixelComponents == ePixelComponentRGBA) {
-            PixelCopierPremultMaskMix<float, 4, 1, float, 4, 1> fred(*this);
-            setupAndCopy(fred, time, renderWindow, renderScale,
-                         srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
-                         dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-        } else if (dstPixelComponents == ePixelComponentRGB) {
-            PixelCopierPremultMaskMix<float, 3, 1, float, 3, 1> fred(*this);
-            setupAndCopy(fred, time, renderWindow, renderScale,
-                         srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
-                         dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-        } else if (dstPixelComponents == ePixelComponentAlpha) {
-            PixelCopierPremultMaskMix<float, 1, 1, float, 1, 1> fred(*this);
-            setupAndCopy(fred, time, renderWindow, renderScale,
-                         srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcBitDepth, srcRowBytes,
-                         dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-        } // switch
-    } else {
-        assert(false); // should never happen
-    }
-} // OCIOFileTransformPlugin::copyPixelData
 
 OCIO::ConstProcessorRcPtr
 OCIOFileTransformPlugin::getProcessor(OfxTime time)
@@ -497,235 +243,6 @@ OCIOFileTransformPlugin::getProcessor(OfxTime time)
     });
 } // getProcessor
 
-void
-OCIOFileTransformPlugin::apply(double time,
-                               const OfxRectI& renderWindow,
-                               const OfxPointD& renderScale,
-                               float* pixelData,
-                               const OfxRectI& bounds,
-                               PixelComponentEnum pixelComponents,
-                               int pixelComponentCount,
-                               int rowBytes)
-{
-    checkRenderWindow(renderWindow, bounds);
-    checkProcessorComponents(pixelComponents);
-
-    OCIOProcessor processor(*this);
-    // set the images
-    processor.setDstImg(pixelData, bounds, pixelComponents, pixelComponentCount, eBitDepthFloat, rowBytes);
-
-    // set the render window
-    processor.setRenderWindow(renderWindow, renderScale);
-
-    processor.setProcessor(getProcessor(time));
-
-    // Call the base class process member, this will call the derived templated process code
-    processor.process();
-}
-
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-
-/*
- * Action called when an effect has just been attached to an OpenGL
- * context.
- *
- * The purpose of this action is to allow a plugin to set up any data it may need
- * to do OpenGL rendering in an instance. For example...
- *  - allocate a lookup table on a GPU,
- *  - create an openCL or CUDA context that is bound to the host's OpenGL
- *    context so it can share buffers.
- */
-void*
-OCIOFileTransformPlugin::contextAttached(bool createContextData)
-{
-#ifdef DEBUG
-    if (getImageEffectHostDescription()->isNatron && !createContextData) {
-        std::printf("ERROR: Natron did not ask to create context data\n");
-    }
-#endif
-    if (createContextData) {
-        // This will load OpenGL functions the first time it is executed (thread-safe)
-        return new OCIOOpenGLContextData;
-    } else {
-        if (_openGLContextData) {
-#ifdef DEBUG
-            std::printf("ERROR: contextAttached() called but context already attached\n");
-#endif
-            contextDetached(NULL);
-        }
-        _openGLContextData = new OCIOOpenGLContextData;
-    }
-
-    return NULL;
-}
-
-/*
- * Action called when an effect is about to be detached from an
- * OpenGL context
- *
- * The purpose of this action is to allow a plugin to deallocate any resource
- * allocated in \ref ::kOfxActionOpenGLContextAttached just before the host
- * decouples a plugin from an OpenGL context.
- * The host must call this with the same OpenGL context active as it
- * called with the corresponding ::kOfxActionOpenGLContextAttached.
- */
-void
-OCIOFileTransformPlugin::contextDetached(void* contextData)
-{
-    if (contextData) {
-        OCIOOpenGLContextData* myData = (OCIOOpenGLContextData*)contextData;
-        delete myData;
-    } else {
-        if (!_openGLContextData) {
-#ifdef DEBUG
-            std::printf("ERROR: contextDetached() called but no context attached\n");
-#endif
-        }
-        delete _openGLContextData;
-        _openGLContextData = NULL;
-    }
-}
-
-void
-OCIOFileTransformPlugin::renderGPU(const RenderArguments& args)
-{
-    std::unique_ptr<Texture> srcImg(_srcClip->loadTexture(args.time));
-    if (!srcImg.get()) {
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
-    }
-
-    checkBadRenderScaleOrField(srcImg, args);
-
-    std::unique_ptr<Texture> dstImg(_dstClip->loadTexture(args.time));
-    if (!dstImg.get()) {
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
-    }
-    checkBadRenderScaleOrField(dstImg, args);
-
-    BitDepthEnum srcBitDepth = srcImg->getPixelDepth();
-    PixelComponentEnum srcComponents = srcImg->getPixelComponents();
-    BitDepthEnum dstBitDepth = dstImg->getPixelDepth();
-    PixelComponentEnum dstComponents = dstImg->getPixelComponents();
-    OfxRectI dstBounds = dstImg->getBounds();
-    checkRenderImages(srcBitDepth, srcComponents, dstBitDepth, dstComponents, args.renderWindow, dstBounds);
-
-    OCIOOpenGLContextData* contextData = NULL;
-    if (getImageEffectHostDescription()->isNatron && !args.openGLContextData) {
-#ifdef DEBUG
-        std::printf("ERROR: Natron did not provide the contextData pointer to the OpenGL render func.\n");
-#endif
-    }
-    if (args.openGLContextData) {
-        // host provided kNatronOfxImageEffectPropOpenGLContextData,
-        // which was returned by kOfxActionOpenGLContextAttached
-        contextData = (OCIOOpenGLContextData*)args.openGLContextData;
-    } else {
-        if (!_openGLContextData) {
-            // Sony Catalyst Edit never calls kOfxActionOpenGLContextAttached
-#ifdef DEBUG
-            std::printf(("ERROR: OpenGL render() called without calling contextAttached() first. Calling it now.\n"));
-#endif
-            contextAttached(false);
-            assert(_openGLContextData);
-        }
-        contextData = _openGLContextData;
-    }
-    if (!contextData) {
-        throwSuiteStatusException(kOfxStatFailed);
-    }
-
-    OCIO::ConstProcessorRcPtr proc = getProcessor(args.time);
-    assert(proc);
-
-    GenericOCIO::applyGL(srcImg.get(), proc, contextData);
-} // renderGPU
-
-#endif // defined(OFX_SUPPORTS_OPENGLRENDER)
-
-/* Override the render */
-void
-OCIOFileTransformPlugin::render(const RenderArguments& args)
-{
-    if (!_srcClip) {
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
-    }
-    if (!_dstClip) {
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
-    }
-    assert(_srcClip && _dstClip);
-
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    if (args.openGLEnabled) {
-        renderGPU(args);
-
-        return;
-    }
-#endif
-
-    std::unique_ptr<const Image> srcImg(_srcClip->fetchImage(args.time));
-    if (!srcImg.get()) {
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
-    }
-    checkBadRenderScaleOrField(srcImg, args);
-
-    BitDepthEnum srcBitDepth = srcImg->getPixelDepth();
-    PixelComponentEnum srcComponents = srcImg->getPixelComponents();
-
-    if (!_dstClip) {
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
-    }
-    assert(_dstClip);
-    std::unique_ptr<Image> dstImg(_dstClip->fetchImage(args.time));
-    if (!dstImg.get()) {
-        throwSuiteStatusException(kOfxStatFailed);
-
-        return;
-    }
-    checkBadRenderScaleOrField(dstImg, args);
-
-    BitDepthEnum dstBitDepth = dstImg->getPixelDepth();
-    PixelComponentEnum dstComponents = dstImg->getPixelComponents();
-    OfxRectI dstBounds = dstImg->getBounds();
-    checkRenderImages(srcBitDepth, srcComponents, dstBitDepth, dstComponents, args.renderWindow, dstBounds);
-
-    const void* srcPixelData = NULL;
-    OfxRectI bounds;
-    PixelComponentEnum pixelComponents;
-    BitDepthEnum bitDepth;
-    int srcRowBytes;
-    getImageData(srcImg.get(), &srcPixelData, &bounds, &pixelComponents, &bitDepth, &srcRowBytes);
-    int pixelComponentCount = srcImg->getPixelComponentCount();
-
-    // allocate temporary image
-    int pixelBytes = pixelComponentCount * getComponentBytes(srcBitDepth);
-    int tmpRowBytes = (args.renderWindow.x2 - args.renderWindow.x1) * pixelBytes;
-    size_t memSize = (size_t)(args.renderWindow.y2 - args.renderWindow.y1) * (size_t)tmpRowBytes;
-    ImageMemory mem(memSize, this);
-    float* tmpPixelData = (float*)mem.lock();
-    bool premult = getPremultValueAtTime(args.time);
-
-    // copy renderWindow to the temporary image
-    copyPixelData(premult, false, false, args.time, args.renderWindow, args.renderScale, srcPixelData, bounds, pixelComponents, pixelComponentCount, bitDepth, srcRowBytes, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, bitDepth, tmpRowBytes);
-
-    /// do the color-space conversion
-    apply(args.time, args.renderWindow, args.renderScale, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, tmpRowBytes);
-
-    // copy the color-converted window
-    copyPixelData(false, premult, true, args.time, args.renderWindow, args.renderScale, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, bitDepth, tmpRowBytes, dstImg.get());
-} // OCIOFileTransformPlugin::render
-
 bool
 OCIOFileTransformPlugin::isIdentity(const IsIdentityArguments& args,
                                     Clip*& identityClip,
@@ -741,32 +258,7 @@ OCIOFileTransformPlugin::isIdentity(const IsIdentityArguments& args,
         return true;
     }
 
-    double mix;
-    _mix->getValueAtTime(args.time, mix);
-
-    if (mix == 0.) {
-        identityClip = _srcClip;
-
-        return true;
-    }
-
-    bool doMasking = ((!_maskApply || _maskApply->getValueAtTime(args.time)) && _maskClip && _maskClip->isConnected());
-    if (doMasking) {
-        bool maskInvert;
-        _maskInvert->getValueAtTime(args.time, maskInvert);
-        if (!maskInvert) {
-            OfxRectI maskRoD;
-            Coords::toPixelEnclosing(_maskClip->getRegionOfDefinition(args.time), args.renderScale, _maskClip->getPixelAspectRatio(), &maskRoD);
-            // effect is identity if the renderWindow doesn't intersect the mask RoD
-            if (!Coords::rectIntersection<OfxRectI>(args.renderWindow, maskRoD, 0)) {
-                identityClip = _srcClip;
-
-                return true;
-            }
-        }
-    }
-
-    return false;
+    return isMaskMixIdentity(args, identityClip);
 }
 
 void
@@ -803,15 +295,6 @@ OCIOFileTransformPlugin::changedParam(const InstanceChangedArgs& args,
     } else if (paramEffectsOpenGLAndTileSupport(paramName)) {
         setSupportsOpenGLAndTileInfoAtTime(args.time);
 #endif
-    }
-}
-
-void
-OCIOFileTransformPlugin::changedClip(const InstanceChangedArgs& args,
-                                     const string& clipName)
-{
-    if ((clipName == kOfxImageEffectSimpleSourceClipName) && _srcClip && (args.reason == eChangeUserEdit)) {
-        changedSrcClip(_srcClip);
     }
 }
 
