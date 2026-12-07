@@ -8,7 +8,11 @@
 #   - with FFMPEG_READ_TEST_STRICT=1, it fails, with one "FAIL: unexpected skip" line per skipped section;
 #   - with FFMPEG_READ_TEST_STRICT=1 and FFMPEG_READ_TEST_EXPECTED_SKIPS matching every reason, it passes, and a
 #     pattern that matches only one reason (the harness's) fails the others;
-#   - an invalid FFMPEG_READ_TEST_EXPECTED_SKIPS is an error (exit status 2), reported once.
+#   - an invalid FFMPEG_READ_TEST_EXPECTED_SKIPS is an error (exit status 2), reported once;
+#   - each part (run_ffmpeg_read_test.sh PART, the ctest tests test-ffmpeg-read-PART, names [a-z0-9-]+ as CMake reads
+#     them) passes, and together they skip as many sections as the whole run: every section that skips here (all but
+#     the checks that need no clip) is in one part, and only one (outside the parts, it would run in each of them,
+#     and a part whose name CMake would not read would not run); an unknown part is an error (exit status 2).
 # FFMPEG_READ_TEST_BIN is a stub: it exits with status 77 on the AV1 clip, and passes the checks that need no clip
 # (FFmpegFile::isImageFile()).
 #
@@ -49,14 +53,19 @@ EOF
 chmod +x "$work/bin/ffmpeg" "$work/bin/ffprobe" "$work/bin/harness"
 
 rc=0
-# run NAME EXPECTED_STATUS [VAR=VALUE...]: runs run_ffmpeg_read_test.sh with the stubs and VAR=VALUE; its output is in
-# $work/NAME.log
+# run NAME EXPECTED_STATUS [VAR=VALUE...] [-- PART]: runs run_ffmpeg_read_test.sh [PART] with the stubs and VAR=VALUE;
+# its output is in $work/NAME.log
 run() {
-    local name="$1" expected="$2" status=0
+    local name="$1" expected="$2" status=0 vars=()
     shift 2
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do
+        vars+=("$1")
+        shift
+    done
+    [ $# -eq 0 ] || shift
     env -u FFMPEG_READ_TEST_STRICT -u FFMPEG_READ_TEST_EXPECTED_SKIPS -u FFMPEG_READ_TEST_KEEP \
-        PATH="$work/bin:$PATH" FFMPEG_READ_TEST_BIN="$work/bin/harness" "$@" bash "$here/run_ffmpeg_read_test.sh" \
-        > "$work/$name.log" 2>&1 || status=$?
+        PATH="$work/bin:$PATH" FFMPEG_READ_TEST_BIN="$work/bin/harness" ${vars[@]+"${vars[@]}"} \
+        bash "$here/run_ffmpeg_read_test.sh" "$@" > "$work/$name.log" 2>&1 || status=$?
     if [ "$status" -ne "$expected" ]; then
         echo "FAIL: $name: exit status $status, expected $expected; its last lines:"
         tail -5 "$work/$name.log"
@@ -125,6 +134,28 @@ if run invalid 2 FFMPEG_READ_TEST_STRICT=1 'FFMPEG_READ_TEST_EXPECTED_SKIPS=(no 
         rc=1
     else
         echo "PASS: invalid: an invalid pattern is an error (exit status 2)"
+    fi
+fi
+# the parts: together, the sections of the whole run, each once
+parts=$(sed -n 's/^if part \([a-z0-9-][a-z0-9-]*\); then$/\1/p' "$here/run_ffmpeg_read_test.sh")
+total=0
+for p in $parts; do
+    if run "part-$p" 0 -- "$p"; then
+        total=$((total + $(count '^SKIPPED: ' "part-$p")))
+    fi
+done
+if [ -z "$parts" ] || [ "$total" -ne "$(count '^SKIPPED: ' default)" ]; then
+    echo "FAIL: parts: $total SKIPPED lines in the parts (${parts//$'\n'/ }), $(count '^SKIPPED: ' default) in the whole run"
+    rc=1
+else
+    echo "PASS: parts: $(echo "$parts" | wc -l | tr -d ' ') parts, $total sections not run, as in the whole run"
+fi
+if run unknown-part 2 -- no-such-part; then
+    if [ "$(count '^usage: ' unknown-part)" -ne 1 ]; then
+        echo "FAIL: unknown-part: no usage line"
+        rc=1
+    else
+        echo "PASS: unknown-part: an unknown part is an error (exit status 2)"
     fi
 fi
 exit "$rc"

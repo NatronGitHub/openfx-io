@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# make_paff_ramp.sh OUTDIR: makes the field-coded (PAFF) H.264 test files of test-ffmpeg in OUTDIR (tests/README.md,
+# make_paff_ramp.sh OUTDIR: makes the field-coded (PAFF) H.264 test files of test-ffmpeg-read-paff in OUTDIR (tests/README.md,
 # "Field-coded H.264 test files"), which the tests find through IO_TEST_PAFF_DIR (ctest: paff-assets in the build
 # directory). No encoder of the ffmpeg CLI writes field pictures (libx264 writes MBAFF), so they are made by the H.264
 # reference encoder, JM, which is downloaded and built here. Each is coded with every frame as two field pictures,

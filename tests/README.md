@@ -30,7 +30,7 @@ it links (e.g. `test-seexpr`, with the SeExpr of the build). The programs run in
 files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
 
 * `IO_TESTS_WITH_LIBRAW` (ON): the tests that link ReadOIIO also build its RAW support, when the bundle has it;
-* `IO_TESTS_TIMEOUT` (1800): the time limit of each test, in seconds (`test-ffmpeg`: twice as much);
+* `IO_TESTS_TIMEOUT` (1800): the time limit of each test, in seconds;
 * `IO_TESTS_SANITIZERS` (OFF): also `test-ofx14-scan-asan` (and `-full`), `test-exr-tsan`, `test-exr-ubsan`,
   `test-exr-multiplanar-tsan`, `test-exr-multiplanar-ubsan`, `test-writer-input-connect-ubsan-debug`, `test-oiio-layer-menu-tsan`, `test-oiio-threads-tsan`,
   `test-ocio-processor-cache-tsan` (and `-renders-tsan`), `test-exr-tsan-debug`, `test-reader-hooks-tsan-debug`,
@@ -53,7 +53,7 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
   the same tests without the purges while 3 threads render, so that the concurrent renders are checked on every pull
   request. On macOS, TSan ignores uninstrumented libraries (`ignore_noninstrumented_modules=1` by default on Darwin),
   so all the TSan tests run with MacPorts' libraries.
-* `IO_TEST_PAFF_DIR` (`paff-assets` in the tests build directory): the field-coded H.264 files of `test-ffmpeg`,
+* `IO_TEST_PAFF_DIR` (`paff-assets` in the tests build directory): the field-coded H.264 files of `test-ffmpeg-read-paff`,
   which `make_paff_ramp.sh` makes ("Field-coded H.264 test files" below); without them, its PAFF checks are skipped;
 * `IO_TESTS_TSAN_SUPPRESSIONS` (`tests/tsan.supp`): the ThreadSanitizer suppressions file of the TSan tests
   (`TSAN_OPTIONS=suppressions=...`); empty: none. For libraries built with TSan (CI's `linux-tsan`):
@@ -66,11 +66,11 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
   code that TSan sees), so on Linux the tests that need them run only against TSan-built libraries.
 
 `ctest --output-on-failure` shows the output of the failing tests only: `tests/ctest_skips.sh build` lists what all
-tests of the last run skipped (e.g. the sections of `test-ffmpeg` whose encoder is missing; CI runs it after ctest,
+tests of the last run skipped (e.g. the sections of `test-ffmpeg-read-*` whose encoder is missing; CI runs it after ctest,
 and adds one warning per test with skips). A test reports each part it does not run with a line that starts with
 `SKIP: ` or `SKIPPED: ` (after optional blanks), followed by what is not run and why; only those lines are counted, not
 summaries such as "3 plug-ins skipped". A line that starts with `NOTE: ` reports something to look at that skipped
-nothing (e.g. a control clip of `test-ffmpeg` that no longer shows its bug): `ctest_skips.sh` lists and counts notes
+nothing (e.g. a control clip of `test-ffmpeg-read-*` that no longer shows its bug): `ctest_skips.sh` lists and counts notes
 apart from the skips (a notice per test in CI), and they don't fail `FFMPEG_READ_TEST_STRICT=1`. A test that can never
 run on a platform is not registered there.
 
@@ -78,7 +78,7 @@ run on a platform is not registered there.
 (section 4b). The tests (ctest names, or the prefixes of the groups above):
 
 ```sh
-test-ffmpeg   # FFmpeg reader-core: frame-accuracy + seek validation
+test-ffmpeg-read # FFmpeg reader-core: frame-accuracy + seek validation (test-ffmpeg-read-PART: one test per part of run_ffmpeg_read_test.sh)
 test-ffmpeg-leaks-asan # the reader core frees what it allocates: LeakSanitizer on one clip (#519; Linux, IO_TESTS_SANITIZERS)
 test-ofx      # OFX entry-point + action tests (plugin code linked directly)
 test-render   # full WriteFFmpeg encode -> ReadFFmpeg decode round-trip
@@ -163,7 +163,7 @@ bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/
 ```
 
 Requires: a C++17 compiler, CMake, `pkg-config`, and dev libs for FFmpeg, OpenColorIO 2.x,
-OpenImageIO (+ `fmt`), plus the `ffmpeg` and `oiiotool` CLIs for the media harnesses (`test-ffmpeg`, a bash script, with
+OpenImageIO (+ `fmt`), plus the `ffmpeg` and `oiiotool` CLIs for the media harnesses (`test-ffmpeg-read-*`, a bash script, with
 `FFMPEG_READ_TEST_BIN`, required: the `ffmpeg_read_test` to run, which ctest sets, e.g.
 `build/tests/ffmpeg_read_test` by hand; `reader_window.sh`, which writes its files with both).
 
@@ -737,7 +737,7 @@ on macOS), or, on MS Windows, a sharing violation when the test opens the file w
 with the timecode 01:02:03:04 (a tmcd track, which the demuxer gives to the video stream) and one without; the Start Timecode
 param of a ReadFFmpeg instance must show the timecode of the file after each change of the file name (with, without,
 then with again), and be empty for the one without. The timecode found in MOV, Matroska and MXF files and in drop-frame
-MOV is checked by `test-ffmpeg` (`check_timecode`).
+MOV is checked by `test-ffmpeg-read-*` (`check_timecode`).
 
 `test-readffmpeg-info` (issue [#520](https://github.com/NatronGitHub/openfx-io/issues/520)) runs `ofx_render_test OUT
 --readffmpeg-info`: the ffmpeg CLI writes an interlaced MPEG-2 MOV at 30000/1001 fps with the drop-frame timecode
@@ -1687,7 +1687,15 @@ with the SeExpr of the CMake build), in the Filter context:
 
 It also passes when built with `-O3 -ffast-math` and with `-fsanitize=undefined,float-cast-overflow`.
 
-### 2. `test-ffmpeg` — FFmpeg reader core (direct coverage of the reader fixes)
+### 2. `test-ffmpeg-read-*` — FFmpeg reader core (direct coverage of the reader fixes)
+
+`run_ffmpeg_read_test.sh` groups its sections into parts (its `if part NAME; then` blocks), each a ctest test,
+`test-ffmpeg-read-NAME` (`containers`, `intra-refresh`, `damaged`, `damaged-runs-mkv`, `damaged-runs-other`, `misc`,
+`paff`, `formats`; tests/CMakeLists.txt reads the names, `[a-z0-9-]+`, from the script), from about 10 s (`formats`)
+to 3.5 minutes (`intra-refresh`) on a recent Mac. Each part makes its own clips in its own temporary directory, so
+they run in parallel under `ctest -j` (CI runs ctest with one job per core); the other tests share a `RESOURCE_LOCK`
+and still run one at a time, since several of them write the same files. `run_ffmpeg_read_test.sh PART` runs one
+part, and without an argument every part.
 
 `ffmpeg_read_test.cpp` links `FFmpeg/FFmpegFile.cpp` directly (plus `ofx_stubs.cpp`
 for the one Support symbol it references, `OFX::MultiThread::getNumCPUs`). It
@@ -2124,7 +2132,9 @@ checks the strict mode in a few seconds, with `ffmpeg`, `ffprobe` and harness st
 through the harness's exit status 77): the run must pass by default with at least today's number of skipped sections
 (so that a section that skips without a `SKIPPED` line is caught), fail with `FFMPEG_READ_TEST_STRICT=1` (one `FAIL`
 line per skip), pass when every reason is expected, fail the others when only the harness's is, and stop on an
-invalid expression.
+invalid expression. It also runs each part: together, they must skip as many sections as the whole run (so a section
+that skips under the stubs, i.e. all but the checks that need no clip, is caught if it is outside the parts, where it
+would run in every part, or in a part whose name CMake does not read), and an unknown part is an error.
 `test-ffmpeg-leaks-asan` ([`run_ffmpeg_leak_test.sh`](run_ffmpeg_leak_test.sh),
 [#519](https://github.com/NatronGitHub/openfx-io/issues/519); with `IO_TESTS_SANITIZERS`, on Linux only: Apple clang's
 AddressSanitizer has no LeakSanitizer, and MinGW has no sanitizer runtime) runs `ffmpeg_read_test_asan`, the harness
@@ -2164,15 +2174,15 @@ the PAFF checks with the H.264 reference encoder ([JM](https://vcgit.hhi.fraunho
 pinned commit, which git checks by content, and built with the C compiler): `paff_ramp.h264` (40 frames of the gray
 ramp, I and P fields), `paff_ramp_b.h264` (the same with B fields) and `paff_iref.h264` (120 frames whose I frames'
 second fields reference earlier fields). It takes about a minute, and needs https access to vcgit.hhi.fraunhofer.de.
-test-ffmpeg finds them in `IO_TEST_PAFF_DIR` (ctest sets it to the CMake cache variable of the same name, by default
+test-ffmpeg-read-paff finds them in `IO_TEST_PAFF_DIR` (ctest sets it to the CMake cache variable of the same name, by default
 `paff-assets` in the tests build directory); without them, the PAFF checks are skipped (a `SKIPPED:` line each, which
 `FFMPEG_READ_TEST_STRICT=1` fails). CI makes them before ctest, cached by the hash of the script (which holds the JM
 commit), and makes them again in weekly and dispatched runs; if that step fails, the other tests still run, and
-test-ffmpeg fails on the skips:
+test-ffmpeg-read-paff fails on the skips:
 
 ```
 bash tests/make_paff_ramp.sh build/tests/paff-assets
-ctest --test-dir build -R '^test-ffmpeg$'
+ctest --test-dir build -R '^test-ffmpeg-read-paff$'
 ```
 
 The structure of the files (field pictures, picture types, reference counts) comes from the encoder's configuration,
@@ -2372,8 +2382,8 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ofx_entrypoints_test.cpp`  | OFX C-ABI enumeration/identity unit test. |
 | `ffmpeg_read_test.cpp`      | Standalone FFmpeg reader-core harness (links `FFmpegFile.cpp`). |
 | `ofx_stubs.cpp`             | Minimal OFX Support stub (`getNumCPUs`) for the reader-core harness. |
-| `run_ffmpeg_read_test.sh`   | Generates known clips and runs the reader harness. |
-| `make_paff_ramp.sh`         | Makes the field-coded H.264 test files of test-ffmpeg with the H.264 reference encoder (JM) (see "Field-coded H.264 test files"). |
+| `run_ffmpeg_read_test.sh`   | Generates known clips and runs the reader harness, by part (`run_ffmpeg_read_test.sh [PART]`, ctest `test-ffmpeg-read-PART`). |
+| `make_paff_ramp.sh`         | Makes the field-coded H.264 test files of test-ffmpeg-read-paff with the H.264 reference encoder (JM) (see "Field-coded H.264 test files"). |
 | `run_ffmpeg_leak_test.sh`   | Runs the AddressSanitizer reader harness on one clip with LeakSanitizer on (`test-ffmpeg-leaks-asan`, Linux, #519). |
 | `tsan.supp`                 | ThreadSanitizer suppressions of the `*-tsan` tests (`IO_TESTS_TSAN_SUPPRESSIONS`): races ordered by uninstrumented libraries, each with its reason and what it hides. |
 | `tsan-libs.supp`            | ThreadSanitizer suppressions of the `*-tsan` tests against libraries built with TSan (CI's `linux-tsan`): races inside them that a newer upstream release fixes, each with the upstream fix and what it hides. |
@@ -2387,7 +2397,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `hostdemo/hang.sh`          | Writes the native stacks of a hung test program with gdb or lldb, then kills it (sourced by `run.sh`, `reader_window.sh` and `raw_unload.sh`, #244). |
 | `CMakeLists.txt`            | The test programs and their runs, as ctest tests of the CMake build (`test-*`), and the `bench-exr` target. |
 | `run_test.cmake`            | ctest helper: empties a work directory, then runs a test program (`test-exr`, `test-ofx14`, ...). |
-| `ctest_skips.sh`            | Lists the `SKIP: `/`SKIPPED: ` lines (and, apart, the `NOTE: ` lines) of all tests of the last ctest run (`ctest_skips.sh build`), which `ctest --output-on-failure` hides, e.g. the sections of `test-ffmpeg` without their encoder; CI runs it after ctest (#309). |
+| `ctest_skips.sh`            | Lists the `SKIP: `/`SKIPPED: ` lines (and, apart, the `NOTE: ` lines) of all tests of the last ctest run (`ctest_skips.sh build`), which `ctest --output-on-failure` hides, e.g. the sections of `test-ffmpeg-read-*` without their encoder; CI runs it after ctest (#309). |
 
 ## Notes / limitations
 

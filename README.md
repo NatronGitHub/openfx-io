@@ -226,7 +226,7 @@ See the [CI workflow](.github/workflows/ci.yml) for the complete package lists a
 - **macOS**: CI uses MacPorts and Xcode's clang (`/usr/bin/clang++`), with `/opt/local/bin` first in
   `PATH` so that MacPorts' `pkg-config` and `cmake` are used:
   `port install pkgconfig cmake openimageio opencolorio openexr libraw ffmpeg8 libpng lcms2 libomp` (and `python311 py311-nanobind py311-numpy` for `IO_HOSTDEMO_TESTS`).
-  Install `x265 +highdepth` first (CI does): MacPorts' default x265 is 8-bit only, and `test-ffmpeg` needs
+  Install `x265 +highdepth` first (CI does): MacPorts' default x265 is 8-bit only, and `test-ffmpeg-read-formats` needs
   libx265's 10-bit output.
   Link the FFmpeg plug-ins with the FFmpeg that OpenImageIO links
   (`FFMPEG_PKG_CONFIG_PATH=/opt/local/libexec/ffmpeg8/lib/pkgconfig`). If they would link two different

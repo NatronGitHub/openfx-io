@@ -139,7 +139,7 @@ jobs:
       OPENIMAGEIO_FONTS: /usr/share/fonts/truetype/freefont
       # seexpr211_build.sh's extra CMake arguments (part of the SeExpr cache key): none
       SEEXPR_CMAKE_ARGS: ""
-      # test-ffmpeg (tests/run_ffmpeg_read_test.sh) fails on a skipped section (#198), except this one: the FFV1 encoder
+      # test-ffmpeg-read-* (tests/run_ffmpeg_read_test.sh) fails on a skipped section (#198), except this one: the FFV1 encoder
       # of Ubuntu's FFmpeg 8.0.1 writes bgr0 instead of Bayer
       FFMPEG_READ_TEST_STRICT: 1
       FFMPEG_READ_TEST_EXPECTED_SKIPS: '^ffv1 wrote .*, not bayer_rggb16le$'
@@ -288,11 +288,11 @@ jobs:
           key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Field-coded H.264 test files (tests/make_paff_ramp.sh)
         id: paff
-        # (if it fails, e.g. vcgit.hhi.fraunhofer.de is down, the other tests still run, and test-ffmpeg fails on the
+        # (if it fails, e.g. vcgit.hhi.fraunhofer.de is down, the other tests still run, and test-ffmpeg-read-paff fails on
         # skips of its PAFF checks; PAFF_CHECKSUMS=report: the tests check the decoded frames, and the script checks
         # what they rely on)
         continue-on-error: true
-        # test-ffmpeg's PAFF checks read them from paff-assets in the tests build directory (IO_TEST_PAFF_DIR); the
+        # test-ffmpeg-read-paff's PAFF checks read them from paff-assets in the tests build directory (IO_TEST_PAFF_DIR); the
         # script downloads and builds the H.264 reference encoder (JM) and encodes them, about a minute
         run: |
           [ -s paff-assets/paff_iref.h264 ] || PAFF_CHECKSUMS=report bash tests/make_paff_ramp.sh paff-assets
@@ -310,8 +310,9 @@ jobs:
           key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Tests
         # the tests of tests/ (tests/CMakeLists.txt), io-load, io-icons, and io-hostdemo (on the installed bundle), run
-        # by ctest
-        run: ctest --test-dir build --output-on-failure
+        # by ctest. -j: the test-ffmpeg-read-* tests run in parallel with the others, which still run one at a time (they
+        # share a RESOURCE_LOCK, tests/CMakeLists.txt); the same in the other jobs
+        run: ctest --test-dir build --output-on-failure -j "$(nproc)"
       - name: Upload the hostDemo test outputs
         if: failure()
         uses: actions/upload-artifact@v7.0.2
@@ -325,7 +326,7 @@ jobs:
         # the same, built with C++20 (the bundle of the Debug build: io-load, io-icons, io-load-installed; no
         # io-hostdemo)
         if: env.EXTRA_VARIANTS == 'true'
-        run: ctest --test-dir build-debug --output-on-failure
+        run: ctest --test-dir build-debug --output-on-failure -j "$(nproc)"
       - name: Skips inside the tests
         # ctest --output-on-failure hides the output of the passing tests: list what they skipped (#309)
         if: ${{ !cancelled() }}
@@ -559,7 +560,7 @@ jobs:
       # ffprobe8), which the tests call as ffmpeg and ffprobe.
       FFMPEG_PKG_CONFIG_PATH: /opt/local/libexec/ffmpeg8/lib/pkgconfig
       FFMPEG_BIN_SUFFIX: "8"
-      # test-ffmpeg (tests/run_ffmpeg_read_test.sh) fails on a skipped section (#198), except these, which depend on
+      # test-ffmpeg-read-* (tests/run_ffmpeg_read_test.sh) fails on a skipped section (#198), except these, which depend on
       # the options and version of MacPorts' ffmpeg8 (hap: libsnappy; FFV1 Bayer: bgr0, as Ubuntu's FFmpeg 8.0.1) or
       # on the runner (VideoToolbox's HEVC encoder, which a virtual machine may not have). Seen in run 47161292282:
       # the hap and FFV1 Bayer skips (and libx265's 8-bit one, fixed by x265 +highdepth, #587); the
@@ -603,7 +604,7 @@ jobs:
           # x265 with its 10- and 12-bit libraries (the highdepth variant, x265's multi-library interface), before
           # ffmpeg8 pulls in the default, 8-bit only build: FFmpeg's libx265 encoder offers 10-bit pixel formats only
           # if x265_api_get(10) succeeds (libx265_get_supported_config, libavcodec/libx265.c:1017 in n9.0.2), and
-          # test-ffmpeg's HEVC Main 10 section needs them (#587). ffmpeg8's archive works with it unchanged (same
+          # test-ffmpeg-read-formats's HEVC Main 10 section needs them (#587). ffmpeg8's archive works with it unchanged (same
           # libx265 soname, and the bit depths are chosen at run time). Natron's MacPorts x265 port always builds them
           # (files/configure.sh). A non-default variant has no MacPorts binary archive, so x265 builds from source
           # (three bit depths), and its archive is cached (MacPorts 2.12.7 sources):
@@ -709,11 +710,11 @@ jobs:
           key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Field-coded H.264 test files (tests/make_paff_ramp.sh)
         id: paff
-        # (if it fails, e.g. vcgit.hhi.fraunhofer.de is down, the other tests still run, and test-ffmpeg fails on the
+        # (if it fails, e.g. vcgit.hhi.fraunhofer.de is down, the other tests still run, and test-ffmpeg-read-paff fails on
         # skips of its PAFF checks; PAFF_CHECKSUMS=report: the tests check the decoded frames, and the script checks
         # what they rely on)
         continue-on-error: true
-        # test-ffmpeg's PAFF checks read them from paff-assets in the tests build directory (IO_TEST_PAFF_DIR); the
+        # test-ffmpeg-read-paff's PAFF checks read them from paff-assets in the tests build directory (IO_TEST_PAFF_DIR); the
         # script downloads and builds the H.264 reference encoder (JM) and encodes them, about a minute
         run: |
           export PATH="$RUNNER_TEMP/ffbin":/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -735,7 +736,7 @@ jobs:
           export PATH="$RUNNER_TEMP/ffbin":/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
           # the tests of tests/ (tests/CMakeLists.txt), io-load, io-icons, io-load-installed and io-hostdemo (on the
           # installed, deployed bundle), run by ctest
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --output-on-failure -j "$(sysctl -n hw.ncpu)"
       - name: Upload the hostDemo test outputs
         if: failure()
         uses: actions/upload-artifact@v7.0.2
@@ -750,7 +751,7 @@ jobs:
         if: env.EXTRA_VARIANTS == 'true'
         run: |
           export PATH="$RUNNER_TEMP/ffbin":/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
-          ctest --test-dir build-debug --output-on-failure
+          ctest --test-dir build-debug --output-on-failure -j "$(sysctl -n hw.ncpu)"
       - name: Skips inside the tests
         # ctest --output-on-failure hides the output of the passing tests: list what they skipped (#309)
         if: ${{ !cancelled() }}
@@ -789,7 +790,7 @@ jobs:
     env:
       # pkg-config directory of the FFmpeg to build against (an MSYS2 path); empty: MSYS2's (ffmpeg:p)
       FFMPEG_PKG_CONFIG_PATH: ""
-      # test-ffmpeg (tests/run_ffmpeg_read_test.sh) fails on a skipped section (#198), except this one: MSYS2's FFmpeg
+      # test-ffmpeg-read-* (tests/run_ffmpeg_read_test.sh) fails on a skipped section (#198), except this one: MSYS2's FFmpeg
       # has no hap encoder (no libsnappy)
       FFMPEG_READ_TEST_STRICT: 1
       FFMPEG_READ_TEST_EXPECTED_SKIPS: '^no hap encoder'
@@ -859,11 +860,11 @@ jobs:
           key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Field-coded H.264 test files (tests/make_paff_ramp.sh)
         id: paff
-        # (if it fails, e.g. vcgit.hhi.fraunhofer.de is down, the other tests still run, and test-ffmpeg fails on the
+        # (if it fails, e.g. vcgit.hhi.fraunhofer.de is down, the other tests still run, and test-ffmpeg-read-paff fails on
         # skips of its PAFF checks; PAFF_CHECKSUMS=report: the tests check the decoded frames, and the script checks
         # what they rely on)
         continue-on-error: true
-        # test-ffmpeg's PAFF checks read them from paff-assets in the tests build directory (IO_TEST_PAFF_DIR); the
+        # test-ffmpeg-read-paff's PAFF checks read them from paff-assets in the tests build directory (IO_TEST_PAFF_DIR); the
         # script downloads and builds the H.264 reference encoder (JM) and encodes them, about a minute (with MSYS2's
         # cc and ffmpeg)
         run: |
@@ -881,11 +882,11 @@ jobs:
           path: paff-assets
           key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Tests
-        # the tests of tests/ (tests/CMakeLists.txt; test-ffmpeg is a bash script, which calls MSYS2's ffmpeg), io-load,
+        # the tests of tests/ (tests/CMakeLists.txt; test-ffmpeg-read-* run a bash script, which calls MSYS2's ffmpeg), io-load,
         # io-icons, io-hostdemo and io-reader-window (on the installed bundle; bash scripts, which call MSYS2's ffmpeg and
         # oiiotool), run by ctest. The DLLs are found in $MINGW_PREFIX/bin, on PATH.
         run: |
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --output-on-failure -j "$(nproc)"
       - name: Upload the hostDemo test outputs
         if: failure()
         uses: actions/upload-artifact@v7.0.2
@@ -899,7 +900,7 @@ jobs:
         # the same, built with C++20 (the bundle of the Debug build: io-load, io-icons; no io-hostdemo)
         if: env.EXTRA_VARIANTS == 'true'
         run: |
-          ctest --test-dir build-debug --output-on-failure
+          ctest --test-dir build-debug --output-on-failure -j "$(nproc)"
       - name: Skips inside the tests
         # ctest --output-on-failure hides the output of the passing tests: list what they skipped (#309)
         if: ${{ !cancelled() }}

@@ -129,6 +129,10 @@
 # Clips whose encoder is not available in the ffmpeg CLI are skipped (a "SKIPPED: " line; the last line gives their
 # number).
 #
+# Usage: run_ffmpeg_read_test.sh [PART]. The sections are grouped into parts (the "if part NAME; then" blocks below),
+# which ctest runs as the tests test-ffmpeg-read-NAME (tests/CMakeLists.txt reads the names of the parts here), in
+# parallel under ctest -j: each part makes its own clips, in its own temporary directory. Without PART, every part runs.
+#
 # Environment:
 #   FFMPEG_READ_TEST_STRICT=1  (CI) a skipped section fails the run (a "FAIL: unexpected skip" line), unless its
 #                              reason matches FFMPEG_READ_TEST_EXPECTED_SKIPS (#198). Default: skips only count.
@@ -137,17 +141,27 @@
 #                              expression, matched against the reason of the SKIPPED line (e.g. 'no hap encoder';
 #                              the harness's: 'no decoder in the linked libavcodec: CLIP'). An invalid one is an
 #                              error (exit status 2); a pattern that never matches is allowed, and not reported.
-#   FFMPEG_READ_TEST_KEEP=dir  generate the clips in dir and keep them
+#   FFMPEG_READ_TEST_KEEP=dir  generate the clips in dir (with a PART, in dir/PART) and keep them
 #   FFMPEG_READ_TEST_ARGS=...  extra harness arguments (e.g. --verbose)
-#   FFMPEG_READ_TEST_BIN=path  the harness (required): ctest -R '^test-ffmpeg$' sets it to the CMake build's
+#   FFMPEG_READ_TEST_BIN=path  the harness (required): ctest -R '^test-ffmpeg-read-' sets it to the CMake build's
 #                              ffmpeg_read_test; by hand, e.g. FFMPEG_READ_TEST_BIN=build/tests/ffmpeg_read_test
 #
-# Exit status: 0 = all passed, non-zero = a failure was detected.
+# Exit status: 0 = all passed, 2 = usage error, other = a failure was detected.
 set -euo pipefail
+
+only_part="${1:-}"
+# (a part name is [a-z0-9-]+, as tests/CMakeLists.txt and ffmpeg_read_strict_test.sh read them)
+if [ $# -gt 1 ] || { [ -n "$only_part" ] && { ! [[ "$only_part" =~ ^[a-z0-9-]+$ ]] ||
+    ! grep -qxF "if part $only_part; then" "${BASH_SOURCE[0]}"; }; }; then
+    echo "usage: $0 [PART], PART one of: $(sed -n 's/^if part \([a-z0-9-][a-z0-9-]*\); then$/\1/p' "${BASH_SOURCE[0]}" | tr '\n' ' ')" >&2
+    exit 2
+fi
+# part NAME: whether the sections of the part NAME run
+part() { [ -z "$only_part" ] || [ "$only_part" = "$1" ]; }
 
 bin="${FFMPEG_READ_TEST_BIN:-}"
 if [ -z "$bin" ] || [ ! -x "$bin" ]; then
-    echo "error: FFMPEG_READ_TEST_BIN='$bin' is not the ffmpeg_read_test program. Run ctest --test-dir build -R '^test-ffmpeg\$'," >&2
+    echo "error: FFMPEG_READ_TEST_BIN='$bin' is not the ffmpeg_read_test program. Run ctest --test-dir build -R '^test-ffmpeg-read-'," >&2
     echo "  or build it (cmake --build build --target ffmpeg_read_test) and set FFMPEG_READ_TEST_BIN=build/tests/ffmpeg_read_test." >&2
     exit 2
 fi
@@ -167,7 +181,7 @@ if [ -n "${FFMPEG_READ_TEST_EXPECTED_SKIPS:-}" ]; then
 fi
 
 if [ -n "${FFMPEG_READ_TEST_KEEP:-}" ]; then
-    tmp="$FFMPEG_READ_TEST_KEEP"
+    tmp="$FFMPEG_READ_TEST_KEEP${only_part:+/$only_part}"
     mkdir -p "$tmp"
 else
     tmp="$(mktemp -d)"
@@ -280,14 +294,6 @@ check_count() {
     # shellcheck disable=SC2086
     "$bin" "$tmp/$name" --frames "$NFRAMES" --fps 24 --open-only ${FFMPEG_READ_TEST_ARGS:-} || rc=1
 }
-
-# The files that FFmpegFile::isImageFile() takes for single images (#339): the extensions of FFmpeg's image2 muxer, in
-# any case, but not those that a demuxer declares, which may hold several frames (AVIF in mov, animated JPEG XL), nor
-# extensions that the image2 muxer does not list (rgb is raw video for the rawvideo demuxer, webp is the animated WebP
-# muxer, ptx has no encoder, and cin: FFmpeg has no Cineon tag in image2, and no demuxer declares the extension).
-echo "== FFmpegFile::isImageFile() =="
-"$bin" --image-files a.png=1 a.PNG=1 a.tif=1 a.TIFF=1 a.jpg=1 a.dpx=1 a.exr=1 a.pix=1 a.sgi=1 a.pcx=1 b.0001.tga=1 \
-    a.avif=0 a.jxl=0 a.j2k=0 a.rgb=0 a.rgba=0 a.cin=0 a.webp=0 a.ptx=0 a.mov=0 a.avi=0 a.gif=0 png=0 a.png.mov=0 || rc=1
 
 # check_vfr NAME DESCRIPTION FRAMES AFTER JUMP SPACING AUDIO_SECONDS EXPECTED_FRAMES FFMPEG_OUTPUT_ARGS...
 # A 24 fps gray ramp of FRAMES frames with timestamp gaps: frame N (0-based) is at frame N
@@ -1372,6 +1378,16 @@ check_open_gop_seek() {
 }
 
 echo "Generating test clips in $tmp and checking them..."
+
+if part containers; then
+# The files that FFmpegFile::isImageFile() takes for single images (#339): the extensions of FFmpeg's image2 muxer, in
+# any case, but not those that a demuxer declares, which may hold several frames (AVIF in mov, animated JPEG XL), nor
+# extensions that the image2 muxer does not list (rgb is raw video for the rawvideo demuxer, webp is the animated WebP
+# muxer, ptx has no encoder, and cin: FFmpeg has no Cineon tag in image2, and no demuxer declares the extension).
+echo "== FFmpegFile::isImageFile() =="
+"$bin" --image-files a.png=1 a.PNG=1 a.tif=1 a.TIFF=1 a.jpg=1 a.dpx=1 a.exr=1 a.pix=1 a.sgi=1 a.pcx=1 b.0001.tga=1 \
+    a.avif=0 a.jxl=0 a.j2k=0 a.rgb=0 a.rgba=0 a.cin=0 a.webp=0 a.ptx=0 a.mov=0 a.avi=0 a.gif=0 png=0 a.png.mov=0 || rc=1
+
 check ramp.mp4 "MP4 (H.264, start_time 0)" libx264 25 $X264
 check ramp_offset.mp4 "MP4 (H.264, 24 fps, non-zero start time)" libx264 24 $X264 -output_ts_offset 10
 check ramp.mov "MOV (H.264, 24 fps)" libx264 24 $X264
@@ -1864,6 +1880,9 @@ check_open_gop_seek open_gop_seek_hevc_g2.mp4 "MP4 (HEVC, open GOPs of 2 frames)
 check_open_gop_seek open_gop_seek_hevc_g2.ts "MPEG-TS (HEVC, open GOPs of 2 frames): every frame after seeks" libx265 \
     "--order-max-seeks 2" \
     -c:v libx265 -x265-params "keyint=2:min-keyint=2:scenecut=0:open-gop=1:log-level=error" -f mpegts
+fi
+
+if part intra-refresh; then
 # H.264 with intra refresh in MP4 (libx264 -intra-refresh 1, 240 frames, 320x240, GOP 24, no B-frames): only the first
 # keyframe is an IDR frame, the others are recovery points with a recovery frame count, which the MP4 muxer flags as sync
 # samples, and whose frames the decoder only outputs from the recovery point on. After a seek to the ones whose
@@ -1972,6 +1991,9 @@ else
         done
     fi
 fi
+fi
+
+if part damaged; then
 # Damaged packets (GOP 8: I0 P3 B1 B2 P6 B4 B5 P7 in decoding order, without scene cuts): the damaged
 # frame is a gap, and the frames of its GOP (and the last ones of the previous GOP, which the decoder
 # outputs after the next reference frame) show what the decoder conceals.
@@ -2238,19 +2260,29 @@ check_damaged_gop damaged_run_long_gop.mkv "Matroska (H.264, GOP 100, B-frames, 
 # After a damaged run of more than 64 packets, the frames of the run fail with 1 and with 8 decoder threads (with
 # frame threads, the packets after the run were sent when the error of the 65th damaged packet came back).
 check_damaged_long ramp_damaged_run65.mov "MOV (ProRes, 300 frames, packets 10-74 and 76 damaged)" "between(n,10,74)+eq(n,76)" 11 75 "" 12
+fi
+
+if part damaged-runs-mkv; then
 # A damaged run in a long GOP of an H.264 Matroska clip: the frames of the intact GOPs must decode as in the
 # clean file, in any order (the decoder restarts at the next keyframe).
 check_damaged_mkv_run damaged_g100_50_99.mkv "Matroska (H.264, GOP 100, B-frames, packets 50-99 damaged)" 50 99 "1-48,101-300"
 check_damaged_mkv_run damaged_g100_50_113.mkv "Matroska (H.264, GOP 100, B-frames, packets 50-113 damaged)" 50 113 "1-48,201-300"
 check_damaged_mkv_run damaged_g100_80_119.mkv "Matroska (H.264, GOP 100, B-frames, packets 80-119 damaged)" 80 119 "1-78,201-300"
 check_damaged_mkv_run damaged_g100_120_190.mkv "Matroska (H.264, GOP 100, B-frames, packets 120-190 damaged)" 120 190 "1-118,201-300"
-# The same without cues (written to a pipe), and in MP4 (the damage includes the IDR frame of packet 100).
+fi
+
+if part damaged-runs-other; then
+# The damaged runs of the part damaged-runs-mkv without cues (written to a pipe), and in MP4 (the damage includes the
+# IDR frame of packet 100).
 check_damaged_mkv_run damaged_g100_pipe_50_113.mkv "Matroska without cues (H.264, GOP 100, B-frames, packets 50-113 damaged)" 50 113 "1-48,201-300" pipe
 check_damaged_mkv_run damaged_g100_pipe_80_119.mkv "Matroska without cues (H.264, GOP 100, B-frames, packets 80-119 damaged)" 80 119 "1-78,201-300" pipe
 check_damaged_mkv_run damaged_g100_80_119.mp4 "MP4 (H.264, GOP 100, B-frames, packets 80-119 damaged)" 80 119 "1-78,201-300" mp4
 # Only the flags byte of the block headers of the packets 80-119: blocks are lost or merged (lacing), and frame 101 (an
 # IDR frame, followed by the next keyframe) must decode.
 check_damaged_mkv_run damaged_g100_flags_80_119.mkv "Matroska (H.264, GOP 100, B-frames, block flags of packets 80-119 damaged)" 80 119 "1-80,101-101,201-300" mkv flags
+fi
+
+if part misc; then
 # A GOP of 5 with B-frames and every keyframe from packet 20 damaged: after the damage, the decoder outputs frames whose
 # PTS is from before the damage, but whose best_effort_timestamp is the DTS of a later packet; frames 1-18 must decode
 # as in the clean file, in any order.
@@ -2680,7 +2712,9 @@ check_color color_override_bt2020.mp4 "Y'CbCr matrix: SD H.264 tagged bt2020nc, 
     -colorspace bt2020nc -color_range pc -- --matrix 2 --range 1
 check_color color_override_601.mp4 "Y'CbCr matrix: 720p H.264 tagged bt709, read as Rec. 601 (param), Auto range" libx264 1280 720 8 $CY $CB $CR 601 tv \
     -colorspace bt709 -color_range tv -- --matrix 1
+fi
 
+if part paff; then
 # Field-coded H.264 (PAFF: each frame coded as two field pictures, one packet each), which no encoder of the ffmpeg CLI
 # writes: paff_ramp.h264 (I and P fields), paff_ramp_b.h264 (I, P and B fields) and paff_iref.h264, which
 # make_paff_ramp.sh makes with the H.264 reference encoder (JM) in IO_TEST_PAFF_DIR (ctest: paff-assets in the tests
@@ -2807,7 +2841,9 @@ PAFF_READS_PER_REQUEST=3 check_paff paff_iref paff_iref_orders.ts \
 # sequential frames (13 mismatches before the decoder was opened again at each seek).
 check_paff paff_ramp paff_drop5.mkv "Field-coded H.264 in Matroska without one field (#336, #498): 40 frame times, every order" 40 12.5 orders \
     --gaps 3 -- -c copy -bsf:v "noise=drop=eq(n\,5)"
+fi
 
+if part formats; then
 # The default colorspace of ProRes (FFmpegFile::getColorspace(), which only the info line of the harness shows, #341):
 # a file tagged with a transfer characteristic gets the colorspace of its tag (it got Gamma 1.8 for 4444 and Gamma 2.2
 # for 4:2:2 whatever the tag); an untagged one keeps QuickTime's convention.
@@ -3068,6 +3104,7 @@ check_alpha palette_raw.mov "Palette: raw pal8 in MOV (palette in the first pack
     --alpha 255 --rgb 48,128,192,0.1 --order 6,1,4,2,5,3,1
 check_alpha palette_raw.avi "Palette: raw pal8 (DIB) in AVI (palette in the first packet only, #375), out of order" opaque pal8 rawvideo pal8 \
     --alpha 255 --rgb 48,128,192,0.1 --order 6,1,4,2,5,3,1
+fi
 
 if [ "$rc" -eq 0 ]; then
     echo "ALL READ-PATH TESTS PASSED ($nskipped sections not run)"

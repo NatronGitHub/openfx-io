@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ctest_skips.sh BUILD_DIR...: the skips that ctest does not show (#309). ctest --output-on-failure prints the output
-# of the failing tests only, so the parts that a passing test skipped (e.g. the sections of test-ffmpeg whose encoder
+# of the failing tests only, so the parts that a passing test skipped (e.g. the sections of test-ffmpeg-read-* whose encoder
 # is missing) are invisible. This prints, for all tests of the last ctest run in each BUILD_DIR
 # (BUILD_DIR/Testing/Temporary/LastTest.log), the skip lines of their output, then the number of such lines per test;
 # in GitHub Actions, also one warning annotation per test with skips.
@@ -8,7 +8,7 @@
 # A skip line starts with "SKIP: " or "SKIPPED: " (after optional blanks), followed by what is not run and why: the
 # tests print one per skipped part. Other mentions of "skip" (e.g. a summary such as "3 plug-ins skipped") are not
 # counted. A note line starts with "NOTE: ": something to look at that skipped nothing (e.g. a control clip of
-# test-ffmpeg that no longer shows its bug); notes are listed and counted apart from the skips, with one notice
+# test-ffmpeg-read-* that no longer shows its bug); notes are listed and counted apart from the skips, with one notice
 # annotation per test in GitHub Actions.
 #
 # Informative only: exit status 0, also when a BUILD_DIR has no LastTest.log (ctest did not run there); 2 on usage

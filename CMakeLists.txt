@@ -876,4 +876,11 @@ if(BUILD_TESTING)
     endif()
     set_tests_properties(io-plugin-unload PROPERTIES ENVIRONMENT "${_io_unload_env}")
   endif()
+
+  # ctest -j: the tests above run one at a time, and not at the same time as the tests of tests/ that share the same
+  # lock (all but the PARALLEL ones of io_test(), tests/CMakeLists.txt)
+  get_directory_property(_io_tests TESTS)
+  if(_io_tests)
+    set_property(TEST ${_io_tests} APPEND PROPERTY RESOURCE_LOCK openfx-io-serial)
+  endif()
 endif()
