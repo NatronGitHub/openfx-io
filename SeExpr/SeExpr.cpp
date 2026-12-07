@@ -286,6 +286,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginVersionMajor 3 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
 #define kPluginVersionMinorV2 1 // the minor version of version 2
+#define kPluginVersionMajorMaskClamp 3 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
+static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 // History:
 // version 1: initial version
 // version 2: $scale replaced with $scalex, $scaley; added $par, $cx, $cy; getPixel replaced by cpixel/apixel
@@ -5345,7 +5347,7 @@ ImageEffect*
 SeExprPluginFactory<simple, majorVersion>::createInstance(OfxImageEffectHandle handle,
                                                           ContextEnum /*context*/)
 {
-    return new SeExprPlugin(handle, simple, (majorVersion < kPluginVersionMajor) ? MaskClampEnum::eMaskClampNone : MaskClampEnum::eMaskClampWeight);
+    return new SeExprPlugin(handle, simple, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp));
 }
 
 static SeExprPluginFactory<false, kPluginVersionMajor> p1(kPluginIdentifier, kPluginVersionMinor);

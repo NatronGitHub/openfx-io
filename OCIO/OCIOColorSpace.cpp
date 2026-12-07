@@ -54,6 +54,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 // Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete, kept
 // so that old projects render as before) doesn't.
 #define kPluginVersionMinorV1 4 // the minor version of version 1
+#define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
+static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 
 // the entries of the colorspace menus (of the GenericOCIO and of its descriptors): with the named transforms (since
 // version 1.4, #354), which the processor, a ColorSpaceTransform, applies
@@ -264,7 +266,7 @@ ImageEffect*
 OCIOColorSpacePluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
                                                           ContextEnum /*context*/)
 {
-    return new OCIOColorSpacePlugin(handle, (majorVersion < kPluginVersionMajor) ? MaskClampEnum::eMaskClampNone : MaskClampEnum::eMaskClampWeight);
+    return new OCIOColorSpacePlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp));
 }
 
 static OCIOColorSpacePluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);
