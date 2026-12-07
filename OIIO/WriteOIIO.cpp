@@ -168,6 +168,11 @@ enum ETuttlePluginComponents {
 #define kParamOutputLJ2KQualityMax 150
 #define kParamOutputLJ2KQualityDefault 110
 
+#define kParamOutputpixelAspectRatio "pixelAspectRatio"
+#define kParamOutputpixelAspectRatioLabel "Pixel Aspect Ratio"
+#define kParamOutputpixelAspectRatioHint \ "Width divided by height of a pixel when the image is displayed with the correct aspect ratio. A pixel's width (height) is the distance between the centers of two horizontally (vertically) adjacent pixels on the display."
+#define kParamOutputpixelAspectRatioDefault 1
+
 #define kParamOutputLineOrder "lineOrder"
 #define kParamOutputLineOrderLabel "Line Order"
 #define kParamOutputLineOrderHint "Order in which the scanlines (or tiles) are stored in the file. Only matters for downstream tools that depend on the storage order; the image itself is the same. [EXR]"
@@ -548,6 +553,7 @@ private:
     ChoiceParam* _textureformat;
     ChoiceParam* _wrapMode;
     StringParam* _metadata;
+    ChoiceParam* _pixelAspectRatio;
     ChoiceParam* _tileSize;
     ChoiceParam* _outputLayers;
     ChoiceParam* _parts;
@@ -576,6 +582,7 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     , _textureformat(NULL)
     , _wrapMode(NULL)
     , _metadata(NULL)
+    , _pixelAspectRatio(NULL)
     , _tileSize(NULL)
     , _outputLayers(NULL)
     , _parts(NULL)
@@ -601,6 +608,7 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     _textureformat = fetchChoiceParam(kParamOutputTextureformat);
     _wrapMode = fetchChoiceParam(kParamOutputWrapMode);
     _metadata = fetchStringParam(kParamOutputMetadata);
+    _pixelAspectRatio = fetchDoubleParam(kParamOutputpixelAspectRatio);
     _tileSize = fetchChoiceParam(kParamTileSize);
     if (gIsMultiplanarV2) {
         _outputLayers = fetchChoiceParam(kParamOutputChannels);
@@ -1557,6 +1565,9 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         if (_lineOrder) {
             _lineOrder->setIsSecretAndDisabled(!isEXR);
         }
+         if (_pixelAspectRatio) {
+            _pixelAspectRatio->setIsSecretAndDisabled(!isEXR);
+        }
         const bool hasTexture = supportsTextureOutput(*output);
         if (_textureformat) {
             _textureformat->setIsSecretAndDisabled(!hasTexture);
@@ -1584,6 +1595,9 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         }
         if (_textureformat) {
             _textureformat->setIsSecretAndDisabled(true);
+        }
+        if (_pixelAspectRatio) {
+            _pixelAspectRatio->setIsSecretAndDisabled(true);
         }
         if (_wrapMode) {
             _wrapMode->setIsSecretAndDisabled(true);
@@ -1955,6 +1969,10 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             persistentErrorAndThrow(*this, error);
         }
     }
+    double pixelAspectRatio = 1.;
+    if (!_pixelAspectRatio->getIsSecret()) {
+        _pixelAspectRatio->getValue(pixelAspectRatio);
+    }
     int quality = 100;
     if (!_quality->getIsSecret()) {
         _quality->getValue(quality);
@@ -2149,7 +2167,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     if (!compression.empty()) { // some formats have a good value for the default compression
         spec.attribute("compression", compression);
     }
-    if (pixelAspectRatio != 1.) {
+    if (!pixelAspectRatio ->getIsSecret()) {
         spec.attribute("PixelAspectRatio", pixelAspectRatio);
     }
 
