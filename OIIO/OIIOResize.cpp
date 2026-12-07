@@ -54,6 +54,7 @@ GCC_DIAG_ON(unused-parameter)
 #include "ofxsCopier.h"
 #include "ofxsFormatResolution.h"
 #include "ofxsProcessing.H"
+#include "ofxsRGBAProcessing.h" // ofxsPremultDescribeParamChanged
 #include "ofxsThreadSuite.h"
 
 #include "IOUtility.h"
@@ -704,10 +705,10 @@ OIIOResizePlugin::changedClip(const InstanceChangedArgs& args,
         OfxRectD srcRod = _srcClip->getRegionOfDefinition(args.time);
         double srcpar = _srcClip->getPixelAspectRatio();
 
-        /// Try to find a format matching the project format in which case we switch to format mode otherwise
-        /// switch to size mode and set the size accordingly
+        /// Try to find a format matching the source format (every format, the first match), in which case we switch to
+        /// format mode, otherwise switch to size mode and set the size accordingly
         bool foundFormat = false;
-        for (int i = (int)eParamFormatPCVideo; i < (int)eParamFormatSquare2k; ++i) {
+        for (int i = (int)eParamFormatPCVideo; i < (int)eParamFormatCount; ++i) {
             int w, h;
             double par;
             getFormatResolution((EParamFormat)i, &w, &h, &par);
@@ -715,6 +716,7 @@ OIIOResizePlugin::changedClip(const InstanceChangedArgs& args,
                 _format->setValue((EParamFormat)i);
                 _type->setValue((int)eResizeTypeFormat);
                 foundFormat = true;
+                break;
             }
         }
         // the RoD may be huge or infinite (kOfxFlagInfiniteMin..Max): its size is clamped to the range of int
@@ -1060,14 +1062,7 @@ OIIOResizePluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& 
 
     // srcClipChanged
     {
-        BooleanParamDescriptor* param = desc.defineBooleanParam(kSrcClipChanged);
-        param->setDefault(false);
-        param->setIsSecretAndDisabled(true); // always secret
-        param->setAnimates(false);
-        param->setEvaluateOnChange(false);
-        if (page) {
-            page->addChild(*param);
-        }
+        ofxsPremultDescribeParamChanged(desc, kSrcClipChanged, page);
     }
 } // OIIOResizePluginFactory::describeInContext
 

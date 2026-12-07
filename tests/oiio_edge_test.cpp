@@ -19,6 +19,8 @@
  *    text (#295).
  *  - OIIOResize: the user sets the output Type, Size or Format before the Source is first connected; connecting it then
  *    keeps them (it replaced them with the source's, #523), and sets the Size from the Source without such an edit.
+ *  - OIIOResize: the first connection of a Source of a format's size selects that format, square_2K (the last one)
+ *    included (it gave Type Size).
  *  - OIIOResize and OIIOText with images they can't render (depths that differ or are not supported, a render window
  *    out of the output image): the render fails with kOfxStatFailed, the only failure code the OFX spec lists for it,
  *    and an error message (#494: kOfxStatErrImageFormat, ErrUnsupported, ErrFormat or ErrValue, and no message).
@@ -421,6 +423,39 @@ testUserSizeBeforeConnection(OfxPlugin* p)
     }
 }
 
+// The first connection of a Source whose size and PAR are those of a format selects that format (Type Format), the
+// last one (square_2K) included: the search stopped before it, so a 2048x2048 Source gave Type Size.
+void
+testSourceFormatOnConnection(OfxPlugin* p)
+{
+    std::printf("==== the first connection of a Source of a format's size selects that format ====\n");
+    const struct {
+        int w, h;
+        int format; // the expected Format option
+    } cases[] = {
+        { 1920, 1080, 6 }, // HD
+        { 2048, 2048, 19 }, // square_2K, the last format
+    };
+    for (const auto& c : cases) {
+        Resize r(p);
+        if (!r.created) {
+            check(false, "CreateInstance");
+
+            return;
+        }
+        r.src()->connected = true;
+        setupClipImage(r.src(), 8, 8, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        r.setSrcRoD(0., 0., c.w, c.h);
+        const OfxStatus st = instanceChanged(p, r.inst, kOfxImageEffectSimpleSourceClipName, kOfxChangeUserEdited, kOfxTypeClip);
+        const ParamRec& type = r.ctx.params["type"];
+        const ParamRec& format = r.ctx.params["format"];
+        const int t = type.ov.i.empty() ? -1 : type.ov.i[0];
+        const int f = format.ov.i.empty() ? -1 : format.ov.i[0];
+        check(ok(st) && (t == 0) && (f == c.format), "a %d x %d Source: type %d, format %d (expected type 0, format %d)",
+              c.w, c.h, t, f, c.format);
+    }
+}
+
 struct TextRender {
     OfxStatus st;
     int notSource; // the number of output values that are not the source (-1: not rendered)
@@ -564,6 +599,7 @@ main()
     testChangedClipInfiniteRoD(p);
     testResizeBadImages(p);
     testUserSizeBeforeConnection(p);
+    testSourceFormatOnConnection(p);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     testText();
 
