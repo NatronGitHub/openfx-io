@@ -5041,7 +5041,8 @@ int testWriteOIIOMetadata(const std::string& outFile)
 // #81: the Metadata param's SMPTE time code and key code (the last of #81's metadata). "timecode smpte:TimeCode =
 // hh:mm:ss:ff" (";ff" for drop frame) is the 2 packed ints of OpenImageIO's TypeTimeCode, in OpenEXR's 60-field
 // packing; "keycode smpte:KeyCode = ..." its 7 ints. OpenImageIO's EXR and DPX writers store both, and its readers
-// give them back (DPX: the time code and the first 4 numbers of the key code). The timecode type was refused.
+// give them back (DPX: the time code, the first 4 numbers of the key code, the perforation offset when below 100 (2
+// digits), and the perforations as the film format name of dpx:Format). The timecode type was refused.
 int testWriteOIIOMetadataTimecode(const std::string& outFile)
 {
     const int W = 16, H = 8;
@@ -5052,14 +5053,16 @@ int testWriteOIIOMetadataTimecode(const std::string& outFile)
         unsigned int timeAndFlags; // the first int of the timecode
         const char* shown;         // as OpenImageIO prints it (TypeDesc::tostring(), without the drop frame flag)
         int keycode[7];            // the numbers of the key code
+        const char* dpxFormat;     // the film format that OpenImageIO's DPX writer names from the perforations
     };
     // (BCD: frames in bits 0-5, the drop frame flag in bit 6, seconds in 8-14, minutes in 16-22, hours in 24-29)
     const Case cases[] = {
         { "timecode smpte:TimeCode = 01:02:03:04\nkeycode smpte:KeyCode = 1 2 3 4 5 4 64\n", 0x01020304u, "01:02:03:04",
-          { 1, 2, 3, 4, 5, 4, 64 } },
+          { 1, 2, 3, 4, 5, 4, 64 }, "Full Aperture" },
         { "timecode smpte:TimeCode = 23:59:59;29\nkeycode smpte:KeyCode = 99, 99, 999999, 9999, 119, 15, 120\n", 0x23595969u,
-          "23:59:59:29", { 99, 99, 999999, 9999, 119, 15, 120 } },
-        { "timecode smpte:TimeCode = 0:0:0:0\nkeycode smpte:KeyCode = 0 0 0 0 0 1 20\n", 0u, "00:00:00:00", { 0, 0, 0, 0, 0, 1, 20 } },
+          "23:59:59:29", { 99, 99, 999999, 9999, 119, 15, 120 }, "8kimax" },
+        { "timecode smpte:TimeCode = 0:0:0:0\nkeycode smpte:KeyCode = 0 0 0 0 0 1 20\n", 0u, "00:00:00:00", { 0, 0, 0, 0, 0, 1, 20 },
+          "Unknown" },
     };
     for (const char* ext : { "exr", "dpx" }) {
         for (const Case& c : cases) {
@@ -5087,17 +5090,28 @@ int testWriteOIIOMetadataTimecode(const std::string& outFile)
             const OIIO::ParamValue* kc = spec.find_attribute("smpte:KeyCode", OIIO::TypeKeyCode);
             const std::string kcShown = kc ? spec.metadata_val(*kc) : std::string("(none)");
             std::printf("  %s: smpte:KeyCode %s\n", label.c_str(), kcShown.c_str());
-            // DPX keeps the first 4 numbers only: the perforation offset in 2 digits (OpenImageIO 3.1.17
-            // dpxoutput.cpp:760-763), and OpenImageIO's DPX reader gives back 4 and 64 perforations per frame and per count
+            // DPX keeps the perforation offset in 2 digits (OpenImageIO 3.1.17 dpxoutput.cpp:760-763), so it is compared
+            // below 100 only; and OpenImageIO's DPX reader gives back 4 and 64 perforations per frame and per count
             // whatever the film format written, since it compares the NUL-padded 32-byte format field with the format
-            // names (dpxinput.cpp:728-745; an upstream bug)
+            // names (dpxinput.cpp:728-745; an upstream bug, #582): the perforations are checked in dpx:Format, the film
+            // format name that the writer gives them (dpxoutput.cpp:766-786). Once OpenImageIO's reader gives the real
+            // perforations back (#582), compare all 7 numbers when the offset is below 100.
+            const bool dpx = (std::string(ext) == "dpx");
             const int* kv = kc ? static_cast<const int*>(kc->data()) : nullptr; // (find_attribute() checked the type)
-            const int compared = (std::string(ext) == "dpx") ? 4 : 7;
+            const int compared = !dpx ? 7 : (c.keycode[4] < 100) ? 5 : 4;
             if (!kv || !std::equal(kv, kv + compared, c.keycode)) {
                 std::string expected;
                 for (int i = 0; i < compared; ++i) expected += (i ? ", " : "") + std::to_string(c.keycode[i]);
                 std::printf("  FAIL: %s: expected the keycode %s%s\n", label.c_str(), expected.c_str(), (compared < 7) ? ", ..." : "");
                 ++failures;
+            }
+            if (dpx) {
+                const std::string format = spec.get_string_attribute("dpx:Format");
+                std::printf("  %s: dpx:Format \"%s\"\n", label.c_str(), format.c_str());
+                if (format != c.dpxFormat) {
+                    std::printf("  FAIL: %s: expected the film format \"%s\"\n", label.c_str(), c.dpxFormat);
+                    ++failures;
+                }
             }
         }
     }
