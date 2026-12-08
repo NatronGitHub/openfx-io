@@ -137,7 +137,10 @@
  *       mbd=rd is applied, without a warning
  *     - a Start Timecode at 12.5 fps in QuickTime, with the libavformat version of FFmpeg 9.1
  *       (OFX_IO_TEST_AVFORMAT_VERSION): a warning says the timecode track is written at 13 fps; none at 25 or 23.976
- *       fps, nor with FFmpeg 9.0
+ *       fps, nor with FFmpeg 9.0; at 119.88 fps (video timescale 120000), with that of FFmpeg 8.0.4, 8.1.4 and 9.0.3:
+ *       a warning says it is written at 120 fps; none with FFmpeg 9.1 or the earlier releases, nor at 12.5 and
+ *       95.904 fps (video timescales up to 100000), nor with MPEG-4 part 2 (timescale 40999); with 9.0.3, 12.5 fps
+ *       with video_track_timescale=200000 gets one; with this FFmpeg, the tmcd track of 119.88 fps is read back
  *
  *   WriteFFmpeg, beginSequenceRender fails after a render (issue #289), with the option --begin-failure (only this test):
  *     - render a movie, then on the same instance with an interlaced input, DNxHD 36 in 720p (1080p only), or Codec
@@ -1113,14 +1116,30 @@ int checkTimecode(const std::string& file, const char* expected)
     return 0;
 }
 
+// #255: the rate of the timecode (tmcd) track of a movie, as checkFrameRate() reads it, or 0/1 if it has none
+AVRational tmcdTrackRate(const std::string& file)
+{
+    AVRational tmcd = { 0, 1 };
+    AVFormatContext* fc = nullptr;
+    if (avformat_open_input(&fc, file.c_str(), nullptr, nullptr) < 0) return tmcd;
+    avformat_find_stream_info(fc, nullptr);
+    for (unsigned i = 0; i < fc->nb_streams; ++i) {
+        const AVStream* st = fc->streams[i];
+        if (st->codecpar->codec_tag == MKTAG('t', 'm', 'c', 'd')) tmcd = st->avg_frame_rate.num ? st->avg_frame_rate : av_inv_q(st->time_base);
+    }
+    avformat_close_input(&fc);
+    return tmcd;
+}
+
 // Issue #110: the frame rate of the video stream and of the timecode (tmcd) track of a movie, as
 // ffprobe shows them (r_frame_rate of the video stream, and the timecode track's frame duration in
 // its time base, which is the tmcd sample description's timescale and frame duration).
 // If tolerance > 0, the video frame rate must only be within this relative tolerance of num/den (a
 // codec whose time base is limited, such as MPEG-4 part 2, has the closest representable rate), and the
 // tmcd track must be at num/den (FFmpeg >= 9.1, which derives the tmcd timescale from the timecode rate,
-// libavformat/movenc.c: mov_create_timecode_track()) or at the video frame rate (FFmpeg < 9.1, which
-// copies the video track's timescale).
+// libavformat/movenc.c: mov_create_timecode_track(), as do 8.0.4, 8.1.4 and 9.0.3 above a video timescale of 100000)
+// or at the video frame rate (the earlier releases, and 8.0.4, 8.1.4 and 9.0.3 up to 100000, which copy the video
+// track's timescale).
 int checkFrameRate(const std::string& file, int num, int den, double tolerance = 0.)
 {
     AVFormatContext* fc = nullptr;
@@ -9871,37 +9890,67 @@ int testEncoderCorrections(const std::string& outFile)
 #endif
 
     // #255: FFmpeg 9.1's mov muxer writes the timecode track of a non-integer rate that is not x/1001 at the rounded
-    // rate (12.5 fps: 13). With libavformat 63.16.100 (FFmpeg 9.1, set by OFX_IO_TEST_AVFORMAT_VERSION, see
-    // avformat_version() above), WriteFFmpeg warns about it at 12.5 fps, not at 25 or 23.976 fps; with this FFmpeg
-    // (the timecode track is written by the real muxer), it warns only if this FFmpeg has that muxer.
+    // rate (12.5 fps: 13), and FFmpeg 8.0.4, 8.1.4 and 9.0.3 write it at the rounded rate if the video track timescale
+    // is above 100000 (119.88 fps, 120000/1001, whose video timescale is 120000: 120). With these libavformat versions
+    // (set by OFX_IO_TEST_AVFORMAT_VERSION, see avformat_version() above), WriteFFmpeg warns about it, not at the other
+    // rates (25 and 23.976 fps, 12.5 fps whose video timescale is 12800, and 95.904 fps whose video timescale is 96000),
+    // nor with the other versions. The version is faked, but the video timescale is the real muxer's: 12.5 fps with
+    // video_track_timescale=200000 in the Format Options gets the warning with 9.0.3, and MPEG-4 part 2 at 119.88 fps
+    // (whose time base is reduced to 342/40999) does not. With this FFmpeg (the timecode track is written by the real
+    // muxer), it warns only if this FFmpeg has one of these muxers, and the timecode track of 119.88 fps is read back:
+    // at 120000/1001 without a warning, at 120/1 with one.
     {
         struct TimecodeCase {
             double fps;
             const char* avformatVersion; // OFX_IO_TEST_AVFORMAT_VERSION, or nullptr
-            bool expectWarning;
+            const char* tmcdRate; // the rate of the timecode track in the warning, or nullptr: no warning
+            const char* codec = "mjpeg";
+            const char* formatOptions = "";
         };
-        const bool thisFFmpegAffected = LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(63, 7, 100);
+        const bool thisFFmpeg91 = LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(63, 7, 100);
+        // (the releases with the 100000 rule: 8.0.4, 8.1.4 and 9.0.3, and their later micro versions)
+        const bool thisFFmpegBackport = !thisFFmpeg91 && (((LIBAVFORMAT_VERSION_MAJOR == 62) && (LIBAVFORMAT_VERSION_MINOR == 3) && (LIBAVFORMAT_VERSION_MICRO >= 104))
+                                                          || ((LIBAVFORMAT_VERSION_MAJOR == 62) && (LIBAVFORMAT_VERSION_MINOR == 12) && (LIBAVFORMAT_VERSION_MICRO >= 104))
+                                                          || ((LIBAVFORMAT_VERSION_MAJOR == 63) && (LIBAVFORMAT_VERSION_MINOR == 1) && (LIBAVFORMAT_VERSION_MICRO >= 103)));
+        const char* vts = "video_track_timescale=200000";
         const TimecodeCase cases[] = {
-            { 12.5, "63.16.100", true }, { 25., "63.16.100", false }, { 23.976, "63.16.100", false },
-            { 12.5, "63.1.102", false }, { 12.5, nullptr, thisFFmpegAffected },
+            { 12.5, "63.16.100", "13" }, { 25., "63.16.100", nullptr }, { 23.976, "63.16.100", nullptr },
+            { 119.88, "63.16.100", nullptr }, { 12.5, "63.1.102", nullptr }, { 12.5, nullptr, thisFFmpeg91 ? "13" : nullptr },
+            { 119.88, "63.1.103", "120" }, { 119.88, "62.3.104", "120" }, { 119.88, "62.12.104", "120" },
+            { 119.88, "63.1.102", nullptr }, { 119.88, "62.3.103", nullptr }, { 119.88, "62.12.103", nullptr },
+            { 12.5, "63.1.103", nullptr }, { 95.904, "63.1.103", nullptr },
+            { 12.5, "63.1.103", "13", "mjpeg", vts }, { 12.5, "63.1.102", nullptr, "mjpeg", vts },
+            { 119.88, "63.1.103", nullptr, "mpeg4" },
+            { 119.88, nullptr, thisFFmpegBackport ? "120" : nullptr },
         };
         for (const TimecodeCase& c : cases) {
-            std::printf("==== WriteFFmpeg Start Timecode at %g fps, libavformat %s: %s (issue #255) ====\n", c.fps,
-                        c.avformatVersion ? c.avformatVersion : "of this FFmpeg", c.expectWarning ? "a warning" : "no warning");
+            std::printf("==== WriteFFmpeg Start Timecode at %g fps, %s%s%s, libavformat %s: %s (issue #255) ====\n", c.fps, c.codec,
+                        *c.formatOptions ? ", " : "", c.formatOptions, c.avformatVersion ? c.avformatVersion : "of this FFmpeg",
+                        c.tmcdRate ? "a warning" : "no warning");
             const std::string file = outFile + ".timecode.mov";
             WriterParams wp;
-            wp.strings = { { "codecShortName", "mjpeg" }, { "startTimecode", "01:00:00:00" } };
+            wp.strings = { { "codecShortName", c.codec }, { "startTimecode", "01:00:00:00" }, { "formatOptions", c.formatOptions } };
             wp.doubles = { { "fps", c.fps } };
             setTestEnv("OFX_IO_TEST_AVFORMAT_VERSION", c.avformatVersion);
             gWarningAfterRender.clear();
             int f = testWriteFFmpeg(file, 64, 48, 3, wp);
             setTestEnv("OFX_IO_TEST_AVFORMAT_VERSION", nullptr);
             std::printf("  warning \"%s\"\n", gWarningAfterRender.c_str());
-            if (!f && (warned("writes the timecode track at 13 fps instead of 12.5 fps") != c.expectWarning)) {
-                std::printf("  FAIL: %s warning about the timecode track\n", c.expectWarning ? "no" : "a");
+            char expected[128];
+            std::snprintf(expected, sizeof(expected), "writes the timecode track at %s fps instead of %g fps", c.tmcdRate ? c.tmcdRate : "", c.fps);
+            if (!f && (c.tmcdRate ? !warned(expected) : warned("writes the timecode track at"))) {
+                std::printf("  FAIL: %s warning about the timecode track\n", c.tmcdRate ? "no" : "a");
                 ++f;
             }
-            if (!f) f += checkTimecode(file, "01:00:00:00");
+            // (libavutil writes the frame number with 3 digits above 100 fps, n9.0.2 libavutil/timecode.c:124)
+            if (!f) f += checkTimecode(file, (c.fps > 100.5) ? "01:00:00:000" : "01:00:00:00");
+            // the real muxer at 119.88 fps (MJPEG): the tmcd track at 120000/1001, or at 120/1 where it warns
+            if (!f && !c.avformatVersion && (c.fps > 100.)) {
+                const AVRational tmcd = tmcdTrackRate(file);
+                const AVRational want = c.tmcdRate ? AVRational{ 120, 1 } : AVRational{ 120000, 1001 };
+                std::printf("  tmcd track at %d/%d (expected %d/%d)\n", tmcd.num, tmcd.den, want.num, want.den);
+                if (av_cmp_q(tmcd, want) != 0) { std::printf("  FAIL (tmcd rate)\n"); ++f; }
+            }
             std::printf(f ? "  FAIL\n" : "  PASS\n");
             failures += f;
             std::remove(file.c_str());
@@ -10690,7 +10739,8 @@ main(int argc, char** argv)
         // MPEG-4 part 2 can not have a time base denominator above 65535: the frame rate of the video is
         // reduced, as the ffmpeg CLI does (40999/342 for 120000/1001), drop-frame is still valid, and the
         // tmcd track is at 120000/1001 with FFmpeg >= 9.1 (also non-drop-frame: with the reduced rate as the
-        // stream's avg_frame_rate, FFmpeg 9.1 would write it at 120/1), or at 40999/342 with FFmpeg < 9.1
+        // stream's avg_frame_rate, FFmpeg 9.1 would write it at 120/1), or at 40999/342 with the releases that copy
+        // the video track's timescale (the earlier ones, and 8.0.4, 8.1.4 and 9.0.3, since 40999 is at most 100000)
         const struct { const char* tc; const char* expected; } mp4vCases[] = {
             { "01:00:00;00", "01:00:00;000" },
             { "01:00:00:00", "01:00:00:000" },

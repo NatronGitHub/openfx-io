@@ -83,7 +83,7 @@ test-ffmpeg-leaks-asan # the reader core frees what it allocates: LeakSanitizer 
 test-ofx      # OFX entry-point + action tests (plugin code linked directly)
 test-render   # full WriteFFmpeg encode -> ReadFFmpeg decode round-trip
 test-dnxhr444-noise # WriteFFmpeg DNxHR 444 on binary RGB noise: FFmpeg's encoder must not abort (#267)
-test-writeffmpeg-encoder-corrections # WriteFFmpeg: Codec Options that FFmpeg's encoders mishandle are corrected with a warning (bf without AV_CODEC_CAP_DELAY #389, dnxhd qmax #330 and 10-bit mbd=rd #269); FFmpeg 9.1's timecode track at 12.5 fps is warned about (#255)
+test-writeffmpeg-encoder-corrections # WriteFFmpeg: Codec Options that FFmpeg's encoders mishandle are corrected with a warning (bf without AV_CODEC_CAP_DELAY #389, dnxhd qmax #330 and 10-bit mbd=rd #269); the wrong timecode track rate of FFmpeg 9.1 (12.5 fps) and 8.0.4, 8.1.4, 9.0.3 (119.88 fps) is warned about (#255)
 test-writeffmpeg-begin-failure # WriteFFmpeg: a failed beginSequenceRender after a render, then endSequenceRender (#289)
 test-writeffmpeg-dnxhd-profiles # WriteFFmpeg: each DNxHD/DNxHR profile in 1080p and 720p uses the expected CID (#305); DNxHR below 256x120 fails clearly (#248); 1080i (#332), thin raster (#314), DNxHR 444 Y'CbCr (#315); a resized image keeps its shape (#514)
 test-writeffmpeg-field-order # WriteFFmpeg: ProRes and v210 movies have the field order of the Field Order param (#332)
@@ -404,7 +404,12 @@ held back, mjpeg refused to open; every frame must be decoded), a dnxhd `qmax` a
 must not abort), and dnxhd `mbd=rd` in 10 bits (DNxHR HQX must decode within 0.05 of the image; in 8 bits, DNxHR HQ,
 no warning). Then a Start Timecode at 12.5 fps in QuickTime, with `OFX_IO_TEST_AVFORMAT_VERSION=63.16.100` (FFmpeg
 9.1, whose mov muxer writes that timecode track at 13 fps): the warning must say so, and not at 25 or 23.976 fps, nor
-with the version of FFmpeg 9.0. Also: a private encoder option in Codec Options still applies (prores_ks `vendor=`,
+with the version of FFmpeg 9.0. At 119.88 fps, whose video track timescale is 120000, with the versions of FFmpeg
+8.0.4, 8.1.4 and 9.0.3 (whose mov muxer writes the timecode track at the rounded rate above a video timescale of
+100000): the warning must say 120 fps, and not with FFmpeg 9.1 or the earlier releases, nor at 12.5 or 95.904 fps
+with 9.0.3. The video timescale is the real muxer's: with 9.0.3, 12.5 fps with `video_track_timescale=200000` in
+the Format Options must get the warning (13 fps), and MPEG-4 part 2 at 119.88 fps (time base 342/40999) must not.
+With this FFmpeg's own version, the tmcd track of 119.88 fps is read back: 120000/1001, or 120/1 if it warned. Also: a private encoder option in Codec Options still applies (prores_ks `vendor=`,
 read back from the ProRes frame header), an explicit `qmax=1024` for dnxhd is reduced with a warning, and a refused
 render (ProRes 422 at 257x121) keeps the existing movie of the same name. WriteFFmpeg writes a movie to a temporary
 file next to it (`<name>.writing-<letters>.<ext>`) and renames it over the file only once the movie is complete: a

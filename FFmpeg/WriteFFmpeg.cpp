@@ -1046,19 +1046,43 @@ frameRateFromFps(double fps)
     return frame_rate;
 }
 
-// #255: since FFmpeg 9.1 (commit 30359442a7; 63.7.100 is the first libavformat version after it), the timescale of the
-// timecode (tmcd) track of the mov muxer is the rounded frame rate of a non-drop-frame timecode whose avg_frame_rate
-// has a denominator other than 1 and 1001 (n9.1 libavformat/movenc.c:8044-8049, still in master), and its frame
-// duration is that timescale times den / num, rounded (:3214), so 1: the track runs at the rounded rate, e.g. 13 fps
-// for 12.5 fps (25/2), and the timecode drifts. FFmpeg 9.0 copies the timescale of the video track, which is right. No
-// avg_frame_rate avoids it: frameRateFromFps() already gives the NTSC rates as x/1001, and the other ones have no such
-// form. Returns the rate of the tmcd track if it is wrong (the timecode's own rounding, libavutil/timecode.c:189-194),
-// or 0. Once upstream fixes it, apply this only below that LIBAVFORMAT_VERSION.
+// #255: the timescale of the timecode (tmcd) track of the mov muxer, for a non-drop-frame timecode, is not always
+// one that represents its rate (avg_frame_rate), and its frame duration is that timescale times den / num, rounded
+// (FFmpeg n9.1 libavformat/movenc.c:3214, n9.0.3 movenc.c:3132): the track then runs at the rounded rate, and the
+// timecode drifts from the frames.
+// - FFmpeg 9.1 (commit 30359442a7; 63.7.100 is the first libavformat version after it) uses the rounded rate when the
+//   denominator is not 1 or 1001 (n9.1 movenc.c:8044-8049, still in master), e.g. 13 fps for 12.5 fps (25/2).
+// - FFmpeg 8.0.4, 8.1.4 and 9.0.3 (commit c5f7919a2c, backported) copy the timescale of the video track, as the
+//   earlier releases do, only if it is at most 100000; above it, they use the rounded rate when the denominator is
+//   not 1 (num <= 1000) or 1001 (num <= 100000) (n9.0.3 movenc.c:7863-7872, n8.0.4 movenc.c:7572-7581), e.g. 120 fps
+//   for 119.88 fps (120000/1001, whose video track timescale is 120000).
+// No avg_frame_rate avoids it: frameRateFromFps() already gives the NTSC rates as x/1001, and the other ones have no
+// such form. videoTimescale is the timescale of the video track (its time base, once the muxer is initialized:
+// mov_init() sets it, n9.0.3 movenc.c:8659), which the muxer copies in the other cases. (It also copies it in ISM
+// mode, whatever its value, but the ismv and isma muxers are not in the Container menu, FFmpegFile.cpp's
+// kFormatAllowlist.) Returns the rate of the tmcd track if it is wrong (the timecode's own rounding,
+// libavutil/timecode.c:189-194), or 0. Once upstream fixes it, apply this only below that LIBAVFORMAT_VERSION.
 static int
 wrongTimecodeTrackRate(AVRational rate,
-                       bool dropFrame)
+                       bool dropFrame,
+                       int videoTimescale)
 {
-    if (dropFrame || (rate.num <= 0) || (rate.den <= 1) || (rate.den == 1001) || (avformat_version() < AV_VERSION_INT(63, 7, 100))) {
+    if (dropFrame || (rate.num <= 0) || (rate.den <= 1)) {
+        return 0;
+    }
+    const unsigned version = avformat_version();
+    const unsigned major = AV_VERSION_MAJOR(version);
+    const unsigned minor = AV_VERSION_MINOR(version);
+    const unsigned micro = AV_VERSION_MICRO(version);
+    bool wrong = false;
+    if (version >= AV_VERSION_INT(63, 7, 100)) {
+        wrong = (rate.den != 1001);
+    } else if (((major == 62) && (minor == 3) && (micro >= 104)) // 8.0.4 and later 8.0 releases
+               || ((major == 62) && (minor == 12) && (micro >= 104)) // 8.1.4 and later 8.1 releases
+               || ((major == 63) && (minor == 1) && (micro >= 103))) { // 9.0.3 and later 9.0 releases
+        wrong = (videoTimescale > 100000) && !((rate.den == 1001) && (rate.num <= 100000));
+    }
+    if (!wrong) {
         return 0;
     }
 
@@ -4288,9 +4312,10 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     // and its frame duration is that timescale divided by avg_frame_rate, rounded (mov_write_tmcd_tag()).
     // With the reduced 40999/342, a 119.88 fps non-drop-frame timecode would be written at 120/1 fps. The other
     // non-integer rates that are not x/1001 (e.g. 12.5, 25/2) are written at the rounded rate (13) whatever the
-    // codec: beginEncode() warns about it (wrongTimecodeTrackRate(), #255).
-    // FFmpeg < 9.1 copies the video track's timescale (c5f7919a2c, also new in 9.1, had kept that for video
-    // timescales up to 100000), which gives the video frame rate (40999/342) in both cases.
+    // codec, and FFmpeg 8.0.4, 8.1.4 and 9.0.3 do the same above a video track timescale of 100000 (e.g. 120 for
+    // 119.88): beginEncode() warns about it (wrongTimecodeTrackRate(), #255).
+    // The earlier releases copy the video track's timescale, which gives the video frame rate (40999/342) in both
+    // cases.
     // set before avformat_write_header(), as the ffmpeg CLI does (n8.0 fftools/ffmpeg_mux.c:623)
     avStream->avg_frame_rate = frame_rate;
 
@@ -5689,18 +5714,8 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
             persistentErrorAndThrow(*this, error);
         }
     }
-    string timecodeWarning;
-    if (!startTimecode.empty() && writesTimecodeTrack(avOutputFormat)) {
-        const AVRational rate = frameRateFromFps(_fps->getValue());
-        const int tmcdRate = wrongTimecodeTrackRate(rate, startTimecode.find(';') != string::npos);
-        if (tmcdRate > 0) {
-            char rateStr[64];
-            std::snprintf(rateStr, sizeof(rateStr), "%g", av_q2d(rate));
-            timecodeWarning = string("This FFmpeg's QuickTime muxer writes the timecode track at ") + std::to_string(tmcdRate) + " fps instead of "
-                              + rateStr + " fps (an FFmpeg 9.1 bug), so players that read it show a timecode that drifts from the frames: "
-                              "use an integer or NTSC frame rate, or write_tmcd=0 in " + kParamFormatOptionsLabel + " to write no timecode track.";
-        }
-    }
+    // whether the muxer writes a timecode track (whose rate is checked once the muxer is initialized)
+    const bool timecodeTrack = !startTimecode.empty() && writesTimecodeTrack(avOutputFormat);
 
     // From here on, any failure (also an exception, e.g. from configureVideoStream()) frees the format and codec
     // contexts and closes the AVIOContext (and removes a temporary file, see below), so that endEncode() has nothing to
@@ -5967,10 +5982,8 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     }
     // shown again by endEncode(), since GenericWriterPlugin::render() clears the persistent message
     _encodeWarnings = encodeWarnings(avOutputFormat, videoCodec, pixelCoding, bitdepth, alpha, targetPixelFormat, droppedAlphaFormat);
-    for (const string* w : { &correctedSettings, &timecodeWarning }) {
-        if (!w->empty()) {
-            _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + *w;
-        }
+    if (!correctedSettings.empty()) {
+        _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + correctedSettings;
     }
     {
         const string fieldWarnings = fieldOrderWarnings(videoCodec, targetPixelFormat);
@@ -6025,6 +6038,19 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     if (error < 0) {
         // Report the error.
         persistentErrorAndThrow(*this, string("Unable to initialize output: ") + avErrorString(error) + (hasFormatOptions ? string("\nCheck the values in ") + kParamFormatOptionsLabel + "." : string()));
+    }
+    if (timecodeTrack) {
+        const AVRational rate = _streamVideo.stream->avg_frame_rate;
+        const int tmcdRate = wrongTimecodeTrackRate(rate, startTimecode.find(';') != string::npos, _streamVideo.stream->time_base.den);
+        if (tmcdRate > 0) {
+            char rateStr[64];
+            std::snprintf(rateStr, sizeof(rateStr), "%g", av_q2d(rate));
+            _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + string("This FFmpeg's QuickTime muxer writes the timecode track at ")
+                               + std::to_string(tmcdRate) + " fps instead of " + rateStr + " fps (an FFmpeg bug), so players that read it show a "
+                               "timecode that drifts from the frames: use another frame rate, or write_tmcd=0 in " + kParamFormatOptionsLabel
+                               + " to write no timecode track.";
+            setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
+        }
     }
     // Only report the user options: non-QuickTime muxers ignore the plug-in movflags.
     if (hasFormatOptions) {
