@@ -311,7 +311,8 @@ if(TARGET io_tests_ofx)
   io_render_test(test-dnxhr444-noise --dnxhr444-noise OUT "${B}/.render_out.mov.i267.dnxhr444.mov")
   # test-writeffmpeg-encoder-corrections (#389, #330, #269, #255): Codec Options that FFmpeg's encoders mishandle (bf
   # without AV_CODEC_CAP_DELAY, a dnxhd qmax above 256, dnxhd mbd=rd in 10 bits) are corrected with a warning, and the
-  # timecode track of FFmpeg 9.1's mov muxer at a rate that is neither an integer nor x/1001 is warned about (the
+  # wrong timecode track rate of the mov muxer of FFmpeg 9.1 (a rate that is neither an integer nor x/1001), and of
+  # FFmpeg 8.0.4, 8.1.4 and 9.0.3 (the same above a video track timescale of 100000), is warned about (the
   # libavformat version is set by OFX_IO_TEST_AVFORMAT_VERSION, through an avformat_version() defined in ofx_render_test,
   # which, as its avcodec_find_encoder_by_name(), needs shared FFmpeg libraries: with static ones, ofx_render_test fails
   # to link); also, a private encoder option in Codec Options still applies, and a refused render keeps the existing
