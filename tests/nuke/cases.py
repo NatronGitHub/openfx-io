@@ -28,10 +28,21 @@ sides. Its fields:
   check compares the interior of the scaled data window only, and the
   "edge" check checks what the decision gives: edge alpha in (0, 1], and
   black outside the scaled data window;
+- "stored_levels": at the proxy scales 1/2^L, ReadOIIO reads the file's
+  own MIP level L, where the reference box-downscales level 0: an accepted
+  difference (maintainer decision, 2026-12-08: ReadOIIO reads the MIP
+  levels that OpenImageIO reports, openfx-io#73). Only for the files whose
+  levels OpenImageIO reports as MIP levels (MIP-mapped OpenEXR, TIFF
+  textures) and whose levels are exact halvings (128x96 here): not the
+  61x44 versions (rounded sizes), the RIP-mapped file (OpenImageIO
+  reports its levels at full size), the pyramid TIFF files without a
+  texture format (their reduced pages are pages, not MIP levels) or the
+  smaller data windows (their black border). So the "level" check expects
+  level L, and the "pixels" check compares ReadOIIO's output with level L
+  as OpenImageIO reads it from the file, instead of the reference;
 - "known": {(check, scale): reason} for a known difference, a strict
   expected failure whose reason gives the maintainer's decision and what
-  ReadOIIO does (none left for the multi-resolution files: ReadOIIO reads
-  level 0 only, openfx-io#578);
+  ReadOIIO does;
 - "channels": a file of one channel, or of a channel and alpha: the
   "components" check, all four channels compared, and hostDemo supports
   RGB and Alpha outputs (else it maps them to RGBA);
@@ -61,7 +72,7 @@ What the reference does (measured on these samples, no proxy file):
   files, and multi-page TIFF files whose pages halve but are not flagged
   reduced;
 - at a proxy scale it never reads a stored level: it box-downscales level 0
-  (decision: ReadOIIO does the same);
+  (ReadOIIO reads the stored MIP levels instead: "stored_levels");
 - its Read node's box at a proxy scale is the full-scale box times the
   scale (61x44: 30.5x22 at 1/2), except at 1/4, where a size that doesn't
   divide is rounded down (15x11); the files that its Write node writes
@@ -131,20 +142,21 @@ CASES = [
     {"name": "pyramid_striped", "sample": "pyramid_striped.tif",
      "tolerance": EXACT, "markers": True},
     {"name": "texture", "sample": "texture.tif", "tolerance": TIFF,
-     "markers": True},
+     "markers": True, "stored_levels": True},
     {"name": "texture_odd", "sample": "texture_odd.tif", "tolerance": TIFF,
      "markers": True, "rounded_out": (.25,)},
-    {"name": "maketx", "sample": "maketx.tif", "tolerance": TIFF},
+    {"name": "maketx", "sample": "maketx.tif", "tolerance": TIFF,
+     "stored_levels": True},
     {"name": "maketx_odd", "sample": "maketx_odd.tif", "tolerance": TIFF,
      "rounded_out": (.25,)},
     {"name": "pages", "sample": "pages.tif", "tolerance": TIFF,
      "markers": True},
     {"name": "mip", "sample": "mip.exr", "tolerance": EXACT,
-     "markers": True},
+     "markers": True, "stored_levels": True},
     {"name": "mip_odd", "sample": "mip_odd.exr", "tolerance": EXACT,
      "markers": True, "rounded_out": (.25,)},
     {"name": "mip_exrmaketiled", "sample": "mip_exrmaketiled.exr",
-     "tolerance": EXACT},
+     "tolerance": EXACT, "stored_levels": True},
     {"name": "rip", "sample": "rip.exr", "tolerance": EXACT},
     {"name": "onelevel", "sample": "onelevel.exr", "tolerance": EXACT,
      "markers": True},

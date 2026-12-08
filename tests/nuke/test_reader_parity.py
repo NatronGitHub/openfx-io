@@ -5,12 +5,15 @@ must read a file as the tests/nuke reference does:
 - bounds: the same output bounds, in pixels at that scale (rounded out for
   a size that doesn't halve exactly: an accepted difference, cases.py);
 - level: the same stored level (samples.py: blue = level / 8), for the
-  samples with these markers;
+  samples with these markers (level L at the scale 1/2^L for the
+  "stored_levels" cases, an accepted difference, cases.py);
 - components (the "channels" cases, at scale 1): ReadOIIO's output
   components are those of the reference's channels (Alpha for alpha only,
   RGB for colour channels, RGBA for colour and alpha);
 - pixels: the same red, green and alpha (all four channels for the
-  "channels" cases) where both images are defined
+  "channels" cases) where both images are defined (at proxy scales, for
+  the "stored_levels" cases: all four channels of the file's MIP level,
+  as OpenImageIO reads it)
   (for a data window smaller than the display window, at proxy scales: in
   the interior of the scaled data window);
 - edge (the same windows, at proxy scales): the outer row and column of
@@ -20,6 +23,8 @@ A known difference is a strict expected failure (cases.py): a change that
 fixes it makes the test fail as XPASS(strict), so the change must remove
 the case's "known" entry.
 """
+
+import math
 
 import pytest
 
@@ -90,7 +95,7 @@ def test_parity(case, scale, check, renderer):
     tool = samples.missing_tool(case["sample"])
     if tool:
         pytest.skip("%s not found: set $%s or PATH" % (tool, tool.upper()))
-    ref, ofx = renderer.results(case)
+    ref, ofx, levels = renderer.results(case)
     ref_image = ref["renders"]["%g" % scale]["image"]
     ofx_image = ofx[scale]
     assert ref_image is not None, "the reference rendered nothing"
@@ -107,9 +112,16 @@ def test_parity(case, scale, check, renderer):
     elif check == "level":
         ref_level = harness.stored_level(ref_image)
         ofx_level = harness.stored_level(ofx_image)
-        assert ofx_level == ref_level, (
-            "stored level: reference %r, ReadOIIO %r"
-            % (ref_level, ofx_level))
+        if scale in levels:
+            # (an accepted difference: ReadOIIO reads the stored level)
+            expected = int(round(math.log2(1. / scale)))
+            assert ofx_level == expected, (
+                "stored level: expected %r (reference %r), ReadOIIO %r"
+                % (expected, ref_level, ofx_level))
+        else:
+            assert ofx_level == ref_level, (
+                "stored level: reference %r, ReadOIIO %r"
+                % (ref_level, ofx_level))
     elif check == "edge":
         _check_edge(ref, scale, ofx_image)
     elif check == "components":
@@ -117,6 +129,13 @@ def test_parity(case, scale, check, renderer):
         assert ofx_image.comps == expected, (
             "components: reference %r (channels %r), ReadOIIO %r"
             % (expected, ref["default"]["channels"], ofx_image.comps))
+    elif scale in levels:
+        # (an accepted difference: ReadOIIO's pixels are the stored level's)
+        worst, where = harness.compare_images(levels[scale], ofx_image,
+                                              "rgba")
+        assert worst <= case["tolerance"], (
+            "max diff %.3g > %.3g with the stored level, at %s"
+            % (worst, case["tolerance"], where))
     else:
         region = None
         if case.get("window") and scale != 1.:

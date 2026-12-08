@@ -592,7 +592,7 @@ if(TARGET io_tests_ofx)
   io_test(test-oiio-edge ENV "${_io_ocio_env}" COMMAND oiio_edge_test)
 
   # test-reader-window: ReadOIIO, ReadPFM and ReadPNG (with libpng): render windows narrower than the image, render
-  # scale 1/2, files rewritten while rendering, ReadOIIO's multi-resolution files (#563, #566), with AddressSanitizer
+  # scale 1/2, files rewritten while rendering, ReadOIIO's multi-resolution files (#73, #563, #566), with AddressSanitizer
   set(_io_rw_srcs ${S}/OIIO/ReadOIIO.cpp ${S}/OIIO/OIIOGlobal.cpp ${S}/PFM/ReadPFM.cpp)
   set(_io_rw_defs "")
   set(_io_rw_libs "")
@@ -600,6 +600,10 @@ if(TARGET io_tests_ofx)
     list(APPEND _io_rw_srcs ${S}/PNG/ReadPNG.cpp)
     set(_io_rw_defs HAVE_PNG)
     set(_io_rw_libs io_png)
+  endif()
+  # OpenEXR (linked by io_tests_ofx when found) writes the 2-part MIP-mapped EXR of test-reader-window-multiplane (#73)
+  if(TARGET OpenEXR::OpenEXR)
+    list(APPEND _io_rw_defs HAVE_OPENEXR)
   endif()
   # also UBSan's signed-integer-overflow check, stopping at the first error (PNG offsets near the limits of an int at
   # scales 1/2 and 1/4, #371; tiled data windows that end near INT_MAX, #466; windows at the limits of int, #485), not
@@ -609,7 +613,7 @@ if(TARGET io_tests_ofx)
                   DEFINITIONS ${_io_rw_defs} INCLUDES ${S}/PFM ${S}/PNG SANITIZE ${_io_rw_sanitize} LIBS ${_io_rw_libs})
   io_test(test-reader-window DIR "${B}/.reader_window" ENV "${_io_ocio_env}" "${_io_asan_env}"
           COMMAND $<TARGET_FILE:reader_window_test> "${B}/.reader_window")
-  # the 2-part EXR test, in a Natron-like host (the second run of reader_window_test)
+  # the 2-part EXR tests (also MIP-mapped parts, #73), in a Natron-like host (the second run of reader_window_test)
   io_test(test-reader-window-multiplane DIR "${B}/.reader_window_multiplane" ENV "${_io_ocio_env}" "${_io_asan_env}"
           READER_WINDOW_MULTIPLANE=1 COMMAND $<TARGET_FILE:reader_window_test> "${B}/.reader_window_multiplane")
 

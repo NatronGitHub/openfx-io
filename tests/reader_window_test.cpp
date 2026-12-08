@@ -23,10 +23,11 @@
  * crashes.
  *
  *  - render scale 1/2: GenericReader decodes a full-resolution window into its buffer, then downscales it; decode()
- *    gets a render scale of 1 (ReadOIIO and ReadPFM assert it, #160)
+ *    gets a render scale of 1 (ReadPFM asserts it, #160; ReadOIIO gets the scale of the MIP level it reads, #73)
  *  - ReadOIIO, multi-resolution files (tiled MIP-mapped EXR and TIFF, a pyramid TIFF whose levels are subimages) at
- *    render scales 1/2, 1/4 and 1/8: level 0, downscaled, never a stored level (tests/nuke); also with the black border
- *    of Edge Pixels and a pixel aspect ratio of 2 (#566)
+ *    render scales 1/2, 1/4 and 1/8: the pixels of the file's MIP level, where its pixels are exactly the boxes that
+ *    GenericReader halves into one (#73), else level 0 downscaled (odd sizes, the black border of Edge Pixels, a
+ *    pyramid TIFF); also with a pixel aspect ratio of 2 (#566)
  *  - render windows narrower than the image (a few columns, a few rows, a box, a pixel, at the edges), at scale 1
  *    (decode() writes in the output image, or in GenericReader's buffer if the image is premultiplied by
  *    GenericReader) and 1/2 (GenericReader's buffer): only the window is written, with the pixels of the whole
@@ -65,7 +66,8 @@
  *
  * Usage: reader_window_test <scratch dir>   (needs $OCIO, see tests/CMakeLists.txt, and swap.ocio in its directory)
  *        $READER_WINDOW_ONLY: run only the tests whose title contains it (e.g. "ReadPFM", "rewrite", "scale 0.5")
- *        $READER_WINDOW_MULTIPLANE=1: only the 2-part EXR test, in a Natron-like host (dynamic choices, plane suite)
+ *        $READER_WINDOW_MULTIPLANE=1: only the 2-part EXR tests, in a Natron-like host (dynamic choices, plane suite):
+ *        a part smaller than the other, and (with OpenEXR, HAVE_OPENEXR) MIP-mapped parts at render scales 1 to 1/8
  *        $READER_WINDOW_DUMP: a directory where the render of the whole RoD of each test is written (raw RGBA float)
  * Exit status: 0 = all checks passed.
  */
@@ -73,6 +75,17 @@
 #include "ofxsCoords.h"
 
 #include <OpenImageIO/imageio.h>
+#ifdef HAVE_OPENEXR
+// (OpenImageIO can't write the MIP levels of a multi-part file: its AppendMIPLevel needs a single-part output,
+// OpenImageIO 3.1.17 exroutput.cpp:680-684)
+#include <ImfChannelList.h>
+#include <ImfFrameBuffer.h>
+#include <ImfHeader.h>
+#include <ImfMultiPartOutputFile.h>
+#include <ImfPartType.h>
+#include <ImfTileDescription.h>
+#include <ImfTiledOutputPart.h>
+#endif
 #ifdef HAVE_PNG
 #include <png.h>
 #endif
@@ -88,6 +101,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
@@ -2027,13 +2041,17 @@ mipLevelCount(int w,
 
 } // namespace
 
-// ReadOIIO, multi-resolution files: at the render scale 1/2^L, ReadOIIO reads level 0, which GenericReader halves L
-// times, and never a stored level (MIP levels, reduced pages; tests/nuke). Each level of
-// the files has its own pixels (level 0's plus 10 * level), so the output shows which level was read. The RoD at each
-// scale is the full-resolution file's. Also narrow windows at scale 1/2 (partial tiles), an UnPreMultiplied RGBA file
-// (premultiplied after the halving), a data window smaller than the display window with the black border of Edge
-// Pixels Auto, a pixel aspect ratio of 2, which doesn't depend on the scale (#566), and a pyramid TIFF whose reduced
-// images are plain subimages (no texture format: OpenImageIO doesn't report them as MIP levels, #563).
+// ReadOIIO, multi-resolution files (#73): at the render scale 1/2^L, ReadOIIO reads the file's MIP level L (or the
+// largest one below that it can), which GenericReader then halves, instead of GenericReader halving level 0 L times.
+// Each level of the files has its own pixels (level 0's plus 10 * level), so the output shows which level was read. A
+// level is read only if its pixels are exactly the boxes of 2^L pixels of level 0 that GenericReader halves into one:
+// the left and top edges of the data window (in OFX coordinates, y up) on multiples of 2^L, its size 2^L times the
+// level's (no rounding), and no black border of Edge Pixels. The RoD at each scale is the full-resolution file's, and
+// the render at scale 1 is level 0. Also narrow windows at scale 1/2 (partial tiles), an UnPreMultiplied RGBA file
+// (premultiplied after the level), a data window smaller than the display window (without and with the black border
+// of Edge Pixels Auto), odd sizes, a pixel aspect ratio of 2, which doesn't depend on the scale (#566), and a pyramid
+// TIFF whose reduced images are plain subimages (no texture format: OpenImageIO doesn't report them as MIP levels,
+// #563), read from level 0.
 void
 testMultiResolution(OfxPlugin* p,
                     const std::string& dir)
@@ -2042,29 +2060,42 @@ testMultiResolution(OfxPlugin* p,
     if (!selected(title)) {
         return;
     }
-    std::printf("==== %s (#563, #566) ====\n", title.c_str());
+    std::printf("==== %s (#73, #563, #566) ====\n", title.c_str());
     struct Case {
         const char* name;
         const char* ext;
         int width, height; // the display window
-        int dataW, dataH; // the data window, at (0,0) (y down)
+        int dataW, dataH; // the size of the data window, at (dataX, dataY) (y down)
         int nchannels; // 3: RGB, read Opaque; 4: RGBA, read UnPreMultiplied
         int edgePixels; // ReadOIIO's Edge Pixels param (0: Auto, a black border around a data window smaller than the
                         // display window; 2: Repeat, no black border)
         bool narrow; // also narrow windows at scale 1/2
         float par = 1.f; // the PixelAspectRatio attribute
         bool pyramid = false; // the levels are plain subimages (#563)
+        int dataX = 0, dataY = 0; // the origin of the data window in the file (y down)
     };
     const Case cases[] = {
+        // levels 1 to 3 exact
         { "exr", ".exr", 64, 48, 64, 48, 3, 0, false },
         { "tiff", ".tif", 64, 48, 64, 48, 3, 0, true },
         { "exr-rgba", ".exr", 64, 48, 64, 48, 4, 0, false },
-        // a data window smaller than the display window, y from 8 to 48 (y up), with the black border of Edge Pixels
-        // Auto
+        // a data window smaller than the display window, y from 8 to 48 (y up), without black border (Edge Pixels
+        // Repeat): levels 1 and 2, then level 2 halved (60 is not a multiple of 8)
+        { "exr-datawindow", ".exr", 64, 48, 60, 40, 3, 2, false },
+        // a data window off the origin, 48x40 at (8,8) in 64x64 (Repeat): its edges on multiples of 8, levels 1 to 3
+        // (the level's origin in the file is level 0's in OpenEXR, which the windows of the level must undo)
+        { "exr-offset", ".exr", 64, 64, 48, 40, 3, 2, false, 1.f, false, 8, 8 },
+        // 60x48 at x = 2 (Repeat): level 1 (2 is even), then level 1 halved (2 is not a multiple of 4)
+        { "exr-x2", ".exr", 64, 48, 60, 48, 3, 2, false, 1.f, false, 2, 0 },
+        // the same with the black border of Edge Pixels Auto: no level (a level has no border), level 0 halved
         { "exr-datawindow-border", ".exr", 64, 48, 60, 40, 3, 0, false },
+        // an odd width: no level (the levels were rounded), level 0 halved
+        { "exr-oddwidth", ".exr", 61, 44, 61, 44, 3, 0, false },
+        // 46 rows: level 1, then level 1 halved (46 is not a multiple of 4)
+        { "exr-height46", ".exr", 64, 46, 64, 46, 3, 0, false },
         // a pixel aspect ratio of 2 (#566)
         { "exr-par2", ".exr", 64, 48, 64, 48, 3, 0, false, 2.f },
-        // a pyramid TIFF (#563)
+        // a pyramid TIFF (#563): no MIP level, level 0 halved
         { "tiff-pyramid", ".tif", 64, 48, 64, 48, 3, 0, true, 1.f, true },
     };
     // the value of the level `level`, at its pixel (i, j) (j down from the top row), channel c (alpha: no offset)
@@ -2081,6 +2112,10 @@ testMultiResolution(OfxPlugin* p,
             for (int level = 0; written && (level < nLevels); ++level) {
                 const int w = (std::max)(1, c.dataW >> level), h = (std::max)(1, c.dataH >> level);
                 OIIO::ImageSpec spec(w, h, c.nchannels, OIIO::TypeDesc::FLOAT);
+                if (level == 0) {
+                    spec.x = c.dataX;
+                    spec.y = c.dataY;
+                }
                 spec.full_width = level ? w : c.width; // (OpenEXR has one display window, level 0's)
                 spec.full_height = level ? h : c.height;
                 spec.tile_width = 16;
@@ -2142,14 +2177,24 @@ testMultiResolution(OfxPlugin* p,
         }
         // the data window and the frame bounds at full resolution (OFX, y up): with Edge Pixels Auto, a black border
         // around a data window smaller than the display window
-        const OfxRectI data = { 0, c.height - c.dataH, c.dataW, c.height };
+        const OfxRectI data = { c.dataX, c.height - c.dataY - c.dataH, c.dataX + c.dataW, c.height - c.dataY };
         const int border = ((c.edgePixels == 0) && ((c.dataW != c.width) || (c.dataH != c.height))) ? 1 : 0;
         const OfxRectI frame = { data.x1 - border, data.y1 - border, data.x2 + border, data.y2 + border };
         for (int L = 0; L <= 3; ++L) {
             const int pot = 1 << L;
+            // the level m that is read: the largest one up to L whose pixels are exactly GenericReader's boxes (none
+            // for a pyramid TIFF, whose reduced images are not MIP levels, or with a black border)
+            int m = (c.pyramid || border) ? 0 : (std::min)(L, nLevels - 1);
+            while ((m > 0)
+                   && (((data.x1 % (1 << m)) != 0) || ((data.y2 % (1 << m)) != 0) || ((c.dataW % (1 << m)) != 0) || ((c.dataH % (1 << m)) != 0))) {
+                --m;
+            }
+            // The expected image: level m (in its pixel coordinates, the data window downscaled exactly), halved L - m
+            // times
+            const OfxRectI dataM = OFX::Coords::downscalePowerOfTwoSmallestEnclosing(data, (unsigned int)m);
             OfxRectI b;
             std::vector<double> v;
-            mipReference(data, frame, L, c.nchannels, [&](int i, int j, int k) { return (double)levelValue(0, i, j, k); }, &b, &v);
+            mipReference(dataM, (m > 0) ? dataM : frame, L - m, c.nchannels, [&](int i, int j, int k) { return (double)levelValue(m, i, j, k); }, &b, &v);
             // the whole RoD, and at scale 1/2 narrow windows: a box across tiles, the bottom rows, the last column
             std::vector<std::pair<const char*, OfxRectI>> windows = { { "the RoD", OfxRectI() } };
             if (c.narrow && (L == 1)) {
@@ -2185,12 +2230,107 @@ testMultiResolution(OfxPlugin* p,
                     continue;
                 }
                 const int bad = compareMip(r, window, b, v);
-                check(bad == 0, "%s, scale 1/%d, %s: the pixels of level 0%s (%d wrong)", c.name, pot, w.first,
-                      (L > 0) ? ", halved" : "", bad);
+                check(bad == 0, "%s, scale 1/%d, %s: the pixels of level %d%s (%d wrong)", c.name, pot, w.first, m,
+                      (m < L) ? ", halved" : "", bad);
             }
         }
     }
 }
+
+#ifdef HAVE_OPENEXR
+// ReadOIIO, a 2-part tiled OpenEXR file (#73), in a Natron-like host: a level is read only if every part that ReadOIIO
+// reads has it (ReadOIIOPlugin::getMipmapLevel()), and the part of the Output Layer is read at that level, through
+// its index in the file. Both parts MIP-mapped: at the render scale 1/2^L, the pixels of level L of the part (levels 1
+// to 3 of 64x48); part 1 without levels: level 0 of either part, halved L times. Each part and level has its own
+// pixels (100 * part + 10 * level more than level 0's), so the output shows which was read.
+void
+testMultiPartMipLevels(OfxPlugin* p,
+                       const std::string& dir)
+{
+    const std::string title = "ReadOIIO 2-part MIP-mapped EXR";
+    if (!selected(title)) {
+        return;
+    }
+    std::printf("==== %s (#73) ====\n", title.c_str());
+    const int W = 64, H = 48;
+    const char* const partNames[2] = { "rgba", "aov" };
+    const char* const channelNames[2][3] = { { "R", "G", "B" }, { "aov.R", "aov.G", "aov.B" } };
+    const auto value = [](int part, int level, int i, int j, int c) { return floatValue(i, j, c) + 10.f * level + 100.f * part; };
+    for (const bool bothMip : { true, false }) {
+        const std::string path = dir + (bothMip ? "/multipart-mip.exr" : "/multipart-mip-part0.exr");
+        try {
+            Imf::Header headers[2];
+            for (int part = 0; part < 2; ++part) {
+                headers[part] = Imf::Header(W, H);
+                headers[part].setName(partNames[part]);
+                headers[part].setType(Imf::TILEDIMAGE);
+                const bool mip = (part == 0) || bothMip;
+                headers[part].setTileDescription(Imf::TileDescription(16, 16, mip ? Imf::MIPMAP_LEVELS : Imf::ONE_LEVEL, Imf::ROUND_DOWN));
+                for (const char* name : channelNames[part]) {
+                    headers[part].channels().insert(name, Imf::Channel(Imf::FLOAT));
+                }
+            }
+            Imf::MultiPartOutputFile file(path.c_str(), headers, 2);
+            for (int part = 0; part < 2; ++part) {
+                Imf::TiledOutputPart out(file, part);
+                for (int level = 0; level < out.numLevels(); ++level) {
+                    const int w = out.levelWidth(level), h = out.levelHeight(level);
+                    std::vector<float> pixels((size_t)w * h * 3);
+                    for (int j = 0; j < h; ++j) {
+                        for (int i = 0; i < w; ++i) {
+                            for (int c = 0; c < 3; ++c) {
+                                pixels[((size_t)j * w + i) * 3 + c] = value(part, level, i, j, c);
+                            }
+                        }
+                    }
+                    Imf::FrameBuffer fb;
+                    for (int c = 0; c < 3; ++c) {
+                        fb.insert(channelNames[part][c], Imf::Slice(Imf::FLOAT, (char*)(pixels.data() + c), 3 * sizeof(float), (size_t)w * 3 * sizeof(float)));
+                    }
+                    out.setFrameBuffer(fb);
+                    out.writeTiles(0, out.numXTiles(level) - 1, 0, out.numYTiles(level) - 1, level);
+                }
+            }
+        } catch (const std::exception& e) {
+            check(false, "write %s: %s", path.c_str(), e.what());
+
+            continue;
+        }
+        const OfxRectI data = { 0, 0, W, H };
+        for (int part = 0; part < 2; ++part) {
+            for (int L = 0; L <= 3; ++L) {
+                const int pot = 1 << L;
+                const int m = bothMip ? L : 0; // (64x48: levels 1 to 3 are exact)
+                const OfxRectI dataM = OFX::Coords::downscalePowerOfTwoSmallestEnclosing(data, (unsigned int)m);
+                OfxRectI b;
+                std::vector<double> v;
+                mipReference(dataM, dataM, L - m, 3, [&](int i, int j, int k) { return (double)value(part, m, i, j, k); }, &b, &v);
+                Reader r;
+                if (!r.create(p, path, 0, part ? "aov.RGB" : "")) {
+                    check(false, "%s: create", path.c_str());
+
+                    continue;
+                }
+                const double scale = 1. / pot;
+                const OfxStatus st = r.getRoD(scale);
+                check(ok(st) && (r.rod.x1 == b.x1) && (r.rod.y1 == b.y1) && (r.rod.x2 == b.x2) && (r.rod.y2 == b.y2),
+                      "%s, part %d, scale 1/%d: RoD (%d,%d)-(%d,%d), expected (%d,%d)-(%d,%d)", bothMip ? "both parts MIP-mapped" : "part 0 MIP-mapped", part,
+                      pot, r.rod.x1, r.rod.y1, r.rod.x2, r.rod.y2, b.x1, b.y1, b.x2, b.y2);
+                if (!ok(st)) {
+                    continue;
+                }
+                r.setImage(r.rod, scale, true);
+                gPersistentError.clear();
+                const OfxStatus rst = r.render(r.rod, scale, false);
+                const int bad = ok(rst) ? compareMip(r, r.rod, b, v) : -1;
+                check(ok(rst) && (bad == 0), "%s, part %d, scale 1/%d: render = %d%s%s, the pixels of the part's level %d%s (%d wrong)",
+                      bothMip ? "both parts MIP-mapped" : "part 0 MIP-mapped", part, pot, rst, gPersistentError.empty() ? "" : ", error: ",
+                      gPersistentError.c_str(), m, (m < L) ? ", halved" : "", bad);
+            }
+        }
+    }
+}
+#endif // HAVE_OPENEXR
 
 int
 main(int argc,
@@ -2232,6 +2372,11 @@ main(int argc,
     OfxPlugin* pfm = findPlugin("fr.inria.openfx.ReadPFM");
     if (multiPlane) {
         testMultiPart(oiio, dir);
+#ifdef HAVE_OPENEXR
+        testMultiPartMipLevels(oiio, dir);
+#else
+        std::printf("SKIP: the 2-part MIP-mapped EXR test (#73): built without OpenEXR\n");
+#endif
         for (size_t i = 0; i < ids.size(); ++i) {
             findPlugin(ids[i])->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
         }
@@ -2292,7 +2437,7 @@ main(int argc,
     testLargeOffsets(png, dir, pngRGBA);
 #endif
 
-    // multi-resolution files, at scales 1/2, 1/4 and 1/8: level 0, downscaled
+    // multi-resolution files, at scales 1/2, 1/4 and 1/8: their MIP levels, where they can be used (#73)
     testMultiResolution(oiio, dir);
 
     // files rewritten: smaller, then larger
