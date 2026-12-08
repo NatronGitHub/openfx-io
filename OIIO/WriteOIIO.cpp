@@ -32,19 +32,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring> // std::memcpy()
-#include <filesystem> // std::filesystem::space()
 #include <iterator> // std::size()
 #include <limits>
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex> // std::call_once()
 #include <optional>
 #include <set>
 #include <sstream>
 #include <system_error> // std::generic_category()
-#ifndef _WIN32
-#include <sys/resource.h> // getrlimit()
-#endif
 
 #include "ofxsMacros.h"
 
@@ -64,7 +61,6 @@ GCC_DIAG_ON(unused-parameter)
 #include "ICCProfile.h"
 
 #include <ofxsCoords.h>
-#include <ofxsFileOpen.h> // utf8_to_utf16()
 #include <ofxsMultiPlane.h>
 
 using namespace OFX;
@@ -86,7 +82,7 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginDescription "Write images using OpenImageIO."
 #define kPluginIdentifier "fr.inria.openfx.WriteOIIO"
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 5 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 6 // Increment this when you have fixed a bug or made it faster.
 #define kPluginEvaluation 91 // plugin quality from 0 (bad) to 100 (perfect) or -1 if not evaluated
 
 #define kSupportsRGBA true
@@ -279,20 +275,86 @@ enum EParamCompression {
 
 #define kParamTileSize "tileSize"
 #define kParamTileSizeLabel "Tile Size"
-#define kParamTileSizeHint "Size of a tile in the output file for formats that support tiles. If scan-line based, the whole image will have a single tile."
+#define kParamTileSizeHint "Size of a tile in the output file for formats that support tiles. If scan-line based, the whole image will have a single tile. Custom: the Tile Width and Tile Height params."
 #define kParamTileSizeOptionScanLineBased "Scan-Line Based", "", "0"
 #define kParamTileSizeOption64 "64", "", "64"
 #define kParamTileSizeOption128 "128", "", "128"
 #define kParamTileSizeOption256 "256", "", "256"
 #define kParamTileSizeOption512 "512", "", "512"
+#define kParamTileSizeOptionCustom "Custom", "The Tile Width and Tile Height params.", "custom"
 
+// (the options of 1.0 keep their index: Custom is the last)
 enum EParamTileSize {
     eParamTileSizeScanLineBased = 0,
     eParamTileSize64,
     eParamTileSize128,
     eParamTileSize256,
-    eParamTileSize512
+    eParamTileSize512,
+    eParamTileSizeCustom
 };
+
+// #619: a free tile size, also not square (OpenImageIO gives both sizes to the writer, e.g. to OpenEXR's
+// TileDescription, OpenImageIO 3.1.17 exroutput.cpp:1017-1021; the dwaa/dwab exception: exroutput.cpp:935-942)
+#define kParamTileWidth "tileWidth"
+#define kParamTileWidthLabel "Tile Width"
+#define kParamTileHeight "tileHeight"
+#define kParamTileHeightLabel "Tile Height"
+#define kParamTileCustomHint                                                                                             \
+    "The width and the height of a tile, in pixels, for Tile Size Custom (it may be larger than the image). TIFF tiles " \
+    "are multiples of 16 pixels. In EXR, OpenImageIO writes a single-channel image with the dwaa or dwab compression "   \
+    "as zip if a tile size is not a power of two, or if both are less than 16."
+#define kParamTileCustomDefault 64
+
+// #619: the ACES container of SMPTE ST 2065-4, which OpenImageIO 3.1.7 and later write and check with
+// openexr:ACESContainerPolicy (OpenImageIO 3.1.17 exroutput.cpp:290-470, :1022-1040). EXR only: the container is an
+// OpenEXR file.
+#define kParamACESCompliant "acesCompliant"
+#define kParamACESCompliantLabel "ACES Compliant"
+#define kParamACESCompliantHint                                                                                  \
+    "Write an ACES container (SMPTE ST 2065-4): a single-part, scan-line file of 16-bit half floats without "    \
+    "compression, with the ACES AP0 chromaticities and acesImageContainerFlag 1. The image is converted to "     \
+    "ACES2065-1 (the colorspace of the OCIO config with the Color Interop ID lin_ap0_scene, else its "           \
+    "aces_interchange role; the render fails if there is none), and Output Colorspace, Bit Depth, Compression, " \
+    "Tile Size and Parts are not used. The channels are R, G, B and maybe A; a stereo image has the right view " \
+    "as R, G, B, A and the left one as left.R, left.G, left.B, left.A, which Hero View right gives. Other "      \
+    "channels (e.g. another layer or view), or a Texture Format, fail the render. Requires OpenImageIO 3.1.7 "   \
+    "or later. [EXR]"
+
+// #619: the data window shrunk to the pixels that are not 0, as the reference host's autocrop. For the formats that
+// store a data window offset (supports("origin")).
+#define kParamAutocrop "autocrop"
+#define kParamAutocropLabel "Autocrop"
+#define kParamAutocropHint                                                                                             \
+    "Shrink the data window of the file to the smallest rectangle that holds every pixel with a channel that is not "  \
+    "0 (in a single part, those of all its views and layers; with Parts, those of each part). The display window "     \
+    "stays. An image whose pixels are all 0 is written as its bottom-left pixel. Only for the formats that store the " \
+    "position of the data window (e.g. EXR, TIFF, DPX)."
+
+// #619: the names of the channels and the order of the parts, as the reference host writes them. Hero View, Standard
+// Layer Names and Truncate Channel Names are EXR-only: only the EXR writer holds several views in an image, and 31
+// bytes is the limit of OpenEXR 1.x. First Part Layer applies to any format that writes several images (Parts).
+#define kParamStandardLayerNames "standardLayerNames"
+#define kParamStandardLayerNamesLabel "Standard Layer Names"
+#define kParamStandardLayerNamesHint                                                                                \
+    "In a single part with several views, name the channels of a view other than the hero view layer.view.channel " \
+    "(e.g. depth.right.Z), as OpenEXR's multi-view files do, instead of view.layer.channel (right.depth.Z). [EXR]"
+#define kParamTruncateChannelNames "truncateChannelNames"
+#define kParamTruncateChannelNamesLabel "Truncate Channel Names"
+#define kParamTruncateChannelNamesHint                                                                                  \
+    "Cut the channel names to 31 bytes, the limit of OpenEXR 1.x readers. Names that become the same fail the render. " \
+    "[EXR]"
+#define kParamHeroView "heroView"
+#define kParamHeroViewLabel "Hero View"
+#define kParamHeroViewHint                                                                                           \
+    "In a single part with several views, the view whose channels have no view name (e.g. R, G, B), and that comes " \
+    "first in the multiView attribute. First View: the first view written. [EXR]"
+#define kParamHeroViewOptionFirst "First View"
+#define kParamFirstPart "firstPart"
+#define kParamFirstPartLabel "First Part Layer"
+#define kParamFirstPartHint                                                                                         \
+    "With Parts Split Views,Layers, the layer whose parts come first in the file (e.g. depth; rgba for the colour " \
+    "layer), followed by the other layers in alphanumeric order, as the reference host writes them. Empty: the "    \
+    "usual order. A layer that is not written fails the render."
 
 #define kParamOutputTextureformat "textureFormat"
 #define kParamOutputTextureformatLabel "Texture Format"
@@ -497,6 +559,13 @@ private:
                                   const vector<int>& packingMapping,
                                   const map<int, OfxRectI>& viewsBounds) OVERRIDE FINAL;
     int setPartWindows(const ImageOutput& output, const OfxRectI& display, const OfxRectI& bounds, ImageSpec& spec);
+    // Removes the existing file, just before openOutput() writes it (not a texture: see writePart()).
+    void removeExistingFile(const string& filename);
+    // Opens data.output with the parts of data.specs, in the order of data.fileOrder, after removeExistingFile().
+    void openOutput(WriteOIIOEncodePlanesData& data);
+    // Writes the image of a part (firstRow is its top row) with spec, the spec of the part in the file; the part at
+    // index fileIndex of the file, which is opened first if it is not the first part.
+    void writePart(WriteOIIOEncodePlanesData& data, int fileIndex, const ImageSpec& spec, const char* firstRow, stride_t xStride, stride_t yStride);
 
     void endEncodeParts(void* user_data) OVERRIDE FINAL;
 
@@ -514,6 +583,8 @@ private:
     void refreshCheckboxesLabels();
 
 private:
+    // #619: true if ACES Compliant is checked, and shown (an EXR file, and an OpenImageIO that writes the container)
+    bool writesACESContainer() const { return !_acesCompliant->getIsSecret() && _acesCompliant->getValue(); }
     // Sets the error of the last failed call on data.output (and the write error of data.file, if any) as the
     // persistent message, and fails the render.
     [[noreturn]] void reportOutputError(const WriteOIIOEncodePlanesData& data);
@@ -549,9 +620,17 @@ private:
     ChoiceParam* _wrapMode;
     StringParam* _metadata;
     ChoiceParam* _tileSize;
+    IntParam* _tileWidth;
+    IntParam* _tileHeight;
+    BooleanParam* _acesCompliant;
+    BooleanParam* _autocrop;
     ChoiceParam* _outputLayers;
     ChoiceParam* _parts;
     ChoiceParam* _views;
+    BooleanParam* _standardLayerNames;
+    BooleanParam* _truncateChannelNames;
+    ChoiceParam* _heroView;
+    StringParam* _firstPart;
     ICCProfileParams _icc; // Embed ICC Profile (#82)
     std::list<string> _currentInputComponents;
     std::list<string> _availableViews;
@@ -577,9 +656,17 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     , _wrapMode(NULL)
     , _metadata(NULL)
     , _tileSize(NULL)
+    , _tileWidth(NULL)
+    , _tileHeight(NULL)
+    , _acesCompliant(NULL)
+    , _autocrop(NULL)
     , _outputLayers(NULL)
     , _parts(NULL)
     , _views(NULL)
+    , _standardLayerNames(NULL)
+    , _truncateChannelNames(NULL)
+    , _heroView(NULL)
+    , _firstPart(NULL)
 #ifdef OFX_IO_USING_OCIO
     , _icc(*this, _ocio.get())
 #else
@@ -602,6 +689,10 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     _wrapMode = fetchChoiceParam(kParamOutputWrapMode);
     _metadata = fetchStringParam(kParamOutputMetadata);
     _tileSize = fetchChoiceParam(kParamTileSize);
+    _tileWidth = fetchIntParam(kParamTileWidth);
+    _tileHeight = fetchIntParam(kParamTileHeight);
+    _acesCompliant = fetchBooleanParam(kParamACESCompliant);
+    _autocrop = fetchBooleanParam(kParamAutocrop);
     if (gIsMultiplanarV2) {
         _outputLayers = fetchChoiceParam(kParamOutputChannels);
 
@@ -613,11 +704,20 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
         onAllParametersFetched();
         _parts = fetchChoiceParam(kParamPartsSplitting);
         _views = fetchChoiceParam(kParamViewsSelector);
+        _standardLayerNames = fetchBooleanParam(kParamStandardLayerNames);
+        _truncateChannelNames = fetchBooleanParam(kParamTruncateChannelNames);
+        _heroView = fetchChoiceParam(kParamHeroView);
+        _firstPart = fetchStringParam(kParamFirstPart);
     }
 
     string filename;
     _fileParam->getValue(filename);
     refreshParamsVisibility(filename);
+#ifdef OFX_IO_USING_OCIO
+    // #619: ACES Compliant converts to ACES2065-1, whatever the Output Colorspace
+    _ocio->setOutputForcedToACES2065_1([this](double /*time*/) { return writesACESContainer(); });
+    _ocio->refreshInputAndOutputState(0);
+#endif
 }
 
 WriteOIIOPlugin::~WriteOIIOPlugin()
@@ -687,6 +787,15 @@ oiioWritesEXRZstdAndLJ2K()
     return writes;
 }
 
+// #619: true if OpenImageIO writes and checks the ACES container of an EXR file (openexr:ACESContainerPolicy, added in
+// OpenImageIO 3.1.7, AcademySoftwareFoundation/OpenImageIO#4907); an older one would write the policy as an ordinary
+// attribute, and the file without the container's attributes
+static bool
+oiioWritesACESContainer()
+{
+    return openimageio_version() >= 30107; // OpenImageIO 3.1.7
+}
+
 #ifdef OFX_IO_USING_OCIO
 // The Color Interop ID of the color space colorspace in config (ColorSpace::getInteropID()), or an empty string (no
 // such color space, or no ID)
@@ -717,13 +826,21 @@ WriteOIIOPlugin::changedParam(const InstanceChangedArgs& args,
 {
     if (paramName == kParamLibraryInfo) {
         sendMessage(Message::eMessageMessage, "", oiioLibraryInfo());
-    } else if ((paramName == kParamOutputCompression) || (paramName == kParamOutputTextureformat)) {
+    } else if ((paramName == kParamOutputCompression) || (paramName == kParamOutputTextureformat) || (paramName == kParamTileSize)
+               || (paramName == kParamACESCompliant) || (paramName == kParamPartsSplitting) || (paramName == kParamViewsSelector)) {
         // (the params of the compression, e.g. Quality, are shown with it, and the Wrap Mode with a Texture Format,
         // whoever sets them: a user edit, or a script, whose change is a plug-in edit in Natron; the constructor sets
         // them for a new or loaded instance)
         string filename;
         _fileParam->getValue(filename);
         refreshParamsVisibility(filename);
+#ifdef OFX_IO_USING_OCIO
+        if (paramName == kParamACESCompliant) {
+            // (the output colorspace is disabled while ACES Compliant forces it, see the constructor)
+            GenericOCIO::InstanceChanged ocioInstanceChanged(_ocio.get());
+            _ocio->refreshInputAndOutputState(args.time);
+        }
+#endif
     } else if ((paramName == kParamICCProfileMode) || (paramName == kParamICCProfileSave)) {
         string filename;
         _fileParam->getValue(filename);
@@ -794,6 +911,17 @@ WriteOIIOPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
                     _views->appendOption(*it);
                 }
             }
+            if (_heroView) {
+                _heroView->resetOptions();
+                _heroView->appendOption(kParamHeroViewOptionFirst);
+                for (const string& view : views) {
+                    _heroView->appendOption(view);
+                }
+            }
+            // (Hero View and Standard Layer Names are shown with several views)
+            string filename;
+            _fileParam->getValue(filename);
+            refreshParamsVisibility(filename);
         }
     }
 }
@@ -849,7 +977,7 @@ WriteOIIOPlugin::checkChoiceParams(std::optional<double> time)
 {
     // (read as beginEncodeParts() reads them, with getValue(); the hidden ones are not used, their visibility follows
     // the file name)
-    for (ChoiceParam* param : { _bitDepth, _orientation, _compression, _lineOrder, _tileSize, _textureformat, _wrapMode, _parts, _views }) {
+    for (ChoiceParam* param : { _bitDepth, _orientation, _compression, _lineOrder, _tileSize, _textureformat, _wrapMode, _parts, _views, _heroView }) {
         if ( param && !param->getIsSecret() ) {
             checkChoiceValue(*this, *param, param->getValue());
         }
@@ -860,7 +988,7 @@ WriteOIIOPlugin::checkChoiceParams(std::optional<double> time)
 LayerViewsPartsEnum
 WriteOIIOPlugin::getPartsSplittingPreference() const
 {
-    if (!_parts || _parts->getIsSecret()) {
+    if (!_parts || _parts->getIsSecret() || writesACESContainer()) { // (an ACES container has a single part)
         return eLayerViewsSinglePart;
     }
     int index = _parts->getValue();
@@ -1522,7 +1650,19 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
 {
     std::unique_ptr<ImageOutput> output = createFormatOutput(filename);
     if (output) {
-        _tileSize->setIsSecretAndDisabled(!writesTiles(*output));
+        const bool isEXR = isOpenEXROutput(*output);
+        const bool aces = isEXR && oiioWritesACESContainer() && _acesCompliant->getValue();
+        // (no tiles in an ACES container)
+        const bool tiles = writesTiles(*output) && !aces;
+        _tileSize->setIsSecretAndDisabled(!tiles);
+        const bool customTiles = tiles && (_tileSize->getValue() == eParamTileSizeCustom);
+        _tileWidth->setIsSecretAndDisabled(!customTiles);
+        _tileHeight->setIsSecretAndDisabled(!customTiles);
+        _acesCompliant->setIsSecretAndDisabled(!isEXR || !oiioWritesACESContainer());
+        _autocrop->setIsSecretAndDisabled(!output->supports("origin"));
+        if (_truncateChannelNames) {
+            _truncateChannelNames->setIsSecretAndDisabled(!isEXR);
+        }
         //_outputLayers->setIsSecretAndDisabled(!output->supports("nchannels"));
 
         // hasQuality: see kQualityFormats
@@ -1531,7 +1671,6 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         bool hasZIP = false;
         bool hasZSTD = false;
         bool hasLJ2K = false;
-        bool isEXR = isOpenEXROutput(*output);
         // (the compression names of the TIFF writer: OpenImageIO has no query for them either)
         bool isTIFF = strcmp(output->format_name(), "tiff") == 0;
         if (isEXR || isTIFF) {
@@ -1551,6 +1690,14 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         _zstdCompressionLevel->setIsSecretAndDisabled(!hasZSTD);
         _lj2kQuality->setIsSecretAndDisabled(!hasLJ2K);
         _quality->setIsSecretAndDisabled(!hasQuality);
+        _bitDepth->setIsSecretAndDisabled(aces);
+        _compression->setIsSecretAndDisabled(aces);
+        if (aces) {
+            _dwaCompressionLevel->setIsSecretAndDisabled(true);
+            _zipCompressionLevel->setIsSecretAndDisabled(true);
+            _zstdCompressionLevel->setIsSecretAndDisabled(true);
+            _lj2kQuality->setIsSecretAndDisabled(true);
+        }
         if (_views) {
             _views->setIsSecretAndDisabled(!isEXR);
         }
@@ -1565,11 +1712,40 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
             _wrapMode->setIsSecretAndDisabled(!hasTexture || (_textureformat->getValue() == eParamTextureformatNone));
         }
         if (_parts) {
-            _parts->setIsSecretAndDisabled(!output->supports("multiimage"));
+            _parts->setIsSecretAndDisabled(!output->supports("multiimage") || aces);
+        }
+        // #619: shown only where they apply (after Parts and ACES Compliant, which getPartsSplittingPreference()
+        // reads): Hero View and Standard Layer Names name the views of a single part, which only EXR holds; First
+        // Part Layer orders the parts of Split Views,Layers, in any format that writes several images
+        const LayerViewsPartsEnum parts = getPartsSplittingPreference();
+        const bool severalViewsInAPart = isEXR && (parts == eLayerViewsSinglePart) && (getViewToRender() == kGenericWriterViewAll) && (getViewCount() > 1);
+        if (_standardLayerNames) {
+            _standardLayerNames->setIsSecretAndDisabled(!severalViewsInAPart);
+        }
+        if (_heroView) {
+            _heroView->setIsSecretAndDisabled(!severalViewsInAPart);
+        }
+        if (_firstPart) {
+            _firstPart->setIsSecretAndDisabled(parts != eLayerViewsSplitViewsLayers);
         }
         _icc.refresh(canEmbedICCProfile(*output));
     } else {
         _tileSize->setIsSecretAndDisabled(true);
+        _tileWidth->setIsSecretAndDisabled(true);
+        _tileHeight->setIsSecretAndDisabled(true);
+        _acesCompliant->setIsSecretAndDisabled(true);
+        _autocrop->setIsSecretAndDisabled(true);
+        for (BooleanParam* param : { _standardLayerNames, _truncateChannelNames }) {
+            if (param) {
+                param->setIsSecretAndDisabled(true);
+            }
+        }
+        if (_heroView) {
+            _heroView->setIsSecretAndDisabled(true);
+        }
+        if (_firstPart) {
+            _firstPart->setIsSecretAndDisabled(true);
+        }
         //_outputLayers->setIsSecretAndDisabled(true);
         _quality->setIsSecretAndDisabled(true);
         _dwaCompressionLevel->setIsSecretAndDisabled(true);
@@ -1708,6 +1884,22 @@ struct WriteOIIOEncodePlanesData {
     // the columns at the left of the image of each part (specs) that are not written, for a format that holds no
     // negative origin (#81)
     vector<int> cropX;
+    // #619: Autocrop, which encodePart() does on the pixels of each part (specs, in the order of the parts that
+    // encodePart() gets)
+    bool autocrop = false;
+    // #619: the parts in the order of the file (indices in specs; empty: the same order), for First Part Layer
+    vector<int> fileOrder;
+    // #619: the file is opened once every part has its pixels (with Autocrop, whose windows they give, or the parts
+    // in another order): encodePart() keeps a copy of each part until the last, then writes them all
+    bool deferred = false;
+    bool opened = false; // output is open (openOutput())
+    struct Pixels {
+        vector<float> copy; // (empty for the last part, which is written from the host's buffer)
+        const char* firstRow = nullptr; // the top row of the image of the part
+        stride_t xStride = 0;
+        stride_t yStride = 0;
+    };
+    vector<Pixels> pixels; // (deferred) the pixels of each part of specs
 };
 
 void*
@@ -1797,24 +1989,27 @@ WriteOIIOPlugin::setPartWindows(const ImageOutput& output,
         spec.full_width = (int)fullWidth;
         spec.full_height = (int)fullHeight;
     }
-    if (writesTiles(output)) {
-        const EParamTileSize tileSizeE = ofxsChoiceToEnum(_tileSize->getValue(), eParamTileSize512).value_or(eParamTileSizeScanLineBased);
+    if (writesTiles(output) && !writesACESContainer()) { // (an ACES container is scan-line based)
+        const EParamTileSize tileSizeE = ofxsChoiceToEnum(_tileSize->getValue(), eParamTileSizeCustom).value_or(eParamTileSizeScanLineBased);
+        // (a tile may be larger than the image: OpenEXR stores the edge tiles cropped, and a TIFF smaller than its
+        // tiles stores one padded tile. The tiles are not shrunk to the image, which made the TIFF tiles of a narrow
+        // image a size that is not a multiple of 16, which libtiff refuses, OpenImageIO 3.1.17 tiffoutput.cpp:482-488)
         switch (tileSizeE) {
         case eParamTileSize64:
-            spec.tile_width = (std::min)(64, spec.full_width);
-            spec.tile_height = (std::min)(64, spec.full_height);
+            spec.tile_width = spec.tile_height = 64;
             break;
         case eParamTileSize128:
-            spec.tile_width = (std::min)(128, spec.full_width);
-            spec.tile_height = (std::min)(128, spec.full_height);
+            spec.tile_width = spec.tile_height = 128;
             break;
         case eParamTileSize256:
-            spec.tile_width = (std::min)(256, spec.full_width);
-            spec.tile_height = (std::min)(256, spec.full_height);
+            spec.tile_width = spec.tile_height = 256;
             break;
         case eParamTileSize512:
-            spec.tile_width = (std::min)(512, spec.full_width);
-            spec.tile_height = (std::min)(512, spec.full_height);
+            spec.tile_width = spec.tile_height = 512;
+            break;
+        case eParamTileSizeCustom:
+            spec.tile_width = (std::max)(1, _tileWidth->getValue());
+            spec.tile_height = (std::max)(1, _tileHeight->getValue());
             break;
         case eParamTileSizeScanLineBased:
         default:
@@ -2153,75 +2348,62 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     if (pixelAspectRatio != 1.) {
         spec.attribute("PixelAspectRatio", pixelAspectRatio);
     }
+    if (writesACESContainer()) {
+        // #619: the container's half floats without compression, whatever Bit Depth and Compression say (as the
+        // reference host, which writes no compression), and the ACES2065-1 colour space, which the strict policy
+        // requires (OpenImageIO 3.1.17 exroutput.cpp:401-409); the strict policy fails open() with the reason for
+        // what it can't write (the channels, a Texture Format, the Metadata param's attributes), and adds the AP0
+        // chromaticities and acesImageContainerFlag (exroutput.cpp:427-434)
+        spec.set_format(TypeDesc::HALF);
+        spec.attribute("oiio:BitsPerSample", 16);
+        spec.attribute("compression", "none");
+        spec.attribute("oiio:ColorSpace", "lin_ap0_scene");
+        spec.attribute("openexr:ACESContainerPolicy", "strict");
+        data->compressionWrittenAsZip = nullptr;
+    }
 
     assert(!planes.empty());
-    switch (partsSplitting) {
-    case eLayerViewsSinglePart: {
-        data->specs.resize(1);
-        data->cropX.resize(1);
-
-        ImageSpec partSpec = spec;
-        TypeDesc tv(TypeDesc::STRING, viewsToRender.size());
-
-        vector<ustring> ustrvec(viewsToRender.size());
-        {
-            int i = 0;
-            for (map<int, string>::const_iterator it = viewsToRender.begin(); it != viewsToRender.end(); ++it, ++i) {
-                ustrvec[i] = it->second;
-            }
-        }
-
-        if (viewsToRender.size() > 1) {
-            partSpec.attribute("multiView", tv, &ustrvec[0]);
-        }
+    // #619: the names of the channels of a plane: the name of its layer if it is not the colour plane, and viewName if
+    // it is not empty (a view other than the hero view, in a single part), view.layer.channel, or layer.view.channel
+    // with Standard Layer Names (as OpenEXR's multi-view files name them, OpenEXR ImfMultiView.h), and the name of its
+    // layer, empty for the colour plane.
+    const bool standardLayerNames = _standardLayerNames && !_standardLayerNames->getIsSecret() && _standardLayerNames->getValue();
+    struct PlaneChannels {
         vector<string> channels;
-
-        for (map<int, string>::const_iterator view = viewsToRender.begin(); view != viewsToRender.end(); ++view) {
-            for (std::list<string>::const_iterator it = planes.begin(); it != planes.end(); ++it) {
-                bool isColor = ((*it == kFnOfxImagePlaneColour) || (*it == kOfxImageComponentRGB) || (*it == kOfxImageComponentAlpha) || (*it == kOfxImageComponentRGBA));
-                string rawComponents;
-                if (*it == kFnOfxImagePlaneColour) {
-                    rawComponents = _inputClip->getPixelComponentsProperty();
+        string layer;
+    };
+    auto planeChannelNames = [&](const string& ofxPlane, const string& viewName) {
+        const bool isColor = ((ofxPlane == kFnOfxImagePlaneColour) || (ofxPlane == kOfxImageComponentRGB) || (ofxPlane == kOfxImageComponentAlpha) || (ofxPlane == kOfxImageComponentRGBA));
+        const string rawComponents = (ofxPlane == kFnOfxImagePlaneColour) ? _inputClip->getPixelComponentsProperty() : ofxPlane;
+        MultiPlane::ImagePlaneDesc plane, pairedPlane;
+        MultiPlane::ImagePlaneDesc::mapOFXComponentsTypeStringToPlanes(rawComponents, &plane, &pairedPlane);
+        PlaneChannels result;
+        result.layer = ((plane.getNumComponents() > 0) && !isColor) ? plane.getPlaneLabel() : string();
+        const string layerPrefix = result.layer.empty() ? string() : result.layer + '.';
+        const string viewPrefix = viewName.empty() ? string() : viewName + '.';
+        const string prefix = standardLayerNames ? layerPrefix + viewPrefix : viewPrefix + layerPrefix;
+        const std::vector<std::string> planeChannels = plane.getChannels();
+        if (!packingRequired) {
+            for (const string& c : planeChannels) {
+                result.channels.push_back(prefix + c);
+            }
+        } else {
+            // packingMapping holds the selected R/G/B/A checkboxes (and -1 for padding): a selected channel
+            // may be missing from the plane (A of an RGB plane), so don't index past planeChannels (#90)
+            static const char* const rgbaNames[4] = { "R", "G", "B", "A" };
+            for (std::size_t i = 0; i < packingMapping.size(); ++i) {
+                const int c = packingMapping[i];
+                if ((c >= 0) && (c < (int)planeChannels.size())) {
+                    result.channels.push_back(prefix + planeChannels[c]);
                 } else {
-                    rawComponents = *it;
-                }
-
-                MultiPlane::ImagePlaneDesc plane, pairedPlane;
-                MultiPlane::ImagePlaneDesc::mapOFXComponentsTypeStringToPlanes(rawComponents, &plane, &pairedPlane);
-
-                std::vector<std::string> planeChannels = plane.getChannels();
-                if (plane.getNumComponents() > 0 && !isColor) {
-
-                    for (std::size_t i = 0; i < planeChannels.size(); ++i) {
-                        planeChannels[i] = plane.getPlaneLabel() + "." + planeChannels[i];
-                    }
-                }
-                if ((viewsToRender.size() > 1) && (view != viewsToRender.begin())) {
-                    /// Prefix the view name for all views except the main
-                    for (std::size_t i = 0; i < planeChannels.size(); ++i) {
-                        planeChannels[i] = view->second + "." + planeChannels[i];
-                    }
-                }
-
-                if (!packingRequired) {
-                    channels.insert(channels.end(), planeChannels.begin(), planeChannels.end());
-                } else {
-                    // packingMapping holds the selected R/G/B/A checkboxes (and -1 for padding): a selected channel
-                    // may be missing from the plane (A of an RGB plane), so don't index past planeChannels (#90)
-                    // same prefix (view and/or layer name) as the plane's own channel names, e.g. "right." or "Forward."
-                    const string prefix = planeChannels.empty() ? string() : planeChannels[0].substr(0, planeChannels[0].rfind('.') + 1);
-                    static const char* const rgbaNames[4] = { "R", "G", "B", "A" };
-                    for (std::size_t i = 0; i < packingMapping.size(); ++i) {
-                        const int c = packingMapping[i];
-                        if ((c >= 0) && (c < (int)planeChannels.size())) {
-                            channels.push_back(planeChannels[c]);
-                        } else {
-                            channels.push_back(prefix + rgbaNames[(c >= 0 && c < 4) ? c : (i < 4 ? i : 3)]);
-                        }
-                    }
+                    result.channels.push_back(prefix + rgbaNames[(c >= 0 && c < 4) ? c : (i < 4 ? i : 3)]);
                 }
             }
-        } //  for (std::size_t v = 0; v < viewsToRender.size(); ++v) {
+        }
+
+        return result;
+    };
+    auto setChannels = [](ImageSpec& partSpec, const vector<string>& channels) {
         if (channels.size() == 4 && (channels[3] == "A" || channels[3] == "alpha")) {
             partSpec.alpha_channel = 3;
         } else if (channels.size() == 1 && (channels[0] == "A" || channels[0] == "alpha")) {
@@ -2231,9 +2413,71 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             // no alpha
             partSpec.alpha_channel = -1;
         }
-
         partSpec.nchannels = channels.size();
         partSpec.channelnames = channels;
+    };
+    // the layer of each part, with Split Views,Layers (First Part Layer)
+    vector<string> partLayers;
+    switch (partsSplitting) {
+    case eLayerViewsSinglePart: {
+        data->specs.resize(1);
+        data->cropX.resize(1);
+
+        ImageSpec partSpec = spec;
+        // #619: the hero view, whose channels have no view name, and which is the first of multiView (the default
+        // view of OpenEXR, ImfMultiView.h): Hero View, or the first view
+        int heroView = viewsToRender.begin()->first;
+        if (_heroView && !_heroView->getIsSecret() && (viewsToRender.size() > 1)) {
+            const int hero_i = _heroView->getValue();
+            if ((hero_i > 0) && (hero_i < _heroView->getNOptions())) {
+                string heroName;
+                _heroView->getOption(hero_i, heroName);
+                std::map<int, string>::const_iterator hero = std::find_if(viewsToRender.begin(), viewsToRender.end(), [&](const std::pair<const int, string>& v) { return v.second == heroName; });
+                if (hero == viewsToRender.end()) {
+                    persistentErrorAndThrow(*this, "The hero view, " + heroName + ", is not one of the views written");
+                }
+                heroView = hero->first;
+            }
+        }
+        // the names of the views in the file
+        map<int, string> viewNames = viewsToRender;
+        if (writesACESContainer() && (viewsToRender.size() > 1)) {
+            // #619: a stereo ACES container has the views right, unprefixed, and left, with its channels left.R...
+            // and multiView "right", "left" (SMPTE ST 2065-4:2023 4.2, 8.44), which OpenImageIO's strict policy
+            // checks only for the channels; the views are matched whatever their case (Natron's are Left and Right)
+            if (viewsToRender.size() != 2) {
+                persistentErrorAndThrow(*this, "ACES Compliant: an ACES container holds one view, or the two views right and left");
+            }
+            for (std::pair<const int, string>& view : viewNames) {
+                const char* const name = (view.first == heroView) ? "right" : "left";
+                if (!Strutil::iequals(view.second, name)) {
+                    persistentErrorAndThrow(*this, "ACES Compliant: a stereo ACES container holds the right view as R, G, B, A and the left one as left.R, left.G, left.B, left.A: name the views right and left, and set Hero View to right (the views are " + viewsToRender.begin()->second + " and " + viewsToRender.rbegin()->second + ", and the hero view is " + viewsToRender.at(heroView) + ")");
+                }
+                view.second = name;
+            }
+        }
+
+        if (viewNames.size() > 1) {
+            vector<ustring> ustrvec;
+            ustrvec.push_back(ustring(viewNames.at(heroView)));
+            for (map<int, string>::const_iterator it = viewNames.begin(); it != viewNames.end(); ++it) {
+                if (it->first != heroView) {
+                    ustrvec.push_back(ustring(it->second));
+                }
+            }
+            partSpec.attribute("multiView", TypeDesc(TypeDesc::STRING, (int)ustrvec.size()), &ustrvec[0]);
+        }
+        vector<string> channels;
+
+        for (map<int, string>::const_iterator view = viewNames.begin(); view != viewNames.end(); ++view) {
+            /// Prefix the view name for all views except the hero view
+            const string viewName = ((viewNames.size() > 1) && (view->first != heroView)) ? view->second : string();
+            for (std::list<string>::const_iterator it = planes.begin(); it != planes.end(); ++it) {
+                const vector<string> planeChannels = planeChannelNames(*it, viewName).channels;
+                channels.insert(channels.end(), planeChannels.begin(), planeChannels.end());
+            }
+        }
+        setChannels(partSpec, channels);
         // (every view has the union of the windows)
         data->cropX[0] = setPartWindows(*data->output, display, viewsBounds.at(viewsToRender.begin()->first), partSpec);
         data->specs[0] = partSpec;
@@ -2250,62 +2494,15 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
                 partSpec.attribute("view", view->second);
             }
             vector<string> channels;
-
             for (std::list<string>::const_iterator it = planes.begin(); it != planes.end(); ++it) {
-                bool isColor = ((*it == kFnOfxImagePlaneColour) || (*it == kOfxImageComponentRGB) || (*it == kOfxImageComponentAlpha) || (*it == kOfxImageComponentRGBA));
-                string rawComponents;
-                if (*it == kFnOfxImagePlaneColour) {
-                    rawComponents = _inputClip->getPixelComponentsProperty();
-                } else {
-                    rawComponents = *it;
-                }
-
-                MultiPlane::ImagePlaneDesc plane, pairedPlane;
-                MultiPlane::ImagePlaneDesc::mapOFXComponentsTypeStringToPlanes(rawComponents, &plane, &pairedPlane);
-
-                std::vector<std::string> planeChannels = plane.getChannels();
-
-                if (plane.getNumComponents() > 0 && !isColor) {
-                    for (std::size_t i = 0; i < planeChannels.size(); ++i) {
-                        planeChannels[i] = plane.getPlaneLabel() + "." + planeChannels[i];
-                    }
-                }
-
-                if (!packingRequired) {
-                    channels.insert(channels.end(), planeChannels.begin(), planeChannels.end());
-                } else {
-                    // packingMapping holds the selected R/G/B/A checkboxes (and -1 for padding): a selected channel
-                    // may be missing from the plane (A of an RGB plane), so don't index past planeChannels (#90)
-                    // same prefix (view and/or layer name) as the plane's own channel names, e.g. "right." or "Forward."
-                    const string prefix = planeChannels.empty() ? string() : planeChannels[0].substr(0, planeChannels[0].rfind('.') + 1);
-                    static const char* const rgbaNames[4] = { "R", "G", "B", "A" };
-                    for (std::size_t i = 0; i < packingMapping.size(); ++i) {
-                        const int c = packingMapping[i];
-                        if ((c >= 0) && (c < (int)planeChannels.size())) {
-                            channels.push_back(planeChannels[c]);
-                        } else {
-                            channels.push_back(prefix + rgbaNames[(c >= 0 && c < 4) ? c : (i < 4 ? i : 3)]);
-                        }
-                    }
-                }
+                const vector<string> planeChannels = planeChannelNames(*it, string()).channels;
+                channels.insert(channels.end(), planeChannels.begin(), planeChannels.end());
             }
-            if (channels.size() == 4 && (channels[3] == "A" || channels[3] == "alpha")) {
-                partSpec.alpha_channel = 3;
-            } else if (channels.size() == 1 && (channels[0] == "A" || channels[0] == "alpha")) {
-                // Alpha component only
-                partSpec.alpha_channel = 0;
-            } else {
-                // no alpha
-                partSpec.alpha_channel = -1;
-            }
-
-            partSpec.nchannels = channels.size();
-            partSpec.channelnames = channels;
-
+            setChannels(partSpec, channels);
             data->cropX[specIndex] = setPartWindows(*data->output, display, viewsBounds.at(view->first), partSpec);
             data->specs[specIndex] = partSpec;
             ++specIndex;
-        } //  for (std::size_t v = 0; v < viewsToRender.size(); ++v) {
+        }
         break;
     }
     case eLayerViewsSplitViewsLayers: {
@@ -2315,57 +2512,10 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         int specIndex = 0;
         for (map<int, string>::const_iterator view = viewsToRender.begin(); view != viewsToRender.end(); ++view) {
             for (std::list<string>::const_iterator it = planes.begin(); it != planes.end(); ++it) {
-                bool isColor = ((*it == kFnOfxImagePlaneColour) || (*it == kOfxImageComponentRGB) || (*it == kOfxImageComponentAlpha) || (*it == kOfxImageComponentRGBA));
-                string rawComponents;
-                if (*it == kFnOfxImagePlaneColour) {
-                    rawComponents = _inputClip->getPixelComponentsProperty();
-                } else {
-                    rawComponents = *it;
-                }
-
-                MultiPlane::ImagePlaneDesc plane, pairedPlane;
-                MultiPlane::ImagePlaneDesc::mapOFXComponentsTypeStringToPlanes(rawComponents, &plane, &pairedPlane);
-
-                std::vector<std::string> planeChannels = plane.getChannels();
-
                 ImageSpec partSpec = spec;
-                if (plane.getNumComponents() > 0 && !isColor) {
-                    for (std::size_t i = 0; i < planeChannels.size(); ++i) {
-                        planeChannels[i] = plane.getPlaneLabel() + "." + planeChannels[i];
-                    }
-                }
-
-                vector<string> channels;
-                if (!packingRequired) {
-                    channels.insert(channels.end(), planeChannels.begin(), planeChannels.end());
-                } else {
-                    // packingMapping holds the selected R/G/B/A checkboxes (and -1 for padding): a selected channel
-                    // may be missing from the plane (A of an RGB plane), so don't index past planeChannels (#90)
-                    // same prefix (view and/or layer name) as the plane's own channel names, e.g. "right." or "Forward."
-                    const string prefix = planeChannels.empty() ? string() : planeChannels[0].substr(0, planeChannels[0].rfind('.') + 1);
-                    static const char* const rgbaNames[4] = { "R", "G", "B", "A" };
-                    for (std::size_t i = 0; i < packingMapping.size(); ++i) {
-                        const int c = packingMapping[i];
-                        if ((c >= 0) && (c < (int)planeChannels.size())) {
-                            channels.push_back(planeChannels[c]);
-                        } else {
-                            channels.push_back(prefix + rgbaNames[(c >= 0 && c < 4) ? c : (i < 4 ? i : 3)]);
-                        }
-                    }
-                }
-
-                if (channels.size() == 4 && (channels[3] == "A" || channels[3] == "alpha")) {
-                    partSpec.alpha_channel = 3;
-                } else if (channels.size() == 1 && (channels[0] == "A" || channels[0] == "alpha")) {
-                    // Alpha component only
-                    partSpec.alpha_channel = 0;
-                } else {
-                    // no alpha
-                    partSpec.alpha_channel = -1;
-                }
-
-                partSpec.nchannels = channels.size();
-                partSpec.channelnames = channels;
+                PlaneChannels planeChannels = planeChannelNames(*it, string());
+                setChannels(partSpec, planeChannels.channels);
+                partLayers.push_back(std::move(planeChannels.layer));
                 if (viewsToRender.size() > 1) {
                     partSpec.attribute("view", view->second);
                 }
@@ -2374,10 +2524,55 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
 
                 ++specIndex;
             }
-        } //  for (std::size_t v = 0; v < viewsToRender.size(); ++v) {
+        }
         break;
     }
     } // switch
+
+    // #619: Truncate Channel Names, to the 31 bytes of OpenEXR 1.x (not inside a UTF-8 character); two channels of a
+    // part with the same name would be one in the file (OpenEXR's ChannelList is a map)
+    if (_truncateChannelNames && !_truncateChannelNames->getIsSecret() && _truncateChannelNames->getValue()) {
+        const std::size_t kMaxName = 31;
+        for (ImageSpec& partSpec : data->specs) {
+            std::set<string> names;
+            for (string& name : partSpec.channelnames) {
+                if (name.size() > kMaxName) {
+                    std::size_t n = kMaxName;
+                    while ((n > 0) && ((static_cast<unsigned char>(name[n]) & 0xC0) == 0x80)) {
+                        --n; // (name[n] continues a UTF-8 character)
+                    }
+                    name.resize(n);
+                }
+                if (!names.insert(name).second) {
+                    persistentErrorAndThrow(*this, "Truncate Channel Names: two channels would be named " + name);
+                }
+            }
+        }
+    }
+    // #619: First Part Layer: the parts of that layer first (the colour layer is rgba, as the reference host names it)
+    if (_firstPart && !_firstPart->getIsSecret() && (partsSplitting == eLayerViewsSplitViewsLayers)) {
+        string firstLayer;
+        _firstPart->getValue(firstLayer);
+        if (!firstLayer.empty()) {
+            vector<int> first, others;
+            auto layerName = [&](int i) { return partLayers[i].empty() ? string("rgba") : partLayers[i]; };
+            for (int i = 0; i < (int)partLayers.size(); ++i) {
+                (Strutil::iequals(layerName(i), firstLayer) ? first : others).push_back(i);
+            }
+            if (first.empty()) {
+                persistentErrorAndThrow(*this, "First Part Layer: the layer " + firstLayer + " is not written");
+            }
+            // (the other layers in alphanumeric order, as the reference host writes them, ignoring case as the match
+            // above does; the parts of a layer keep the order of the views)
+            std::stable_sort(others.begin(), others.end(), [&](int a, int b) { return Strutil::iless(layerName(a), layerName(b)); });
+            first.insert(first.end(), others.begin(), others.end());
+            if (!std::is_sorted(first.begin(), first.end())) {
+                data->fileOrder = first;
+            }
+        }
+    }
+    data->autocrop = !_autocrop->getIsSecret() && _autocrop->getValue();
+    data->deferred = data->autocrop || !data->fileOrder.empty();
 
     // #82: the ICC profile, in the RGB and RGBA images of the formats that hold one (generated once, see
     // ICCProfileCache; a failure fails the render with a persistent message)
@@ -2405,15 +2600,6 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         }
     }
 
-    // If the file exists (which means "overwrite" was checked), remove it first.
-    // See https://github.com/NatronGitHub/Natron/issues/666
-    if (Filesystem::exists(filename)) {
-        string err;
-        bool ok = Filesystem::remove(filename, err);
-        if (!ok) {
-            persistentErrorAndThrow(*this, err);
-        }
-    }
     const EParamTextureformat textureformat = supportsTextureOutput(*data->output)
         ? ofxsChoiceToEnum(_textureformat->getValue(), eParamTextureformatShadow).value_or(eParamTextureformatNone)
         : eParamTextureformatNone;
@@ -2422,6 +2608,9 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         // creates the tiled, MIP-mapped file itself.
         if (data->specs.size() != 1) {
             persistentErrorAndThrow(*this, "Texture output only supports writing a single layer and view.");
+        }
+        if (writesACESContainer()) {
+            persistentErrorAndThrow(*this, "An ACES container can't be a texture: uncheck ACES Compliant, or set Texture Format to None.");
         }
         data->makeTexture = true;
         {
@@ -2449,18 +2638,51 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
 
         return;
     }
-    if (data->output->supports("ioproxy")) {
-        data->file = std::make_unique<CheckedFile>(filename);
+    if (!data->deferred) {
+        openOutput(*data);
+    }
+} // WriteOIIOPlugin::beginEncodeParts
+
+// If the file exists (which means "overwrite" was checked), removes it (Natron #666). Called by openOutput(), just
+// before the file is written, after every check of beginEncodeParts(), so that a refused render leaves the existing
+// file.
+void
+WriteOIIOPlugin::removeExistingFile(const string& filename)
+{
+    if (Filesystem::exists(filename)) {
+        string err;
+        if (!Filesystem::remove(filename, err)) {
+            persistentErrorAndThrow(*this, err);
+        }
+    }
+}
+
+void
+WriteOIIOPlugin::openOutput(WriteOIIOEncodePlanesData& data)
+{
+    assert(!data.opened);
+    removeExistingFile(data.filename);
+    if (data.output->supports("ioproxy")) {
+        data.file = std::make_unique<CheckedFile>(data.filename);
         // set_ioproxy(), not the oiio:ioproxy attribute, which the multi-part EXR writer ignores (OpenImageIO 3.1.17
         // exroutput.cpp:765-790); true, since the output supports ioproxy
-        (void)data->output->set_ioproxy(data->file.get());
+        (void)data.output->set_ioproxy(data.file.get());
+    }
+    vector<ImageSpec> specs;
+    if (data.fileOrder.empty()) {
+        specs = data.specs;
+    } else {
+        for (int i : data.fileOrder) {
+            specs.push_back(data.specs[i]);
+        }
     }
     // Some formats only support opening all subimages at once.
     // See https://openimageio.readthedocs.io/en/stable/imageoutput.html
-    if (!callOIIO(filename, [&] { return data->output->open(filename, data->specs.size(), &data->specs.front()); })) {
-        reportOutputError(*data);
+    if (!callOIIO(data.filename, [&] { return data.output->open(data.filename, specs.size(), &specs.front()); })) {
+        reportOutputError(data);
     }
-} // WriteOIIOPlugin::beginEncodeParts
+    data.opened = true;
+}
 
 void
 WriteOIIOPlugin::reportOutputError(const WriteOIIOEncodePlanesData& data)
@@ -2505,61 +2727,214 @@ writeTileRows(ImageOutput& output,
     return true;
 }
 
-// #378: an upper bound of the size of the file of a MIP-mapped texture whose level 0 has the size, channels, data
-// format and tiles of spec: its uncompressed pixels (OpenEXR stores a chunk uncompressed when compression would make it
-// larger), each level half the size of the previous one, rounded up, plus 64 bytes per tile (its offset and chunk
-// header) and 1 MiB of headers. make_texture() may write the display window rather than the data window: the larger
-// of each is taken.
-static uint64_t
-textureSizeBound(const ImageSpec& spec)
-{
-    const uint64_t pixelBytes = (uint64_t)spec.nchannels * (uint64_t)spec.format.size();
-    const uint64_t tileW = (uint64_t)(std::max)(1, spec.tile_width);
-    const uint64_t tileH = (uint64_t)(std::max)(1, spec.tile_height);
-    uint64_t w = (uint64_t)(std::max)({ 1, spec.width, spec.full_width });
-    uint64_t h = (uint64_t)(std::max)({ 1, spec.height, spec.full_height });
-    uint64_t bytes = uint64_t(1) << 20;
-    for (;;) {
-        bytes += w * h * pixelBytes + ((w + tileW - 1) / tileW) * ((h + tileH - 1) / tileH) * 64;
-        if ((w == 1) && (h == 1)) {
-            break;
-        }
-        w = (w + 1) / 2;
-        h = (h + 1) / 2;
+// #605: the ImageOutput that ImageBufAlgo::make_texture() writes a texture with (its "maketx:fileformatname" config
+// attribute, OpenImageIO 3.1.17 maketexture.cpp:1203-1206): it forwards every call to the ImageOutput of the texture's
+// format, but once a write of pixels has failed, the next ones fail at once, without reaching that writer.
+// make_texture() writes each MIP level with ImageOutput::write_image() (maketexture.cpp:791, imagebuf.cpp:1621), which
+// goes on with the next row of tiles after a failed one (imageoutput.cpp:658-668, "ok &="), and OpenEXR then waits
+// forever for the tile buffer that the failed write left locked (OpenEXR 3.5.5 ImfTiledOutputFile.cpp:1288-1308: no
+// post() when bufferedTileWrite() throws), so that a texture hung the render when the disk filled, as the tiled images
+// that writeTileRows() writes did. Not a format-specific case: it wraps the writer of any texture format.
+// make_texture() creates it by its format name, kTextureOutputFormat (declared once, by declareTextureOutput()), and
+// the creator takes no argument: it takes the name of the format to wrap from the TextureOutput::Format that the
+// make_texture() call holds.
+// (The format can't be undeclared: OpenImageIO keeps its creator after this plug-in is unloaded, and keeps the first
+// creator of a name (imageioplugin.cpp:98-99), so that a plug-in that is unloaded and reloaded while OpenImageIO stays
+// loaded would leave the creator of the unloaded one: Natron keeps plug-in binaries loaded. The format has no
+// extension, so only its name creates it. make_texture() also reads the name to resize a LatLong Environment for
+// OpenEXR (maketexture.cpp:1801-1806), which it then does only for a .exr file name, as before this format, when the
+// name was not set.)
+#define kTextureOutputFormat "openfxiotexture" // (no '.': ImageOutput::create() takes what follows one for an extension)
+
+class TextureOutput FINAL
+    : public ImageOutput {
+public:
+    explicit TextureOutput(std::unique_ptr<ImageOutput> output)
+        : _output(std::move(output))
+    {
+        assert(_output);
     }
 
-    return bytes;
+    TextureOutput(const TextureOutput&) = delete;
+    TextureOutput& operator=(const TextureOutput&) = delete;
+
+    // Sets the format that the TextureOutputs wrap while it exists (a make_texture() call). One Format exists at a
+    // time: the texture writes of other renders wait for this one. (Not a thread_local: a binary with thread-local
+    // variables is never unloaded by macOS (io-plugin-unload checks it); and make_texture() may create its output
+    // on any thread.) formatName is an ImageOutput::format_name(), a string literal, so that a creation that reads it
+    // as this Format ends still has a valid name.
+    class Format {
+    public:
+        explicit Format(const char* formatName)
+            : _lock(mutex())
+        {
+            _current.store(formatName);
+        }
+        Format(const Format&) = delete;
+        Format& operator=(const Format&) = delete;
+        ~Format() { _current.store(nullptr); }
+
+    private:
+        friend class TextureOutput;
+        static std::mutex& mutex()
+        {
+            // never destroyed: a host may unload the plug-ins from its own static destructors or atexit handlers
+            // (as in OIIOGlobal.cpp)
+            static std::mutex& m = *new std::mutex;
+            return m;
+        }
+        static std::atomic<const char*> _current; // (also read by a creation outside a make_texture() call)
+        std::lock_guard<std::mutex> _lock;
+    };
+
+    // The creator of kTextureOutputFormat (ImageOutput::Creator): nullptr outside a Format, or if the format has no
+    // writer (ImageOutput::create() then reports that it found none).
+    static ImageOutput* create()
+    {
+        const char* const formatName = Format::_current.load();
+        if (!formatName) {
+            return nullptr;
+        }
+        std::unique_ptr<ImageOutput> output = ImageOutput::create(formatName);
+        return output ? new TextureOutput(std::move(output)) : nullptr;
+    }
+
+    const char* format_name() const OVERRIDE { return _output->format_name(); }
+    int supports(string_view feature) const OVERRIDE { return _output->supports(feature); }
+    // (the proxy of the wrapped output, which says if it supports one)
+    bool set_ioproxy(Filesystem::IOProxy* ioproxy) OVERRIDE { return forwarded(_output->set_ioproxy(ioproxy)); }
+    bool open(const std::string& name, const ImageSpec& spec, OpenMode mode = Create) OVERRIDE
+    {
+        _output->threads(threads());
+        return synced(_output->open(name, spec, mode));
+    }
+    bool open(const std::string& name, int subimages, const ImageSpec* specs) OVERRIDE
+    {
+        _output->threads(threads());
+        return synced(_output->open(name, subimages, specs));
+    }
+    bool close() OVERRIDE { return forwarded(_output->close()); }
+    bool set_thumbnail(const ImageBuf& thumb) OVERRIDE { return forwarded(_output->set_thumbnail(thumb)); }
+
+    // (the pointer versions, which the others call by default, e.g. OpenImageIO 3.1.17 imageoutput.cpp:229-240)
+    using ImageOutput::write_rectangle;
+    using ImageOutput::write_scanline;
+    using ImageOutput::write_scanlines;
+    using ImageOutput::write_tile;
+    using ImageOutput::write_tiles;
+    bool write_scanline(int y, int z, TypeDesc format, const void* data, stride_t xstride = AutoStride) OVERRIDE
+    {
+        return written([&] { return _output->write_scanline(y, z, format, data, xstride); });
+    }
+    bool write_scanlines(int ybegin, int yend, int z, TypeDesc format, const void* data, stride_t xstride = AutoStride,
+                         stride_t ystride = AutoStride) OVERRIDE
+    {
+        return written([&] { return _output->write_scanlines(ybegin, yend, z, format, data, xstride, ystride); });
+    }
+    bool write_tile(int x, int y, int z, TypeDesc format, const void* data, stride_t xstride = AutoStride,
+                    stride_t ystride = AutoStride, stride_t zstride = AutoStride) OVERRIDE
+    {
+        return written([&] { return _output->write_tile(x, y, z, format, data, xstride, ystride, zstride); });
+    }
+    bool write_tiles(int xbegin, int xend, int ybegin, int yend, int zbegin, int zend, TypeDesc format,
+                     const void* data, stride_t xstride = AutoStride, stride_t ystride = AutoStride,
+                     stride_t zstride = AutoStride) OVERRIDE
+    {
+        return written([&] {
+            return _output->write_tiles(xbegin, xend, ybegin, yend, zbegin, zend, format, data, xstride, ystride, zstride);
+        });
+    }
+    bool write_rectangle(int xbegin, int xend, int ybegin, int yend, int zbegin, int zend, TypeDesc format,
+                         const void* data, stride_t xstride = AutoStride, stride_t ystride = AutoStride,
+                         stride_t zstride = AutoStride) OVERRIDE
+    {
+        return written([&] {
+            return _output->write_rectangle(xbegin, xend, ybegin, yend, zbegin, zend, format, data, xstride, ystride,
+                                            zstride);
+        });
+    }
+
+private:
+    // ok, after giving the error of the wrapped output, if any, as this one's
+    bool forwarded(bool ok)
+    {
+        if (_output->has_error()) {
+            errorfmt("{}", _output->geterror());
+        }
+        return ok;
+    }
+    // forwarded(ok), with the spec of the wrapped output, which ImageOutput::write_image() reads (m_spec)
+    bool synced(bool ok)
+    {
+        m_spec = _output->spec();
+        return forwarded(ok);
+    }
+    // the result of write(), a write of pixels, or false at once if one failed before
+    template <typename Write>
+    bool written(Write write)
+    {
+        if (_failed) {
+            return false;
+        }
+        _failed = !forwarded(write());
+        return !_failed;
+    }
+
+    std::unique_ptr<ImageOutput> _output;
+    bool _failed = false;
+};
+
+std::atomic<const char*> TextureOutput::Format::_current { nullptr };
+
+// declares kTextureOutputFormat to OpenImageIO, once
+static void
+declareTextureOutput()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        // (after OpenImageIO has catalogued its own formats, which it does on the first query if it has no formats:
+        // imageioplugin.cpp:171-176)
+        (void)OIIO::get_string_attribute("format_list");
+        OIIO::declare_imageio_format(kTextureOutputFormat, nullptr, nullptr, &TextureOutput::create, nullptr, nullptr);
+    });
 }
 
-// #378: the bytes that a new file next to filename can still hold: the space available on its file system, and the
-// file size limit of the process (RLIMIT_FSIZE, POSIX). UINT64_MAX if unknown. A file system whose capacity is 0
-// (some FUSE and SMB file systems report no sizes to statvfs()) gives no limit on the space.
-static uint64_t
-writableBytes(const string& filename)
+// #619: Autocrop: shrinks the data window of spec to the pixels of its image (firstRow is its top row) that have a
+// channel that is not 0, and moves firstRow to the first of them; an image whose pixels are all 0
+// becomes its bottom-left pixel, as with the reference host's autocrop.
+static void
+autocropPart(ImageSpec& spec,
+             const char*& firstRow,
+             stride_t xStride,
+             stride_t yStride)
 {
-    uint64_t bytes = std::numeric_limits<uint64_t>::max();
-    string dir = Filesystem::parent_path(filename);
-    if (dir.empty()) {
-        dir = ".";
+    int x0 = spec.width, x1 = 0, y0 = spec.height, y1 = 0; // (x1 and y1 past the box)
+    for (int y = 0; y < spec.height; ++y) {
+        const char* row = firstRow + (ptrdiff_t)y * yStride;
+        for (int x = 0; x < spec.width; ++x) {
+            const float* pixel = (const float*)(row + (ptrdiff_t)x * xStride);
+            for (int c = 0; c < spec.nchannels; ++c) {
+                if (pixel[c] != 0.f) {
+                    x0 = (std::min)(x0, x);
+                    x1 = (std::max)(x1, x + 1);
+                    y0 = (std::min)(y0, y);
+                    y1 = y + 1;
+                    break;
+                }
+            }
+        }
     }
-#ifdef _WIN32
-    const std::filesystem::path path(OFX::utf8_to_utf16(dir));
-#else
-    const std::filesystem::path path(dir);
-#endif
-    std::error_code ec;
-    const std::filesystem::space_info space = std::filesystem::space(path, ec);
-    if (!ec && (space.capacity > 0)) {
-        bytes = (std::min)(bytes, (uint64_t)space.available);
+    if (x0 >= x1) { // (all 0; the rows go down)
+        x0 = 0;
+        x1 = 1;
+        y0 = spec.height - 1;
+        y1 = spec.height;
     }
-#ifndef _WIN32
-    struct rlimit limit;
-    if ((::getrlimit(RLIMIT_FSIZE, &limit) == 0) && (limit.rlim_cur != RLIM_INFINITY)) {
-        bytes = (std::min)(bytes, (uint64_t)limit.rlim_cur);
-    }
-#endif
-
-    return bytes;
+    firstRow += (ptrdiff_t)y0 * yStride + (ptrdiff_t)x0 * xStride;
+    spec.x += x0;
+    spec.y += y0;
+    spec.width = x1 - x0;
+    spec.height = y1 - y0;
 }
 
 void
@@ -2572,12 +2947,64 @@ WriteOIIOPlugin::encodePart(void* user_data,
 {
     assert(user_data);
     WriteOIIOEncodePlanesData* data = (WriteOIIOEncodePlanesData*)user_data;
-    const ImageSpec& spec = data->specs[planeIndex];
+    assert(filename == data->filename);
+    (void)filename;
+    ImageSpec& spec = data->specs[planeIndex];
     // (invert y; the rows above spec.height and the columns left of data->cropX are not written, see setPartWindows())
     const char* firstRow = (const char*)pixelData + (ptrdiff_t)(spec.height - 1) * (ptrdiff_t)rowBytes
         + (ptrdiff_t)data->cropX[planeIndex] * (ptrdiff_t)(sizeof(float) * pixelDataNComps);
-    if (data->makeTexture) {
-        assert(planeIndex == 0);
+    // do not use auto-stride as the buffer may have more components that what we want to write
+    const stride_t xStride = sizeof(float) * pixelDataNComps;
+    const stride_t yStride = -(stride_t)rowBytes;
+    if (data->autocrop) {
+        autocropPart(spec, firstRow, xStride, yStride);
+    }
+    if (!data->deferred) {
+        writePart(*data, planeIndex, spec, firstRow, xStride, yStride);
+
+        return;
+    }
+    // #619: the parts are written once the last one has its pixels (the window of each with Autocrop, the order of
+    // the file with First Part Layer): until then, a copy of each (the host's buffer of a part may be freed after
+    // this call), the rows from the top, of the columns of the part
+    data->pixels.resize(data->specs.size());
+    WriteOIIOEncodePlanesData::Pixels& pixels = data->pixels[planeIndex];
+    if (planeIndex + 1 < (int)data->specs.size()) {
+        const std::size_t rowFloats = (std::size_t)spec.width * (std::size_t)pixelDataNComps;
+        pixels.copy.resize(rowFloats * (std::size_t)spec.height);
+        for (int y = 0; y < spec.height; ++y) {
+            std::memcpy(&pixels.copy[rowFloats * (std::size_t)y], firstRow + (ptrdiff_t)y * yStride, rowFloats * sizeof(float));
+        }
+        pixels.firstRow = (const char*)pixels.copy.data();
+        pixels.xStride = xStride;
+        pixels.yStride = (stride_t)(rowFloats * sizeof(float));
+
+        return;
+    }
+    pixels.firstRow = firstRow;
+    pixels.xStride = xStride;
+    pixels.yStride = yStride;
+    if (!data->makeTexture) {
+        openOutput(*data);
+    }
+    for (int fileIndex = 0; fileIndex < (int)data->specs.size(); ++fileIndex) {
+        const int part = data->fileOrder.empty() ? fileIndex : data->fileOrder[fileIndex];
+        const WriteOIIOEncodePlanesData::Pixels& p = data->pixels[part];
+        writePart(*data, fileIndex, data->specs[part], p.firstRow, p.xStride, p.yStride);
+        data->pixels[part].copy = vector<float>(); // (written)
+    }
+}
+
+void
+WriteOIIOPlugin::writePart(WriteOIIOEncodePlanesData& data,
+                           int fileIndex,
+                           const ImageSpec& spec,
+                           const char* firstRow,
+                           stride_t xStride,
+                           stride_t yStride)
+{
+    if (data.makeTexture) {
+        assert(fileIndex == 0);
         ImageSpec srcSpec(spec.width, spec.height, spec.nchannels, TypeDesc::FLOAT);
         srcSpec.x = spec.x;
         srcSpec.y = spec.y;
@@ -2591,8 +3018,8 @@ WriteOIIOPlugin::encodePart(void* user_data,
         // do not use auto-stride as the buffer may have more components that what we want to write
         if (!src.set_pixels(src.roi(), TypeDesc::FLOAT,
                             firstRow,
-                            sizeof(float) * pixelDataNComps, // xstride
-                            -rowBytes)) { // ystride
+                            xStride,
+                            yStride)) {
             persistentErrorAndThrow(*this, src.geterror());
         }
         // The output spec carries the data format, tile size, compression and metadata.
@@ -2603,53 +3030,42 @@ WriteOIIOPlugin::encodePart(void* user_data,
             config.tile_depth = 1;
         }
         // (make_texture() writes the "wrapmodes" of config, OpenImageIO 3.1.17 maketexture.cpp:1604-1605)
-        config.attribute("wrapmodes", data->textureWrapModes);
-        // #378: an EXR texture that can't be written whole fails here, before make_texture(): on a write error, it
-        // hangs. make_texture() writes each MIP level with ImageOutput::write_image() (maketexture.cpp:791,
-        // imagebuf.cpp:1621), which goes on with the next row of tiles after a failed one (imageoutput.cpp:658-668),
-        // and OpenEXR then waits forever for the tile buffer that the failed write left locked (OpenEXR 3.5.5
-        // ImfTiledOutputFile.cpp:1288-1308), as for the tiled images that writeTileRows() writes. The bound is that of
-        // the uncompressed texture, so a texture that would fit once compressed may be refused (maintainer decision);
-        // a disk that fills during the write still hangs. Only the OpenEXR writer hangs (the TIFF writer fails).
-        if (isOpenEXROutput(*data->output)) {
-            const uint64_t needed = textureSizeBound(config);
-            const uint64_t writable = writableBytes(filename);
-            if (needed > writable) {
-                persistentErrorAndThrow(*this, "Cannot write " + filename + ": the texture may need up to "
-                                            + std::to_string(needed) + " bytes, and only " + std::to_string(writable)
-                                            + " bytes can be written (free disk space, or the file size limit).");
-            }
-        }
+        config.attribute("wrapmodes", data.textureWrapModes);
+        // #605: written through a TextureOutput, which stops at the first failed write
+        declareTextureOutput();
+        config.attribute("maketx:fileformatname", kTextureOutputFormat);
+        // (no removeExistingFile(): make_texture() writes a temporary file, which it renames over the existing one
+        // (OpenImageIO v3.1.17 src/libOpenImageIO/maketexture.cpp:1156-1167, :2022-2031), so that the file is new
+        // (Natron #666) and a failed write keeps the old one)
+        const TextureOutput::Format textureOutputFormat(data.output->format_name());
         std::stringstream err;
         (void)OIIO::geterror(); // clear any stale error message, which would be reported if make_texture fails
-        if (!ImageBufAlgo::make_texture(data->textureMode, src, filename, config, &err)) {
+        if (!ImageBufAlgo::make_texture(data.textureMode, src, data.filename, config, &err)) {
             // make_texture reports its errors through OIIO::geterror(); outstream gets the verbose output
             string msg = OIIO::geterror();
             if (msg.empty()) {
                 msg = err.str();
             }
-            persistentErrorAndThrow(*this, msg.empty() ? string("Could not write the texture file.") : msg);
+            // (the message names make_texture()'s temporary file, e.g. on a write error)
+            reportWriteError(data.filename, msg.empty() ? string("could not write the texture file") : msg);
         }
 
         return;
     }
-    if (planeIndex != 0) {
-        const ImageSpec& partSpec = data->specs[planeIndex];
-        if (!callOIIO(filename, [&] { return data->output->open(filename, partSpec, ImageOutput::AppendSubimage); })) {
-            reportOutputError(*data);
+    const string& filename = data.filename;
+    if (fileIndex != 0) {
+        if (!callOIIO(filename, [&] { return data.output->open(filename, spec, ImageOutput::AppendSubimage); })) {
+            reportOutputError(data);
         }
     }
 
-    TypeDesc format = TypeDesc::FLOAT;
-
-    // do not use auto-stride as the buffer may have more components that what we want to write
-    std::size_t xStride = format.size() * pixelDataNComps;
+    const TypeDesc format = TypeDesc::FLOAT;
     // (the tiles of the opened output: a writer may make tiles, e.g. IFF's in OpenImageIO 3.1, iffoutput.cpp:194-197,
     // whose write_scanline() fails, :336)
-    const ImageSpec& outSpec = data->output->spec();
+    const ImageSpec& outSpec = data.output->spec();
     const bool written = callOIIO(filename, [&] {
         if ((outSpec.tile_width > 0) && (outSpec.tile_height > 0)) {
-            return writeTileRows(*data->output, format, firstRow, xStride, -rowBytes);
+            return writeTileRows(*data.output, format, firstRow, xStride, yStride);
         }
 #if OIIO_VERSION < 30201
         // #476: before OpenImageIO 3.2.1, write_image() writes a scanline file in chunks of about 64 MiB, each with a
@@ -2657,15 +3073,15 @@ WriteOIIOPlugin::encodePart(void* user_data,
         // PFM, which is stored bottom row first) writes the rows of a larger file rotated. One write_scanlines() call
         // for the whole image has no chunks. Fixed in OpenImageIO 3.2.1 by AcademySoftwareFoundation/OpenImageIO#5492
         // and #5644. (Not a format-specific case: every scanline file is written so.)
-        return data->output->write_scanlines(spec.y, spec.y + spec.height, spec.z, format, firstRow, xStride,
-                                             -rowBytes);
+        return data.output->write_scanlines(spec.y, spec.y + spec.height, spec.z, format, firstRow, xStride,
+                                            yStride);
 #else
-        return data->output->write_image(format, firstRow, xStride, -rowBytes, AutoStride);
+        return data.output->write_image(format, firstRow, xStride, yStride, AutoStride);
 #endif
     });
     // A failed write (e.g. a full disk) must fail the render, or the host reports a truncated file as written (#292).
     if (!written) {
-        reportOutputError(*data);
+        reportOutputError(data);
     }
 }
 
@@ -2675,6 +3091,9 @@ WriteOIIOPlugin::endEncodeParts(void* user_data)
     assert(user_data);
     WriteOIIOEncodePlanesData* data = (WriteOIIOEncodePlanesData*)user_data;
     if (!data->makeTexture) { // (a texture is written by encodePart())
+        if (!data->opened) { // (deferred: a part was not given)
+            reportWriteError(data->filename, "not every part of the file was rendered");
+        }
         // Many formats only write (or flush) the file when it is closed (#292).
         // Not ImageOutput::has_error(): OpenImageIO 3.1's TIFF writer records an error for the Exif directory of files
         // without Exif metadata ("failed TIFFWriteCustomDirectory() of the Exif data"), and close() succeeds.
@@ -2869,7 +3288,21 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         param->appendOption(kParamTileSizeOption256);
         assert(param->getNOptions() == eParamTileSize512);
         param->appendOption(kParamTileSizeOption512);
+        assert(param->getNOptions() == eParamTileSizeCustom);
+        param->appendOption(kParamTileSizeOptionCustom);
         param->setDefault(eParamTileSizeScanLineBased);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    for (const char* name : { kParamTileWidth, kParamTileHeight }) {
+        IntParamDescriptor* param = desc.defineIntParam(name);
+        param->setLabel((std::strcmp(name, kParamTileWidth) == 0) ? kParamTileWidthLabel : kParamTileHeightLabel);
+        param->setHint(kParamTileCustomHint);
+        param->setRange(1, INT_MAX);
+        param->setDisplayRange(16, 1024);
+        param->setDefault(kParamTileCustomDefault);
+        param->setAnimates(false);
         if (page) {
             page->addChild(*param);
         }
@@ -3087,6 +3520,26 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
             page->addChild(*param);
         }
     }
+    {
+        BooleanParamDescriptor* param = desc.defineBooleanParam(kParamACESCompliant);
+        param->setLabel(kParamACESCompliantLabel);
+        param->setHint(kParamACESCompliantHint);
+        param->setDefault(false);
+        param->setAnimates(false);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        BooleanParamDescriptor* param = desc.defineBooleanParam(kParamAutocrop);
+        param->setLabel(kParamAutocropLabel);
+        param->setHint(kParamAutocropHint);
+        param->setDefault(false);
+        param->setAnimates(false);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
 
     if (gIsMultiplanarV2) {
 
@@ -3112,6 +3565,47 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
             param->appendOption("All");
             param->setAnimates(false);
             param->setDefault(0);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            // (its options are the views of the project, set by getClipPreferences(), as those of Views)
+            ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamHeroView);
+            param->setLabel(kParamHeroViewLabel);
+            param->setHint(kParamHeroViewHint);
+            param->appendOption(kParamHeroViewOptionFirst);
+            param->setAnimates(false);
+            param->setDefault(0);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            BooleanParamDescriptor* param = desc.defineBooleanParam(kParamStandardLayerNames);
+            param->setLabel(kParamStandardLayerNamesLabel);
+            param->setHint(kParamStandardLayerNamesHint);
+            param->setDefault(false);
+            param->setAnimates(false);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            BooleanParamDescriptor* param = desc.defineBooleanParam(kParamTruncateChannelNames);
+            param->setLabel(kParamTruncateChannelNamesLabel);
+            param->setHint(kParamTruncateChannelNamesHint);
+            param->setDefault(false);
+            param->setAnimates(false);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            StringParamDescriptor* param = desc.defineStringParam(kParamFirstPart);
+            param->setLabel(kParamFirstPartLabel);
+            param->setHint(kParamFirstPartHint);
+            param->setAnimates(false);
             if (page) {
                 page->addChild(*param);
             }

@@ -625,7 +625,7 @@ GenericOCIO::isIdentity(double time) const
     }
     string inputSpace;
     string outputSpace;
-    getProcessingColorspacesAtTime(time, inputSpace, outputSpace);
+    processingColorspaces(config, time, inputSpace, outputSpace);
     if (inputSpace == outputSpace) {
         return true;
     }
@@ -900,9 +900,14 @@ GenericOCIO::colorspaceCheck(Side& side,
     if (!mainConfig()) {
         return;
     }
+    // (the output colorspace is not used while it is forced to ACES2065-1, see setOutputForcedToACES2065_1())
+    const bool disabled = (&side == &_sides[1]) && _outputForcedToACES2065_1 && _outputForcedToACES2065_1(time);
     if (!_choiceIsOk) {
         // choice menu is dirty, only use the text entry
         showColorspaceMenu(str, choice, false);
+        if (disabled) {
+            str->setEnabled(false);
+        }
 
         return;
     }
@@ -919,6 +924,10 @@ GenericOCIO::colorspaceCheck(Side& side,
     }
     // (the string param if the colorspace name is not valid)
     showColorspaceMenu(str, choice, index >= 0);
+    if (disabled) {
+        str->setEnabled(false);
+        choice->setEnabled(false);
+    }
 }
 #endif // defined(OFX_IO_USING_OCIO) && defined(OFX_OCIO_CHOICE)
 
@@ -1028,7 +1037,7 @@ GenericOCIO::getOrCreateProcessor(double time) const
     }
     string inputSpace;
     string outputSpace;
-    getProcessingColorspacesAtTime(time, inputSpace, outputSpace);
+    processingColorspaces(config, time, inputSpace, outputSpace);
 
     return processorFor(config, time, inputSpace, outputSpace);
 }
@@ -1469,17 +1478,57 @@ GenericOCIO::setOutputColorspace(const char* name)
 #endif
 }
 
+#ifdef OFX_IO_USING_OCIO
+string
+GenericOCIO::aces2065_1Colorspace(const OCIO::ConstConfigRcPtr& config)
+{
+    if (!config) {
+        return string();
+    }
+    // (every colorspace, active or not: an inactive colorspace is still in the config)
+    const int n = config->getNumColorSpaces(OCIO::SEARCH_REFERENCE_SPACE_ALL, OCIO::COLORSPACE_ALL);
+    for (int i = 0; i < n; ++i) {
+        const char* name = config->getColorSpaceNameByIndex(OCIO::SEARCH_REFERENCE_SPACE_ALL, OCIO::COLORSPACE_ALL, i);
+        const OCIO::ConstColorSpaceRcPtr cs = name ? config->getColorSpace(name) : OCIO::ConstColorSpaceRcPtr();
+        const char* interopID = cs ? cs->getInteropID() : nullptr;
+        if (interopID && (strcmp(interopID, "lin_ap0_scene") == 0)) {
+            return name;
+        }
+    }
+    // (getColorSpace() also takes a role)
+    const OCIO::ConstColorSpaceRcPtr interchange = config->getColorSpace(OCIO::ROLE_INTERCHANGE_SCENE);
+
+    return interchange ? interchange->getName() : string();
+}
+
+void
+GenericOCIO::processingColorspaces(const OCIO::ConstConfigRcPtr& config,
+                                   double time,
+                                   string& inputSpace,
+                                   string& outputSpace) const
+{
+    getInputColorspaceAtTime(time, inputSpace);
+    if (_outputForcedToACES2065_1 && _outputForcedToACES2065_1(time)) {
+        outputSpace = aces2065_1Colorspace(config);
+        if (outputSpace.empty()) {
+            persistentErrorAndThrow(*_parent, "The output must be ACES2065-1, but the OCIO config has none: no colorspace has the Color Interop ID lin_ap0_scene, and there is no aces_interchange role");
+        }
+    } else {
+        getOutputColorspaceAtTime(time, outputSpace);
+    }
+    if (_inverse && _inverse->getValueAtTime(time)) {
+        std::swap(inputSpace, outputSpace);
+    }
+}
+#endif
+
 void
 GenericOCIO::getProcessingColorspacesAtTime(double time,
                                             string& inputSpace,
                                             string& outputSpace) const
 {
 #ifdef OFX_IO_USING_OCIO
-    getInputColorspaceAtTime(time, inputSpace);
-    getOutputColorspaceAtTime(time, outputSpace);
-    if (_inverse && _inverse->getValueAtTime(time)) {
-        std::swap(inputSpace, outputSpace);
-    }
+    processingColorspaces(getConfig(), time, inputSpace, outputSpace);
 #else
     // without OpenColorIO, there are no colorspaces (getInputColorspaceAtTime() is not defined)
     (void)time;

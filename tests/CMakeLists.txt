@@ -365,8 +365,8 @@ if(TARGET io_tests_ofx)
     io_render_test(test-writeffmpeg-encode-failure-disk-full --encode-failure-disk-full
                    OUT "${B}/.render_out.mov.i288-disk-full.mov" TIMEOUT 300)
     # test-writeoiio-disk-full (#292, #362, #378): WriteOIIO, the file can not grow beyond 16 KB (RLIMIT_FSIZE, as on a
-    # full disk): the render fails, and the process survives, also with a tiled EXR file (which hung), an EXR texture
-    # (refused at once) and a JPEG 2000 file written by OpenJPH (which throws) (not on MS Windows)
+    # full disk): the render fails, and the process survives, also with a tiled EXR file and an EXR texture (#605),
+    # which hung, and a JPEG 2000 file written by OpenJPH (which throws) (not on MS Windows)
     io_render_test(test-writeoiio-disk-full --writeoiio-disk-full OUT "${B}/.render_out.i292")
   endif()
   # test-writeoiio-files (#362, #171, #476, #81, #82): WriteOIIO, a 2-view multi-part EXR and an htj2k JPEG 2000
@@ -376,6 +376,11 @@ if(TARGET io_tests_ofx)
   # that compression, and LJ2K Quality is shown only for EXR + lj2k; a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
   # lossless; EXR and TIFF textures with their Wrap Mode (#81); a Display P3 PNG has its cICP chunk (#82)
   io_render_test(test-writeoiio-files --writeoiio-files OUT "${B}/.render_out.i362")
+  # test-writeoiio-exr-features (#619): WriteOIIO, Tile Size Custom (64x32 tiles in EXR and TIFF), ACES Compliant (the
+  # container's header, a texture refused), Autocrop (EXR, TIFF, the parts of a 2-view EXR, an image of zeros), and the
+  # channel names of a 2-view EXR with a depth layer (Standard Layer Names, Hero View, Truncate Channel Names, First Part
+  # Layer), read back with OpenImageIO
+  io_render_test(test-writeoiio-exr-features --writeoiio-exr-features OUT "${B}/.render_out.i619")
   # test-writeoiio-views-rod (#593): WriteOIIO, a 2-view EXR whose views have different RoDs, with Views "All": each
   # part of a view has the RoD of its view as its data window, a single part their union, and every part one display
   # window

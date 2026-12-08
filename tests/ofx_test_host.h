@@ -119,6 +119,9 @@ struct Clip {
     // the clips that hold the image and RoD of other views in the plane suite V2 (owned by the test), by view; a view
     // that is not there has those of this clip
     std::map<int, Clip*> views;
+    // the clips that hold the image of other planes in the plane suite V2 (owned by the test), by plane (e.g. a
+    // Natron plane string); a plane that is not there has the image of this clip (or of its view)
+    std::map<std::string, Clip*> planes;
 };
 
 struct Effect {
@@ -687,8 +690,12 @@ inline OfxImageClipHandle viewClip(OfxImageClipHandle c, int view)
     const auto it = clip->views.find(view);
     return (it == clip->views.end()) ? c : reinterpret_cast<OfxImageClipHandle>(it->second);
 }
-OfxStatus fnClipGetImagePlaneV2(OfxImageClipHandle c, OfxTime t, int view, const char*, const OfxRectD*, OfxPropertySetHandle* out)
-{ return ieClipGetImage(viewClip(c, view), t, nullptr, out); }
+OfxStatus fnClipGetImagePlaneV2(OfxImageClipHandle c, OfxTime t, int view, const char* plane, const OfxRectD*, OfxPropertySetHandle* out)
+{
+    const Clip* clip = reinterpret_cast<Clip*>(viewClip(c, view));
+    const auto it = plane ? clip->planes.find(plane) : clip->planes.end();
+    return ieClipGetImage((it == clip->planes.end()) ? reinterpret_cast<OfxImageClipHandle>(const_cast<Clip*>(clip)) : reinterpret_cast<OfxImageClipHandle>(it->second), t, nullptr, out);
+}
 OfxStatus fnClipGetRoDV2(OfxImageClipHandle c, OfxTime t, int view, OfxRectD* b) { return ieClipGetRoD(viewClip(c, view), t, b); }
 // the views of the project: getViewCount returns gViewCount (1 or 2), and getViewName the name of a view in
 // gViewNames, "main" for an index out of it. Tests that set other names (e.g. { "left", "right" }) restore them.

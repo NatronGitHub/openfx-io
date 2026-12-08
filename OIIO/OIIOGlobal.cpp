@@ -280,6 +280,9 @@ oiioLibraryInfo()
         std::istringstream extensionss(format);
         std::string extension;
         std::getline(extensionss, extension, ':'); // extract the format
+        if (extensionss.peek() == std::char_traits<char>::eof()) {
+            continue; // (a format without extensions, which a file name can't select: WriteOIIO's texture writer)
+        }
         oss << extension << ": ";
         bool first = true;
         while (std::getline(extensionss, extension, ',')) {
