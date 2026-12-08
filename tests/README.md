@@ -110,6 +110,9 @@ test-writeffmpeg-codec-edit-during-begin-tsan # the same with ThreadSanitizer: n
 test-writeffmpeg-pixfmt-choice # WriteFFmpeg: the selected pixel format fits the Pref. Pixel Coding (#218); pixel format codings (#403)
 test-writeffmpeg-selected-encoder # WriteFFmpeg encodes with the encoder selected in the Codec menu (#348)
 test-writeffmpeg-missing-encoder # WriteFFmpeg fails the render if the selected encoder is missing (#388)
+test-writeffmpeg-hardware-encoders # WriteFFmpeg: the hardware encoders of the Codec menu, by capability, at its end; a project with a missing one fails (#76)
+test-writeffmpeg-hardware-fallback # WriteFFmpeg: a hardware encoder that does not open: the warning, Software Fallback on and off, the Hardware Encoders button (#76)
+test-writeffmpeg-videotoolbox # WriteFFmpeg: VideoToolbox round trips, PSNR bound, hardware or Apple's software encoder (#76; macOS only, skipped where neither opens)
 test-writeffmpeg-format-from-filename # WriteFFmpeg: the Format menu entry chosen from the output filename (#382)
 test-readffmpeg-timecode # ReadFFmpeg: the Start Timecode param shows the timecode of the file (#206)
 test-readffmpeg-info # ReadFFmpeg: the File Info and Frame Info buttons (#520)
@@ -741,7 +744,13 @@ the Codec menu that lists a 4:2:2, 4:4:4 or RGB format, the Selected Pixel Codin
 preference, with or without Alpha. First, the same option checks that the coding and bit depth of each pixel format come
 from its descriptor (issue [#403](https://github.com/NatronGitHub/openfx-io/issues/403)): formats of each kind by name,
 p210, nv24 and y210 included, which a list of names used to classify as "none" with a bit depth of 0, and every pixel
-format of the FFmpeg build, except the hardware ones, must have a coding and a bit depth.
+format of the FFmpeg build, except the hardware ones, must have a coding and a bit depth. It also checks, on a fixed
+list so that it runs on every platform (issue [#76](https://github.com/NatronGitHub/openfx-io/issues/76)), that when no
+format has the Pref. Pixel Coding or a better one, the Pref. Bit Depth is kept: h264_amf's nv12, yuv420p and p010 give
+an 8-bit format for 8 bits and p010 for 10 bits, a list without that depth or alpha gives none, 4:2:2 comes before
+4:2:0 at the same depth (for the 4:4:4 Pref.), without a format of that depth the best coding of the deeper ones is
+taken (cfhd's gbrp12 for XYZ at 8 bits, its yuv422p10 at 10 bits), and a color Pref. never gives a gray format
+(jpegls).
 
 `test-writeffmpeg-selected-encoder` (issue [#348](https://github.com/NatronGitHub/openfx-io/issues/348)) runs
 `ofx_render_test OUT --selected-encoder`: for each encoder of the Codec menu that is not the default encoder of its codec
@@ -763,6 +772,71 @@ change. Two writers must fail the render with an error that names prores_ks: one
 4444) with an empty codecShortName, as in a project saved by an old version, and one configured for ProRes 422 HQ.
 WriteFFmpeg used to encode them with the default encoder of the container. Positive control: the first encoder of the
 menu that is not hidden must render.
+
+`test-writeffmpeg-hardware-encoders` (issue [#76](https://github.com/NatronGitHub/openfx-io/issues/76)) runs
+`ofx_render_test OUT --hardware-encoders`. It opens no encoder, so it needs no device: the CI FFmpeg builds list NVENC,
+QSV or AMF encoders without the hardware. Every encoder with `AV_CODEC_CAP_HARDWARE` or `AV_CODEC_CAP_HYBRID` that takes
+frames in system memory (a pixel format without `AV_PIX_FMT_FLAG_HWACCEL`), is not experimental, and whose codec mov or
+Matroska stores, must be in the Codec menu, and the ones that only take hardware frames (VAAPI, Vulkan, D3D12) must
+not. The hardware entries must come after every other entry, so that the other indices do not change. A project saved
+with a hardware encoder that this FFmpeg does not have (at an index past the end of the menu) must fail with an error
+that names it, and a project saved with mpeg4 at the index of the last entry must be encoded with mpeg4. The tests
+over the whole Codec menu (`codecMenuShortNames()`) leave the hardware encoders out, by the same capability flags.
+
+`test-writeffmpeg-hardware-fallback` (issue [#76](https://github.com/NatronGitHub/openfx-io/issues/76)) runs
+`ofx_render_test OUT --hardware-fallback` with the hardware H.264, HEVC and ProRes encoders of the Codec menu, which it
+makes fail to open: `ofx_render_test` defines `avcodec_open2()`, which fails with `ENODEV` for the encoders named in
+`$OFX_IO_TEST_FAIL_OPEN_ENCODERS` (set by the test before any instance exists) and calls libavcodec's
+(`dlsym(RTLD_NEXT)`) for the others. Windows has no `dlsym()`, so there it takes the hardware encoders that do not open
+without their device (the CI runners have none). Selected, the H.264 one must be reported in the persistent warning
+(it does not open without the Codec Options), with what renders do (fall back to software, or fail when Software
+Fallback is unchecked), and the warning must go when mpeg4 is selected. With Software Fallback (the default), the render
+must succeed with the first software encoder of the codec in the Codec menu, which the warning names, with no error
+set before it, in a format of the chroma subsampling, bit depth and alpha of the hardware encoder's format (the one the
+Info shows: nv12 gives libx264 yuv420p, H.264 High, at the default Pref. 4:2:2 and at 4:2:0; for HEVC at 10 bits,
+p010 with the Pref. 4:2:0 gives libx265 yuv420p10le, Main 10, and hevc_videotoolbox's p210 with the default 4:2:2
+gives yuv422p10le), without the Codec Options (H.264 is also given `g=abc`, which would make it fail), and read back at
+35 dB at least. ProRes falls back to the prores_ks entry of the hardware encoder's profile (issue
+[#637](https://github.com/NatronGitHub/openfx-io/issues/637)): its default (auto, at 4:2:2) must write ProRes 422, and
+the Codec Options `profile=hq` and `profile=4444` must write HQ and 4444; selected, the warning must name prores_ks.
+Unchecked, the render must fail with the error that names the hardware encoder, and keep the previous movie. The Hardware Encoders button
+must report one line per hardware encoder of the menu (`<name> (<long name>): available` or `unavailable: <reason>`,
+these ones unavailable), then the Software Fallback line. It is skipped (exit status 77) without a hardware H.264
+encoder in the menu (on Windows, one that does not open) or a software H.264 encoder in the menu; the button is
+still checked. The cases it skips with a message: HEVC or ProRes where the menu has no hardware encoder of them (ProRes
+runs on macOS only); the coding check of a case where the hardware encoder's coding can not be told from its formats
+(none of the Pref. chroma and depth, and those of the Pref. depth differ in coding; the H.264 case at Pref. 4:2:0
+8 bits matches nv12 on every hardware H.264 encoder, so the High check runs on CI) or where the software encoder has
+no format of it; and the check after selecting mpeg4, without mpeg4 in the menu.
+
+`test-writeffmpeg-videotoolbox` (issue [#76](https://github.com/NatronGitHub/openfx-io/issues/76), macOS only) runs
+`ofx_render_test OUT --videotoolbox`: 5 frames of 320x240 encoded with h264_videotoolbox, hevc_videotoolbox and
+prores_videotoolbox (default settings) and read back by ReadFFmpeg must have a PSNR of at least 35 dB (hardware output
+differs between devices: there is no golden). Whether an encoder can run is decided by a bare `avcodec_open2()`, not by
+WriteFFmpeg: with the hardware encoder if it opens, else with Apple's software encoder (Codec Options `require_sw=1`;
+FFmpeg requires the hardware encoder by default, which the CI runners, VMs, do not have). Once the bare open works,
+WriteFFmpeg must encode, so a WriteFFmpeg regression fails the test. h264_videotoolbox and hevc_videotoolbox are also
+encoded with the quality mode of the Codec param's hint (Bitrate 0, `global_quality=65`), each where a bare open with it
+succeeds: Apple's software H.264 encoder does not open with it (macOS 27.2), its software HEVC encoder does, so on the CI
+runners the mode is covered by HEVC. h264_videotoolbox is also encoded with Field Order Top Field First (VideoToolbox
+codes no fields: the render must succeed, with the warning that the stream is only marked interlaced), and with a bad
+Codec Option (`g=abc`): that render must fail with an error that names the encoder and says that it uses hardware,
+and keep the previous movie, even with Software Fallback where the encoder opens without the Codec Options (the device
+is available; elsewhere Software Fallback is unchecked for it). That path (the device is present, a Codec Option makes
+the open fail, and the render fails with no fallback) runs only on a Mac with the VideoToolbox hardware, never on the
+CI runners or with `OFX_IO_TEST_VT_REQUIRE_SW`. Where h264_videotoolbox does not open without options
+(no hardware, e.g. the CI runners), its default settings must fall back to software. The Hardware Encoders button must report each
+VideoToolbox encoder available where it opens without options, unavailable elsewhere.
+h264_videotoolbox is encoded with Alpha: it has no pixel format with alpha, and WriteFFmpeg must warn that the alpha
+channel is dropped. hevc_videotoolbox is also encoded with Alpha (WriteFFmpeg gives hardware encoders Y'CbCr formats
+only): without `alpha_quality`, FFmpeg's decoder must find no alpha and WriteFFmpeg must warn that it is dropped; with
+`alpha_quality=0.5`, the decoder must find an alpha plane, WriteFFmpeg must not warn, and the alpha that ReadFFmpeg
+reads back (the alpha layer) must be within the PSNR bound. With `alpha_quality=0`, the warning must not call the value a
+default. Two copies of the alpha stream, muxed by the ffmpeg CLI, must be two RGBA views; the stream without alpha after
+the alpha stream must not be a view. It is also encoded with the RGB Pref. Pixel Coding (a Y'CbCr format is written; the PSNR bound holds). An
+encoder that is not in the FFmpeg build, or that opens neither way, is skipped with a message; the test is skipped
+(exit status 77) only if none ran. With `OFX_IO_TEST_VT_REQUIRE_SW` set, only Apple's software encoders are tried, to
+run the path of the CI runners on a Mac that has the hardware encoders.
 
 `test-writeffmpeg-format-from-filename` (issue [#382](https://github.com/NatronGitHub/openfx-io/issues/382)) runs
 `ofx_render_test OUT --format-from-filename`: for each extension that WriteFFmpeg declares, plus `MKV` and `WebM`, it

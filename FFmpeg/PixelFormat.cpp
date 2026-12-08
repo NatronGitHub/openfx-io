@@ -250,5 +250,49 @@ namespace FFmpeg {
         return alpha ? (bits + bitdepth) : bits;
     }
 
+    // #76: when no format of the list has the Pref. pixel coding or a better one (e.g. h264_amf's nv12, yuv420p and
+    // p010, amfenc.c:55-73 in n9.0.2, whose Y'CbCr formats hardware encoders are given, for the default Pref. 4:2:2 8
+    // bits), WriteFFmpeg keeps the Pref. bit depth rather than taking the format with the most bits per pixel (p010,
+    // which made a 4:2:0 encoder write High 10 for an 8-bit Pref.). Of the formats with the Pref. alpha: those of the
+    // Pref. bit depth, the best coding, then the fewest bits per pixel; if there are none, the deeper ones, the best
+    // coding, then the smallest bit depth, then the fewest bits per pixel (the first one of equals: e.g. cfhd's gbrp12
+    // for XYZ at 8 bits, its yuv422p10 at 10 bits). For a color Pref. coding, a format without color (gray, palette or
+    // Bayer) is not one of them: the color is kept before the depth (e.g. jpegls's rgb24, not gray16, for XYZ at 10
+    // bits), by the other rules of getPixelFormatsFromList().
+    AVPixelFormat
+    pixelFormatKeepingBitDepth(const AVPixelFormat* formats,
+                               const PixelCodingEnum prefPixelCoding,
+                               const int prefBitDepth,
+                               const bool prefAlpha)
+    {
+        const auto isColor = [](PixelCodingEnum coding) { return (int)coding >= (int)ePixelCodingYUV410; };
+        // the best of the formats of exactly the Pref. bit depth (deeper == false), or of the deeper ones
+        const auto bestOf = [&](const bool deeper) {
+            AVPixelFormat best = AV_PIX_FMT_NONE;
+            for (const AVPixelFormat* f = formats; f && (*f != AV_PIX_FMT_NONE); ++f) {
+                const int depth = pixelFormatBitDepth(*f);
+                const PixelCodingEnum coding = pixelFormatCoding(*f);
+                if ((pixelFormatAlpha(*f) != prefAlpha) || (deeper ? (depth <= prefBitDepth) : (depth != prefBitDepth))
+                    || (coding == ePixelCodingNone) || (isColor(prefPixelCoding) && !isColor(coding))) {
+                    continue;
+                }
+                if (best == AV_PIX_FMT_NONE) {
+                    best = *f;
+                    continue;
+                }
+                const int bestCoding = (int)pixelFormatCoding(best), bestDepth = pixelFormatBitDepth(best);
+                if (((int)coding > bestCoding)
+                    || (((int)coding == bestCoding) && ((depth < bestDepth) || ((depth == bestDepth) && (pixelFormatBPP(*f) < pixelFormatBPP(best)))))) {
+                    best = *f;
+                }
+            }
+
+            return best;
+        };
+        const AVPixelFormat ofPrefDepth = bestOf(false);
+
+        return (ofPrefDepth != AV_PIX_FMT_NONE) ? ofPrefDepth : bestOf(true);
+    }
+
 }
 }

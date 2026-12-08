@@ -361,6 +361,7 @@
 #include "ICCProfile.h" // the ICC profiles of #82 (OFX_IO_ICC_GENERATOR)
 #include "ofxsFileOpen.h" // fopen_utf8()
 #include "PixelFormat.h" // FFmpeg::pixelFormatCoding(), the test of #403
+#include "FFmpegFile.h" // the streams that ReadFFmpeg reads as views (#76)
 #include "tuttle/ofxReadWrite.h" // kTuttleOfxImageEffectPropSupportedExtensions
 
 #include <OpenImageIO/imageio.h>
@@ -421,6 +422,7 @@ extern "C" {
 #include <windows.h> // CreateFileW()
 #else
 #include <dirent.h> // opendir()
+#include <dlfcn.h> // dlsym()
 #include <stdlib.h> // mkstemps()
 #include <sys/resource.h> // setrlimit()
 #include <sys/stat.h> // stat()
@@ -486,6 +488,34 @@ avcodec_find_decoder(enum AVCodecID id)
     }
     return experimental;
 }
+
+#ifndef _WIN32
+// #76: the encoders named in $OFX_IO_TEST_FAIL_OPEN_ENCODERS (comma-separated) fail to open with AVERROR(ENODEV), as a
+// hardware encoder on a computer without its device (the probe of WriteFFmpeg and the render): the plug-in sources
+// call this definition (see avcodec_find_encoder_by_name() above). The other encoders, and all of them without the
+// variable, are opened by libavcodec's avcodec_open2(), found with dlsym(RTLD_NEXT). It is process-wide on ELF
+// systems: the calls of libavformat (e.g. avformat_find_stream_info(), which opens decoders), of libavfilter (e.g.
+// vf_uspp and vf_mcdeint, which open encoders) and of OIIO's FFmpeg reader go through it too (they pass through, but
+// for the encoders named in the variable), whereas libavcodec's own calls (e.g. frame_thread_encoder.c) do not: FFmpeg
+// links its libraries with -Bsymbolic (configure, n9.0.2). On macOS (two-level namespace) only this program's calls
+// do. As the overrides above, it needs a shared libavcodec. Not on Windows, which has no dlsym(): the checks that
+// need it are skipped there (kCanFailEncoderOpen).
+extern "C" int
+avcodec_open2(AVCodecContext* avctx, const AVCodec* codec, AVDictionary** options)
+{
+    const AVCodec* c = codec ? codec : (avctx ? avctx->codec : nullptr);
+    if (const char* failing = std::getenv("OFX_IO_TEST_FAIL_OPEN_ENCODERS")) {
+        const std::string list = std::string(",") + failing + ",";
+        if (c && av_codec_is_encoder(c) && (list.find(std::string(",") + c->name + ",") != std::string::npos)) return AVERROR(ENODEV);
+    }
+    using OpenFunction = int (*)(AVCodecContext*, const AVCodec*, AVDictionary**);
+    static const OpenFunction libavcodecOpen = reinterpret_cast<OpenFunction>(dlsym(RTLD_NEXT, "avcodec_open2"));
+    return libavcodecOpen ? libavcodecOpen(avctx, codec, options) : AVERROR(ENOSYS);
+}
+constexpr bool kCanFailEncoderOpen = true;
+#else
+constexpr bool kCanFailEncoderOpen = false;
+#endif
 
 namespace {
 
@@ -2579,6 +2609,7 @@ int testDNxHDProfileHints()
 // format with the requested chroma (or more) and the highest bit depth.
 // With Alpha checked, the encode must succeed: if libx265 lists yuva420p but can not open it (a libx265 without
 // alpha support), alpha is dropped, with a warning in the persistent message.
+int decodeFrames(const std::string& file, const std::function<void(const AVFrame*, int)>& check); // (below)
 int testWriteFFmpegX265(const std::string& outFile, int W, int H, int prefCoding, int prefDepthIndex, bool alpha = false)
 {
     static const int depths[] = { 8, 10, 12, 16 };
@@ -2624,11 +2655,18 @@ int testWriteFFmpegX265(const std::string& outFile, int W, int H, int prefCoding
     const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(av_get_pix_fmt(s.pixFmt.c_str()));
     if (!d) { std::printf("  FAIL: unknown pix_fmt %s\n", s.pixFmt.c_str()); return 1; }
     if (alpha) {
-        // the file was written; if alpha was dropped although libx265 lists a format with alpha, a warning says so
+        // the file was written; if alpha was dropped although libx265 lists a format with alpha, a warning says so.
+        // Whether it was written is told by the decoded frames: the stream's pixel format is that of the base layer,
+        // without the alpha layer (see FFmpegFile::decoderPixelFormat())
+        bool written = false;
+        decodeFrames(outFile, [&](const AVFrame* frame, int) {
+            const AVPixFmtDescriptor* fd = av_pix_fmt_desc_get((AVPixelFormat)frame->format);
+            written = written || (fd && (fd->flags & AV_PIX_FMT_FLAG_ALPHA));
+        });
         const bool warned = gMessages.find("can not write alpha") != std::string::npos;
-        std::printf("  alpha %s, warning: %s\n", (d->flags & AV_PIX_FMT_FLAG_ALPHA) ? "written" : "dropped", warned ? "yes" : "no");
-        if (!(d->flags & AV_PIX_FMT_FLAG_ALPHA) && listsAlpha && !warned) { std::printf("  FAIL: alpha was dropped without a warning:\n%s", gMessages.c_str()); ++failures; }
-        if ((d->flags & AV_PIX_FMT_FLAG_ALPHA) && warned) { std::printf("  FAIL: alpha was written, but a warning says that it was dropped\n"); ++failures; }
+        std::printf("  alpha %s, warning: %s\n", written ? "written" : "dropped", warned ? "yes" : "no");
+        if (!written && listsAlpha && !warned) { std::printf("  FAIL: alpha was dropped without a warning:\n%s", gMessages.c_str()); ++failures; }
+        if (written && warned) { std::printf("  FAIL: alpha was written, but a warning says that it was dropped\n"); ++failures; }
         std::printf(failures ? "  FAIL (libx265 with alpha)\n" : "  PASS (libx265 with alpha)\n");
         return failures;
     }
@@ -7940,8 +7978,19 @@ int testWriteOddSize(const std::string& outFile, const OddSizeCase& c)
     return bad ? 1 : 0;
 }
 
-// The codecShortName of each entry of WriteFFmpeg's Codec menu, in menu order (empty if there is none, or on error).
-std::vector<std::string> codecMenuShortNames(const std::string& outFile)
+// #76: whether an encoder uses hardware (AV_CODEC_CAP_HARDWARE) or may use it (AV_CODEC_CAP_HYBRID). WriteFFmpeg
+// offers those that take frames in system memory at the end of the Codec menu. They fail to open on a computer without
+// a device that they support, e.g. NVENC, QSV and AMF on the CI runners, whose FFmpeg builds have them, and VideoToolbox
+// in a VM: the tests over the whole menu leave them out, by this flag (they are tested by
+// test-writeffmpeg-hardware-encoders and test-writeffmpeg-videotoolbox).
+bool isHardwareEncoder(const AVCodec* c)
+{
+    return c && (c->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID));
+}
+
+// The codecShortName of each entry of WriteFFmpeg's Codec menu, in menu order (empty if there is none, or on error),
+// without the hardware encoders (isHardwareEncoder()) unless withHardware.
+std::vector<std::string> codecMenuShortNames(const std::string& outFile, bool withHardware = false)
 {
     std::vector<std::string> shortNames;
     WriterSession s;
@@ -7954,7 +8003,10 @@ std::vector<std::string> codecMenuShortNames(const std::string& outFile)
     for (size_t i = 0; i < nCodecs; ++i) {
         s.setInt("codec", (int)i);
         s.instanceChanged(kOfxTypeParameter, "codec");
-        shortNames.push_back(stringParamValue(ctx, "codecShortName"));
+        const std::string shortName = stringParamValue(ctx, "codecShortName");
+        if (withHardware || !isHardwareEncoder(avcodec_find_encoder_by_name(encoderOfShortName(shortName).c_str()))) {
+            shortNames.push_back(shortName);
+        }
     }
     return shortNames;
 }
@@ -8172,6 +8224,40 @@ int testPixelFormatCoding()
         }
     }
     std::printf(failures ? "  FAIL (pixel format coding, %d formats)\n" : "  PASS (pixel format coding, %d formats)\n", formats);
+    return failures;
+}
+
+// #76: when no format of an encoder has the Pref. pixel coding or a better one, WriteFFmpeg keeps the Pref. bit depth
+// (FFmpeg::pixelFormatKeepingBitDepth()), on a fixed list, so that it runs on every platform: h264_amf's nv12, yuv420p
+// and p010 (amfenc.c:55-73 in n9.0.2, its Y'CbCr ones) give an 8-bit format for 8 bits (p010 made the fallback write
+// High 10), and p010 for 10 bits; a list without the Pref. alpha or depth gives none (the other rules of
+// getPixelFormatsFromList()).
+int testPixelFormatKeepingBitDepth()
+{
+    std::printf("==== WriteFFmpeg: the Pref. bit depth is kept when no format has the Pref. coding (issue #76) ====\n");
+    int failures = 0;
+    Expect expect { failures };
+    const AVPixelFormat amf[] = { AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P, AV_PIX_FMT_P010, AV_PIX_FMT_NONE };
+    const AVPixelFormat at8 = OFX::FFmpeg::pixelFormatKeepingBitDepth(amf, OFX::FFmpeg::ePixelCodingYUV422, 8, false);
+    expect(OFX::FFmpeg::pixelFormatBitDepth(at8) == 8, std::string("{nv12, yuv420p, p010} at 8 bits: ") + (av_get_pix_fmt_name(at8) ? av_get_pix_fmt_name(at8) : "none") + " is 8-bit");
+    const AVPixelFormat at10 = OFX::FFmpeg::pixelFormatKeepingBitDepth(amf, OFX::FFmpeg::ePixelCodingYUV422, 10, false);
+    expect(at10 == AV_PIX_FMT_P010, std::string("{nv12, yuv420p, p010} at 10 bits: ") + (av_get_pix_fmt_name(at10) ? av_get_pix_fmt_name(at10) : "none"));
+    expect(OFX::FFmpeg::pixelFormatKeepingBitDepth(amf, OFX::FFmpeg::ePixelCodingYUV422, 12, false) == AV_PIX_FMT_NONE, "{nv12, yuv420p, p010} at 12 bits: none");
+    expect(OFX::FFmpeg::pixelFormatKeepingBitDepth(amf, OFX::FFmpeg::ePixelCodingYUV422, 8, true) == AV_PIX_FMT_NONE, "{nv12, yuv420p, p010} with alpha: none");
+    // the best coding of the Pref. depth (for Pref. 4:4:4, which none has): 4:2:2 before 4:2:0
+    const AVPixelFormat mixed[] = { AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV420P10, AV_PIX_FMT_NONE };
+    expect(OFX::FFmpeg::pixelFormatKeepingBitDepth(mixed, OFX::FFmpeg::ePixelCodingYUV444, 8, false) == AV_PIX_FMT_YUV422P, "{yuv420p, yuv422p, yuv420p10} for 4:4:4 at 8 bits: yuv422p");
+    // without a format of the Pref. depth, the best coding of the deeper ones: cfhd's yuv422p10, gbrp12 and gbrap12
+    // (the cfhd encoder's list) give gbrp12 for XYZ at 8 bits, and yuv422p10 at 10 bits
+    const AVPixelFormat cfhd[] = { AV_PIX_FMT_YUV422P10, AV_PIX_FMT_GBRP12, AV_PIX_FMT_GBRAP12, AV_PIX_FMT_NONE };
+    expect(OFX::FFmpeg::pixelFormatKeepingBitDepth(cfhd, OFX::FFmpeg::ePixelCodingXYZ, 8, false) == AV_PIX_FMT_GBRP12, "{yuv422p10, gbrp12, gbrap12} for XYZ at 8 bits: gbrp12");
+    expect(OFX::FFmpeg::pixelFormatKeepingBitDepth(cfhd, OFX::FFmpeg::ePixelCodingXYZ, 10, false) == AV_PIX_FMT_YUV422P10, "{yuv422p10, gbrp12, gbrap12} for XYZ at 10 bits: yuv422p10");
+    // a color Pref. coding keeps the color before the depth: jpegls's rgb24, gray and gray16 give none for XYZ
+    // at 10 bits (rgb24, by the other rules)
+    const AVPixelFormat jpegls[] = { AV_PIX_FMT_RGB24, AV_PIX_FMT_GRAY8, AV_PIX_FMT_GRAY16, AV_PIX_FMT_NONE };
+    expect(OFX::FFmpeg::pixelFormatKeepingBitDepth(jpegls, OFX::FFmpeg::ePixelCodingXYZ, 10, false) == AV_PIX_FMT_NONE, "{rgb24, gray, gray16} for XYZ at 10 bits: none");
+    expect(OFX::FFmpeg::pixelFormatKeepingBitDepth(jpegls, OFX::FFmpeg::ePixelCodingXYZ, 8, false) == AV_PIX_FMT_RGB24, "{rgb24, gray, gray16} for XYZ at 8 bits: rgb24");
+    std::printf(failures ? "  FAIL\n" : "  PASS\n");
     return failures;
 }
 
@@ -8466,6 +8552,779 @@ int testWriteFFmpegMissingEncoder(const std::string& outFile)
     if (!failures) {
         std::printf("  PASS\n");
     }
+    return failures;
+}
+
+// #76: whether a hardware encoder takes frames in system memory that WriteFFmpeg gives it: its pixel formats
+// (avcodec_get_supported_config()) include one that is neither a hardware format (AV_PIX_FMT_FLAG_HWACCEL) nor an RGB
+// one (WriteFFmpeg gives hardware encoders Y'CbCr only).
+bool takesSystemMemoryFrames(const AVCodec* c)
+{
+    const void* configs = nullptr;
+    int n = 0;
+    if ((avcodec_get_supported_config(nullptr, c, AV_CODEC_CONFIG_PIX_FORMAT, 0, &configs, &n) < 0) || !configs) return false;
+    for (const AVPixelFormat* f = static_cast<const AVPixelFormat*>(configs); *f != AV_PIX_FMT_NONE; ++f) {
+        const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(*f);
+        if (d && !(d->flags & (AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_RGB))) return true;
+    }
+    return false;
+}
+
+// #76: the hardware encoders of the Codec menu, without opening them (no device is needed: this runs on CI, whose
+// FFmpeg builds list NVENC, QSV or AMF encoders without the hardware).
+// - They are selected by their capabilities: each encoder with AV_CODEC_CAP_HARDWARE or AV_CODEC_CAP_HYBRID that takes
+//   frames in system memory, is not experimental, and whose codec mov or Matroska can store, is in the menu; the
+//   others (e.g. VAAPI, Vulkan, D3D12, which only take hardware frames) are not.
+// - They come after every other entry, so that the index of every other entry is the same as without them.
+// - A project saved with a hardware encoder that this FFmpeg does not have fails the render with an error that names it
+//   (as #388), with any saved index, and a project whose codecShortName is another encoder gets that encoder, even if
+//   its saved index is now that of a hardware entry (a project saved with another encoder list).
+int testWriteFFmpegHardwareEncoders(const std::string& outFile)
+{
+    std::printf("==== WriteFFmpeg: the hardware encoders of the Codec menu (issue #76) ====\n");
+    av_log_set_level(AV_LOG_ERROR);
+    int failures = 0;
+    Expect expect { failures };
+    const std::vector<std::string> menu = codecMenuShortNames(outFile, /*withHardware=*/true);
+    if (menu.empty()) { std::printf("  FAIL: no Codec menu entry (or no Codec param)\n"); return 1; }
+    size_t firstHardware = menu.size();
+    for (size_t i = 0; i < menu.size(); ++i) {
+        const AVCodec* c = avcodec_find_encoder_by_name(encoderOfShortName(menu[i]).c_str());
+        if (!isHardwareEncoder(c)) {
+            expect(firstHardware == menu.size(), "the entry " + std::to_string(i) + " (" + menu[i] + ") is not a hardware encoder, and comes before the hardware ones");
+            continue;
+        }
+        if (firstHardware == menu.size()) firstHardware = i;
+        std::printf("  entry %zu: %s (hardware)\n", i, menu[i].c_str());
+        expect(takesSystemMemoryFrames(c) && !(c->capabilities & AV_CODEC_CAP_EXPERIMENTAL),
+               menu[i] + " takes frames in system memory and is not experimental");
+    }
+    std::printf("  %zu entries, %zu of them hardware encoders\n", menu.size(), menu.size() - firstHardware);
+    const AVOutputFormat* const containers[] = { av_guess_format("mov", nullptr, nullptr), av_guess_format("matroska", nullptr, nullptr) };
+    void* it = nullptr;
+    while (const AVCodec* c = av_codec_iterate(&it)) {
+        if (!av_codec_is_encoder(c) || (c->type != AVMEDIA_TYPE_VIDEO) || !isHardwareEncoder(c)) continue;
+        const bool inMenu = std::find(menu.begin(), menu.end(), std::string(c->name)) != menu.end();
+        bool stored = false;
+        for (const AVOutputFormat* f : containers) stored = stored || (f && (avformat_query_codec(f, c->id, FF_COMPLIANCE_NORMAL) == 1));
+        const bool offered = takesSystemMemoryFrames(c) && !(c->capabilities & AV_CODEC_CAP_EXPERIMENTAL) && c->long_name;
+        if (offered && stored) {
+            expect(inMenu, std::string(c->name) + " (takes frames in system memory) is in the Codec menu");
+        } else if (!offered) {
+            const void* configs = nullptr;
+            int n = 0;
+            const bool listed = (avcodec_get_supported_config(nullptr, c, AV_CODEC_CONFIG_PIX_FORMAT, 0, &configs, &n) >= 0) && configs;
+            const char* reason = !listed                                     ? "no pixel format list, e.g. V4L2 mem2mem"
+                                 : !takesSystemMemoryFrames(c)               ? "hardware frames only"
+                                 : (c->capabilities & AV_CODEC_CAP_EXPERIMENTAL) ? "experimental"
+                                                                             : "no long name";
+            expect(!inMenu, std::string(c->name) + " (" + reason + ") is not in the Codec menu");
+        } else {
+            std::printf("  SKIP: %s: neither mov nor Matroska stores its codec, not checked\n", c->name);
+        }
+    }
+    // a project saved with a hardware encoder of another FFmpeg build (the first of these that this one does not have),
+    // at an index past the end of this menu
+    const char* missing = nullptr;
+    for (const char* name : { "h264_nvenc", "h264_videotoolbox", "h264_qsv", "h264_amf", "h264_mf" }) {
+        if (std::find(menu.begin(), menu.end(), std::string(name)) == menu.end()) {
+            missing = name;
+            break;
+        }
+    }
+    if (!missing) {
+        std::printf("  SKIP: this FFmpeg has all the hardware encoders of the list: no project with a missing one is checked\n");
+    } else {
+        const std::string file = outFile + ".i76.missing.mov";
+        std::string error;
+        const bool failed = encodeCodecVariant(file, missing, { { "codec", (int)menu.size() } }, &error) != 0;
+        expect(failed && (error.find("unavailable codec") != std::string::npos) && (error.find(missing) != std::string::npos),
+               std::string("a project saved with ") + missing + " (not in this FFmpeg) fails with an error that names it: \"" + error + "\"");
+        std::remove(file.c_str());
+    }
+    // a project saved with mpeg4 at the index of the last entry of this menu (a hardware encoder, if there is one)
+    if (std::find(menu.begin(), menu.end(), std::string("mpeg4")) == menu.end()) {
+        std::printf("  SKIP: no mpeg4 encoder in the Codec menu: a saved name over a saved index is not checked\n");
+    } else {
+        const std::string file = outFile + ".i76.mpeg4.mov";
+        std::string error;
+        const bool encoded = encodeCodecVariant(file, "mpeg4", { { "codec", (int)menu.size() - 1 } }, &error) == 0;
+        const std::string signature = encoded ? videoStreamSignature(file) : error;
+        expect(encoded && (signature.rfind("mpeg4 ", 0) == 0),
+               "a project saved with mpeg4 at the index of " + menu.back() + " is encoded with mpeg4: " + signature);
+        std::remove(file.c_str());
+    }
+    std::printf(failures ? "  FAIL\n" : "  PASS\n");
+    return failures;
+}
+
+// The pixel formats that the encoder lists (avcodec_get_supported_config()), terminated by AV_PIX_FMT_NONE, or nullptr.
+const AVPixelFormat* supportedPixelFormatsOf(const AVCodec* c)
+{
+    const void* configs = nullptr;
+    int n = 0;
+    if (!c || (avcodec_get_supported_config(nullptr, c, AV_CODEC_CONFIG_PIX_FORMAT, 0, &configs, &n) < 0)) return nullptr;
+    return static_cast<const AVPixelFormat*>(configs);
+}
+
+// #76: whether the encoder opens with these options (space-separated key=value) by a bare avcodec_open2() at 320x240,
+// with one of its system-memory pixel formats.
+bool encoderOpensBare(const AVCodec* c, const std::string& options)
+{
+    const void* configs = nullptr;
+    int n = 0;
+    if (!c || (avcodec_get_supported_config(nullptr, c, AV_CODEC_CONFIG_PIX_FORMAT, 0, &configs, &n) < 0) || !configs) return false;
+    for (const AVPixelFormat* f = static_cast<const AVPixelFormat*>(configs); *f != AV_PIX_FMT_NONE; ++f) {
+        const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(*f);
+        if (!d || (d->flags & AV_PIX_FMT_FLAG_HWACCEL)) continue;
+        AVCodecContext* ctx = avcodec_alloc_context3(c);
+        if (!ctx) return false;
+        ctx->width = 320;
+        ctx->height = 240;
+        ctx->pix_fmt = *f;
+        ctx->time_base = av_make_q(1, 25);
+        ctx->framerate = av_make_q(25, 1);
+        AVDictionary* dict = nullptr;
+        av_dict_parse_string(&dict, options.c_str(), "=", " ", 0);
+        const int level = av_log_get_level();
+        av_log_set_level(AV_LOG_QUIET);
+        const bool opens = avcodec_open2(ctx, c, &dict) >= 0;
+        av_log_set_level(level);
+        av_dict_free(&dict);
+        avcodec_free_context(&ctx);
+        if (opens) return true;
+    }
+    return false;
+}
+
+// #76: the Codec Options that make a VideoToolbox encoder open on this computer, by a bare avcodec_open2() (not through
+// WriteFFmpeg, so that a WriteFFmpeg regression fails the test instead of skipping it), with each of its system-memory
+// pixel formats at 320x240: "" if the hardware encoder opens, "require_sw=1" if only Apple's software encoder does
+// (videotoolboxenc.c n9.0.2 :1698-1708 and :2776-2779: by default FFmpeg requires the hardware encoder, which a VM such
+// as the CI runners has not), or nullopt if neither opens. With $OFX_IO_TEST_VT_REQUIRE_SW set, only require_sw=1 is
+// tried, to run the path of the CI runners on a Mac that has the hardware encoders. The extra options are given to the
+// bare open too (e.g. the quality mode), and are not part of the result.
+std::optional<std::string> videoToolboxOpenOptions(const AVCodec* c, const std::string& extraOptions = std::string())
+{
+    const bool softwareOnly = std::getenv("OFX_IO_TEST_VT_REQUIRE_SW") != nullptr;
+    for (const char* options : { "", "require_sw=1" }) {
+        if (softwareOnly && !*options) continue;
+        if (encoderOpensBare(c, std::string(options) + " " + extraOptions)) return std::string(options);
+    }
+    return std::nullopt;
+}
+
+// #76: the movies of the hardware encoder tests: kPatternN frames of kPatternW x kPatternH of colorPattern() (with its
+// alpha ramp if alpha), and their PSNR read back by ReadFFmpeg.
+constexpr int kPatternW = 320, kPatternH = 240, kPatternN = 5;
+
+// Encodes the pattern with the encoder of the Codec menu entry, the Codec Options and the int params (Bitrate 0 if
+// bitrateZero); returns 0 on success, else 1 and the persistent error in *error. *warning gets the persistent warning
+// after the render.
+int encodePattern(const std::string& file, const std::string& encoder, const std::string& codecOptions,
+                  const std::vector<std::pair<std::string, int>>& ints, bool bitrateZero, bool alpha, std::string* error,
+                  std::string* warning)
+{
+    const int W = kPatternW, H = kPatternH, N = kPatternN;
+    WriterParams wp;
+    wp.strings = { { "codecShortName", encoder }, { "codecOptions", codecOptions } };
+    wp.ints = ints;
+    wp.ints.push_back({ "inputPremult", 2 }); // unpremultiplied: the pattern is written as is
+    if (alpha) wp.ints.push_back({ "enableAlpha", 1 });
+    if (bitrateZero) wp.doubles = { { "bitrateMbps", 0. } };
+    WriterSession s;
+    if (s.create(file, W, H, N, wp)) {
+        *error = "cannot create the instance";
+        return 1;
+    }
+    bool succeeded = ok(s.begin(N));
+    for (int t = 1; succeeded && (t <= N); ++t) {
+        float* rgba = s.sourcePixels();
+        for (int r = 0; r < H; ++r) {
+            for (int x = 0; x < W; ++x) colorPattern(x, r, t, W, H, alpha, &rgba[((size_t)r * W + x) * 4]);
+        }
+        succeeded = ok(s.render(t));
+    }
+    succeeded = ok(s.end(N)) && succeeded;
+    {
+        std::lock_guard<std::mutex> lock(gMessagesMutex);
+        *warning = gPersistentWarning;
+    }
+    if (!succeeded) {
+        *error = persistentError();
+        std::replace(error->begin(), error->end(), '\n', ' ');
+    }
+    return succeeded ? 0 : 1;
+}
+
+// The PSNR of the RGB of the movie's frames, read by ReadFFmpeg, against colorPattern(), or -1 if it can not be read.
+// With alpha, that of the alpha of its RGBA output, unpremultiplied, against the alpha ramp of colorPattern() (ReadFFmpeg
+// gives an opaque alpha to a movie without alpha). With rgbaOutput, the RGB of its RGBA output (a movie with alpha, whose
+// output ReadFFmpeg makes RGBA).
+double patternPsnr(const std::string& file, bool alpha = false, bool rgbaOutput = false)
+{
+    const int W = kPatternW, H = kPatternH, N = kPatternN;
+    const int comps = (alpha || rgbaOutput) ? 4 : 3;
+    std::vector<std::vector<float>> frames;
+    if (readFFmpegFrames(file, W, H, N, comps == 4, "Auto", &frames) || (frames.size() != (size_t)N)) return -1.;
+    double se = 0.;
+    size_t n = 0;
+    for (int t = 1; t <= N; ++t) {
+        const std::vector<float>& f = frames[(size_t)t - 1];
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                float ref[4];
+                colorPattern(x, H - 1 - y, t, W, H, alpha, ref); // row y of the frame (top-down) is row H - 1 - y of the image
+                for (int c = alpha ? 3 : 0; c < (alpha ? 4 : 3); ++c) {
+                    const double e = (double)f[((size_t)y * W + x) * comps + c] - ref[c];
+                    se += e * e;
+                    ++n;
+                }
+            }
+        }
+    }
+    return (se > 0.) ? 10. * std::log10((double)n / se) : 99.;
+}
+
+// #76: the message of the Hardware Encoders button of a WriteFFmpeg instance (an mpeg4 one), or "" if it sent none.
+std::string hardwareEncodersButtonMessage(const std::string& outFile)
+{
+    WriterParams wp;
+    wp.strings = { { "codecShortName", "mpeg4" } };
+    WriterSession s;
+    if (s.create(outFile + ".i76.button.mov", kPatternW, kPatternH, 1, wp)) return std::string();
+    {
+        std::lock_guard<std::mutex> lock(gMessagesMutex);
+        gMessages.clear();
+    }
+    s.instanceChanged(kOfxTypeParameter, "hardwareEncoders");
+    std::lock_guard<std::mutex> lock(gMessagesMutex);
+    const std::string prefix = std::string(kOfxMessageMessage) + ": ";
+    const size_t at = gMessages.find(prefix);
+    return (at == std::string::npos) ? std::string() : gMessages.substr(at + prefix.size());
+}
+
+// #76: checks the message of the Hardware Encoders button: one line per hardware encoder of the menu, "<name> (<long
+// name>): available" or "<name> (<long name>): unavailable: <reason>", in the menu order, then the Software Fallback
+// line; available[name], if there, says which it must be. Returns the number of failures.
+int checkHardwareEncodersButton(const std::string& outFile, const std::vector<std::string>& menu,
+                                const std::map<std::string, bool>& available)
+{
+    int failures = 0;
+    Expect expect { failures };
+    const std::string message = hardwareEncodersButtonMessage(outFile);
+    std::printf("  Hardware Encoders button:\n%s\n", message.c_str());
+    std::vector<std::string> lines;
+    for (size_t b = 0; b < message.size();) {
+        const size_t e = message.find('\n', b);
+        lines.push_back(message.substr(b, (e == std::string::npos ? message.size() : e) - b));
+        b = (e == std::string::npos) ? message.size() : e + 1;
+    }
+    while (!lines.empty() && lines.back().empty()) lines.pop_back();
+    std::vector<const AVCodec*> hardware;
+    for (const std::string& name : menu) {
+        const AVCodec* c = avcodec_find_encoder_by_name(encoderOfShortName(name).c_str());
+        if (isHardwareEncoder(c)) hardware.push_back(c);
+    }
+    if (hardware.empty()) {
+        expect((lines.size() == 1) && (lines[0] == "This FFmpeg has no hardware encoder in the Codec menu."), "the button says that there is no hardware encoder");
+        return failures;
+    }
+    const bool counted = lines.size() == hardware.size() + 1;
+    expect(counted, std::to_string(hardware.size()) + " encoder lines and the Software Fallback line, got " + std::to_string(lines.size()) + " lines");
+    if (!counted) return failures;
+    for (size_t i = 0; i < hardware.size(); ++i) {
+        const std::string head = std::string(hardware[i]->name) + " (" + (hardware[i]->long_name ? hardware[i]->long_name : "") + "): ";
+        const bool isAvailable = lines[i] == head + "available";
+        const bool isUnavailable = (lines[i].rfind(head + "unavailable: ", 0) == 0) && (lines[i].size() > head.size() + 13);
+        expect(isAvailable || isUnavailable, "line " + std::to_string(i + 1) + " is \"" + head + "available\" or \"" + head + "unavailable: <reason>\"");
+        const auto it = available.find(hardware[i]->name);
+        if (it != available.end()) {
+            expect(isAvailable == it->second, std::string(hardware[i]->name) + " is " + (it->second ? "available" : "unavailable"));
+        }
+    }
+    expect(lines.back().find("Software Fallback") != std::string::npos, "the last line is about Software Fallback");
+    return failures;
+}
+
+// #76: round trips through the VideoToolbox encoders (h264_videotoolbox, hevc_videotoolbox, prores_videotoolbox), read
+// back by ReadFFmpeg: the PSNR of the frames must be at least kMinPsnr. Hardware output is not bit-exact (it depends on
+// the device and the macOS version), hence the bound. Each encoder runs with the hardware encoder if it opens, else
+// with Apple's software encoder (Codec Options require_sw=1, see videoToolboxOpenOptions()), so that WriteFFmpeg's path
+// also runs on the CI runners (VMs); WriteFFmpeg must then encode, or the test fails. Also: h264_videotoolbox and
+// hevc_videotoolbox with the quality mode of the Codec param's hint (Bitrate 0, global_quality=65), each where a bare
+// open with it succeeds, hardware or software; h264_videotoolbox with Field Order Top Field First (VideoToolbox codes no
+// fields: the render succeeds, and the warning says the stream is only marked interlaced); h264_videotoolbox with Alpha
+// (no format with alpha: WriteFFmpeg warns that the alpha is dropped); a render that fails to open
+// the encoder (a bad Codec Option) gives an error that names the encoder and keeps the previous movie; hevc_videotoolbox with Alpha
+// (a Y'CbCr format with alpha, WriteFFmpeg gives hardware encoders no RGB format; without alpha_quality the alpha is
+// dropped, and WriteFFmpeg warns, saying "(its default)" only without alpha_quality; with alpha_quality=0.5 it is
+// written, with no warning, and ReadFFmpeg reads it back within the PSNR bound; two copies of the alpha stream are two
+// RGBA views, and a stream without alpha after it is not a view), and with the RGB Pref. Pixel Coding (a Y'CbCr format; the PSNR
+// bound holds). An encoder that is not in this FFmpeg build, or
+// that opens neither way, is skipped with a message; the test is skipped (exit status 77) if none ran.
+int testWriteFFmpegVideoToolbox(const std::string& outFile)
+{
+    std::printf("==== WriteFFmpeg: VideoToolbox round trips (issue #76) ====\n");
+    av_log_set_level(AV_LOG_ERROR);
+    const double kMinPsnr = 35.; // dB, on the values in [0, 1]
+    const std::vector<std::string> menu = codecMenuShortNames(outFile, /*withHardware=*/true);
+    std::string lastWarning; // the persistent warning after the last encode()
+    auto encode = [&](const std::string& file, const std::string& encoder, const std::string& codecOptions,
+                      const std::vector<std::pair<std::string, int>>& ints, bool bitrateZero, bool alpha, std::string* error) {
+        return encodePattern(file, encoder, codecOptions, ints, bitrateZero, alpha, error, &lastWarning);
+    };
+    auto psnr = [](const std::string& file) { return patternPsnr(file); };
+    int failures = 0;
+    int ran = 0;
+    auto checkPsnr = [&](const std::string& label, double p) {
+        std::printf("  %s: PSNR %.1f dB (at least %.0f)\n", label.c_str(), p, kMinPsnr);
+        if (!(p >= kMinPsnr)) {
+            std::printf("  FAIL: %s: PSNR %.1f dB\n", label.c_str(), p);
+            ++failures;
+        }
+    };
+    for (const char* encoder : { "h264_videotoolbox", "hevc_videotoolbox", "prores_videotoolbox" }) {
+        if (std::find(menu.begin(), menu.end(), std::string(encoder)) == menu.end()) {
+            std::printf("  SKIP: %s is not in the Codec menu (this FFmpeg build has no such encoder)\n", encoder);
+            continue;
+        }
+        const std::optional<std::string> base = videoToolboxOpenOptions(avcodec_find_encoder_by_name(encoder));
+        if (!base) {
+            std::printf("  SKIP: %s opens neither with the hardware encoder nor with require_sw=1 on this computer (avcodec_open2())\n", encoder);
+            continue;
+        }
+        const std::string mode = base->empty() ? "hardware encoder" : "software encoder, " + *base;
+        const std::string file = outFile + ".i76." + encoder + ".mov";
+        std::remove(file.c_str());
+        std::string error;
+        if (encode(file, encoder, *base, {}, false, false, &error)) {
+            std::printf("  FAIL: %s (%s, which avcodec_open2() opens): %s\n", encoder, mode.c_str(), error.c_str());
+            ++failures;
+            std::remove(file.c_str());
+            continue;
+        }
+        ++ran;
+        std::printf("  %s (%s): %s\n", encoder, mode.c_str(), videoStreamSignature(file).c_str());
+        checkPsnr(std::string(encoder) + " (" + mode + ")", psnr(file));
+        if (std::strcmp(encoder, "prores_videotoolbox") != 0) {
+            // the quality mode of the hint of the Codec param, where a bare open with it succeeds
+            const std::optional<std::string> qBase = videoToolboxOpenOptions(avcodec_find_encoder_by_name(encoder), "b=0 global_quality=65");
+            const std::string qLabel = std::string(encoder) + ", Bitrate 0, global_quality=65";
+            const std::string qFile = outFile + ".i76.quality.mov";
+            if (!qBase) {
+                std::printf("  SKIP: %s: avcodec_open2() opens it neither with the hardware encoder nor with require_sw=1%s\n", qLabel.c_str(),
+                            std::getenv("OFX_IO_TEST_VT_REQUIRE_SW") ? " (only require_sw=1 tried: OFX_IO_TEST_VT_REQUIRE_SW)" : "");
+            } else if (encode(qFile, encoder, *qBase + " global_quality=65", {}, true, false, &error)) {
+                std::printf("  FAIL: %s (%s): %s\n", qLabel.c_str(), qBase->empty() ? "hardware encoder" : qBase->c_str(), error.c_str());
+                ++failures;
+            } else {
+                checkPsnr(qLabel + " (" + (qBase->empty() ? std::string("hardware encoder") : *qBase) + ")", psnr(qFile));
+            }
+            std::remove(qFile.c_str());
+        }
+        if (!std::strcmp(encoder, "h264_videotoolbox")) {
+            // Field Order Top Field First: field coding is not requested from a hardware encoder, the render succeeds and
+            // the warning says that the stream is only marked interlaced
+            const std::string iFile = outFile + ".i76.interlaced.mov";
+            if (encode(iFile, encoder, *base, { { "fieldOrder", 1 } }, false, false, &error)) {
+                std::printf("  FAIL: %s, Top Field First: %s\n", encoder, error.c_str());
+                ++failures;
+            } else {
+                std::printf("  %s, Top Field First: %s, warning \"%s\"\n", encoder, videoStreamSignature(iFile).c_str(), lastWarning.c_str());
+                if ((lastWarning.find("only marked interlaced") == std::string::npos) || (lastWarning.find("uses hardware") == std::string::npos)) {
+                    std::printf("  FAIL: %s, Top Field First: the warning does not say that the hardware encoder only marks the stream interlaced\n", encoder);
+                    ++failures;
+                }
+                checkPsnr(std::string(encoder) + ", Top Field First", psnr(iFile));
+            }
+            std::remove(iFile.c_str());
+            // Alpha: h264_videotoolbox lists no pixel format with alpha (videotoolboxenc.c n9.1 :2809-2814): the alpha is
+            // dropped, and WriteFFmpeg warns
+            const std::string aFile = outFile + ".i76.alpha.mov";
+            if (encode(aFile, encoder, *base, {}, false, true, &error)) {
+                std::printf("  FAIL: %s, Alpha: %s\n", encoder, error.c_str());
+                ++failures;
+            } else {
+                std::printf("  %s, Alpha: %s, warning \"%s\"\n", encoder, videoStreamSignature(aFile).c_str(), lastWarning.c_str());
+                if (lastWarning.find("the alpha channel is dropped") == std::string::npos) {
+                    std::printf("  FAIL: %s, Alpha: WriteFFmpeg does not warn that the alpha channel is dropped\n", encoder);
+                    ++failures;
+                }
+            }
+            std::remove(aFile.c_str());
+            // the encoder fails to open: the error names it, and the previous movie is kept. Where it opens without the
+            // Codec Options (the device is available), even with Software Fallback (the default); elsewhere (e.g. the CI
+            // runners), it would fall back (see below), so Software Fallback is unchecked
+            const bool hardwareOpens = encoderOpensBare(avcodec_find_encoder_by_name(encoder), "");
+            const std::vector<std::pair<std::string, int>> noFallback = { { "softwareFallback", 0 } };
+            const std::string before = videoStreamSignature(file);
+            if (!encode(file, encoder, *base + " g=abc", hardwareOpens ? std::vector<std::pair<std::string, int>>() : noFallback, false, false, &error)) {
+                std::printf("  FAIL: %s, Codec Options g=abc: the render succeeded\n", encoder);
+                ++failures;
+            } else {
+                const std::string after = videoStreamSignature(file);
+                std::printf("  %s, Codec Options g=abc: %s\n", encoder, error.c_str());
+                if ((error.find(std::string("Could not open video codec ") + encoder) == std::string::npos)
+                    || (error.find("uses hardware") == std::string::npos)) {
+                    std::printf("  FAIL: the error does not name the encoder, or does not say that it uses hardware\n");
+                    ++failures;
+                }
+                if (after != before) {
+                    std::printf("  FAIL: the previous movie was not kept: %s, then %s\n", before.c_str(), after.c_str());
+                    ++failures;
+                }
+            }
+            const std::string fFile = outFile + ".i76.fallback.mov";
+            // without the hardware (e.g. on the CI runners), the default settings fall back to software
+            if (hardwareOpens) {
+                std::printf("  SKIP: %s opens here: the fallback without the hardware is checked by test-writeffmpeg-hardware-fallback\n", encoder);
+            } else if (encode(fFile, encoder, "", {}, false, false, &error)) {
+                std::printf("  FAIL: %s without the hardware, Software Fallback: %s\n", encoder, error.c_str());
+                ++failures;
+            } else {
+                std::printf("  %s without the hardware, Software Fallback: warning \"%s\"\n", encoder, lastWarning.c_str());
+                if (lastWarning.find("encoded with ") == std::string::npos) {
+                    std::printf("  FAIL: the warning does not say which encoder replaced %s\n", encoder);
+                    ++failures;
+                }
+                checkPsnr(std::string(encoder) + " without the hardware, Software Fallback", psnr(fFile));
+            }
+            std::remove(fFile.c_str());
+        }
+        if (!std::strcmp(encoder, "hevc_videotoolbox")) {
+            // Alpha: the alpha is only written with alpha_quality > 0 (videotoolboxenc.c n9.0.2 :528-530, :2877)
+            const std::string aFile = outFile + ".i76.alpha.mov";
+            const std::string noAlphaFile = outFile + ".i76.noalpha.mov"; // (written with alpha_quality=0)
+            for (const char* alphaOptions : { "", "alpha_quality=0", "alpha_quality=0.5" }) {
+                const bool alphaWanted = !std::strcmp(alphaOptions, "alpha_quality=0.5");
+                const std::string label = std::string(encoder) + ", Alpha" + (*alphaOptions ? std::string(", ") + alphaOptions : std::string());
+                if (encode(aFile, encoder, *base + " " + alphaOptions, {}, false, true, &error)) {
+                    std::printf("  FAIL: %s: %s\n", label.c_str(), error.c_str());
+                    ++failures;
+                    continue;
+                }
+                // FFmpeg's decoder tells whether the alpha is written (its frames then have an alpha plane: the alpha is a
+                // second layer, which the stream's pixel format does not show), and ReadFFmpeg must read it back
+                bool alphaWritten = false;
+                decodeFrames(aFile, [&](const AVFrame* frame, int) {
+                    const AVPixFmtDescriptor* d = av_pix_fmt_desc_get((AVPixelFormat)frame->format);
+                    alphaWritten = alphaWritten || (d && (d->flags & AV_PIX_FMT_FLAG_ALPHA));
+                });
+                std::printf("  %s: %s, alpha %s, warning \"%s\"\n", label.c_str(), videoStreamSignature(aFile).c_str(), alphaWritten ? "written" : "not written",
+                            lastWarning.c_str());
+                checkPsnr(label, patternPsnr(aFile, false, alphaWritten));
+                if (alphaWritten != alphaWanted) {
+                    std::printf("  FAIL: %s: the alpha is %s\n", label.c_str(), alphaWritten ? "written" : "not written");
+                    ++failures;
+                }
+                // WriteFFmpeg warns that the alpha is dropped where it is not written
+                const bool warned = lastWarning.find("the alpha channel is dropped") != std::string::npos;
+                if (warned == alphaWritten) {
+                    std::printf("  FAIL: %s: the alpha is %s, and WriteFFmpeg %s that it is dropped\n", label.c_str(), alphaWritten ? "written" : "not written",
+                                warned ? "warns" : "does not warn");
+                    ++failures;
+                }
+                // "(its default)" only where the Codec Options do not set alpha_quality
+                if (warned && ((lastWarning.find("(its default)") != std::string::npos) != !*alphaOptions)) {
+                    std::printf("  FAIL: %s: the warning %s \"(its default)\"\n", label.c_str(), *alphaOptions ? "says" : "does not say");
+                    ++failures;
+                }
+                if (!alphaWanted && *alphaOptions) {
+                    std::rename(aFile.c_str(), noAlphaFile.c_str()); // (for the views below)
+                }
+                if (alphaWritten) {
+                    // ReadFFmpeg reads the alpha layer (the alpha PSNR)
+                    checkPsnr(label + ", alpha read by ReadFFmpeg", patternPsnr(aFile, true));
+                }
+            }
+            // The views (one video stream each) of movies whose first stream has an alpha layer: two copies of the
+            // alpha stream are two RGBA views (each opens without alpha, and its probe finds the alpha layer), and the
+            // stream without alpha after it is not a view (it decodes to another output pixel format). The ffmpeg CLI
+            // copies the streams.
+            for (const bool twoAlpha : { true, false }) {
+                const std::string vFile = outFile + (twoAlpha ? ".i76.views-alpha.mov" : ".i76.views-mixed.mov");
+                const std::string second = twoAlpha ? aFile : noAlphaFile;
+                const std::string cmd = "ffmpeg -y -loglevel error -i \"" + aFile + "\" -i \"" + second + "\" -map 0:v -map 1:v -c copy \"" + vFile + "\"";
+                const char* what = twoAlpha ? "two streams with an alpha layer" : "a stream with an alpha layer, then one without";
+                if (std::system(cmd.c_str()) != 0) {
+                    std::printf("  FAIL: %s: %s\n", what, cmd.c_str());
+                    ++failures;
+                    continue;
+                }
+                const unsigned expected = twoAlpha ? 2 : 1;
+                FFmpegFile movie(vFile);
+                std::printf("  %s, %s: %u view(s), %d components\n", encoder, what, movie.getNbStreams(), movie.getNumberOfComponents());
+                if ((movie.getNbStreams() != expected) || (movie.getNumberOfComponents() != 4)) {
+                    std::printf("  FAIL: %s: ReadFFmpeg must read %u RGBA view(s)\n", what, expected);
+                    ++failures;
+                }
+                std::remove(vFile.c_str());
+            }
+            std::remove(aFile.c_str());
+            std::remove(noAlphaFile.c_str());
+            // RGB Pref. Pixel Coding (3): an RGB pixel format, which the encoder converts to Y'CbCr
+            const std::string rgbFile = outFile + ".i76.rgb.mov";
+            if (encode(rgbFile, encoder, *base, { { "prefPixelCoding", 3 } }, false, false, &error)) {
+                std::printf("  FAIL: %s, RGB Pref. Pixel Coding: %s\n", encoder, error.c_str());
+                ++failures;
+            } else {
+                std::printf("  %s, RGB Pref. Pixel Coding: %s\n", encoder, videoStreamSignature(rgbFile).c_str());
+                checkPsnr(std::string(encoder) + ", RGB Pref. Pixel Coding", psnr(rgbFile));
+            }
+            std::remove(rgbFile.c_str());
+        }
+        std::remove(file.c_str());
+    }
+    {
+        // the Hardware Encoders button: the VideoToolbox encoders are available where they open without options
+        std::map<std::string, bool> available;
+        for (const char* encoder : { "h264_videotoolbox", "hevc_videotoolbox", "prores_videotoolbox" }) {
+            if (std::find(menu.begin(), menu.end(), std::string(encoder)) != menu.end()) {
+                available[encoder] = encoderOpensBare(avcodec_find_encoder_by_name(encoder), "");
+            }
+        }
+        failures += checkHardwareEncodersButton(outFile, menu, available);
+    }
+    if (failures) return failures;
+    if (!ran) {
+        std::printf("  SKIPPED: no VideoToolbox encoder of the Codec menu opens here, even with require_sw=1\n");
+        std::exit(77); // as testWriteFFmpegSelectedEncoder(): main() returns 1 for any non-zero result
+    }
+    std::printf("  PASS (%d encoders)\n", ran);
+    return 0;
+}
+
+// #76: Software Fallback, with the hardware encoders of the Codec menu that do not open: made to fail
+// ($OFX_IO_TEST_FAIL_OPEN_ENCODERS, see avcodec_open2() above), or on Windows the ones that fail without a device (the
+// CI runners have none). It runs wherever the FFmpeg build has a hardware H.264 encoder (the CI builds have NVENC, QSV
+// or AMF ones, macOS has VideoToolbox); HEVC and ProRes are checked where it has hardware encoders of them.
+// - The probe of the selected encoder: a persistent warning says that it does not open without the Codec Options, and
+//   what renders do (fall back, or fail when Software Fallback is unchecked); it goes when another codec is selected.
+// - Software Fallback checked (the default): the render succeeds with the first software encoder of the same codec in
+//   the Codec menu, in a format of the chroma subsampling, bit depth and alpha of the hardware encoder's format (the
+//   Info's): e.g. h264_videotoolbox's nv12 gives libx264 yuv420p, H.264 High, and hevc_videotoolbox at 10 bits gives
+//   libx265 yuv420p10le (HEVC Main 10) from p010 with the Pref. 4:2:0, and yuv422p10le from p210 with the default
+//   4:2:2. Its warning names both, no error is set before it, and the movie reads back (PSNR bound). With Codec
+//   Options that the software encoder would refuse (g=abc), it gets none of them. ProRes falls back to the prores_ks
+//   entry of the hardware encoder's profile (#637): by default (auto, 4:2:2 here) ProRes 422, and with the Codec
+//   Options profile=hq and profile=4444, HQ and 4444; the warning names prores_ks.
+// - Unchecked: the render fails with the error that names the hardware encoder, and the previous movie is kept.
+// - The Hardware Encoders button reports them unavailable, and every hardware encoder of the menu in the expected form.
+int testWriteFFmpegHardwareFallback(const std::string& outFile)
+{
+    std::printf("==== WriteFFmpeg: Software Fallback of the hardware encoders (issue #76) ====\n");
+    av_log_set_level(AV_LOG_ERROR);
+    int failures = 0;
+    Expect expect { failures };
+    const double kMinPsnr = 35.; // dB, as testWriteFFmpegVideoToolbox()
+    const AVCodecID ids[] = { AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, AV_CODEC_ID_PRORES };
+    // The hardware encoders of these codecs fail to open from the start: WriteFFmpeg probes an encoder once per process,
+    // and codecMenuShortNames() selects each entry of the menu. setenv() is not thread-safe (C++ Core Guidelines CP.2):
+    // it is called here, before any instance or render thread exists, and the variable is left set until the end.
+    std::string forced;
+    if (kCanFailEncoderOpen) {
+        void* it = nullptr;
+        while (const AVCodec* c = av_codec_iterate(&it)) {
+            if (av_codec_is_encoder(c) && isHardwareEncoder(c) && std::count(std::begin(ids), std::end(ids), c->id)) {
+                forced += std::string(forced.empty() ? "" : ",") + c->name;
+            }
+        }
+#ifndef _WIN32
+        setenv("OFX_IO_TEST_FAIL_OPEN_ENCODERS", forced.c_str(), 1);
+#endif
+        std::printf("  OFX_IO_TEST_FAIL_OPEN_ENCODERS=%s\n", forced.c_str());
+    }
+    const std::vector<std::string> menu = codecMenuShortNames(outFile, /*withHardware=*/true);
+    // the first hardware encoder of the menu of the codec that does not open, and the encoder it must fall back to (as
+    // WriteFFmpeg's softwareFallbackEncoder(): the first entry of the menu that is a software encoder of the codec by its
+    // own name)
+    auto hardwareOf = [&](AVCodecID id) -> const AVCodec* {
+        for (const std::string& name : menu) {
+            const AVCodec* c = avcodec_find_encoder_by_name(encoderOfShortName(name).c_str());
+            if (isHardwareEncoder(c) && (c->id == id) && (kCanFailEncoderOpen || !encoderOpensBare(c, ""))) return c;
+        }
+        return nullptr;
+    };
+    auto fallbackOf = [&](AVCodecID id) -> const AVCodec* {
+        for (const std::string& name : menu) {
+            const std::string encoder = encoderOfShortName(name);
+            // (ProRes: prores_ks's profile entries, #637)
+            if ((encoder != name) && (id != AV_CODEC_ID_PRORES)) continue;
+            const AVCodec* c = avcodec_find_encoder_by_name(encoder.c_str());
+            if (c && (c->id == id) && !isHardwareEncoder(c) && !(c->capabilities & AV_CODEC_CAP_EXPERIMENTAL)) return c;
+        }
+        return nullptr;
+    };
+    auto persistentWarning = [] {
+        std::lock_guard<std::mutex> lock(gMessagesMutex);
+        return gPersistentWarning;
+    };
+    const AVCodec* h264 = hardwareOf(AV_CODEC_ID_H264);
+    if (!h264 || !fallbackOf(AV_CODEC_ID_H264)) {
+        failures += checkHardwareEncodersButton(outFile, menu, {});
+        std::printf("  SKIPPED: %s\n", !h264 ? (kCanFailEncoderOpen ? "no hardware H.264 encoder in the Codec menu" : "no hardware H.264 encoder of the Codec menu fails to open here")
+                                             : "no software H.264 encoder in the Codec menu");
+        if (failures) return failures;
+        std::exit(77); // as testWriteFFmpegVideoToolbox()
+    }
+    {
+        // the warning of the probe, when the encoder is selected, and when it is not any more
+        const std::string unusable = std::string(h264->name) + " does not open on this computer without Codec Options";
+        WriterParams wp;
+        wp.strings = { { "codecShortName", h264->name } };
+        WriterSession s;
+        if (s.create(outFile + ".i76.probe.mov", kPatternW, kPatternH, 1, wp)) return failures + 1;
+        std::string warning = persistentWarning();
+        expect((warning.find(unusable) != std::string::npos) && (warning.find(std::string("the movie is encoded with ") + fallbackOf(AV_CODEC_ID_H264)->name) != std::string::npos),
+               "selected, it is reported, with the fallback: \"" + warning + "\"");
+        s.setInt("softwareFallback", 0);
+        s.instanceChanged(kOfxTypeParameter, "softwareFallback");
+        warning = persistentWarning();
+        expect((warning.find(unusable) != std::string::npos) && (warning.find("the render fails") != std::string::npos),
+               "without Software Fallback, the render fails: \"" + warning + "\"");
+        const auto mpeg4 = std::find(menu.begin(), menu.end(), std::string("mpeg4"));
+        if (mpeg4 == menu.end()) {
+            std::printf("  SKIP: no mpeg4 in the Codec menu: the warning after another codec is selected is not checked\n");
+        } else {
+            s.setInt("codec", (int)(mpeg4 - menu.begin()));
+            s.instanceChanged(kOfxTypeParameter, "codec");
+            warning = persistentWarning();
+            expect(warning.find(unusable) == std::string::npos, "with mpeg4 selected, the warning is gone: \"" + warning + "\"");
+        }
+    }
+    const std::string file = outFile + ".i76.fallback.mov";
+    std::map<std::string, bool> available;
+    struct Case {
+        AVCodecID id;
+        const char* codecOptions;
+        int prefBitDepth; // 0: 8 bits, 1: 10 bits
+        int prefPixelCoding; // 0: 4:2:0, 1: 4:2:2 (the default)
+        int proresProfile = -1; // ProRes: the profile that the fallback must write (AV_PROFILE_PRORES_*)
+    };
+    const Case cases[] = { { AV_CODEC_ID_H264, "", 0, 1 }, { AV_CODEC_ID_H264, "g=abc", 0, 1 }, { AV_CODEC_ID_H264, "", 0, 0 }, { AV_CODEC_ID_HEVC, "", 1, 1 },
+                           { AV_CODEC_ID_HEVC, "", 1, 0 }, { AV_CODEC_ID_PRORES, "", 1, 1, AV_PROFILE_PRORES_STANDARD },
+                           { AV_CODEC_ID_PRORES, "profile=hq", 1, 1, AV_PROFILE_PRORES_HQ }, { AV_CODEC_ID_PRORES, "profile=4444", 1, 1, AV_PROFILE_PRORES_4444 } };
+    for (const Case& c : cases) {
+        const AVCodec* hw = hardwareOf(c.id);
+        const char* codecName = avcodec_get_name(c.id);
+        if (!hw) {
+            std::printf("  SKIP: no hardware %s encoder of the Codec menu %s\n", codecName, kCanFailEncoderOpen ? "" : "fails to open here");
+            continue;
+        }
+        available[hw->name] = false;
+        const AVCodec* expected = fallbackOf(c.id);
+        const std::string label = std::string(hw->name) + (*c.codecOptions ? std::string(", Codec Options ") + c.codecOptions : std::string()) + ", "
+            + (c.prefBitDepth ? "10" : "8") + " bits, Pref. " + (c.prefPixelCoding ? "4:2:2" : "4:2:0");
+        std::remove(file.c_str());
+        // the coding that the hardware encoder would write: of its system-memory Y'CbCr formats without alpha, the one
+        // of the Pref. chroma subsampling and bit depth, or else the coding that all of those of the Pref. bit depth have
+        // (or of all of them, if none has it: h264_videotoolbox's nv12 and yuv420p, h264_amf's nv12 and yuv420p besides
+        // its p010), or nullptr if it can not be told (the Info's label, pix_fmt_name_canonical(), can not be parsed
+        // back: e.g. NV12)
+        const AVPixFmtDescriptor* hd = nullptr;
+        {
+            const int prefDepth = c.prefBitDepth ? 10 : 8;
+            std::vector<const AVPixFmtDescriptor*> formats;
+            for (const AVPixelFormat* f = supportedPixelFormatsOf(hw); f && (*f != AV_PIX_FMT_NONE); ++f) {
+                const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(*f);
+                if (d && !(d->flags & (AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_ALPHA))) formats.push_back(d);
+            }
+            for (const AVPixFmtDescriptor* d : formats) {
+                if (!hd && (d->log2_chroma_w == 1) && (d->log2_chroma_h == (c.prefPixelCoding ? 0 : 1)) && (d->comp[0].depth == prefDepth)) hd = d;
+            }
+            const bool hasPrefDepth = std::any_of(formats.begin(), formats.end(), [&](const AVPixFmtDescriptor* d) { return d->comp[0].depth == prefDepth; });
+            const AVPixFmtDescriptor* only = nullptr;
+            bool several = false;
+            for (const AVPixFmtDescriptor* d : formats) {
+                if (hasPrefDepth && (d->comp[0].depth != prefDepth)) continue;
+                several = several || (only && ((only->log2_chroma_w != d->log2_chroma_w) || (only->log2_chroma_h != d->log2_chroma_h) || (only->comp[0].depth != d->comp[0].depth)));
+                only = only ? only : d;
+            }
+            if (!hd && !several) hd = only;
+        }
+        if ((c.proresProfile >= 0) || !expected) {
+            // selected, the warning names the fallback (ProRes: prores_ks, #637), or says that there is none
+            WriterParams wp;
+            wp.strings = { { "codecShortName", hw->name } };
+            WriterSession s;
+            if (s.create(file, kPatternW, kPatternH, 1, wp)) return failures + 1;
+            const std::string probeWarning = persistentWarning();
+            const std::string said = expected ? std::string("the movie is encoded with ") + expected->name + " "
+                                              : std::string("the Codec menu has no software encoder of ") + codecName + " to fall back to";
+            expect(probeWarning.find(said) != std::string::npos, label + ": selected, the warning says \"" + said + "\": \"" + probeWarning + "\"");
+        }
+        {
+            std::lock_guard<std::mutex> lock(gMessagesMutex);
+            gMessages.clear();
+        }
+        std::string error, warning;
+        const bool encoded = encodePattern(file, hw->name, c.codecOptions, { { "prefBitDepth", c.prefBitDepth }, { "prefPixelCoding", c.prefPixelCoding } }, false, false, &error, &warning) == 0;
+        if (!expected) {
+            expect(!encoded && (error.find(std::string("Could not open video codec ") + hw->name) != std::string::npos),
+                   label + ": no software " + codecName + " encoder in the Codec menu, the render fails with the error: \"" + error + "\"");
+            continue;
+        }
+        expect(encoded, label + ", Software Fallback: the render succeeds" + (encoded ? std::string() : ": " + error));
+        if (!encoded) continue;
+        std::string messages;
+        {
+            std::lock_guard<std::mutex> lock(gMessagesMutex);
+            messages = gMessages;
+        }
+        const std::string signature = videoStreamSignature(file);
+        std::printf("  %s: %s, warning \"%s\"\n", label.c_str(), signature.c_str(), warning.c_str());
+        expect((warning.find(std::string(hw->name) + " does not open on this computer (") != std::string::npos)
+                   && (warning.find(std::string("encoded with ") + expected->name + " ") != std::string::npos),
+               label + ": the warning names " + hw->name + " and " + expected->name);
+        expect(messages.find(std::string(kOfxMessageError) + ": Could not open video codec") == std::string::npos, label + ": no error is set before the fallback");
+        expect(signature.rfind(std::string(codecName) + " ", 0) == 0, label + ": the movie is " + codecName + ": " + signature);
+        // the fallback writes the chroma subsampling, bit depth and alpha of the hardware encoder's format (when it
+        // has a format of them): e.g. 4:2:0 8 bits gives H.264 High, and 4:2:0 10 bits HEVC Main 10
+        int profile = 0;
+        char fallbackFormatName[64] = "";
+        std::sscanf(signature.c_str(), "%*s profile %d %63s", &profile, fallbackFormatName);
+        const AVPixFmtDescriptor* fd = av_pix_fmt_desc_get(av_get_pix_fmt(fallbackFormatName));
+        auto sameCoding = [](const AVPixFmtDescriptor* a, const AVPixFmtDescriptor* b) {
+            return a && b && (a->log2_chroma_w == b->log2_chroma_w) && (a->log2_chroma_h == b->log2_chroma_h) && (a->comp[0].depth == b->comp[0].depth)
+                && (!(a->flags & AV_PIX_FMT_FLAG_ALPHA) == !(b->flags & AV_PIX_FMT_FLAG_ALPHA)) && !(b->flags & AV_PIX_FMT_FLAG_RGB);
+        };
+        bool fallbackHasIt = false;
+        for (const AVPixelFormat* f = supportedPixelFormatsOf(expected); f && (*f != AV_PIX_FMT_NONE); ++f) {
+            fallbackHasIt = fallbackHasIt || sameCoding(hd, av_pix_fmt_desc_get(*f));
+        }
+        if (c.proresProfile >= 0) {
+            // (#637: the prores_ks entry of the hardware encoder's profile, whose pixel format the profile sets)
+            expect(profile == c.proresProfile, label + ": the movie has ProRes profile " + std::to_string(c.proresProfile) + ": " + signature);
+        } else if (!hd) {
+            std::printf("  SKIP: the coding that %s writes here is not known: the pixel format is not checked\n", hw->name);
+        } else if (!fallbackHasIt) {
+            std::printf("  SKIP: %s has no format of the coding of %s's %s: the pixel format is not checked\n", expected->name, hw->name, hd->name);
+        } else {
+            expect(sameCoding(hd, fd), label + ": the movie has the coding of " + hw->name + "'s " + hd->name + ": " + signature);
+            if ((hd->log2_chroma_w == 1) && (hd->log2_chroma_h == 1) && !(hd->flags & AV_PIX_FMT_FLAG_ALPHA)) {
+                const int expectedProfile = (c.id == AV_CODEC_ID_H264) ? ((hd->comp[0].depth == 8) ? AV_PROFILE_H264_HIGH : AV_PROFILE_H264_HIGH_10)
+                                                                       : ((hd->comp[0].depth == 8) ? AV_PROFILE_HEVC_MAIN : AV_PROFILE_HEVC_MAIN_10);
+                expect(profile == expectedProfile, label + ": the profile is " + std::to_string(expectedProfile) + " (4:2:0): " + signature);
+            }
+        }
+        const double p = patternPsnr(file);
+        std::printf("  %s: PSNR %.1f dB (at least %.0f)\n", label.c_str(), p, kMinPsnr);
+        expect(p >= kMinPsnr, label + ": the movie reads back");
+    }
+    // Software Fallback unchecked: the render fails, and the previous movie is kept
+    {
+        std::string error, warning;
+        const std::string before = videoStreamSignature(file);
+        const bool failed = encodePattern(file, h264->name, "", { { "softwareFallback", 0 } }, false, false, &error, &warning) != 0;
+        expect(failed && (error.find(std::string("Could not open video codec ") + h264->name) != std::string::npos),
+               "without Software Fallback, the render fails with the error: \"" + error + "\"");
+        expect(videoStreamSignature(file) == before, "the previous movie is kept");
+    }
+    std::remove(file.c_str());
+    // the Hardware Encoders button
+    failures += checkHardwareEncodersButton(outFile, menu, available);
+    std::printf(failures ? "  FAIL\n" : "  PASS\n");
     return failures;
 }
 
@@ -11138,11 +11997,17 @@ main(int argc, char** argv)
         } else if (mode == "--codec-params") {
             failures = testWriteFFmpegCodecParams(outFile);
         } else if (mode == "--pixfmt-choice") {
-            failures = testPixelFormatCoding() + testWriteFFmpegPixelFormatChoice(outFile);
+            failures = testPixelFormatCoding() + testPixelFormatKeepingBitDepth() + testWriteFFmpegPixelFormatChoice(outFile);
         } else if (mode == "--selected-encoder") {
             failures = testWriteFFmpegSelectedEncoder(outFile);
         } else if (mode == "--missing-encoder") {
             failures = testWriteFFmpegMissingEncoder(outFile);
+        } else if (mode == "--hardware-encoders") {
+            failures = testWriteFFmpegHardwareEncoders(outFile);
+        } else if (mode == "--hardware-fallback") {
+            failures = testWriteFFmpegHardwareFallback(outFile);
+        } else if (mode == "--videotoolbox") {
+            failures = testWriteFFmpegVideoToolbox(outFile);
         } else if (mode == "--format-from-filename") {
             failures = testWriteFFmpegFormatFromFilename(outFile);
         } else if (mode == "--destroy-closes-file") {

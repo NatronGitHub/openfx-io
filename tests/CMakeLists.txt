@@ -428,7 +428,7 @@ if(TARGET io_tests_ofx)
                    OUT "${B}/.render_out.mov.i319tsan.mov" PROGRAM ofx_render_test_tsan ENV "${_io_tsan_env}")
   endif()
   # test-writeffmpeg-pixfmt-choice (#218): the pixel format that WriteFFmpeg selects fits the Pref. Pixel Coding
-  # (FFV1: yuv422p, not yuv440p, for 4:2:2)
+  # (FFV1: yuv422p, not yuv440p, for 4:2:2), and the Pref. Bit Depth is kept when no format has the coding (#76)
   io_render_test(test-writeffmpeg-pixfmt-choice --pixfmt-choice OUT "${B}/.render_out.i218")
   if(NOT WIN32)
     # test-pfm-write-errors (#294): WritePFM fails the render when the file can not grow (RLIMIT_FSIZE), and keeps an
@@ -502,6 +502,23 @@ if(TARGET io_tests_ofx)
   # entry is missing from the FFmpeg build (prores_ks, hidden by OFX_IO_TEST_HIDE_ENCODERS; needs a shared libavcodec)
   io_render_test(test-writeffmpeg-missing-encoder --missing-encoder OUT "${B}/.render_out.i388"
                  ENV "OFX_IO_TEST_HIDE_ENCODERS=prores_ks")
+  # test-writeffmpeg-hardware-encoders (#76): the hardware encoders that take frames in system memory are in the Codec
+  # menu, selected by capability, after every other entry; a project saved with a hardware encoder that this FFmpeg
+  # does not have fails with an error that names it (no encoder is opened: no device is needed)
+  io_render_test(test-writeffmpeg-hardware-encoders --hardware-encoders OUT "${B}/.render_out.i76")
+  # test-writeffmpeg-hardware-fallback (#76): the hardware H.264, HEVC and ProRes encoders that do not open (made to
+  # fail through $OFX_IO_TEST_FAIL_OPEN_ENCODERS, which the test sets itself, or on Windows the ones without their
+  # device): the warning of the probe, Software Fallback on and off, and the Hardware Encoders button; skipped (exit
+  # status 77) without a hardware and a software H.264 encoder
+  io_render_test(test-writeffmpeg-hardware-fallback --hardware-fallback OUT "${B}/.render_out.i76fb")
+  set_tests_properties(test-writeffmpeg-hardware-fallback PROPERTIES SKIP_RETURN_CODE 77)
+  if(APPLE)
+    # test-writeffmpeg-videotoolbox (#76): h264, hevc and prores_videotoolbox round trips (PSNR bound), read back by
+    # ReadFFmpeg; without the hardware encoder (e.g. in a VM) it uses Apple's software encoder (require_sw=1), and it is
+    # skipped (exit status 77) only where neither opens
+    io_render_test(test-writeffmpeg-videotoolbox --videotoolbox OUT "${B}/.render_out.i76vt")
+    set_tests_properties(test-writeffmpeg-videotoolbox PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   # test-writeffmpeg-format-from-filename (#382): WriteFFmpeg sets the Format menu from the output filename with
   # av_guess_format(); for each extension it declares, the file is written in the expected container;
   # skipped (exit status 77) if no row of its table is checkable in this FFmpeg build

@@ -1362,6 +1362,8 @@ private:
     int readDecodePacket(Stream& stream, AVPacket* pkt, bool* atEnd);
     void correctHighRun(Stream& stream);
     int seekToStreamStart(const Stream& stream);
+    // The pixel format that the decoder outputs, from the first packet of the stream (see FFmpegFile.cpp)
+    AVPixelFormat decoderPixelFormat(const Stream& stream);
     void indexUntimedPackets(Stream& stream);
     // av_read_frame(), which gives a packet of stream without timestamps the DTS of its rank, and skips the packets of
     // that stream before its first keyframe (Stream::_untimedPackets)
