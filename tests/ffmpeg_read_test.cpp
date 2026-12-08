@@ -95,16 +95,28 @@
  *      3 = RGB, 4 = RGBA), and (--alpha A[,TOL]) that it gives 4 components and that the mean alpha of the first and
  *      the last frame is A (on a 0-255 scale) within TOL (default 0.1: the alpha of the test clips is exact), e.g. a
  *      palette or gray + alpha clip that is half transparent (issue #321). --alpha with --components 3 is an error.
+ *  22. optionally (--min-sample V) checks that no color sample of the first frame is below V (on a 0-255 scale), e.g.
+ *      a clip whose samples are all bright, which must not decode to black (issue #266). If some are, the harness decodes
+ *      the first frame again with libavcodec alone (libavcodecSamplesBelow(): only an RGB decoder, e.g. gbrp10, whose
+ *      samples are the reader's, one to one), and exits with status 3 instead of 1 if the decoder itself gives samples
+ *      below V, and at least as many as the reader: the failure is that of the linked libavcodec, and the reader adds
+ *      none; run_ffmpeg_read_test.sh may report it as an expected failure (XFAIL). Otherwise (more low samples in the
+ *      reader, none in the decoder, or a Y'CbCr decoder, whose samples can't be compared) it is a plain failure.
  *
  * A wrong seek target (e.g. the old frameToPts operator-precedence bug that
  * dropped the stream start PTS) makes seeked frames land on the wrong frame,
  * which this harness detects as a signature mismatch.
  *
  * Usage: ffmpeg_read_test <file> [options] (kUsage, below)
- * Exit status: 0 = all checks passed, 77 = skipped (--skip-without-decoder), other = failure.
+ * Exit status: 0 = all checks passed, 77 = skipped (--skip-without-decoder), 3 = --min-sample failed in libavcodec
+ * itself, other = failure.
  */
 
 #include "FFmpegFile.h"
+
+extern "C" {
+#include <libavutil/pixdesc.h>
+}
 
 #include <algorithm>
 #include <cerrno>
@@ -171,9 +183,11 @@ meanFirstComponent(const unsigned char* buf, int w, int h, int nComps, int sizeO
 
 // Exit status of a skipped check (--skip-without-decoder), as in automake and ctest's SKIP_RETURN_CODE.
 constexpr int kExitSkipped = 77;
+// Exit status of a --min-sample failure that the decoder of the linked libavcodec gives by itself
+constexpr int kExitLibavcodecFailure = 3;
 
 // The arguments (the checks are described at the top of this file)
-constexpr const char* kUsage = "--image-files NAME=0|1... | <file> [--tol N] [--monotonic] [--nearest] [--ramp OFFSET,STEP] [--frames N] [--fps F] [--positions P0,P1,...] [--max-seeks N] [--no-seek-check F1,F2,...] [--max-open-bytes N] [--open-only] [--seek-bytes F,N] [--max-indexed-frame N] [--fail F1,F2,...] [--gaps F1,F2,...] [--concealed F1,F2,...] [--fresh F1,F2,...] [--max-seq-bytes N] [--max-reverse-bytes N] [--max-random-bytes N] [--order F1,F2,...] [--order-seek F1,F2,...] [--order-no-seek F1,F2,...] [--order-no-start-seek] [--order-max-seeks N] [--reference CLEAN --reference-frames F1,F2,...] [--matrix N] [--range N] [--rgb R,G,B[,TOL]] [--bit-depth N] [--fine-ramp MAX_STEP,MIN_LEVELS] [--components N] [--alpha A[,TOL]] [--skip-without-decoder] [--verbose]";
+constexpr const char* kUsage = "--image-files NAME=0|1... | <file> [--tol N] [--monotonic] [--nearest] [--ramp OFFSET,STEP] [--frames N] [--fps F] [--positions P0,P1,...] [--max-seeks N] [--no-seek-check F1,F2,...] [--max-open-bytes N] [--open-only] [--seek-bytes F,N] [--max-indexed-frame N] [--fail F1,F2,...] [--gaps F1,F2,...] [--concealed F1,F2,...] [--fresh F1,F2,...] [--max-seq-bytes N] [--max-reverse-bytes N] [--max-random-bytes N] [--order F1,F2,...] [--order-seek F1,F2,...] [--order-no-seek F1,F2,...] [--order-no-start-seek] [--order-max-seeks N] [--reference CLEAN --reference-frames F1,F2,...] [--matrix N] [--range N] [--rgb R,G,B[,TOL]] [--bit-depth N] [--fine-ramp MAX_STEP,MIN_LEVELS] [--components N] [--alpha A[,TOL]] [--min-sample V] [--skip-without-decoder] [--verbose]";
 
 // Whether v contains x
 template <typename T>
@@ -212,6 +226,77 @@ hasNoVideoDecoder(const std::string& filename)
     }
 
     return video;
+}
+
+// --min-sample, after the reader gave samples below minSample: the number of color samples (not alpha) below minSample
+// (on a 0-255 scale) in the first frame of the first video stream of the file, decoded by libavcodec alone, in the
+// pixel format of the decoder (av_read_image_line2() reads each component at the depth of its AVPixFmtDescriptor), or
+// -1 if libavcodec could not decode it, or if that format is not RGB (AV_PIX_FMT_FLAG_RGB): the samples of a Y'CbCr
+// format (video-range luma, chroma) can't be compared with the reader's RGB ones.
+long
+libavcodecSamplesBelow(const std::string& filename, double minSample)
+{
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, filename.c_str(), nullptr, nullptr) < 0) {
+        return -1;
+    }
+    const auto closeInput = [](AVFormatContext* c) { avformat_close_input(&c); };
+    const std::unique_ptr<AVFormatContext, decltype(closeInput)> fmtGuard(fmt, closeInput);
+    const AVCodec* codec = nullptr;
+    const int index = (avformat_find_stream_info(fmt, nullptr) < 0) ? -1 : av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+    if (index < 0) {
+        return -1;
+    }
+    AVCodecContext* dec = avcodec_alloc_context3(codec);
+    const auto freeCodec = [](AVCodecContext* c) { avcodec_free_context(&c); };
+    const std::unique_ptr<AVCodecContext, decltype(freeCodec)> decGuard(dec, freeCodec);
+    AVFrame* frame = av_frame_alloc();
+    const auto freeFrame = [](AVFrame* f) { av_frame_free(&f); };
+    const std::unique_ptr<AVFrame, decltype(freeFrame)> frameGuard(frame, freeFrame);
+    AVPacket* pkt = av_packet_alloc();
+    const auto freePacket = [](AVPacket* p) { av_packet_free(&p); };
+    const std::unique_ptr<AVPacket, decltype(freePacket)> pktGuard(pkt, freePacket);
+    if (!dec || !frame || !pkt || (avcodec_parameters_to_context(dec, fmt->streams[index]->codecpar) < 0) || (avcodec_open2(dec, codec, nullptr) < 0)) {
+        return -1;
+    }
+    // the first frame: send the packets of the stream (then flush) until the decoder gives one. The returns of
+    // avcodec_send_packet() are not checked: a packet it refuses only makes the decoder give no frame, or a damaged
+    // one, and then -1 or a count that the caller checks (a plain failure, never an expected one by mistake).
+    bool got = false;
+    bool flushed = false;
+    while (!got && !flushed) {
+        const int r = av_read_frame(fmt, pkt);
+        if (r < 0) {
+            flushed = true;
+            avcodec_send_packet(dec, nullptr);
+        } else if (pkt->stream_index == index) {
+            avcodec_send_packet(dec, pkt);
+        }
+        av_packet_unref(pkt);
+        got = avcodec_receive_frame(dec, frame) == 0;
+    }
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
+    if (!got || !desc || !(desc->flags & AV_PIX_FMT_FLAG_RGB) || (desc->flags & (AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_HWACCEL))) {
+        return -1;
+    }
+    // the color components: not the alpha one, the last one of a format with alpha (RGB: none is subsampled)
+    const int colorComps = desc->nb_components - ((desc->flags & AV_PIX_FMT_FLAG_ALPHA) ? 1 : 0);
+    const int w = frame->width;
+    const int h = frame->height;
+    std::vector<uint32_t> line(static_cast<size_t>(w));
+    long below = 0;
+    for (int c = 0; c < colorComps; ++c) {
+        const double scale = 255. / ((1u << desc->comp[c].depth) - 1);
+        for (int y = 0; y < h; ++y) {
+            // (the const_cast only adds const, for the const uint8_t* data[4] of av_read_image_line2())
+            av_read_image_line2(line.data(), const_cast<const uint8_t**>(frame->data), frame->linesize, desc, 0, y, c, w, 0, 4);
+            for (int x = 0; x < w; ++x) {
+                below += (line[x] * scale < minSample) ? 1 : 0;
+            }
+        }
+    }
+
+    return below;
 }
 
 // --skip-without-decoder, after a decode failed: whether the error is AVERROR(ENOSYS), which a decoder that is not
@@ -336,6 +421,7 @@ main(int argc, char** argv)
     double expectedAlpha = -1.; // --alpha
     double alphaTol = 0.1; // the alpha of the test clips is exact
     bool skipWithoutDecoder = false; // --skip-without-decoder
+    double minSample = -1.; // --min-sample (negative: not checked)
     double expectedFps = -1.; // --fps (to 0.001 fps; negative: not checked)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -389,6 +475,13 @@ main(int argc, char** argv)
         } else if (a == "--fine-ramp" && i + 1 < argc) {
             if (std::sscanf(argv[++i], "%lf,%d", &fineRampMaxStep, &fineRampMinLevels) != 2 || fineRampMaxStep <= 0) {
                 std::fprintf(stderr, "bad --fine-ramp value: %s\n", argv[i]);
+                return 2;
+            }
+        } else if (a == "--min-sample" && i + 1 < argc) {
+            char* end = nullptr;
+            minSample = std::strtod(argv[++i], &end);
+            if ((end == argv[i]) || (*end != '\0') || !(minSample > 0.) || (minSample > 255.)) {
+                std::fprintf(stderr, "bad --min-sample value: %s\n", argv[i]);
                 return 2;
             }
         } else if (a == "--skip-without-decoder") {
@@ -685,6 +778,58 @@ main(int argc, char** argv)
         if ((levels < fineRampMinLevels) || (maxStep > fineRampMaxStep)) {
             std::fprintf(stderr, "FAIL: --fine-ramp: %d distinct values, largest step %.3f, expected at least %d values and steps of at most %.3f\n",
                          levels, maxStep, fineRampMinLevels, fineRampMaxStep);
+            return 1;
+        }
+    }
+    if (minSample > 0.) {
+        // the color samples of the first frame (not alpha), as integers (copied: minBuf holds bytes)
+        std::vector<unsigned char> minBuf(frameBytes);
+        std::string error;
+        if (!tryDecode(file, 1, minBuf, &error)) {
+            std::fprintf(stderr, "FAIL: --min-sample: frame 1 failed to decode: %s\n", error.c_str());
+            return 1;
+        }
+        const double scale = sizeOfData == 2 ? 257. : 1.; // 65535 is 255
+        long below = 0;
+        int lowest = 65535;
+        size_t lowestAt = 0;
+        for (size_t i = 0; i < static_cast<size_t>(w) * h * nComps; ++i) {
+            if ((i % nComps) == 3) {
+                continue; // alpha
+            }
+            uint16_t v = 0;
+            if (sizeOfData == 2) {
+                std::memcpy(&v, minBuf.data() + 2 * i, sizeof(v));
+            } else {
+                v = minBuf[i];
+            }
+            below += (v / scale < minSample) ? 1 : 0;
+            if (v < lowest) {
+                lowest = v;
+                lowestAt = i;
+            }
+        }
+        const size_t pixel = lowestAt / nComps;
+        std::printf("  frame 1: %ld color samples below %.2f, the lowest %.2f at (%zu, %zu) component %zu (0-255 scale)\n", below, minSample,
+                    lowest / scale, pixel % w, pixel / w, lowestAt % nComps);
+        if (below > 0) {
+            const long decoderBelow = libavcodecSamplesBelow(filename, minSample);
+            // the reader adds no low sample to those of the decoder (both count the color samples of one RGB frame)
+            if ((decoderBelow > 0) && (below <= decoderBelow)) {
+                // (not a "FAIL: " line: the script decides whether it is an expected failure)
+                std::printf("  --min-sample: %ld color samples of frame 1 are below %.2f, and libavcodec alone decodes %ld below it: "
+                            "a failure of the linked libavcodec (exit status %d)\n",
+                            below, minSample, decoderBelow, kExitLibavcodecFailure);
+                return kExitLibavcodecFailure;
+            }
+            if (decoderBelow > 0) {
+                std::fprintf(stderr, "FAIL: --min-sample: %ld color samples of frame 1 are below %.2f, and libavcodec alone decodes only %ld below it: "
+                                     "a failure of the reader, maybe on top of one of libavcodec\n",
+                             below, minSample, decoderBelow);
+            } else {
+                std::fprintf(stderr, "FAIL: --min-sample: %ld color samples of frame 1 are below %.2f, but libavcodec alone decodes %s\n", below, minSample,
+                             (decoderBelow == 0) ? "none below it: a failure of the reader" : "nothing comparable (it failed, or its format is not RGB)");
+            }
             return 1;
         }
     }

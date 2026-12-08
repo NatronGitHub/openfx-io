@@ -1721,7 +1721,8 @@ It also passes when built with `-O3 -ffast-math` and with `-fsanitize=undefined,
 
 `run_ffmpeg_read_test.sh` groups its sections into parts (its `if part NAME; then` blocks), each a ctest test,
 `test-ffmpeg-read-NAME` (`containers`, `intra-refresh`, `damaged`, `damaged-runs-mkv`, `damaged-runs-other`, `misc`,
-`paff`, `formats`; tests/CMakeLists.txt reads the names, `[a-z0-9-]+`, from the script), from about 10 s (`formats`)
+`paff`, `dnxhr-10bit`, `formats`; tests/CMakeLists.txt reads the names, `[a-z0-9-]+`, from the script), from about
+10 s (`formats`)
 to 3.5 minutes (`intra-refresh`) on a recent Mac. Each part makes its own clips in its own temporary directory, so
 they run in parallel under `ctest -j` (CI runs ctest with one job per core); the other tests share a `RESOURCE_LOCK`
 and still run one at a time, since several of them write the same files. `run_ffmpeg_read_test.sh PART` runs one
@@ -1770,6 +1771,19 @@ controls a GIF (FFmpeg decodes GIF to bgra) and PNG rgba; a ya16be clip made fro
 255, and PNG gray and rgb24 give RGB. Raw pal8 in MOV and AVI (an uncompressed DIB, as "BMP in AVI"),
 whose palette is only in the first packet (issue #375), must give the colors of the clip with an alpha
 of 255, also in an out-of-order decode (`--order`).
+`--min-sample V` checks that no color sample of the first frame is below V (0-255 scale); if some are, the harness
+decodes that frame again with libavcodec alone, and exits with status 3 instead of 1 if the decoder itself gives
+samples below V, and at least as many as the reader (a bug of the linked libavcodec, to which the reader adds
+nothing). Only an RGB decoder (e.g. gbrp10) is compared: the samples of a Y'CbCr one can't be, and fail plainly.
+`test-ffmpeg-read-dnxhr-10bit` uses it on 10-bit DNxHR 444 (issue #266): full-scale white next to a ramp (512 + X)
+in each 8-column block must not decode to black. FFmpeg's C 10-bit IDCT wraps on that white. The builds without the
+x86 SIMD IDCT run it (aarch64, and x86 without asm); the x86_64 SIMD IDCT saturates, and Natron's FFmpeg is
+patched. That exit status 3 is an expected failure (a `NOTE: XFAIL (dnxhr-10bit-white)` line), on any
+architecture. `FFMPEG_READ_TEST_EXPECTED_XFAILS` (a list of names) gives the expected failures that must happen:
+CI's macOS job lists `dnxhr-10bit-white` (the ffmpeg8 port is not patched), and an unexpected pass (XPASS) fails,
+so that it is removed from the list once FFmpeg is fixed. With `FFMPEG_READ_TEST_STRICT=1`, an expected failure
+that is not in the list fails (CI's x86_64 jobs, and the `macos-natron` job, whose arm64 FFmpeg is Natron's
+patched one). `test-ffmpeg-strict` checks these branches with stubs.
 
 `run_ffmpeg_read_test.sh` generates 40-frame gray-ramp clips (frame N luma = 16 + 4*N,
 H.264 with GOP 8 + B-frames unless noted): MP4 (`start_time 0`, edit list), MP4 with a
