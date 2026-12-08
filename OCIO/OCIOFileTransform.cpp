@@ -73,6 +73,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 // Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete, kept
 // so that old projects render as before) doesn't.
 #define kPluginVersionMinorV1 2 // the minor version of version 1
+#define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
+static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -454,7 +456,7 @@ ImageEffect*
 OCIOFileTransformPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
                                                              ContextEnum /*context*/)
 {
-    return new OCIOFileTransformPlugin(handle, (majorVersion < kPluginVersionMajor) ? MaskClampEnum::eMaskClampNone : MaskClampEnum::eMaskClampWeight);
+    return new OCIOFileTransformPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp));
 }
 
 static OCIOFileTransformPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);
