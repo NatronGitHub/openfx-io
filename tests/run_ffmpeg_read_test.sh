@@ -122,6 +122,8 @@
 #     10-bit VP9 (4:2:0 and 4:2:2), AV1, HEVC Main 10 and H.264 High 10, 12-bit VP9, 16-bit Bayer FFV1, and an 8-bit
 #     VP9 control: the reader must report the bit depth of the decoded pixel format, and decode the ramp without
 #     8-bit steps.
+#   * 10-bit DNxHR 444 with full-scale white (see check_dnxhr_white, issue #266): no sample may decode to black; an
+#     expected failure (XFAIL) when the linked libavcodec itself does (its C 10-bit IDCT, unpatched).
 #   * Alpha and palettes (see check_alpha, issues #321 and #375): half-transparent PNG pal8 (MOV, NUT), PNG ya8 and
 #     ya16be (MOV) and FFV1 ya8 (NUT) must give RGBA with the alpha of the clip; GIF and PNG rgba are controls, and opaque
 #     PNG gray and rgb24 give RGB. Opaque pal8 (PNG in MOV, raw in MOV and AVI) must give its colors with an
@@ -141,6 +143,10 @@
 #                              expression, matched against the reason of the SKIPPED line (e.g. 'no hap encoder';
 #                              the harness's: 'no decoder in the linked libavcodec: CLIP'). An invalid one is an
 #                              error (exit status 2); a pattern that never matches is allowed, and not reported.
+#   FFMPEG_READ_TEST_EXPECTED_XFAILS="NAME..."
+#                              the expected failures (XFAIL) that must happen: if one passes (XPASS), the run fails, so
+#                              that it is removed from the list. With FFMPEG_READ_TEST_STRICT=1, an expected failure
+#                              that is not listed fails the run. Names: dnxhr-10bit-white (check_dnxhr_white).
 #   FFMPEG_READ_TEST_KEEP=dir  generate the clips in dir (with a PART, in dir/PART) and keep them
 #   FFMPEG_READ_TEST_ARGS=...  extra harness arguments (e.g. --verbose)
 #   FFMPEG_READ_TEST_BIN=path  the harness (required): ctest -R '^test-ffmpeg-read-' sets it to the CMake build's
@@ -2850,6 +2856,58 @@ PAFF_READS_PER_REQUEST=3 check_paff paff_iref paff_iref_orders.ts \
 # sequential frames (13 mismatches before the decoder was opened again at each seek).
 check_paff paff_ramp paff_drop5.mkv "Field-coded H.264 in Matroska without one field (#336, #498): 40 frame times, every order" 40 12.5 orders \
     --gaps 3 -- -c copy -bsf:v "noise=drop=eq(n\,5)"
+fi
+
+if part dnxhr-10bit; then
+# 10-bit DNxHR white (#266): a clip whose samples are all bright must not decode to black. In each 8-column DCT block,
+# 5 columns of full-scale white (1023), then 3 of a horizontal ramp (512 + X: 517 to 767). The edge in the block makes
+# the white overshoot (a flat white clip does not). FFmpeg's C 10-bit int16 simple IDCT (libavcodec/simple_idct_template.c:
+# 199-206 in n9.0.2, ROW_SHIFT 12 at :83) does not saturate its row outputs: a flat 1023 block gives 32736, and the
+# overshoot of the quantisation wraps the int16, so that a column of 8 samples decodes to 0. libavcodec/idctdsp.c:248-260
+# selects it at 9 and 10 bits whatever the idct option, and the NEON IDCT is not used at high bit depths
+# (aarch64/idctdsp_init_aarch64.c:40): the builds without the x86 SIMD IDCT run it (aarch64, and x86 without asm). The
+# x86_64 SSE2/AVX IDCT (x86/idctdsp_init.c:115-133) saturates. Natron's FFmpeg is patched (patch-libavcodec-simple_idct10-saturate.diff of its MacPorts port and SDKs).
+# An expected failure (XFAIL, a NOTE line): the harness exits with status 3 (--min-sample: libavcodec alone decodes
+# samples below the minimum, at least as many as the reader, so the bug is in the linked libavcodec, and the reader adds
+# none), on any architecture.
+# FFMPEG_READ_TEST_EXPECTED_XFAILS lists it where it must happen (CI's unpatched arm64 FFmpeg), and
+# FFMPEG_READ_TEST_STRICT=1 fails on it elsewhere (CI's x86_64 FFmpeg, and Natron's patched arm64 one in macos-natron);
+# any other failure, e.g. of the reader, fails.
+# check_dnxhr_white NAME DESCRIPTION PROFILE PIXFMT
+check_dnxhr_white() {
+    local name="$1" desc="$2" profile="$3" pixfmt="$4" status xfail=dnxhr-10bit-white
+    local expected=" ${FFMPEG_READ_TEST_EXPECTED_XFAILS:-} "
+    echo "== $desc =="
+    if ! have_encoder dnxhd; then
+        skip "no dnxhd encoder in the ffmpeg CLI"
+        return
+    fi
+    if ! ffmpeg -y -loglevel error -f lavfi -i "nullsrc=s=256x128:r=24,format=$pixfmt,geq=r='$DNXHR_WHITE':g='$DNXHR_WHITE':b='$DNXHR_WHITE'" \
+        -frames:v 2 -c:v dnxhd -profile:v "$profile" -pix_fmt "$pixfmt" "$tmp/$name" 2>"$tmp/$name.log"; then
+        echo "FAIL: could not generate $name: $(head -1 "$tmp/$name.log")"
+        rc=1
+        return
+    fi
+    status=0
+    # (64: far below the darkest sample, 128.9 on a 0-255 scale, and far above 0)
+    # shellcheck disable=SC2086
+    "$bin" "$tmp/$name" --open-only --bit-depth 10 --min-sample 64 ${FFMPEG_READ_TEST_ARGS:-} || status=$?
+    if [ "$status" -eq 3 ]; then
+        echo "NOTE: XFAIL ($xfail): the linked libavcodec decodes 10-bit DNxHR white to 0 (#266: its C 10-bit IDCT does not saturate)"
+        if [ "${FFMPEG_READ_TEST_STRICT:-0}" = 1 ] && [[ "$expected" != *" $xfail "* ]]; then
+            echo "FAIL: unexpected XFAIL (FFMPEG_READ_TEST_STRICT=1): $xfail is not in FFMPEG_READ_TEST_EXPECTED_XFAILS"
+            rc=1
+        fi
+    elif [ "$status" -ne 0 ]; then
+        rc=1
+    elif [[ "$expected" == *" $xfail "* ]]; then
+        echo "FAIL: XPASS ($xfail): 10-bit DNxHR white decodes, as FFMPEG_READ_TEST_EXPECTED_XFAILS did not expect: the linked libavcodec is fixed, remove $xfail from it (#266)"
+        rc=1
+    fi
+}
+# (geq on a 10-bit planar RGB format: the values are 10-bit codes)
+DNXHR_WHITE='if(lt(mod(X,8),5),1023,512+X)'
+check_dnxhr_white dnxhr_444_white.mov "DNxHR 444 (gbrp10), full-scale white next to a ramp in each block: no black samples (#266)" dnxhr_444 gbrp10le
 fi
 
 if part formats; then

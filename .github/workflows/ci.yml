@@ -570,6 +570,9 @@ jobs:
       # VideoToolbox ones depend on the runner.
       FFMPEG_READ_TEST_STRICT: 1
       FFMPEG_READ_TEST_EXPECTED_SKIPS: '^(no hap encoder|ffv1 wrote .*, not bayer_rggb16le$|no hevc_videotoolbox encoder|the ffmpeg CLI could not encode .* with hevc_videotoolbox:|hevc_videotoolbox wrote )'
+      # test-ffmpeg-read-dnxhr-10bit (#266): ffmpeg8's C 10-bit IDCT, which arm64 runs, decodes 10-bit DNxHR white to
+      # 0 (Natron's FFmpeg is patched): an expected failure, which must happen (an unexpected pass fails the run)
+      FFMPEG_READ_TEST_EXPECTED_XFAILS: dnxhr-10bit-white
     defaults:
       run:
         shell: bash -eo pipefail {0}
@@ -1853,6 +1856,12 @@ jobs:
         run: |
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
           ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons|load-installed)$'
+      - name: 10-bit DNxHR white with the SDK's FFmpeg (ctest test-ffmpeg-read-dnxhr-10bit)
+        # (#266) the SDK's FFmpeg has Natron's IDCT patch (patch-libavcodec-simple_idct10-saturate.diff), so the C 10-bit
+        # IDCT of arm64 must decode it: strict, an XFAIL fails (the build above built its harness, ffmpeg_read_test)
+        run: |
+          export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+          FFMPEG_READ_TEST_STRICT=1 ctest --test-dir build --output-on-failure --no-tests=error -R '^test-ffmpeg-read-dnxhr-10bit$'
       - name: Check the testing bundle (self-contained, macOS 14.0, verify_plugin_loads, hostDemo)
         run: |
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin

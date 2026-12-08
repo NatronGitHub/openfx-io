@@ -15,6 +15,12 @@
 #     and a part whose name CMake would not read would not run); an unknown part is an error (exit status 2).
 # FFMPEG_READ_TEST_BIN is a stub: it exits with status 77 on the AV1 clip, and passes the checks that need no clip
 # (FFmpegFile::isImageFile()).
+# The expected failures (XFAIL): the stubs also have a dnxhd encoder, which makes only the clip of the 10-bit DNxHR
+# section (dnxhr_444_white.mov), on which the harness stub exits with status STUB_DNXHR_STATUS (default 0, a pass;
+# 3: the failure is libavcodec's, an XFAIL; 1: a failure). In the part dnxhr-10bit:
+#   - an XFAIL passes by default, with a "NOTE: XFAIL" line, and also with FFMPEG_READ_TEST_STRICT=1 when
+#     FFMPEG_READ_TEST_EXPECTED_XFAILS lists it; with FFMPEG_READ_TEST_STRICT=1 alone, it fails ("unexpected XFAIL");
+#   - a pass that FFMPEG_READ_TEST_EXPECTED_XFAILS lists fails ("XPASS"), and a failure (status 1) fails, even if listed.
 #
 # Usage: tests/ffmpeg_read_strict_test.sh. Exit status: 0 on success, 1 on failure.
 set -euo pipefail
@@ -35,8 +41,9 @@ cat > "$work/bin/ffmpeg" <<'EOF'
 for a; do last=$a; done
 case " $* " in
 *" -h encoder=libsvtav1 "*) echo "Encoder libsvtav1 [SVT-AV1]:"; exit 0 ;;
+*" -h encoder=dnxhd "*) echo "Encoder dnxhd [VC3/DNxHD]:"; exit 0 ;;
 esac
-case "$last" in */bitdepth_av1_10.mkv) : > "$last"; exit 0 ;; esac
+case "$last" in */bitdepth_av1_10.mkv | */dnxhr_444_white.mov) : > "$last"; exit 0 ;; esac
 exit 1
 EOF
 cat > "$work/bin/ffprobe" <<'EOF'
@@ -47,7 +54,10 @@ exit 1
 EOF
 cat > "$work/bin/harness" <<'EOF'
 #!/bin/sh
-case "$1" in */bitdepth_av1_10.mkv) echo "SKIPPED: no decoder in the linked libavcodec: stub"; exit 77 ;; esac
+case "$1" in
+*/bitdepth_av1_10.mkv) echo "SKIPPED: no decoder in the linked libavcodec: stub"; exit 77 ;;
+*/dnxhr_444_white.mov) exit "${STUB_DNXHR_STATUS:-0}" ;;
+esac
 exit 0
 EOF
 chmod +x "$work/bin/ffmpeg" "$work/bin/ffprobe" "$work/bin/harness"
@@ -63,7 +73,7 @@ run() {
         shift
     done
     [ $# -eq 0 ] || shift
-    env -u FFMPEG_READ_TEST_STRICT -u FFMPEG_READ_TEST_EXPECTED_SKIPS -u FFMPEG_READ_TEST_KEEP \
+    env -u FFMPEG_READ_TEST_STRICT -u FFMPEG_READ_TEST_EXPECTED_SKIPS -u FFMPEG_READ_TEST_EXPECTED_XFAILS -u FFMPEG_READ_TEST_KEEP -u STUB_DNXHR_STATUS \
         PATH="$work/bin:$PATH" FFMPEG_READ_TEST_BIN="$work/bin/harness" ${vars[@]+"${vars[@]}"} \
         bash "$here/run_ffmpeg_read_test.sh" "$@" > "$work/$name.log" 2>&1 || status=$?
     if [ "$status" -ne "$expected" ]; then
@@ -150,6 +160,27 @@ if [ -z "$parts" ] || [ "$total" -ne "$(count '^SKIPPED: ' default)" ]; then
 else
     echo "PASS: parts: $(echo "$parts" | wc -l | tr -d ' ') parts, $total sections not run, as in the whole run"
 fi
+# the expected failures: run_xfail NAME EXPECTED_STATUS LINE [VAR=VALUE...]: the part dnxhr-10bit must exit with
+# EXPECTED_STATUS, with LINE (an extended regular expression, empty: no XFAIL, XPASS or unexpected-XFAIL line)
+run_xfail() {
+    local name="$1" expected="$2" line="$3" got
+    shift 3
+    run "$name" "$expected" "$@" -- dnxhr-10bit || return 0
+    got=$(grep -E '^(NOTE: XFAIL|FAIL: XPASS|FAIL: unexpected XFAIL)' "$work/$name.log" || true)
+    if { [ -z "$line" ] && [ -n "$got" ]; } || { [ -n "$line" ] && ! grep -Eq "$line" <<<"$got"; }; then
+        echo "FAIL: $name: XFAIL lines: '${got//$'\n'/ | }', expected '$line'"
+        rc=1
+    else
+        echo "PASS: $name: exit status $expected${line:+, $line}"
+    fi
+}
+listed=FFMPEG_READ_TEST_EXPECTED_XFAILS=dnxhr-10bit-white
+run_xfail xfail 0 '^NOTE: XFAIL \(dnxhr-10bit-white\)' STUB_DNXHR_STATUS=3
+run_xfail xfail-listed 0 '^NOTE: XFAIL \(dnxhr-10bit-white\)' STUB_DNXHR_STATUS=3 FFMPEG_READ_TEST_STRICT=1 "$listed"
+run_xfail xfail-unexpected 1 '^FAIL: unexpected XFAIL' STUB_DNXHR_STATUS=3 FFMPEG_READ_TEST_STRICT=1
+run_xfail pass 0 '' FFMPEG_READ_TEST_STRICT=1
+run_xfail xpass 1 '^FAIL: XPASS \(dnxhr-10bit-white\)' FFMPEG_READ_TEST_STRICT=1 "$listed"
+run_xfail fail-listed 1 '' STUB_DNXHR_STATUS=1 FFMPEG_READ_TEST_STRICT=1 "$listed"
 if run unknown-part 2 -- no-such-part; then
     if [ "$(count '^usage: ' unknown-part)" -ne 1 ]; then
         echo "FAIL: unknown-part: no usage line"
