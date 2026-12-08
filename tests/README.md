@@ -622,10 +622,11 @@ an unsupported type; a keycode with 0 perforations per frame was written, and Op
 and `textureformat = Plain Texture` made it open a regular tiled image as MIP-mapped. Last, EXR and DPX files
 written with `timecode smpte:TimeCode = 01:02:03:04`, `23:59:59;29` (drop frame) and `0:0:0:0`, and keycodes at the
 ends of their ranges, must read back with OpenImageIO as those packed time codes (binary-coded decimal in OpenEXR's
-60-field packing, user data 0) and key codes; in DPX, only the first 4 numbers of the key code are compared: DPX
-stores the perforation offset in 2 digits, and OpenImageIO's DPX reader gives back 4 and 64 perforations per frame
+60-field packing, user data 0) and key codes; in DPX, the first 4 numbers of the key code are compared, and the 5th, the perforation offset, when it
+is below 100, since DPX stores it in 2 digits; OpenImageIO's DPX reader gives back 4 and 64 perforations per frame
 and per count whatever was written (it compares the NUL-padded format field with the film format names, an upstream
-bug).
+bug, issue #582), so the perforations are checked through `dpx:Format`, the film format name that the writer gives
+them.
 
 `test-writeoiio-clip-prefs` (issue #536) runs `ofx_render_test OUT --writeoiio-clip-prefs`, in a multi-planar host
 (dynamic choices), in the Writer and the General contexts. WriteOIIO hides Output Components while its output plane
