@@ -423,11 +423,57 @@ def stored_level(image):
     return int(round(float(np.median(image.pixels[..., 2])) * 8.))
 
 
+def read_stored_level(path, scale):
+    """The MIP level of a sample file at a proxy scale, as an Image.
+
+    The level L = log2(1 / scale) of the first subimage, as OpenImageIO
+    reads it (cases.py: "stored_levels"), placed where ReadOIIO puts it: its
+    top-left pixel at level 0's, divided by 2^L (OFX pixels at that scale,
+    from the bottom left, as the other Images).
+
+    Args:
+        path: the sample file.
+        scale: the proxy scale, 1/2^L with L > 0.
+
+    Returns:
+        The level, as an Image.
+
+    Raises:
+        CaseError: the file can't be read, or has no level L that is exactly
+            level 0 halved L times.
+    """
+    level = int(round(math.log2(1. / scale)))
+    img = oiio.ImageInput.open(path)
+    if img is None:
+        raise CaseError("cannot read %s: %s" % (path, oiio.geterror()))
+    try:
+        top = img.spec()
+        spec = img.spec_dimensions(0, level)
+        data = img.read_image(0, level, 0, spec.nchannels, oiio.FLOAT)
+        if (data is None or spec.width * 2 ** level != top.width
+                or spec.height * 2 ** level != top.height):
+            raise CaseError("%s has no MIP level %d: %s"
+                            % (path, level, img.geterror()))
+        names = list(top.channelnames)
+    finally:
+        img.close()
+    pixels = np.zeros((spec.height, spec.width, 4), np.float32)
+    for c, name in enumerate(("R", "G", "B", "A")):
+        if name in names:
+            pixels[..., c] = data[..., names.index(name)]
+    x1 = top.x // 2 ** level
+    y2 = (top.full_y + top.full_height - top.y) // 2 ** level
+    bounds = (x1, y2 - spec.height, x1 + spec.width, y2)
+    return Image(bounds, pixels[::-1])
+
+
 def run_case(reference, hostdemo, plugin_path, case, work):
     """Renders a case with the reference and with ReadOIIO.
 
     Returns:
-        (the reference's result, {scale: ReadOIIO's Image or None}).
+        (the reference's result, {scale: ReadOIIO's Image or None},
+        {proxy scale: the file's stored level, read_stored_level()} for the
+        "stored_levels" cases, else {}).
     """
     case_dir = os.path.join(work, case_slug(case))
     os.makedirs(case_dir, exist_ok=True)
@@ -438,6 +484,8 @@ def run_case(reference, hostdemo, plugin_path, case, work):
     ofx = {s: run_reader(hostdemo, plugin_path, path, s, case_dir,
                          all_components=case.get("channels", False))
            for s in SCALES}
+    levels = ({s: read_stored_level(path, s) for s in SCALES if s != 1.}
+              if case.get("stored_levels") else {})
     ref = run_reference(reference, path, case_dir,
                         raw=case.get("raw", True))
-    return ref, ofx
+    return ref, ofx, levels

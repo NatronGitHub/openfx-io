@@ -128,7 +128,7 @@ test-writer-int-ranges # GenericWriter and WriteFFmpeg with host values out of t
 test-readffmpeg-views-concurrent # ReadFFmpeg: concurrent renders of the views of a stereo movie get their own view (#291)
 test-readffmpeg-views-concurrent-tsan # the same with ThreadSanitizer
 test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs); a multiView attribute that is not an array of strings is ignored (#557); which subimages are layers, and their indexes in the file (#563)
-test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile() hooks (#96, #163, #232); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568)
+test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getMipmapLevel() hooks (#96, #163, #232, #73); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568)
 test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457); the mask weight clamped in version 2, not in version 1
 test-ocio-filetransform # OCIOFileTransform's CCC Id param, with AddressSanitizer
 test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402); the mask clamp of each masked OCIO plug-in, in both versions
@@ -147,7 +147,7 @@ test-exr      # ReadEXR: pixels, data/display windows, UINT, truncated file, con
 test-exr-tsan # test-exr, built with ThreadSanitizer
 test-exr-ubsan # test-exr, built with UndefinedBehaviorSanitizer
 test-exr-tsan-debug # test-exr and test-reader-hooks, DEBUG builds with ThreadSanitizer
-test-reader-window # ReadOIIO, ReadPFM, ReadPNG: narrow render windows, render scales (1/2, 1/4, 0.75, 1/3, 0.5 x 0.75, 1 x 0.5, 2), rewritten files, ReadOIIO windows at the limits of int (#466, #485), ReadOIIO display window params shown for the formats with a display window (#335), ReadOIIO multi-resolution files read from level 0 at scales below 1 (#563, #566) (ASan, UBSan, guard pages); test-reader-window-multiplane: its 2-part EXR run in a Natron-like host
+test-reader-window # ReadOIIO, ReadPFM, ReadPNG: narrow render windows, render scales (1/2, 1/4, 0.75, 1/3, 0.5 x 0.75, 1 x 0.5, 2), rewritten files, ReadOIIO windows at the limits of int (#466, #485), ReadOIIO display window params shown for the formats with a display window (#335), ReadOIIO multi-resolution files at scales below 1, from their MIP levels (#73, #563, #566) (ASan, UBSan, guard pages); test-reader-window-multiplane: its 2-part EXR run in a Natron-like host, and 2-part MIP-mapped EXRs written with the OpenEXR API (both parts with levels, or only the first) read at scales below 1 (#73)
 test-oiio-layer-menu # ReadOIIO: the output-layer menu rebuilt by a file change while renders and isIdentity run on other threads (#298); the pages of a pyramid or multi-page TIFF are not layers (#563)
 test-oiio-layer-menu-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-oiio-one-channel # ReadOIIO: files of one channel (and of a channel and alpha) by channel name, as the reference host (tests/nuke): A (alpha) is Alpha, R, G or B that color only, any other channel (Y, a grey TIFF, PNG, JPEG or PNM file, Z, mask) grey RGB, rendered as guessed, as RGBA and as Alpha; a one-channel layer next to another layer (Y and Z) read as its layer; grey TIFF files whose PhotometricInterpretation is MinIsWhite read inverted in 8, 16 and 32 bits (not their alpha), a floating-point one as it is; test-oiio-one-channel-multiplane: also the Output Layer menu, a layer picked in it (depth.Z: RGB), and a Read restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change), in a Natron-like host
@@ -956,6 +956,12 @@ host of `ofx_test_host.h`, linked with `GenericReader.cpp` and its dependencies 
   the output image) and 1/2 (in GenericReader's buffer): alpha is 1 only where `decode()` wrote the image (the window
   that `clipToFile()` returned, or the one it reported with `setDecodedWindow()`), and the rest of the render window
   is transparent black.
+* **MIP levels** (`getMipmapLevel()`, [#73](https://github.com/NatronGitHub/openfx-io/issues/73)): the mipmap test
+  reader reports MIP levels 1 and 2, the frame bounds at that level, with their own pixels; frame bounds of 16x8 at
+  (0,0) and at (4,4), rendered at scales 1, 1/2, 1/4 and 1/8, the whole RoD and the bottom right pixel only: `decode()`
+  gets the render scale of the level (1/4 at scale 1/8), the RoD is the full-resolution frame bounds, and the output is
+  the level's pixels, halved once at scale 1/8 (the 2x2 box cut by the edges). Without tiles (`getFrameBounds()`
+  reports none), the hook is not called, and level 0 is halved.
 * **Frame bounds on the infinite flags** (#371): a test reader whose bounds touch `INT_MAX` or `INT_MIN`
   (`kOfxFlagInfiniteMax`/`kOfxFlagInfiniteMin`), rendered at scales 1/2 and 1/4: the render succeeds (GenericReader
   clamps the bounds one pixel inside the flags).
@@ -1500,7 +1506,7 @@ those on `PropertySet::_gPropLogging` and `PropertyDescription::_exists` fixed b
 PIZ and DWAA compression (`EXR_THREADS=n` sets OpenEXR's global thread count).
 It sets `OCIO=test.ocio`.
 
-### 1h. `test-reader-window` — render windows and scales of ReadOIIO, ReadPFM and ReadPNG (#160, #163, #194, #232, #234, #242, #466, #563, #566)
+### 1h. `test-reader-window` — render windows and scales of ReadOIIO, ReadPFM and ReadPNG (#160, #163, #194, #232, #234, #242, #466, #563, #566, #73)
 
 `reader_window_test.cpp` writes files in a scratch directory (`.reader_window`): float TIFF (grey, RGB, RGBA), scanline
 and tiled EXR with a data window smaller than the display window, and an EXR whose data window has a negative origin
@@ -1514,18 +1520,24 @@ scale 1: `decode()` into the output image (Opaque RGB files, PreMultiplied RGBA 
 buffer, which it then premultiplies (UnPreMultiplied files):
 
 * **render scale 1/2**: GenericReader decodes a full-resolution window into its buffer: decode() gets a render scale
-  of 1 (ReadOIIO and ReadPFM assert it, #160).
+  of 1 (ReadPFM asserts it, #160; ReadOIIO gets the scale of the MIP level that it reads, #73).
 * **multi-resolution files**: tiled MIP-mapped files written with OpenImageIO (EXR "Plain Texture" levels; TIFF MIP
   levels, or reduced-image subimages, as maketx writes them; the log says which), every level with its own pixels
   (level 0's plus 10 times the level), rendered whole at scales 1, 1/2, 1/4 and 1/8: 64x48 RGB EXR and TIFF files, a
-  64x48 RGBA EXR read UnPreMultiplied (premultiplied after the halving), an EXR whose 60x40 data window is in a 64x48
-  display window (with the black border of Edge Pixels Auto), an EXR with a PixelAspectRatio of 2
+  64x48 RGBA EXR read UnPreMultiplied (premultiplied after the level), an EXR whose 60x40 data window is in a 64x48
+  display window (without and with the black border of Edge Pixels Auto), an EXR whose 48x40 data window starts at
+  (8, 8) in a 64x64 display window, one whose 60x48 data window starts at x = 2, a 61x44 EXR (odd width) and a 64x46
+  one, an EXR with a PixelAspectRatio of 2
   ([#566](https://github.com/NatronGitHub/openfx-io/issues/566)), and a pyramid TIFF
   ([#563](https://github.com/NatronGitHub/openfx-io/issues/563)) whose reduced images are plain subimages (no texture
   format, so OpenImageIO doesn't report them as MIP levels, as in the pyramid TIFFs of ImageMagick or libvips; the test
-  first checks that OpenImageIO reads back the subimages written). At scale 1/2^L the pixels are level 0's, halved L
-  times by GenericReader, never a stored level, as the reference host does (`tests/nuke`); the RoD is the
-  full-resolution one at every scale, and the PAR the file's. The TIFF files are also rendered at scale 1/2 in narrow
+  first checks that OpenImageIO reads back the subimages written). At scale 1/2^L the pixels are those of the file's
+  MIP level L, or of the largest level below it whose pixels are exactly the 2^L boxes that GenericReader halves into
+  one (no rounded size, the data window's left and top edges on multiples of 2^L, no black border), halved by
+  GenericReader down to the scale (#73): levels 1 to 3 of the 64x48 files, levels 1 and 2 of the 60x40 data window
+  without border, levels 1 to 3 of the data window at (8, 8), level 1 of the 64x46 file and of the data window at
+  x = 2, and level 0 of the odd width, the black border and the pyramid TIFF. The
+  RoD is the full-resolution one at every scale, and the PAR the file's. The TIFF files are also rendered at scale 1/2 in narrow
   windows (a box across tiles, the bottom rows, the last column): only the window is written.
 * **the file's pixels** at scale 1, including alpha: the file's alpha for RGBA files, 1 for Opaque RGB files (also in
   the black border that ReadOIIO adds around a data window, which is in the RoD), 0 out of the data window otherwise.
@@ -2332,7 +2344,9 @@ TIFF textures, a maketx texture, a multi-page TIFF whose pages halve, MIP-, RIP-
 reads each of them with the reference host's Read node and with ReadOIIO in openfx's hostDemo, at full scale and at
 proxy scales 1/2 and 1/4, and compares the output bounds, the stored level that the pixels come from (each level that
 the test writes has its own blue value), and the pixels ([`nuke/cases.py`](nuke/cases.py) says what the reference
-does, and which differences are known or accepted). It also reads files of one channel, or of a channel and alpha
+does, and which differences are known or accepted: at proxy scales, ReadOIIO reads the stored MIP levels of the
+MIP-mapped OpenEXR files and TIFF textures, where the reference downscales level 0, so for these cases the test
+expects the stored level and compares ReadOIIO's pixels with that level as OpenImageIO reads it). It also reads files of one channel, or of a channel and alpha
 (OpenEXR Y, R, G, B, A, Z and mask, grey TIFF and PNG files, a grey and alpha PNG, OpenEXR Y and A, R and A), and
 compares the output components and all four channels (cases with `"channels"`). A known difference is a strict
 expected failure whose reason is the maintainer's decision; the change that fixes it removes the case's `known` entry.
@@ -2398,7 +2412,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ofx_test_host.h`           | Minimal in-process OFX host (suites, param values, image clips) and test helpers (`check()`, `instanceChanged()`...) shared by the test programs that link the plug-ins; its property and param suite calls lock the host's data (reads shared, writes exclusive), so that render threads may read params while the main thread sets them. |
 | `ofx_render_test.cpp`       | Full WriteFFmpeg encode -> ReadFFmpeg decode round-trip through the plugins, and the tests of WriteOIIO, WritePFM, ReadPFM, WritePNG and GenericWriter (with a test writer). |
 | `seexpr_test.cpp`           | SeExpr's frames needed, `cpixel()` domain and parameter variables at the render time, SeNoise and SeGrain with degenerate params (`test-seexpr`); `seexpr_test_pre176.inc`: the frames needed before #176 for the review corpus. |
-| `reader_hooks_test.cpp`     | GenericReader's `isOutputFrameVarying()`, `getRenderTime()`, `refreshFrameBounds()` and `clipToFile()` hooks, on test readers. |
+| `reader_hooks_test.cpp`     | GenericReader's `isOutputFrameVarying()`, `getRenderTime()`, `refreshFrameBounds()`, `clipToFile()` and `getMipmapLevel()` hooks, on test readers. |
 | `sequence_parsing_utf8_test.cpp` | SequenceParsing on UTF-8 file names, the cases that SequenceParsing's own test (built as `sequence_parsing_test`) doesn't cover: 3-byte characters, `%v` of an empty view name, `%V` (`test-sequence-parsing`). With UBSan except on MS Windows, for SequenceParsing's arithmetic: UBSan can't detect #357. |
 | `ocio_cdl_test.cpp`         | OCIOCDLTransform's Export param: the .cc file it writes is read back by OCIO. |
 | `ocio_processor_cache_test.cpp` | The OCIO plug-ins' processor caches: concurrent renders with an animated param, a changed config or context, Reload and purge caches, and the mask clamp of both versions (`test-ocio-processor-cache`, `test-ocio-processor-cache-tsan`). |
