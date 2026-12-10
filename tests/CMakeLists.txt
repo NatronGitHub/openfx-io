@@ -397,6 +397,10 @@ if(TARGET io_tests_ofx)
   # getClipPreferences that finds the output plane again shows Output Components and sets the clip components and the
   # Process checkboxes from it in the same call (the PNG file has the 3 channels of Output Components RGB)
   io_render_test(test-writeoiio-clip-prefs --writeoiio-clip-prefs OUT "${B}/.render_out")
+  # test-writeoiio-views-hidden: WriteOIIO in a multi-planar host with 2 views: Views, hidden by the host for a %V view
+  # pattern in the file name (Natron), stays hidden after the first getClipPreferences, a change of the project's views
+  # and a compression change, and each view asks for its own input view; an EXR file name shows it, a TIFF one hides it
+  io_render_test(test-writeoiio-views-hidden --writeoiio-views-hidden OUT "${B}/.render_out.views-hidden")
   # test-icc-profile (#82): the ICC profiles generated from OCIO colour spaces (tests/icc.ocio: sRGB, Rec.709, Display
   # P3, ACEScg, a look; an OCIO 1 config, written by the test, through the fallback) match OCIO through lcms2; WritePNG
   # and WriteOIIO embed them (and From File profiles), generated once per sequence; None embeds nothing

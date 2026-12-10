@@ -237,6 +237,12 @@
  *       ask for RGB on the Source and Output clips (Writer context: RGB or nothing, issue #538); the PNG file of the
  *       render must have 3 channels
  *
+ *   WriteOIIO, the Views param hidden by the host for a %V view pattern, with the option --writeoiio-views-hidden
+ *   (only this test; a multi-planar host), with 2 views:
+ *     - after the host hides Views, the first getClipPreferences (which fills the Views menu), a change of the
+ *       project's views and a change of the compression keep it hidden, and each view asks for its own input view; a
+ *       new EXR file name shows it (Views All: view 0 asks for every view), and a TIFF file name hides it
+ *
  *   The ICC profiles of WriteOIIO and WritePNG (issue #82), with the option --icc-profile (only this test; the OCIO
  *   config tests/icc.ocio in $ICC_TEST_OCIO):
  *     - the profiles generated from sRGB, Rec.709 (BT.1886), Display P3, ACEScg and a look: matrix/TRC profiles (ICC
@@ -9618,6 +9624,113 @@ int testWriteOIIOClipPreferencesAfterPlaneFound(const std::string& outFile, cons
     return failures;
 }
 
+// WriteOIIO leaves Views as the host set it, except when the file name changes. Natron hides Views for a %v or %V view
+// pattern in the file name after the instance is created (also by a project load) and after each change of the file
+// name (Node::refreshViewsSelectorVisibility()); the plug-in cannot see the pattern, because Natron replaces it in
+// the file name that the plug-in gets (KnobOutputFile::generateFileNameAtTime()). While Views is shown, at its default
+// All, view 0 asks for every view and the other views ask for nothing (GenericWriterPlugin::getFrameViewsNeeded()), but
+// Natron renders each view of a %V file name separately: every view went into the file of view 0. Since #633, the first
+// getClipPreferences of an instance, whose view list always counts as changed, showed Views again for an EXR file
+// (Natron's WriteNodeViewsTest.LoadProjectWithViewPattern), and so did a change of the compression before.
+// In a multi-planar host (dynamic choices, the Views param), with 2 views:
+// - the host hides Views after CreateInstance: the first getClipPreferences, which fills the Views and Hero View
+//   menus with the views, a change of the project's views (to 3), and a change of the compression keep it hidden,
+//   and each view asks for its own input view;
+// - a new EXR file name (without a view pattern: the host does not hide it again) shows it, a later getClipPreferences
+//   keeps it shown (Views All: view 1 asks for nothing), and a TIFF file name hides it (TIFF holds one view per file).
+int testWriteOIIOViewsHiddenByHost(const std::string& outFile)
+{
+    std::printf("==== WriteOIIO EXR: Views stays hidden by the host (a %%V view pattern) after getClipPreferences ====\n");
+    const ViewCountGuard viewCount(2);
+    OfxPlugin* p = findPlugin("fr.inria.openfx.WriteOIIO");
+    if (!p) { std::printf("  FAIL: WriteOIIO not found\n"); return 1; }
+    int failures = 0;
+    const Expect expect { failures };
+    Effect ctx;
+    if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextWriter) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+    if (!ctx.params.count("viewsSelector")) {
+        std::printf("  FAIL: no Views param (not a multi-planar host)\n");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    // the file name that Natron gives the plug-in for shot_%V.exr: the view replaced
+    setOverrideString(&ctx, kOfxImageEffectFileParamName, outFile + ".views_main.exr");
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, 8, 4, 1, kOfxImageEffectContextWriter);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+        std::printf("  FAIL: CreateInstance\n");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    setDefaultCheckboxesSecret(ctx);
+    OfxPropertySetHandle views = PH(ctx.params["viewsSelector"].props);
+    auto viewsSecret = [views]() {
+        int secret = 1;
+        return (pGetInt(views, kOfxParamPropSecret, 0, &secret) != kOfxStatOK) || secret;
+    };
+    auto clipPreferences = [&]() {
+        PropSet outArgs;
+        p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs));
+    };
+    auto setFile = [&](const std::string& file) {
+        setOverrideString(&ctx, kOfxImageEffectFileParamName, file);
+        return ok(instanceChanged(p, inst, kOfxImageEffectFileParamName, kOfxChangeUserEdited, kOfxTypeParameter));
+    };
+    // the input views that the render of view asks for (kFnOfxImageEffectActionGetFrameViewsNeeded), as a string, e.g.
+    // "1" or "0 1" ("" for none)
+    auto viewsNeeded = [&](int view) {
+        PropSet inArgs;
+        pSetDouble(PH(&inArgs), kOfxPropTime, 0, 1.);
+        pSetInt(PH(&inArgs), kFnOfxImageEffectPropView, 0, view);
+        PropSet outArgs;
+        p->mainEntry(kFnOfxImageEffectActionGetFrameViewsNeeded, EH(inst), PH(&inArgs), PH(&outArgs));
+        // (min, max, view) triplets
+        const auto it = outArgs.props.find(std::string("OfxImageClipPropFrameRangeView_") + kOfxImageEffectSimpleSourceClipName);
+        std::string needed;
+        for (size_t i = 2; (it != outArgs.props.end()) && (i < it->second.d.size()); i += 3) {
+            needed += (needed.empty() ? "" : " ") + std::to_string((int)it->second.d[i]);
+        }
+        return needed;
+    };
+    expect(!viewsSecret(), "EXR: the plug-in shows Views at CreateInstance");
+    pSetInt(views, kOfxParamPropSecret, 0, 1); // as Natron does after CreateInstance for a view pattern
+    clipPreferences();
+    expect(viewsSecret(), "the first getClipPreferences keeps Views hidden by the host");
+    expect((choiceIndex(ctx, "viewsSelector", "All") == 0) && (choiceIndex(ctx, "viewsSelector", "right") == 2) && (choiceIndex(ctx, "heroView", "right") >= 0),
+           "the first getClipPreferences fills the Views and Hero View menus with the views");
+    std::string needed0 = viewsNeeded(0), needed1 = viewsNeeded(1);
+    expect((needed0 == "0") && (needed1 == "1"), "each view asks for its own input view (view 0: \"" + needed0 + "\", view 1: \"" + needed1 + "\")");
+    {
+        // a view added to the project (restored to 2 views below)
+        const std::vector<std::string> savedNames = gViewNames;
+        gViewNames = { "main", "right", "center" };
+        gViewCount = 3;
+        clipPreferences();
+        expect(viewsSecret(), "a change of the project's views keeps Views hidden by the host");
+        expect(choiceIndex(ctx, "viewsSelector", "center") == 3, "the Views menu has the 3 views");
+        const std::string needed2 = viewsNeeded(2);
+        expect(needed2 == "2", "view 2 asks for its own input view (\"" + needed2 + "\")");
+        gViewNames = savedNames;
+        gViewCount = 2;
+        clipPreferences();
+    }
+    expect(ok(instanceChanged(p, inst, "compression", kOfxChangeUserEdited, kOfxTypeParameter)) && viewsSecret(),
+           "a change of the compression keeps Views hidden by the host");
+    needed1 = viewsNeeded(1);
+    expect(needed1 == "1", "view 1 still asks for its own input view (\"" + needed1 + "\")");
+    expect(setFile(outFile + ".views.exr") && !viewsSecret(), "an EXR file name without a view pattern shows Views");
+    clipPreferences();
+    expect(!viewsSecret(), "getClipPreferences keeps Views shown");
+    needed0 = viewsNeeded(0);
+    needed1 = viewsNeeded(1);
+    expect((needed0 == "0 1") && needed1.empty(), "Views All: view 0 asks for both views, view 1 for none (view 0: \"" + needed0 + "\", view 1: \"" + needed1 + "\")");
+    expect(setFile(outFile + ".views.tif") && viewsSecret(), "a TIFF file name hides Views");
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    return failures;
+}
+
 // #473: the writers fail render and beginSequenceRender with kOfxStatFailed and a persistent message, the failure that
 // the spec lists for these actions ("kOfxStatFailed, something wrong, but no error code appropriate, plugin to post
 // message", ofxImageEffect.h). They returned kOfxStatErrImageFormat or kOfxStatErrFormat, which are not listed.
@@ -11063,6 +11176,10 @@ main(int argc, char** argv)
             setMultiPlanarHost();
             failures = testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextWriter)
                 + testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextGeneral);
+        } else if (mode == "--writeoiio-views-hidden") {
+            // a Natron-like host (this test runs by itself): WriteOIIO has the Views param
+            setMultiPlanarHost();
+            failures = testWriteOIIOViewsHiddenByHost(outFile);
         } else if (mode == "--spec-statuses") {
             failures = testWriterStatusCodes(outFile) + testHostInstanceChangedBracketing();
         } else if (mode == "--readffmpeg-timecode") {

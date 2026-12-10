@@ -99,6 +99,7 @@ test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different Ro
 test-writeoiio-exr-features # WriteOIIO: Tile Size Custom, ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the PixelAspectRatio of the output format (Input, Project, Fixed) in EXR, TIFF and DPX, and with Clip To RoD the display window in the source's pixels; the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
+test-writeoiio-views-hidden # WriteOIIO: Views, hidden by the host for a %V view pattern, stays hidden after getClipPreferences, a change of the project's views and a compression change, and each view asks for its own input view; an EXR file name shows it, a TIFF one hides it
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
 test-writer-remove-partial-file # a failed or aborted render of an image file leaves no partial file (#251; the WritePNG part: not on MS Windows, needs libpng)
 test-swscale-exact # ReadFFmpeg/WriteFFmpeg Y'CbCr <-> RGB conversions give exact values (#207, #220, #316)
@@ -663,6 +664,18 @@ context, where the OFX spec does not let an effect remap them (issue #538), RGB 
 that the clip preferences ask for, must write a PNG file with 3 channels. Before the fix, WriteOIIO showed Output
 Components after GenericWriter had read it as hidden, so that call set none of these, and the file had the 4 channels
 of the input.
+
+`test-writeoiio-views-hidden` runs `ofx_render_test OUT --writeoiio-views-hidden`, in a multi-planar host with 2
+views. Natron hides WriteOIIO's Views param for a `%v` or `%V` view pattern in the file name, after the instance is
+created (also by a project load) and after each change of the file name; the plug-in cannot see the pattern, which
+Natron replaces in the file name that it gets. While Views is shown, at its default All, view 0 asks for every view and
+the other views for nothing, but Natron renders each view of a `%V` file name separately, so every view went into the
+file of view 0. The test hides Views after CreateInstance, as Natron does: the first `getClipPreferences`, which fills
+the Views and Hero View menus with the views, a change of the project's views (to 3) and a change of the compression
+must keep it hidden, and each view must ask for its own input view (`GetFrameViewsNeeded`). A new EXR file name must
+show it (then view 0 asks for both views, view 1 for none), a later `getClipPreferences` keep it shown, and a TIFF file
+name hide it. Before the fix, that first `getClipPreferences` showed Views again (Natron's
+`WriteNodeViewsTest.LoadProjectWithViewPattern`), and so did a change of the compression.
 
 `test-writer-remove-partial-file` (issue #251) runs `ofx_render_test OUT --writer-remove-partial-file`. With
 "Overwrite" unchecked, a render takes an existing file for a written frame and skips it, so a failed or aborted render
