@@ -578,7 +578,12 @@ private:
 
     virtual bool displayWindowSupportedByFormat(const string& filename) const OVERRIDE FINAL;
 
-    void refreshParamsVisibility(const string& filename);
+    // fileChanged: the file name changed, or the instance is new (or loaded). Only then is Views shown or hidden from
+    // the format: after these, Natron hides it for a %v or %V view pattern (Node::refreshViewsSelectorVisibility()),
+    // which it replaces in the file name that the plug-in gets, so the other refreshes leave Views as it is (they
+    // only hide it when there is no format). While Views is shown, getViewToRender() follows it, which with All
+    // would write every view into the file of view 0.
+    void refreshParamsVisibility(const string& filename, bool fileChanged);
 
     void refreshCheckboxesLabels();
 
@@ -712,7 +717,7 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
 
     string filename;
     _fileParam->getValue(filename);
-    refreshParamsVisibility(filename);
+    refreshParamsVisibility(filename, /*fileChanged=*/true);
 #ifdef OFX_IO_USING_OCIO
     // #619: ACES Compliant converts to ACES2065-1, whatever the Output Colorspace
     _ocio->setOutputForcedToACES2065_1([this](double /*time*/) { return writesACESContainer(); });
@@ -833,7 +838,7 @@ WriteOIIOPlugin::changedParam(const InstanceChangedArgs& args,
         // them for a new or loaded instance)
         string filename;
         _fileParam->getValue(filename);
-        refreshParamsVisibility(filename);
+        refreshParamsVisibility(filename, /*fileChanged=*/false);
 #ifdef OFX_IO_USING_OCIO
         if (paramName == kParamACESCompliant) {
             // (the output colorspace is disabled while ACES Compliant forces it, see the constructor)
@@ -918,10 +923,11 @@ WriteOIIOPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
                     _heroView->appendOption(view);
                 }
             }
-            // (Hero View and Standard Layer Names are shown with several views)
+            // (Hero View and Standard Layer Names are shown with several views; Views is left as it is, which the host
+            // may have hidden for a view pattern in the file name, see refreshParamsVisibility())
             string filename;
             _fileParam->getValue(filename);
-            refreshParamsVisibility(filename);
+            refreshParamsVisibility(filename, /*fileChanged=*/false);
         }
     }
 }
@@ -1163,7 +1169,7 @@ WriteOIIOPlugin::onOutputFileChanged(const string& filename,
 #endif // ifdef OFX_IO_USING_OCIO
     }
 
-    refreshParamsVisibility(filename);
+    refreshParamsVisibility(filename, /*fileChanged=*/true);
 } // WriteOIIOPlugin::onOutputFileChanged
 
 /**
@@ -1646,7 +1652,8 @@ isOpenEXROutput(const ImageOutput& output)
 }
 
 void
-WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
+WriteOIIOPlugin::refreshParamsVisibility(const string& filename,
+                                         bool fileChanged)
 {
     std::unique_ptr<ImageOutput> output = createFormatOutput(filename);
     if (output) {
@@ -1698,7 +1705,7 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
             _zstdCompressionLevel->setIsSecretAndDisabled(true);
             _lj2kQuality->setIsSecretAndDisabled(true);
         }
-        if (_views) {
+        if (_views && fileChanged) {
             _views->setIsSecretAndDisabled(!isEXR);
         }
         if (_lineOrder) {
@@ -1752,6 +1759,7 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename)
         _zipCompressionLevel->setIsSecretAndDisabled(true);
         _zstdCompressionLevel->setIsSecretAndDisabled(true);
         _lj2kQuality->setIsSecretAndDisabled(true);
+        // (whatever fileChanged: without a format, Views is hidden, which never shows what the host hid)
         if (_views) {
             _views->setIsSecretAndDisabled(true);
         }
