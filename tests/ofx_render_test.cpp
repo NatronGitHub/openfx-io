@@ -177,6 +177,11 @@
  *       must not hang (OpenEXR, tiled), and the same instance must then write a file that OpenImageIO reads back,
  *       without the limit
  *
+ *   WriteOIIO, the EXR features of issue #619, with the option --writeoiio-exr-features (only this test):
+ *     - Tile Size Custom (64x32 tiles in EXR and TIFF), ACES Compliant (the container's header; a texture refused),
+ *       Autocrop (EXR, TIFF, the parts of a 2-view EXR, an image of zeros), and the channel names of a 2-view EXR
+ *       with a depth layer (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer)
+ *
  *   WriteOIIO, views of different sizes (issue #593), with the option --writeoiio-views-rod (only this test):
  *     - a 2-view EXR, Views "All", view 0 16x8 at (0,0) and view 1 24x12 at (5,-2) (each with a 1-pixel border), Parts
  *       "Split Views,Layers", "Split Views" and "Single Part", with Clip To RoD, and with Format "Input": each part of
@@ -392,6 +397,7 @@ extern "C" {
 #include <mutex>
 #include <random>
 #include <fstream>
+#include <iterator> // std::istreambuf_iterator
 #include <set>
 #include <string>
 #include <thread>
@@ -3211,10 +3217,14 @@ public:
     }
 
     // the render at time t of the render window win (e.g. the output RoD, which is the input RoD of a writer with Clip
-    // To RoD, as Natron asks it), for the view
-    OfxStatus render(double t, const OfxRectI& win, int view = 0)
+    // To RoD, as Natron asks it), for the view; planes: the planes to render (kOfxImageEffectPropRenderPlanes), if
+    // not the colour plane
+    OfxStatus render(double t, const OfxRectI& win, int view = 0, const std::vector<std::string>& planes = {})
     {
         PropSet a = makeRenderInArgs(t, _W, _H);
+        for (int i = 0; i < (int)planes.size(); ++i) {
+            pSetString(PH(&a), kOfxImageEffectPropRenderPlanes, i, planes[i].c_str());
+        }
         const int w[4] = { win.x1, win.y1, win.x2, win.y2 };
         pSetIntN(PH(&a), kOfxImageEffectPropRenderWindow, 4, w);
         pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, view);
@@ -3789,7 +3799,7 @@ bool hasOpenJPH();
 
 // #292, #362, #378, POSIX only: WriteOIIO, the file can not grow beyond a few KB (RLIMIT_FSIZE, as on a full disk), so
 // that a write fails, after open() succeeded: the render must fail with an error that names the file, and the process
-// must survive (and not hang: a tiled EXR file; an EXR texture, which is refused before it is written). OpenImageIO
+// must survive (and not hang: a tiled EXR file, and an EXR texture, #605). OpenImageIO
 // 3.1 does not report the PNG write errors, and exits the process on JPEG write errors (when its JPEG writer writes
 // through a "file" proxy). Each format is then written without the limit, and read back, to check that the failure
 // came from the limit. GenericWriter removes the partial file (#251). Exits with 77 (skipped) on MS Windows, which has
@@ -3818,8 +3828,8 @@ int testWriteOIIODiskFull(const std::string& outFile)
     };
     const Case cases[] = {
         { "exr", "exr", 1, { 4 } },
-        // #378: an EXR texture, which make_texture() writes with the loop that hangs: WriteOIIO refuses it at once
-        // when it can't be written whole
+        // #605: an EXR texture, which make_texture() writes with the loop that went on after a failed row of tiles
+        // (it hung)
         { "EXR texture (Plain Texture)", "exr", 1, { 4 }, 0, nullptr, "Plain Texture" },
         // #378: tiles of 64x64; OpenEXR waited forever for the tile buffer of the failed write when OpenImageIO wrote
         // the next row of tiles
@@ -4247,6 +4257,546 @@ bool paramIsSecret(WriterSession& s, const char* name)
     return (it == ctx.params.end()) || (pGetInt(PH(it->second.props), kOfxParamPropSecret, 0, &secret) != kOfxStatOK) || secret;
 }
 
+// true if the param name of the instance of s is enabled
+static bool paramIsEnabled(WriterSession& s, const char* name)
+{
+    const Effect& ctx = s.context();
+    const auto it = ctx.params.find(name);
+    int enabled = 0;
+    return (it != ctx.params.end()) && (pGetInt(PH(it->second.props), kOfxParamPropEnabled, 0, &enabled) == kOfxStatOK) && enabled;
+}
+
+// #619: WriteOIIO's EXR features of the reference host's Write node. Each part is checked in the header of the file,
+// read back with OpenImageIO:
+// - Tile Size Custom: tiles of Tile Width x Tile Height, not square (64x32), in EXR and TIFF; tiles larger than the
+//   image are kept, in each format that writes tiles;
+// - ACES Compliant (OpenImageIO 3.1.7 and later, else hidden): a scan-line file of half floats without compression,
+//   whatever Bit Depth, Compression, Tile Size and Parts say, with acesImageContainerFlag 1 and the AP0 chromaticities;
+//   ACEScg pixels converted to ACES2065-1 whatever Output Colorspace says (disabled), and a config without ACES2065-1
+//   refused; 2 views with Hero View right (R..., left.R..., multiView right, left), the default hero view refused; a
+//   texture is refused; the param is hidden for PNG;
+// - Autocrop: the data window of the pixels that are not 0 (EXR, TIFF, and each part of a 2-view EXR with Split
+//   Views,Layers, whose parts are written once they all have their pixels), the display window kept; an image of
+//   zeros is its bottom-left pixel; hidden for PNG;
+// - the channel names of a 2-view (left, right) EXR with the colour layer and a depth layer: view.layer.channel, or
+//   layer.view.channel with Standard Layer Names; Hero View right (no view name, first in multiView); Truncate Channel
+//   Names (31 bytes, and the names that become the same are refused); First Part Layer depth with Split Views,Layers,
+//   and rgba with a third layer (the others in alphanumeric order); where Hero View, Standard Layer Names and First
+//   Part Layer are shown.
+int testWriteOIIOEXRFeatures(const std::string& outFile)
+{
+    std::printf("==== WriteOIIO: custom tiles, ACES container, autocrop, EXR channel names (issue #619) ====\n");
+    setMultiPlanarHost();
+    const int W = 64, H = 48;
+    int failures = 0;
+    auto check = [&](bool cond, const std::string& what) {
+        std::printf("  %s: %s\n", cond ? "ok" : "FAIL", what.c_str());
+        if (!cond) ++failures;
+    };
+    // one frame of s (view 0, the image of the Source clip), or of planes in views; the error if it failed
+    auto render = [W, H](WriterSession& s, const std::vector<std::string>& planes = {}, int nViews = 1) {
+        OfxStatus st = s.begin(1);
+        for (int v = 0; ok(st) && (v < nViews); ++v) {
+            st = planes.empty() ? s.render(1.) : s.render(1., OfxRectI { 0, 0, W, H }, v, planes);
+        }
+        const OfxStatus est = s.end(1);
+        return (ok(st) && ok(est)) ? std::string() : ("failed: \"" + persistentError() + "\"");
+    };
+    auto rect = [](Clip* c, int w, int h, int nComps, const OfxRectI& box, float value) {
+        float* px = reinterpret_cast<float*>(c->buffer.data());
+        std::fill(px, px + (size_t)w * h * nComps, 0.f);
+        for (int y = box.y1; y < box.y2; ++y) {
+            for (int x = box.x1; x < box.x2; ++x) {
+                for (int k = 0; k < nComps; ++k) px[((size_t)y * w + x) * nComps + k] = value;
+            }
+        }
+    };
+
+    // Tile Size Custom
+    for (const char* ext : { "exr", "tif" }) {
+        const std::string file = outFile + ".i619tiles." + ext;
+        const ScopedRemove removeFile { file };
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+        if (!s.setChoice("tileSize", "Custom")) { ++failures; continue; }
+        s.instanceChanged(kOfxTypeParameter, "tileSize");
+        check(!paramIsSecret(s, "tileWidth") && !paramIsSecret(s, "tileHeight"), std::string(ext) + ": Tile Width and Tile Height are shown for Custom");
+        s.setInt("tileWidth", 64);
+        s.setInt("tileHeight", 32);
+        const std::string error = render(s);
+        auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
+        check(in && (in->spec().tile_width == 64) && (in->spec().tile_height == 32),
+              std::string(ext) + ": tiles of 64x32 " + (in ? ("(the file: " + std::to_string(in->spec().tile_width) + "x" + std::to_string(in->spec().tile_height) + ")") : error));
+    }
+
+    // tiles larger than a narrow image (40x24, tiles of 64): not shrunk to the image, which gave TIFF tiles of 40x24,
+    // that libtiff refuses (not multiples of 16), in each format that WriteOIIO writes with tiles
+    for (const char* ext : { "exr", "tif", "iff" }) {
+        const int w = 40, h = 24;
+        const std::string file = outFile + ".i619narrow." + ext;
+        const ScopedRemove removeFile { file };
+        WriterSession s;
+        if (s.create(file, w, h, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+        if (!s.setChoice("tileSize", "64")) { ++failures; continue; }
+        s.instanceChanged(kOfxTypeParameter, "tileSize");
+        OfxStatus st = s.begin(1);
+        st = ok(st) ? s.render(1.) : st;
+        const OfxStatus est = s.end(1);
+        auto in = (ok(st) && ok(est)) ? OIIO::ImageInput::open(file) : nullptr;
+        check(in && (in->spec().width == w) && (in->spec().height == h),
+              std::string(ext) + ": a 40x24 image with tiles of 64 "
+                  + (in ? ("(the file: tiles " + std::to_string(in->spec().tile_width) + "x" + std::to_string(in->spec().tile_height) + ")")
+                        : ("failed: \"" + persistentError() + "\" " + OIIO::geterror())));
+    }
+
+    // ACES Compliant
+    {
+        const std::string file = outFile + ".i619aces.exr";
+        const ScopedRemove removeFile { file };
+        WriterSession s;
+        if (!s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) {
+            if (OIIO::openimageio_version() < 30107) {
+                check(paramIsSecret(s, "acesCompliant"), "ACES Compliant is hidden with OpenImageIO < 3.1.7");
+            } else if (!paramIsSecret(s, "acesCompliant") && s.setChoice("compression", "zip") && s.setChoice("bitDepth", "32f")
+                       && s.setChoice("tileSize", "64")) {
+                s.setInt("acesCompliant", 1);
+                s.instanceChanged(kOfxTypeParameter, "acesCompliant");
+                check(paramIsSecret(s, "compression") && paramIsSecret(s, "bitDepth") && paramIsSecret(s, "tileSize"),
+                      "ACES Compliant hides Compression, Bit Depth and Tile Size");
+                std::string error = render(s);
+                // (in the scope of the if: closed before the render below, since Windows refuses to remove an open file)
+                if (auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr; !in) {
+                    check(false, "ACES: the file " + error);
+                } else {
+                    const OIIO::ImageSpec& spec = in->spec();
+                    float chroma[8] = { 0.f };
+                    const bool hasChroma = spec.getattribute("chromaticities", OIIO::TypeDesc(OIIO::TypeDesc::FLOAT, 8), chroma);
+                    const float ap0[8] = { 0.7347f, 0.2653f, 0.f, 1.f, 0.0001f, -0.077f, 0.32168f, 0.33767f };
+                    check(spec.get_int_attribute("acesImageContainerFlag") == 1, "ACES: acesImageContainerFlag 1");
+                    check(hasChroma && std::equal(chroma, chroma + 8, ap0), "ACES: the AP0 chromaticities");
+                    check(spec.get_string_attribute("compression") == "none", "ACES: no compression (got " + std::string(spec.get_string_attribute("compression")) + ")");
+                    check(spec.format == OIIO::TypeDesc::HALF, "ACES: half floats (got " + std::string(spec.format.c_str()) + ")");
+                    check(spec.tile_width == 0, "ACES: scan-line based");
+                    check(!in->seek_subimage(1, 0), "ACES: a single part");
+                }
+                // a texture is refused
+                if (s.setChoice("textureFormat", "Plain Texture")) {
+                    error = render(s);
+                    check(!error.empty() && (error.find("ACES") != std::string::npos), "ACES: a texture is refused (" + error + ")");
+                    // (the render is refused before the existing file is removed)
+                    auto old = OIIO::ImageInput::open(file);
+                    check(old && (old->spec().get_int_attribute("acesImageContainerFlag") == 1), "ACES: a refused texture leaves the existing file");
+                }
+            } else {
+                check(false, "ACES Compliant is shown for EXR, and Compression, Bit Depth and Tile Size have their options");
+            }
+            s.setFilename(outFile + ".i619aces.png");
+            s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName);
+            check(paramIsSecret(s, "acesCompliant") && paramIsSecret(s, "autocrop"), "PNG: ACES Compliant and Autocrop are hidden");
+        } else {
+            ++failures;
+        }
+    }
+
+    // ACES Compliant converts to ACES2065-1 (OCIO configs written here): ACEScg (AP1) pixels are written as AP0, with
+    // ACEScg as Output Colorspace, which is disabled; Parts Split Views,Layers still gives one part; a config without
+    // ACES2065-1 fails the render
+    if (OIIO::openimageio_version() >= 30107) {
+        const std::string acesConfig = outFile + ".i619aces.ocio";
+        const std::string noAcesConfig = outFile + ".i619noaces.ocio";
+        const ScopedRemove removeConfigs { acesConfig, noAcesConfig };
+        // AP1 to AP0 (ACES TB-2014-004, the ACEScg to ACES2065-1 matrix)
+        const double ap1ToAp0[3][3] = { { 0.6954522414, 0.1406786965, 0.1638690622 },
+                                        { 0.0447945634, 0.8596711185, 0.0955343182 },
+                                        { -0.0055258826, 0.0040252103, 1.0015006723 } };
+        char matrix[512];
+        std::snprintf(matrix, sizeof(matrix), "[%.10f, %.10f, %.10f, 0, %.10f, %.10f, %.10f, 0, %.10f, %.10f, %.10f, 0, 0, 0, 0, 1]", ap1ToAp0[0][0],
+                      ap1ToAp0[0][1], ap1ToAp0[0][2], ap1ToAp0[1][0], ap1ToAp0[1][1], ap1ToAp0[1][2], ap1ToAp0[2][0], ap1ToAp0[2][1], ap1ToAp0[2][2]);
+        const std::string common = "ocio_profile_version: 2.5\n"
+                                   "roles: {default: raw, scene_linear: ACEScg, data: raw, color_picking: raw, color_timing: raw,"
+                                   " compositing_log: raw, matte_paint: raw, texture_paint: raw}\n"
+                                   "displays:\n  none:\n    - !<View> {name: Raw, colorspace: raw}\n"
+                                   "colorspaces:\n"
+                                   "  - !<ColorSpace> {name: raw, isdata: true}\n";
+        const std::string configs[2] = {
+            // (the reference space is ACES2065-1, found by its Color Interop ID)
+            common + "  - !<ColorSpace> {name: ACES2065-1, interop_id: lin_ap0_scene}\n"
+                     "  - !<ColorSpace> {name: ACEScg, to_scene_reference: !<MatrixTransform> {matrix: " + matrix + "}}\n",
+            common + "  - !<ColorSpace> {name: ACEScg}\n",
+        };
+        bool written = true;
+        for (int i = 0; i < 2; ++i) {
+            std::FILE* f = std::fopen((i ? noAcesConfig : acesConfig).c_str(), "w");
+            written = written && f && (std::fputs(configs[i].c_str(), f) >= 0);
+            written = f && (std::fclose(f) == 0) && written;
+        }
+        check(written, "ACES: the OCIO configs are written");
+        const float rgb[3] = { 0.5f, 0.25f, 0.125f };
+        for (const bool hasACES : { true, false }) {
+            const std::string file = outFile + ".i619aces-ocio.exr";
+            const ScopedRemove removeFile { file };
+            WriterParams wp;
+            wp.strings = { { "ocioConfigFile", hasACES ? acesConfig : noAcesConfig } }; // (loaded when the instance is created)
+            wp.ints.emplace_back("partSplitting", 2);
+            WriterSession s;
+            if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+            s.setString("ocioInputSpace", "ACEScg");
+            s.setString("ocioOutputSpace", "ACEScg");
+            float* px = reinterpret_cast<float*>(s.source().buffer.data());
+            for (int i = 0; i < W * H; ++i) {
+                std::copy(rgb, rgb + 3, px + 4 * i);
+                px[4 * i + 3] = 1.f;
+            }
+            s.setInt("acesCompliant", 1);
+            s.instanceChanged(kOfxTypeParameter, "acesCompliant");
+            check(!paramIsEnabled(s, "ocioOutputSpace") && !paramIsEnabled(s, "ocioOutputSpaceIndex"), "ACES: Output Colorspace is disabled");
+            check(paramIsSecret(s, "partSplitting"), "ACES: Parts is hidden");
+            const std::string error = render(s);
+            if (!hasACES) {
+                check(!error.empty() && (error.find("ACES2065-1") != std::string::npos), "ACES, a config without ACES2065-1: the render fails (" + error + ")");
+                s.setInt("acesCompliant", 0);
+                s.instanceChanged(kOfxTypeParameter, "acesCompliant");
+                check(paramIsEnabled(s, "ocioOutputSpace") || paramIsEnabled(s, "ocioOutputSpaceIndex"), "Output Colorspace is enabled without ACES Compliant");
+                continue;
+            }
+            auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
+            if (!in) { check(false, "ACES, ACEScg: the file " + error); continue; }
+            check(!in->seek_subimage(1, 0) && in->seek_subimage(0, 0), "ACES, Parts Split Views,Layers: a single part");
+            std::vector<float> got((size_t)W * H * 4);
+            const bool read = in->read_image(0, 0, 0, 4, OIIO::TypeDesc::FLOAT, got.data());
+            float expected[3];
+            for (int r = 0; r < 3; ++r) expected[r] = (float)(ap1ToAp0[r][0] * rgb[0] + ap1ToAp0[r][1] * rgb[1] + ap1ToAp0[r][2] * rgb[2]);
+            bool same = read;
+            for (int c = 0; same && (c < 3); ++c) same = std::fabs(got[c] - expected[c]) <= 2e-3f * expected[c]; // (half floats)
+            char what[256];
+            std::snprintf(what, sizeof(what), "ACES, ACEScg (%g, %g, %g): written as ACES2065-1 (%g, %g, %g), expected (%g, %g, %g)", rgb[0], rgb[1], rgb[2],
+                          got[0], got[1], got[2], expected[0], expected[1], expected[2]);
+            check(same, what);
+        }
+    }
+
+    // Autocrop: the RGBA image is 0 but in box
+    const OfxRectI box = { 10, 5, 20, 15 };
+    for (const char* ext : { "exr", "tif" }) {
+        for (const bool zeros : { false, true }) {
+            const std::string file = outFile + ".i619autocrop." + ext;
+            const ScopedRemove removeFile { file };
+            WriterSession s;
+            if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+            s.setInt("autocrop", 1);
+            rect(&s.source(), W, H, 4, zeros ? OfxRectI { 0, 0, 0, 0 } : box, 1.f);
+            const std::string error = render(s);
+            auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
+            if (!in) { check(false, std::string(ext) + ": autocrop: the file " + error); continue; }
+            const OIIO::ImageSpec& spec = in->spec();
+            // (y down in the file: the rows of the box from the top)
+            const OfxRectI expected = zeros ? OfxRectI { 0, H - 1, 1, H } : OfxRectI { box.x1, H - box.y2, box.x2, H - box.y1 };
+            char what[256];
+            std::snprintf(what, sizeof(what), "%s, %s: autocrop: data window %dx%d at (%d,%d), expected %dx%d at (%d,%d)", ext,
+                          zeros ? "zeros" : "a box", spec.width, spec.height, spec.x, spec.y, expected.x2 - expected.x1,
+                          expected.y2 - expected.y1, expected.x1, expected.y1);
+            check((spec.x == expected.x1) && (spec.y == expected.y1) && (spec.width == expected.x2 - expected.x1) && (spec.height == expected.y2 - expected.y1), what);
+            if (std::strcmp(ext, "exr") == 0) {
+                check((spec.full_x == 0) && (spec.full_y == 0) && (spec.full_width == W) && (spec.full_height == H), "exr: autocrop: the display window is the format");
+            }
+            if (!zeros) {
+                std::vector<float> px((size_t)spec.width * spec.height * spec.nchannels);
+                check(in->read_image(0, 0, 0, spec.nchannels, OIIO::TypeDesc::FLOAT, px.data())
+                          && std::all_of(px.begin(), px.end(), [](float v) { return v == 1.f; }),
+                      std::string(ext) + ": autocrop: the pixels of the box");
+            }
+        }
+    }
+
+    // the views and layers: left and right, the colour layer (RGBA) and depth (Z)
+    const std::vector<std::string> oldViewNames = gViewNames;
+    gViewNames = { "left", "right" };
+    const ViewCountGuard viewCount(2);
+    const std::string depthPlane = std::string(kNatronOfxImageComponentsPlaneName) + "depth" + kNatronOfxImageComponentsPlaneLabel + "depth"
+        + kNatronOfxImageComponentsPlaneChannel + "Z";
+    const std::string longPlane = std::string(kNatronOfxImageComponentsPlaneName) + "averyveryverylonglayername_xyz" + kNatronOfxImageComponentsPlaneLabel
+        + "averyveryverylonglayername_xyz" + kNatronOfxImageComponentsPlaneChannel + "channelnameislongtoo";
+    // the images of view 1, and of the depth plane of each view (declared before the sessions, which point to them)
+    Clip view1, depth[2];
+    view1.name = kOfxImageEffectSimpleSourceClipName;
+    view1.connected = true;
+    setupClipImage(&view1, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+    for (Clip& d : depth) {
+        d.name = kOfxImageEffectSimpleSourceClipName;
+        d.connected = true;
+        setupClipImage(&d, W, H, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+    }
+    struct NamesCase {
+        const char* label;
+        int parts; // the index of the Parts option: 0 "Single Part", 1 "Split Views", 2 "Split Views,Layers"
+        const char* param; // a param set, or nullptr
+        const char* value; // its value (a choice: the label of an option; a bool: "1"; else a string)
+        bool longLayer; // the second layer is longPlane, not depthPlane
+        // the channels of each part, and the view of each part ("" for none); or the error
+        std::vector<std::vector<std::string>> channels;
+        std::vector<std::string> partViews;
+        std::vector<std::string> multiView;
+        const char* error;
+    };
+    const NamesCase cases[] = {
+        { "Single Part (view.layer.channel)", 0, nullptr, nullptr, false,
+          { { "R", "G", "B", "A", "depth.Z", "right.R", "right.G", "right.B", "right.A", "right.depth.Z" } }, { "" }, { "left", "right" }, nullptr },
+        { "Single Part, Standard Layer Names", 0, "standardLayerNames", "1", false,
+          { { "R", "G", "B", "A", "depth.Z", "right.R", "right.G", "right.B", "right.A", "depth.right.Z" } }, { "" }, { "left", "right" }, nullptr },
+        { "Single Part, Hero View right", 0, "heroView", "right", false,
+          { { "left.R", "left.G", "left.B", "left.A", "left.depth.Z", "R", "G", "B", "A", "depth.Z" } }, { "" }, { "right", "left" }, nullptr },
+        { "Single Part, Truncate Channel Names", 0, "truncateChannelNames", "1", true,
+          { { "R", "G", "B", "A", "averyveryverylonglayername_xyz.", "right.R", "right.G", "right.B", "right.A", "right.averyveryverylonglayernam" } }, { "" },
+          { "left", "right" }, nullptr },
+        { "Split Views,Layers (the usual order)", 2, nullptr, nullptr, false, { { "R", "G", "B", "A" }, { "depth.Z" }, { "R", "G", "B", "A" }, { "depth.Z" } },
+          { "left", "left", "right", "right" }, {}, nullptr },
+        { "Split Views,Layers, First Part Layer depth", 2, "firstPart", "depth", false, { { "depth.Z" }, { "depth.Z" }, { "R", "G", "B", "A" }, { "R", "G", "B", "A" } },
+          { "left", "right", "left", "right" }, {}, nullptr },
+        { "Split Views,Layers, First Part Layer missing", 2, "firstPart", "missing", false, {}, {}, {}, "the layer missing is not written" },
+    };
+    for (const NamesCase& c : cases) {
+        const std::string file = outFile + ".i619names.exr";
+        const ScopedRemove removeFile { file };
+        const std::string& layerPlane = c.longLayer ? longPlane : depthPlane;
+        WriterParams wp;
+        wp.ints.emplace_back("partSplitting", c.parts);
+        WriterSession s;
+        if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+        setupClipImage(&s.source(), W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        s.source().views[1] = &view1;
+        for (int v = 0; v < 2; ++v) {
+            Clip& d = depth[v];
+            for (PropSet* p : { &d.image, &d.props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, layerPlane.c_str());
+            (v ? view1 : s.source()).planes = { { layerPlane, &d } };
+        }
+        (void)s.clipPreferences();
+        if (c.param) {
+            if (!std::strcmp(c.param, "heroView")) {
+                if (!s.setChoice(c.param, c.value)) { ++failures; continue; }
+            } else if (!std::strcmp(c.value, "1")) {
+                s.setInt(c.param, 1);
+            } else {
+                s.setString(c.param, c.value);
+            }
+            if (paramIsSecret(s, c.param)) { check(false, std::string(c.label) + ": " + c.param + " is shown"); continue; }
+        }
+        const std::string error = render(s, { kFnOfxImagePlaneColour, layerPlane }, 2);
+        if (c.error) {
+            check(!error.empty() && (error.find(c.error) != std::string::npos), std::string(c.label) + ": the render fails (" + error + ")");
+            continue;
+        }
+        auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
+        if (!in) { check(false, std::string(c.label) + ": the file " + error); continue; }
+        std::vector<std::vector<std::string>> channels;
+        std::vector<std::string> partViews;
+        std::vector<std::string> multiView;
+        for (int n = 0; in->seek_subimage(n, 0); ++n) {
+            // (OpenImageIO's EXR reader gives the channels of a part in OpenEXR's order, sorted, with R, G, B, A
+            // first: the order is not checked in a single part)
+            channels.push_back(in->spec().channelnames);
+            if (c.parts == 0) std::sort(channels.back().begin(), channels.back().end());
+            partViews.push_back(in->spec().get_string_attribute("view"));
+            if (n == 0) {
+                const OIIO::ParamValue* mv = in->spec().find_attribute("multiView");
+                for (int i = 0; mv && (i < mv->nvalues() * (int)mv->type().numelements()); ++i) multiView.push_back(mv->get<OIIO::ustring>(i).string());
+            }
+        }
+        std::string got;
+        for (size_t n = 0; n < channels.size(); ++n) {
+            got += (n ? " | " : "") + partViews[n] + ":";
+            for (const std::string& ch : channels[n]) got += " " + ch;
+        }
+        std::vector<std::vector<std::string>> expected = c.channels;
+        if (c.parts == 0) std::sort(expected[0].begin(), expected[0].end());
+        for (size_t i = 0; i < multiView.size(); ++i) got += (i ? "," : ", multiView ") + multiView[i];
+        check((channels == expected) && (partViews == c.partViews) && (multiView == c.multiView), std::string(c.label) + ": " + got);
+    }
+    {
+        // two channels that become the same name
+        const std::string file = outFile + ".i619names.exr";
+        const ScopedRemove removeFile { file };
+        // (a layer of 30 bytes: its channels are all "abcdefghijklmnopqrstuvwxyz0123.")
+        std::string twin = std::string(kNatronOfxImageComponentsPlaneName) + "abcdefghijklmnopqrstuvwxyz0123" + kNatronOfxImageComponentsPlaneLabel
+            + "abcdefghijklmnopqrstuvwxyz0123";
+        for (const char* ch : { "X1", "X2", "X3", "X4" }) twin += std::string(kNatronOfxImageComponentsPlaneChannel) + ch;
+        WriterParams wp;
+        wp.ints.emplace_back("partSplitting", 0);
+        WriterSession s;
+        if (!s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) {
+            Clip uv;
+            uv.name = kOfxImageEffectSimpleSourceClipName;
+            uv.connected = true;
+            setupClipImage(&uv, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+            for (PropSet* p : { &uv.image, &uv.props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, twin.c_str());
+            s.source().planes = { { twin, &uv } };
+            s.setInt("truncateChannelNames", 1);
+            const ViewCountGuard oneView(1);
+            const std::string error = render(s, { kFnOfxImagePlaneColour, twin }, 1);
+            check(error.find("two channels would be named") != std::string::npos, "Truncate Channel Names: names that become the same are refused (" + error + ")");
+        } else {
+            ++failures;
+        }
+    }
+    {
+        // Hero View, Standard Layer Names and First Part Layer are shown where they apply
+        const ViewCountGuard twoViews(2); // (the case above had one view)
+        for (int parts = 0; parts < 3; ++parts) {
+            for (const char* ext : { "exr", "tif" }) {
+                const std::string file = outFile + ".i619shown." + ext;
+                WriterParams wp;
+                wp.ints.emplace_back("partSplitting", parts);
+                WriterSession s;
+                if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+                const bool exr = !std::strcmp(ext, "exr");
+                const bool views = exr && (parts == 0);
+                const bool firstPart = (parts == 2) && !paramIsSecret(s, "partSplitting");
+                check((paramIsSecret(s, "heroView") == !views) && (paramIsSecret(s, "standardLayerNames") == !views) && (paramIsSecret(s, "firstPart") == !firstPart),
+                      std::string(ext) + ", Parts " + std::to_string(parts) + ": Hero View and Standard Layer Names " + (views ? "shown" : "hidden")
+                          + ", First Part Layer " + (firstPart ? "shown" : "hidden"));
+                if (exr && (parts == 0)) {
+                    s.setChoice("partSplitting", "Split Views,Layers");
+                    s.instanceChanged(kOfxTypeParameter, "partSplitting");
+                    check(paramIsSecret(s, "heroView") && !paramIsSecret(s, "firstPart"), "exr: Split Views,Layers hides Hero View and shows First Part Layer");
+                }
+            }
+        }
+    }
+    if (OIIO::openimageio_version() >= 30107) {
+        // a stereo ACES container: the views right (no prefix) and left (left.R...), with Hero View right; the default
+        // hero view, left, is refused
+        const ViewCountGuard twoViews(2);
+        for (const bool heroRight : { true, false }) {
+            const std::string file = outFile + ".i619aces-stereo.exr";
+            const ScopedRemove removeFile { file };
+            WriterSession s;
+            if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+            setupClipImage(&s.source(), W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+            s.source().views[1] = &view1;
+            s.source().planes.clear();
+            view1.planes.clear();
+            (void)s.clipPreferences();
+            s.setInt("acesCompliant", 1);
+            s.instanceChanged(kOfxTypeParameter, "acesCompliant");
+            if (heroRight && !s.setChoice("heroView", "right")) { ++failures; continue; }
+            const char* const oldContents = "an existing file";
+            if (!heroRight) {
+                std::ofstream(file, std::ios::binary) << oldContents;
+            }
+            const std::string error = render(s, { kFnOfxImagePlaneColour }, 2);
+            if (!heroRight) {
+                check(!error.empty() && (error.find("set Hero View to right") != std::string::npos), "ACES, 2 views, Hero View First View (left): refused (" + error + ")");
+                std::ifstream old(file, std::ios::binary);
+                const std::string contents((std::istreambuf_iterator<char>(old)), std::istreambuf_iterator<char>());
+                check(contents == oldContents, "ACES, 2 views, Hero View First View (left): the refused render leaves the existing file");
+                continue;
+            }
+            auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
+            if (!in) { check(false, "ACES, 2 views, Hero View right: the file " + error); continue; }
+            std::vector<std::string> channels = in->spec().channelnames;
+            std::sort(channels.begin(), channels.end());
+            const std::vector<std::string> expected = { "A", "B", "G", "R", "left.A", "left.B", "left.G", "left.R" };
+            std::vector<std::string> multiView;
+            const OIIO::ParamValue* mv = in->spec().find_attribute("multiView");
+            for (int i = 0; mv && (i < mv->nvalues() * (int)mv->type().numelements()); ++i) multiView.push_back(mv->get<OIIO::ustring>(i).string());
+            std::string got;
+            for (const std::string& ch : channels) got += " " + ch;
+            check((channels == expected) && (multiView == std::vector<std::string> { "right", "left" }) && (in->spec().get_int_attribute("acesImageContainerFlag") == 1),
+                  "ACES, 2 views, Hero View right: the channels" + got + " and multiView right, left");
+        }
+    }
+    {
+        // First Part Layer rgba with the layers rgba, depth and albedo (in that order): the others come in
+        // alphanumeric order, albedo then depth (the parts of a layer in the order of the views)
+        const std::string file = outFile + ".i619firstpart.exr";
+        const ScopedRemove removeFile { file };
+        const ViewCountGuard twoViews(2);
+        const std::string albedoPlane = std::string(kNatronOfxImageComponentsPlaneName) + "albedo" + kNatronOfxImageComponentsPlaneLabel + "albedo"
+            + kNatronOfxImageComponentsPlaneChannel + "Y";
+        Clip albedo[2];
+        WriterParams wp;
+        wp.ints.emplace_back("partSplitting", 2);
+        WriterSession s;
+        if (!s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) {
+            setupClipImage(&s.source(), W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+            s.source().views[1] = &view1;
+            for (int v = 0; v < 2; ++v) {
+                for (Clip* c : { &depth[v], &albedo[v] }) {
+                    c->name = kOfxImageEffectSimpleSourceClipName;
+                    c->connected = true;
+                    setupClipImage(c, W, H, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+                }
+                for (PropSet* p : { &depth[v].image, &depth[v].props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, depthPlane.c_str());
+                for (PropSet* p : { &albedo[v].image, &albedo[v].props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, albedoPlane.c_str());
+                (v ? view1 : s.source()).planes = { { depthPlane, &depth[v] }, { albedoPlane, &albedo[v] } };
+            }
+            (void)s.clipPreferences();
+            s.setString("firstPart", "rgba");
+            const std::string error = render(s, { kFnOfxImagePlaneColour, depthPlane, albedoPlane }, 2);
+            auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
+            std::string got;
+            for (int n = 0; in && in->seek_subimage(n, 0); ++n) got += (n ? " | " : "") + std::string(in->spec().get_string_attribute("view")) + ":" + in->spec().channelnames[0];
+            check(got == "left:R | right:R | left:albedo.Y | right:albedo.Y | left:depth.Z | right:depth.Z", "First Part Layer rgba, then albedo and depth: " + (in ? got : error));
+        } else {
+            ++failures;
+        }
+    }
+    {
+        // Autocrop, Split Views,Layers: the colour layer is 0.5 everywhere, the depth of view v is 0 but in a box
+        const std::string file = outFile + ".i619autocrop-parts.exr";
+        const ScopedRemove removeFile { file };
+        const OfxRectI boxes[2] = { { 10, 5, 20, 15 }, { 30, 20, 34, 40 } };
+        const ViewCountGuard twoViews(2); // (the case above had one view)
+        WriterParams wp;
+        wp.ints.emplace_back("partSplitting", 2);
+        WriterSession s;
+        if (!s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) {
+            setupClipImage(&s.source(), W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+            rect(&s.source(), W, H, 4, OfxRectI { 0, 0, W, H }, 0.5f);
+            rect(&view1, W, H, 4, OfxRectI { 0, 0, W, H }, 0.5f);
+            s.source().views[1] = &view1;
+            for (int v = 0; v < 2; ++v) {
+                Clip& d = depth[v];
+                setupClipImage(&d, W, H, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+                rect(&d, W, H, 1, boxes[v], 2.f);
+                for (PropSet* p : { &d.image, &d.props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, depthPlane.c_str());
+                (v ? view1 : s.source()).planes = { { depthPlane, &d } };
+            }
+            (void)s.clipPreferences();
+            s.setInt("autocrop", 1);
+            const std::string error = render(s, { kFnOfxImagePlaneColour, depthPlane }, 2);
+            auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
+            if (!in) {
+                check(false, "Autocrop, Split Views,Layers: the file " + error);
+            } else {
+                // the parts: left RGBA, left depth, right RGBA, right depth
+                const OfxRectI expected[4] = { { 0, 0, W, H }, { boxes[0].x1, H - boxes[0].y2, boxes[0].x2, H - boxes[0].y1 }, { 0, 0, W, H },
+                                               { boxes[1].x1, H - boxes[1].y2, boxes[1].x2, H - boxes[1].y1 } };
+                int n = 0;
+                for (; n < 4; ++n) {
+                    const OIIO::ImageSpec spec = in->spec(n, 0); // (a copy: read_image() changes the subimage)
+                    if (spec.nchannels == 0) break;
+                    const OfxRectI& e = expected[n];
+                    std::vector<float> px((size_t)spec.width * spec.height * spec.nchannels);
+                    const bool read = in->read_image(n, 0, 0, spec.nchannels, OIIO::TypeDesc::FLOAT, px.data());
+                    const float value = (n % 2) ? 2.f : 0.5f;
+                    char what[256];
+                    std::snprintf(what, sizeof(what), "Autocrop, Split Views,Layers: part %d: data window %dx%d at (%d,%d), display %dx%d", n, spec.width,
+                                  spec.height, spec.x, spec.y, spec.full_width, spec.full_height);
+                    check((spec.x == e.x1) && (spec.y == e.y1) && (spec.width == e.x2 - e.x1) && (spec.height == e.y2 - e.y1) && (spec.full_width == W)
+                              && (spec.full_height == H) && read && std::all_of(px.begin(), px.end(), [value](float v) { return v == value; }),
+                          what);
+                }
+                check(n == 4, "Autocrop, Split Views,Layers: 4 parts");
+            }
+        } else {
+            ++failures;
+        }
+    }
+    gViewNames = oldViewNames;
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
 // #593: GenericWriter shows Clip To RoD in a file format that holds a display window (WriteOIIO: EXR, not PNG), with
 // any format type, as Natron 2.5.0 did once the file name was set: also when the instance is created, and after the
 // user changes the format type or the file. The instance creation showed it only with the project format.
@@ -4441,7 +4991,7 @@ int testWriteOIIOViewsRoD(const std::string& outFile)
 // "tiles", and "mipmap" or "multiimage"), not only EXR: the param is visible for a TIFF file, which is then written as a tiled,
 // MIP-mapped texture (it was hidden, and the file written as a plain image); and the Wrap Mode param, visible once a
 // Texture Format is chosen, written as the "wrapmodes" attribute of the texture (the default, black, is what
-// OpenImageIO's make_texture() wrote before the param).
+// OpenImageIO's make_texture() wrote before the param). Each texture is written over an existing file.
 int testWriteOIIOTextures(const std::string& outFile)
 {
     const int W = 64, H = 48;
@@ -4461,7 +5011,8 @@ int testWriteOIIOTextures(const std::string& outFile)
     for (const Case& c : cases) {
         const std::string file = outFile + ".i81." + c.ext;
         const std::string label = std::string(c.ext) + ", Wrap Mode " + (c.wrapMode ? c.wrapMode : "(default)");
-        std::remove(file.c_str());
+        // (an existing file, which the texture replaces: make_texture() renames its temporary file over it)
+        std::ofstream(file, std::ios::binary) << "an existing file";
         WriterSession s;
         if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
         if (paramIsSecret(s, "textureFormat")) { std::printf("  FAIL: %s: the Texture Format param is not visible\n", label.c_str()); ++failures; continue; }
@@ -5243,14 +5794,6 @@ static std::vector<unsigned char> oiioICCProfile(const std::string& file)
     }
     in->close();
     return icc;
-}
-
-static bool paramIsEnabled(WriterSession& s, const char* name)
-{
-    const Effect& ctx = s.context();
-    const auto it = ctx.params.find(name);
-    int enabled = 0;
-    return (it != ctx.params.end()) && (pGetInt(PH(it->second.props), kOfxParamPropEnabled, 0, &enabled) == kOfxStatOK) && enabled;
 }
 
 #ifdef OFX_IO_ICC_GENERATOR
@@ -10461,6 +11004,8 @@ main(int argc, char** argv)
         } else if (mode == "--writeoiio-windows-metadata") {
             failures = testWriteOIIOClipToRoDWindows(outFile) + testWriteOIIONegativeFormatOffset(outFile) + testWriteOIIOFormatOffsetWindows(outFile)
                 + testWriteOIIOPixelAspectRatio(outFile) + testWriteOIIOMetadata(outFile) + testWriteOIIOMetadataTimecode(outFile);
+        } else if (mode == "--writeoiio-exr-features") {
+            failures = testWriteOIIOEXRFeatures(outFile);
         } else if (mode == "--writeoiio-views-rod") {
             failures = testWriteOIIOViewsRoD(outFile) + testWriterClipToRoDVisibility(outFile);
         } else if (mode == "--writeoiio-files") {

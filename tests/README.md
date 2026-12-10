@@ -96,6 +96,7 @@ test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be writte
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
 test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; Clip To RoD shown in a format with a display window, any Format Type (#593)
+test-writeoiio-exr-features # WriteOIIO: Tile Size Custom, ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the PixelAspectRatio of the output format (Input, Project, Fixed) in EXR, TIFF and DPX, and with Clip To RoD the display window in the source's pixels; the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
@@ -529,7 +530,9 @@ a 512x512 noise image to EXR (also a 2-view EXR with Parts "Split Views", multi-
 that can not grow beyond 16 KB (`RLIMIT_FSIZE`, as on a full disk), so that a write fails after `open()` succeeded.
 The render must fail, with an error that names the file, and the process must survive: OpenImageIO 3.1's PNG writer
 ignores write errors, and its JPEG writer exits the process on them when it writes through a "file" proxy (libjpeg's
-default `error_exit()`). An `atexit()` handler restores the limit, reports such an exit, removes the file and exits
+default `error_exit()`). A tiled EXR file and an EXR texture (#378, #605) must not hang: OpenImageIO went on
+writing rows of tiles after a failed one, and OpenEXR then waited forever. A JPEG 2000 file written by OpenJPH, which
+throws on a write error, is also written. An `atexit()` handler restores the limit, reports such an exit, removes the file and exits
 with status 3. The same instance must then write a file that OpenImageIO reads back, with the expected parts,
 channels and views, without the limit. A failed render leaves no partial file (#251,
 `test-writer-remove-partial-file`). It is not run on MS Windows.
@@ -571,6 +574,24 @@ GenericWriter wrote every view in the RoD of view 0, and the part of view 1 was 
 It then checks that Clip To RoD is shown in a format that holds a display window (EXR, not PNG), with any Format Type,
 also after the Format Type or the file changes, and in a node created with an empty file name and then given an EXR
 file name: the instance creation showed it only with the project format.
+
+`test-writeoiio-exr-features` (issue #619) runs `ofx_render_test OUT --writeoiio-exr-features`: WriteOIIO's EXR
+features of the reference host's Write node, each read back with OpenImageIO. Tile Size Custom writes 64x32 tiles in
+EXR and TIFF, and tiles of 64 are kept for a 40x24 image in EXR, TIFF and IFF. ACES Compliant (OpenImageIO
+3.1.7 and later; else the param must be hidden) writes a single-part, scan-line file of half floats without
+compression, with `acesImageContainerFlag` 1 and the AP0 chromaticities, whatever Bit Depth, Compression, Tile Size and
+Parts say, and refuses a texture. With an OCIO config written by the test, an ACEScg image, with ACEScg as the disabled
+Output Colorspace, is written as ACES2065-1 (the AP1 to AP0 matrix), and a config without ACES2065-1 fails the render.
+A stereo ACES file has the channels R, G, B, A and `left.*` and `multiView` right, left with Hero View right; the
+default hero view (left) is refused. Autocrop gives the data window of the pixels that are
+not 0 in EXR and TIFF, and in each part of a 2-view EXR with Parts "Split Views,Layers"; an image of zeros is its
+bottom-left pixel. With the views left and right, the colour layer and a depth layer: the channel names of a single
+part (`right.depth.Z`, or `depth.right.Z` with Standard Layer Names), Hero View right (`left.R`, and `multiView` right
+first), Truncate Channel Names (31 bytes; two names that become the same fail the render), and First Part Layer depth
+(the depth parts first; a layer that is not written fails the render), and First Part Layer rgba with a third layer
+(the other layers in alphanumeric order). Hero View and Standard Layer Names are shown only for a single-part EXR with
+two views, and First Part Layer only with Split Views,Layers (EXR and TIFF). These are the names that the reference host
+writes for the same options.
 
 `test-writeoiio-windows-metadata` (issue #81) runs `ofx_render_test OUT --writeoiio-windows-metadata`. WriteOIIO writes a
 48x32 frame to DPX, RLA and EXR files, with Clip To RoD (shown for the formats that OpenImageIO writes with a display

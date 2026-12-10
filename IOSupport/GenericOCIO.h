@@ -33,6 +33,7 @@
 #include <xlocale.h>
 #endif
 
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -196,6 +197,17 @@ public:
     void setOutputColorspace(const char* name);
     // the colorspaces actually used for processing (input and output are swapped if the optional Inverse param is checked)
     void getProcessingColorspacesAtTime(double time, std::string& inputSpace, std::string& outputSpace) const;
+    // While isForced(time) is true, the processing converts to ACES2065-1 (aces2065_1Colorspace()) instead of the
+    // Output Colorspace param, which is then disabled, and fails if the config has no ACES2065-1 (WriteOIIO's ACES
+    // Compliant, #619). isForced is called on the main thread and on render threads. After a change of its result,
+    // call refreshInputAndOutputState() on the main thread.
+    void setOutputForcedToACES2065_1(std::function<bool(double time)> isForced) { _outputForcedToACES2065_1 = std::move(isForced); }
+#ifdef OFX_IO_USING_OCIO
+    // The colorspace of config that is ACES2065-1 (SMPTE ST 2065-1): the one whose Color Interop ID is lin_ap0_scene,
+    // else that of the aces_interchange role (OCIO::ROLE_INTERCHANGE_SCENE, which OCIO defines as ACES2065-1); an
+    // empty string if there is none.
+    static std::string aces2065_1Colorspace(const OCIO_NAMESPACE::ConstConfigRcPtr& config);
+#endif
     // swap the input and output colorspace params
     void swapColorspaces(double time);
     static void describeInContextInverseAndSwap(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page);
@@ -326,6 +338,7 @@ private:
     OFX::ImageEffect* _parent;
     bool _created;
     int _instanceChangedDepth; //< see InstanceChanged
+    std::function<bool(double time)> _outputForcedToACES2065_1; //< see setOutputForcedToACES2065_1()
 #ifdef OFX_IO_USING_OCIO
     const OCIOColorspaceMenu _menu; //< the entries of the colorspace menus
     bool _settingColorspaces; //< see SettingColorspaces
@@ -378,6 +391,8 @@ private:
         }
     };
     mutable OCIOProcessorCache<ProcKey> _procCache; // (isIdentity() and getOrCreateProcessor() are const)
+    // getProcessingColorspacesAtTime(), with the copy of the config that the caller holds
+    void processingColorspaces(const OCIO_NAMESPACE::ConstConfigRcPtr& config, double time, std::string& inputSpace, std::string& outputSpace) const;
     // the processor from inputSpace to outputSpace, with the context of config at time (from _procCache)
     OCIO_NAMESPACE::ConstProcessorRcPtr processorFor(const OCIO_NAMESPACE::ConstConfigRcPtr& config,
                                                      double time,
