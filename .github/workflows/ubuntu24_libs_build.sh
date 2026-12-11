@@ -5,10 +5,11 @@
 #   ubuntu24_libs_build.sh <root> <Natron checkout>
 #
 # Ubuntu 24.04's FFmpeg, OpenColorIO (2.1) and OpenImageIO (2.4) are older than the plug-ins' minimums (FFmpeg 8.0.1,
-# OpenColorIO 2.5, OpenImageIO 2.5.3). Their versions, checksums and patches are those of Natron's Linux SDK at the
-# Natron commit of <Natron checkout> (NATRON_CI_COMMIT in ci.yml; tools/jenkins/include/scripts/pkg/ffmpeg.sh,
-# opencolorio.sh and openimageio.sh); every other library is Ubuntu's (the -dev packages of UBUNTU24_LIBS_DEPS in
-# ci.yml). So this bundle differs from the rocky9 one:
+# OpenColorIO 2.5, OpenImageIO 2.5.3). Their versions and checksums are this script's: FFmpeg 9.0.2, OpenColorIO
+# 2.6.0 and OpenImageIO 3.1.17.0 (Natron's Linux SDK at NATRON_CI_COMMIT in ci.yml has FFmpeg 9.1 and OpenImageIO
+# 3.2.3: tools/jenkins/include/scripts/pkg/ffmpeg.sh, opencolorio.sh and openimageio.sh); FFmpeg gets the SDK's
+# patches, from <Natron checkout> (tools/jenkins/include/patches/FFmpeg); every other library is Ubuntu's (the -dev
+# packages of UBUNTU24_LIBS_DEPS in ci.yml). So this bundle differs from the rocky9 one:
 # - in the libraries that a host built on Ubuntu has already loaded in its own version: FFmpeg has no librsvg (which
 #   brings pango, cairo, fontconfig and GLib: the SDK's pangoft2 needs FcConfigSetDefaultSubstitute, which Ubuntu
 #   24.04's fontconfig 2.15 lacks), no libharfbuzz (which brings GLib; it is only used by the drawtext filter) and no
@@ -72,7 +73,8 @@ cmake_build() {
 }
 
 # FFmpeg 9.0.2 with the SDK's two patches (the 10-bit simple IDCT saturation, and the dnxhd encoder's 16-bit
-# mb_qscale), a GPL build as the SDK's ffmpeg-gpl2
+# mb_qscale), a GPL build as the SDK's ffmpeg-gpl2; the patches come from the SDK's FFmpeg 9.1 tree and must still apply
+# to 9.0.2
 fetch ffmpeg https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
 (
     cd "$src"

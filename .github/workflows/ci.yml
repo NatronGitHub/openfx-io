@@ -9,9 +9,10 @@ name: Continuous Integration
 # Natron's testing bundles (the natron_testing assets, see "Natron's testing bundles" in README.md) are built by the
 # natron_testing jobs (#541): linux-natron (a rockylinux/rockylinux:9 container with Natron's Linux SDK, found and
 # downloaded by sdk_release.sh in natron-sdks: openfx-io-build-rocky9-testing), linux-ubuntu24 (ubuntu-24.04 with
-# Ubuntu's libraries, and FFmpeg, OpenColorIO and OpenImageIO built at the versions of Natron's Linux SDK, for hosts
-# built on Ubuntu 24.04 such as Natron's Linux CI: openfx-io-build-ubuntu_24-testing), windows-natron (MSYS2 UCRT64
-# with Natron's package repository, installed by install_natron_pacman_repo.sh: openfx-io-build-windows_ucrt64-testing)
+# Ubuntu's libraries, and FFmpeg (with the patches of Natron's Linux SDK), OpenColorIO and OpenImageIO built from
+# source by ubuntu24_libs_build.sh, for hosts built on Ubuntu 24.04 such as Natron's Linux CI:
+# openfx-io-build-ubuntu_24-testing), windows-natron (MSYS2 UCRT64 with Natron's package repository, installed by
+# install_natron_pacman_repo.sh: openfx-io-build-windows_ucrt64-testing)
 # and macos-natron (macOS 15 targeting macOS 14.0, arm64, with Natron's macOS SDK, unpacked by macos_sdk.sh, skipped if
 # Natron publishes none: openfx-io-build-macos_arm64-testing). They run on pushes to master, RB-* and tags, weekly and
 # on demand, not for pull requests. Weekly and on demand, rocky9-clean also loads the rocky9 bundle in a clean Rocky
@@ -41,6 +42,14 @@ name: Continuous Integration
 # master, RB-* and tags; feature branches run through their pull request. Draft pull requests don't run CI: drafts are
 # validated locally; CI runs once, when the PR is marked ready (ready_for_review). Superseded runs are cancelled,
 # except for tags. Artifacts only for tags, weekly and manual runs.
+# A pull request labelled ci:skip (the local tier of the Maintainer Guide's "CI and packages", tested locally and on
+# Linux on the EC2 hosts) skips linux, linux-sanitizers and so macos, and keeps windows, which has no local build:
+# windows runs on every labelled PR, for any change (more than the guide's "C or C++ change"), as
+# https://github.com/NatronGitHub/openfx-arena/pull/383 does. The weekly-pins check is a step of linux, so it is skipped
+# too: a workflow PR is CI tier and must not carry the label. Pushes, tags, weekly and manual runs are unaffected. A
+# label change starts no run (no "labeled" type), and a re-run keeps the labels its run started with: label the PR
+# before "gh pr ready", or the label takes effect on the next push, reopen or ready_for_review (gh pr ready --undo, then
+# gh pr ready).
 on:
   workflow_dispatch: {}
   schedule:
@@ -102,10 +111,14 @@ env:
   # collect_bundled_licenses.sh (https://github.com/NatronGitHub/Natron/pull/2333) with the lists and texts it reads
   # (tools/license: bundled-libraries.txt, components/), checked out into natron-ci and natron-licences. A sparse
   # checkout of that one commit, not copies that drift. It has the licence collection's fixes of
-  # https://github.com/NatronGitHub/Natron/issues/2365 (https://github.com/NatronGitHub/Natron/pull/2367). The lists
-  # are pinned, but natron-sdks takes the newest SDKs: a library that a newer SDK adds and bundled-libraries.txt
-  # doesn't list fails linux-natron (-s) until Natron's list has it and this pin is bumped.
-  NATRON_CI_COMMIT: e9e396d0ae98ff004a79a24b670f8969895f37fd
+  # https://github.com/NatronGitHub/Natron/issues/2365 (https://github.com/NatronGitHub/Natron/pull/2367), and the
+  # licences of libuhdr and libvpl, which the SDKs with OpenImageIO 3.2.3 (Ultra HDR,
+  # https://github.com/NatronGitHub/Natron/pull/2622) and FFmpeg's QSV encoders (oneVPL,
+  # https://github.com/NatronGitHub/Natron/pull/2645) bundle; install_natron_pacman_repo.sh checks the package
+  # repository zip against its .sha256 (https://github.com/NatronGitHub/Natron/pull/2669). The lists are pinned, but
+  # natron-sdks takes the newest SDKs: a library that a newer SDK adds and bundled-libraries.txt doesn't list fails
+  # linux-natron (-s) until Natron's list has it and this pin is bumped.
+  NATRON_CI_COMMIT: 040f0ddf71d6c729dcc3d52e5c7cf95dea8b1ace
 
   # SeExpr 2.11 is built (by seexpr211_build.sh) with the patches of Natron's SDKs, at this Natron commit, in this
   # order: those of the MacPorts seexpr211 port (tools/MacPorts/graphics/seexpr211/Portfile) on macOS, and the same ones
@@ -125,10 +138,10 @@ env:
 jobs:
   linux:
     name: Linux (Ubuntu 26.04)
-    # No CI for draft pull requests. Ubuntu 26.04 moves (apt-get update installs its updates of FFmpeg, OpenImageIO,
-    # OpenColorIO, LibRaw..., and the runner image changes weekly): the weekly run builds on Linux every week, even if
-    # master didn't change.
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    # No CI for draft pull requests, nor for those labelled ci:skip (see "Frugal CI" above). Ubuntu 26.04 moves
+    # (apt-get update installs its updates of FFmpeg, OpenImageIO, OpenColorIO, LibRaw..., and the runner image changes
+    # weekly): the weekly run builds on Linux every week, even if master didn't change.
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')) }}
     # Ubuntu 26.04: its FFmpeg is 8.0.1 (the minimum, see README.md), and its OpenImageIO links the same FFmpeg
     runs-on: ubuntu-26.04
     timeout-minutes: 90
@@ -384,7 +397,8 @@ jobs:
     # sanitizer test uses: no SeExpr build) and runs only the sanitizer tests (not all of them: see below). Ubuntu
     # runners are not the scarce ones (macOS and Windows are).
     name: Linux sanitizers (Ubuntu 26.04)
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    # (as linux: no CI for draft pull requests, nor for those labelled ci:skip)
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:
@@ -1376,7 +1390,7 @@ jobs:
     # librsvg chain needs a newer fontconfig and its OpenImageIO a newer libpng than Ubuntu 24.04's, whose copies
     # the process uses (same sonames). So this bundle is built on ubuntu-24.04 against Ubuntu's libraries, which it
     # carries (identical to the system's, so they can't clash), with FFmpeg, OpenColorIO and OpenImageIO, which
-    # Ubuntu 24.04 has too old, built at the versions of Natron's Linux SDK (ubuntu24_libs_build.sh, cached; FFmpeg
+    # Ubuntu 24.04 has too old, built from source (ubuntu24_libs_build.sh, cached; FFmpeg with the SDK's patches,
     # without librsvg, libharfbuzz and libtheora; see the script for how it differs from rocky9), and SeExpr 2.11. It is checked
     # without LD_LIBRARY_PATH: loaded (verify_plugin_loads), also with
     # Ubuntu's cairo, fontconfig, GLib and libpng16 preloaded, as in Natron; its symbols resolved against Ubuntu's
@@ -1505,7 +1519,7 @@ jobs:
       - name: Generate testing bundle
         run: |
           cp -r Bundle TestingBundle
-          printf '%s\n' "Ubuntu 24.04 testing build (FFmpeg 9.0.2, OpenColorIO 2.6.0, OpenImageIO 3.1.17.0, as in Natron's Linux SDK), not a release." \
+          printf '%s\n' "Ubuntu 24.04 testing build (FFmpeg 9.0.2, OpenColorIO 2.6.0, OpenImageIO 3.1.17.0), not a release." \
             "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             "For hosts built on Ubuntu 24.04's libraries (Natron's Linux CI). It carries FFmpeg, OpenColorIO, OpenImageIO," \
             "SeExpr and Ubuntu's libraries, but no system libraries: glibc, libstdc++, libgcc_s, libgomp, libatomic," \
@@ -1669,8 +1683,9 @@ jobs:
           # Natron's script downloads that zip from Natron's windows-mingw-package-repo release (after a try on this
           # repository's release, for forks that publish their own: here a 404, harmless), unzips it, adds it to
           # pacman.conf as [natron], and installs the Natron packages that replace MSYS2's
-          # (natron_repo_install_overrides). NATRON_REPO_NO_LOCAL_BUILD: fail if it isn't published, instead of building
-          # it for hours.
+          # (natron_repo_install_overrides; a required override, such as libultrahdr since Natron 040f0ddf, fails here
+          # once MSYS2's is not older: fixed in Natron, then NATRON_CI_COMMIT is bumped). NATRON_REPO_NO_LOCAL_BUILD:
+          # fail if it isn't published, instead of building it for hours.
           repo="$(cygpath -u "$RUNNER_TEMP")/natron_pacman_repo"
           NATRON_REPO_NO_LOCAL_BUILD=1 bash natron-ci/.github/workflows/install_natron_pacman_repo.sh natron-ci "$repo"
           test -f "$repo/natron.db.tar.gz"
@@ -1996,9 +2011,9 @@ jobs:
   weekly-key:
     name: Weekly build key
     needs: weekly-inputs
-    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@e9e396d0ae98ff004a79a24b670f8969895f37fd
+    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@040f0ddf71d6c729dcc3d52e5c7cf95dea8b1ace
     with:
-      script_ref: e9e396d0ae98ff004a79a24b670f8969895f37fd
+      script_ref: 040f0ddf71d6c729dcc3d52e5c7cf95dea8b1ace
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-inputs.outputs.inputs }}
@@ -2023,9 +2038,9 @@ jobs:
        needs.windows-natron.result == 'success')
     permissions:
       contents: write
-    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@e9e396d0ae98ff004a79a24b670f8969895f37fd
+    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@040f0ddf71d6c729dcc3d52e5c7cf95dea8b1ace
     with:
-      script_ref: e9e396d0ae98ff004a79a24b670f8969895f37fd
+      script_ref: 040f0ddf71d6c729dcc3d52e5c7cf95dea8b1ace
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-key.outputs.inputs }}
