@@ -207,7 +207,20 @@ public:
     // else that of the aces_interchange role (OCIO::ROLE_INTERCHANGE_SCENE, which OCIO defines as ACES2065-1); an
     // empty string if there is none.
     static std::string aces2065_1Colorspace(const OCIO_NAMESPACE::ConstConfigRcPtr& config);
+    // The colorspace of config whose Color Interop ID is interopID, among the colorspaces of visibility (by default
+    // all, active or not: an inactive colorspace is still in the config); an empty string if there is none.
+    static std::string colorspaceWithInteropID(const OCIO_NAMESPACE::ConstConfigRcPtr& config, const char* interopID,
+                                               OCIO_NAMESPACE::ColorSpaceVisibility visibility = OCIO_NAMESPACE::COLORSPACE_ALL);
 #endif
+    // The colorspace of the config that is the colorspace interopID (a Color Interop ID, e.g. lin_p3d65_scene, as
+    // OpenImageIO 3 names the colorspace of a file), for a config that has no colorspace, alias or role of that name:
+    // the colorspace with that Color Interop ID (an active one first), else the one that OCIO identifies with the
+    // colorspace of its default built-in config that has it (OCIO::Config::IdentifyBuiltinColorSpace(), which needs
+    // the interchange roles or known colorspaces in the config, and compares the processors of the default context of
+    // the config, not of the OCIO Context params); an empty string if there is none. The built-in config is created by
+    // each lookup (IdentifyBuiltinColorSpace() changes the processor cache flags of the configs it gets, so it can't be
+    // shared), and the result is cached for the current config. Thread-safe.
+    std::string equivalentColorspace(const char* interopID) const;
     // swap the input and output colorspace params
     void swapColorspaces(double time);
     static void describeInContextInverseAndSwap(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page);
@@ -391,6 +404,10 @@ private:
         }
     };
     mutable OCIOProcessorCache<ProcKey> _procCache; // (isIdentity() and getOrCreateProcessor() are const)
+    // the results of equivalentColorspace() for _equivalentConfig, under _equivalentMutex (not held while calling OCIO)
+    mutable std::mutex _equivalentMutex;
+    mutable OCIO_NAMESPACE::ConstConfigRcPtr _equivalentConfig;
+    mutable std::vector<std::pair<std::string, std::string>> _equivalents;
     // getProcessingColorspacesAtTime(), with the copy of the config that the caller holds
     void processingColorspaces(const OCIO_NAMESPACE::ConstConfigRcPtr& config, double time, std::string& inputSpace, std::string& outputSpace) const;
     // the processor from inputSpace to outputSpace, with the context of config at time (from _procCache)

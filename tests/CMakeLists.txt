@@ -8,12 +8,14 @@
 # others, and assert() is enabled (no NDEBUG, no DEBUG).
 #
 # Options (IO_TESTS_WITH_LIBRAW, IO_TESTS_TIMEOUT, IO_TESTS_SANITIZERS and the tests that it adds,
-# IO_TESTS_TSAN_SUPPRESSIONS, IO_TEST_PAFF_DIR): see tests/README.md.
+# IO_TESTS_TSAN_SUPPRESSIONS, IO_TEST_PAFF_DIR, IO_TESTS_ACES_1_2_CONFIG): see tests/README.md.
 # bench-exr is not a test: cmake --build <dir> --target bench-exr.
 # tests/nuke is not a ctest test either: a local pytest (tests/README.md, section 4b).
 
 option(IO_TESTS_WITH_LIBRAW "Build ReadOIIO's RAW support in the tests that link it, when the bundle has it" ON)
 option(IO_TESTS_SANITIZERS "Also build and run the ThreadSanitizer, UBSan and ASan variants of the tests" OFF)
+set(IO_TESTS_ACES_1_2_CONFIG "" CACHE FILEPATH
+    "The config.ocio of OpenColorIO-Configs' aces_1.2, with its luts, for test-oiio-colorspace (empty: that part skipped)")
 
 set(S "${PROJECT_SOURCE_DIR}")
 set(T "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -668,6 +670,20 @@ if(TARGET io_tests_ofx)
           COMMAND $<TARGET_FILE:oiio_one_channel_test> "${B}/.oiio_one_channel")
   io_test(test-oiio-one-channel-multiplane DIR "${B}/.oiio_one_channel_multiplane" ENV "${_io_ocio_env}"
           COMMAND $<TARGET_FILE:oiio_one_channel_test> "${B}/.oiio_one_channel_multiplane" --multiplane)
+
+  # test-oiio-colorspace (#644): ReadOIIO's Input Colorspace from the oiio:ColorSpace of a file (lin_p3d65_scene,
+  # lin_rec2020_scene, lin_rec709_scene, srgb_rec709_scene, g22_rec709_scene...): the colorspace of the config by name
+  # or alias, by Color Interop ID, or as OCIO identifies it (built-in configs, and the ACES 1.2 config of
+  # IO_TESTS_ACES_1_2_CONFIG, else a SKIP line), else the guess with a persistent warning (tests/test.ocio); the pixels
+  # against OCIO's conversion; OpenEXR files, and Ultra HDR JPEG files (a SKIP line without libuhdr)
+  # (the test writes its EXR files with OpenEXR, linked by io_tests_ofx when found)
+  if(TARGET OpenEXR::OpenEXR)
+    io_test_program(oiio_colorspace_test OFX SOURCES ${T}/oiio_colorspace_test.cpp ${S}/OIIO/ReadOIIO.cpp
+                    ${S}/OIIO/OIIOGlobal.cpp ${_io_reader_srcs})
+    io_test(test-oiio-colorspace DIR "${B}/.oiio_colorspace" ENV "${_io_ocio_env}"
+            "IO_TEST_ACES_1_2_OCIO=${IO_TESTS_ACES_1_2_CONFIG}"
+            COMMAND $<TARGET_FILE:oiio_colorspace_test> "${B}/.oiio_colorspace")
+  endif()
 
   # test-png-corrupt: ReadPNG and WritePNG on libpng errors (#235): corrupt PNG files fail cleanly (no crash, no
   # AddressSanitizer report, no leak); an image offset out of range and a huge image (#276, #297). With

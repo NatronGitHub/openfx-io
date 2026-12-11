@@ -40,6 +40,7 @@
    texture_paint - Similar to matte_paint but for painting textures for 3D objects (see the description of texture painting in SPI’s pipeline)
  */
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <utility> // std::swap
@@ -1485,21 +1486,114 @@ GenericOCIO::aces2065_1Colorspace(const OCIO::ConstConfigRcPtr& config)
     if (!config) {
         return string();
     }
-    // (every colorspace, active or not: an inactive colorspace is still in the config)
-    const int n = config->getNumColorSpaces(OCIO::SEARCH_REFERENCE_SPACE_ALL, OCIO::COLORSPACE_ALL);
-    for (int i = 0; i < n; ++i) {
-        const char* name = config->getColorSpaceNameByIndex(OCIO::SEARCH_REFERENCE_SPACE_ALL, OCIO::COLORSPACE_ALL, i);
-        const OCIO::ConstColorSpaceRcPtr cs = name ? config->getColorSpace(name) : OCIO::ConstColorSpaceRcPtr();
-        const char* interopID = cs ? cs->getInteropID() : nullptr;
-        if (interopID && (strcmp(interopID, "lin_ap0_scene") == 0)) {
-            return name;
-        }
+    const string aces = colorspaceWithInteropID(config, "lin_ap0_scene");
+    if (!aces.empty()) {
+        return aces;
     }
     // (getColorSpace() also takes a role)
     const OCIO::ConstColorSpaceRcPtr interchange = config->getColorSpace(OCIO::ROLE_INTERCHANGE_SCENE);
 
     return interchange ? interchange->getName() : string();
 }
+
+string
+GenericOCIO::colorspaceWithInteropID(const OCIO::ConstConfigRcPtr& config,
+                                     const char* interopID,
+                                     OCIO::ColorSpaceVisibility visibility)
+{
+    if (!config || !interopID) {
+        return string();
+    }
+    const int n = config->getNumColorSpaces(OCIO::SEARCH_REFERENCE_SPACE_ALL, visibility);
+    for (int i = 0; i < n; ++i) {
+        const char* name = config->getColorSpaceNameByIndex(OCIO::SEARCH_REFERENCE_SPACE_ALL, visibility, i);
+        const OCIO::ConstColorSpaceRcPtr cs = name ? config->getColorSpace(name) : OCIO::ConstColorSpaceRcPtr();
+        const char* id = cs ? cs->getInteropID() : nullptr;
+        if (id && (strcmp(id, interopID) == 0)) {
+            return name;
+        }
+    }
+
+    return string();
+}
+
+// equivalentColorspace(), uncached
+static string
+findEquivalentColorspace(const OCIO::ConstConfigRcPtr& config,
+                         const char* interopID)
+{
+    // (an active colorspace first: the Input Colorspace menu lists those)
+    string name = GenericOCIO::colorspaceWithInteropID(config, interopID, OCIO::COLORSPACE_ACTIVE);
+    if (name.empty()) {
+        name = GenericOCIO::colorspaceWithInteropID(config, interopID, OCIO::COLORSPACE_ALL);
+    }
+    if (!name.empty()) {
+        return name;
+    }
+    // A config without Color Interop IDs (OCIO 2.5 added them): OCIO compares the processors of its colorspaces with
+    // that of the built-in colorspace, through the interchange roles of the config, or else a colorspace that its
+    // heuristics recognize (an sRGB texture or a linear colorspace); it throws if it finds none (OpenColorIO v2.5.0
+    // src/OpenColorIO/ConfigUtils.cpp:614-729 IdentifyInterchangeSpace(), :743-839 IdentifyBuiltinColorSpace()).
+    // It runs on a copy of the config: it turns off the processor cache of the configs while it runs
+    // (SuspendCacheGuard, ConfigUtils.cpp:792, ConfigUtils.h:88-97), which would race with the renders that use the
+    // config. For the same reason, the built-in config is created by each call, not shared (each call is cached by
+    // equivalentColorspace()). The processors are those of the default context of the config, not of the OCIO
+    // Context params of the instance.
+    try {
+        const OCIO::ConstConfigRcPtr builtin = OCIO::Config::CreateFromFile("ocio://default");
+        const string builtinName = GenericOCIO::colorspaceWithInteropID(builtin, interopID);
+        if (!builtinName.empty()) {
+            const OCIO::ConstConfigRcPtr copy = config->createEditableCopy();
+            const char* identified = OCIO::Config::IdentifyBuiltinColorSpace(copy, builtin, builtinName.c_str());
+            if (identified) {
+                name = identified;
+            }
+        }
+    } catch (const OCIO::Exception&) {
+        // no equivalent
+    }
+
+    return name;
+}
+#endif
+
+string
+GenericOCIO::equivalentColorspace(const char* interopID) const
+{
+#ifdef OFX_IO_USING_OCIO
+    const OCIO::ConstConfigRcPtr config = getConfig(); // (may be called on a render thread)
+    if (!config || !interopID || !*interopID) {
+        return string();
+    }
+    {
+        std::lock_guard<std::mutex> lock(_equivalentMutex);
+        if (_equivalentConfig != config) {
+            _equivalentConfig = config;
+            _equivalents.clear();
+        }
+        for (const auto& e : _equivalents) {
+            if (e.first == interopID) {
+                return e.second;
+            }
+        }
+    }
+    const string name = findEquivalentColorspace(config, interopID);
+    std::lock_guard<std::mutex> lock(_equivalentMutex);
+    // (unless the config was replaced, or another thread added it meanwhile)
+    if ((_equivalentConfig == config)
+        && std::none_of(_equivalents.begin(), _equivalents.end(), [interopID](const std::pair<string, string>& e) { return e.first == interopID; })) {
+        _equivalents.emplace_back(interopID, name);
+    }
+
+    return name;
+#else
+    (void)interopID;
+
+    return string();
+#endif
+}
+
+#ifdef OFX_IO_USING_OCIO
 
 void
 GenericOCIO::processingColorspaces(const OCIO::ConstConfigRcPtr& config,

@@ -364,6 +364,9 @@ protected:
     static double getRenderTime();
 
 private:
+    // sets the persistent message to getPersistentWarning(filename, time), or clears it if there is none
+    void setOrClearPersistentWarning(const std::string& filename, double time);
+
     /**
      * @brief Called when the input image/video file changed.
      *
@@ -389,6 +392,13 @@ private:
                                          OFX::PixelComponentEnum* components,
                                          int* componentCount)
         = 0;
+
+    /**
+     * @brief Override to return a warning about the file, which render() and a file change set as the persistent
+     * message instead of clearing it (e.g. ReadOIIO: the colorspace of the file is not converted). Called on the main
+     * thread and on render threads. Default: none.
+     **/
+    virtual std::string getPersistentWarning(const std::string& /*filename*/, double /*time*/) const { return std::string(); }
 
     /**
      * @brief Override to clear any cache you may have.

@@ -33,6 +33,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory> // std::unique_ptr
+#include <mutex>
 #include <new> // std::bad_alloc
 #include <optional>
 #include <set>
@@ -466,7 +467,23 @@ private:
     // indexes of the subimages in it (see getSpecsFromImageInput()).
     void getSpecs(const string& filename, vector<ImageSpec>* subimages, string* error = 0, std::unique_ptr<ImageInput>* openImage = nullptr, vector<int>* fileSubimages = nullptr) const;
 
-    void guessColorspace(const string& filename, const ImageSpec& imagespec, string* colorspace) const;
+    // the Input Colorspace guessed for a file
+    struct ColorspaceGuess {
+        string colorspace; // (defaultColorspace if there is no better guess)
+        // the oiio:ColorSpace of the file if the config has no equivalent of it (colorspace is then a guess, and the
+        // colors of the file are not converted from its colorspace), else empty
+        string unconverted;
+    };
+    ColorspaceGuess guessColorspace(const string& filename, const ImageSpec& imagespec, const string& defaultColorspace) const;
+    // the warning that the colors of the file are not converted from its colorspace, while the Input Colorspace is
+    // the guess and not one that the user set (GenericReader sets it after a render or a file change)
+    virtual string getPersistentWarning(const string& filename, double time) const OVERRIDE FINAL;
+    // what guessColorspace() reads (colorspaceSpec()) of the first subimage of the file that
+    // getFrameBoundsAndMipmapLevel() read last, for getPersistentWarning(), under _lastSpecMutex: the region of
+    // definition, which comes before each render, reads the full-resolution file (also with a proxy file)
+    mutable std::mutex _lastSpecMutex;
+    mutable string _lastSpecFilename;
+    mutable ImageSpec _lastSpec;
 
     /// This may warn the user if some views do not exist in the project
 
@@ -1093,13 +1110,88 @@ colorSpaceFromBitDepth(const string& filename,
     }
 }
 
-void
+// What guessColorspace() reads of a spec: its format, number of channels, and colorspace attributes (not the
+// other metadata, e.g. an ICC profile or EXIF, which can be large), for the spec that
+// getFrameBoundsAndMipmapLevel() keeps
+static ImageSpec
+colorspaceSpec(const ImageSpec& spec)
+{
+    ImageSpec slim(spec.format);
+    slim.nchannels = spec.nchannels;
+    for (const char* name : { "oiio:ColorSpace", "photoshop:ICCProfile", "oiio:Gamma" }) {
+        if (const ParamValue* value = spec.find_attribute(name)) {
+            slim.extra_attribs.push_back(*value);
+        }
+    }
+
+    return slim;
+}
+
+// The warning for a file whose colorspace fileColorspace is not in the OCIO config (#644): it is read as colorspace
+static string
+unconvertedColorspaceWarning(const string& fileColorspace,
+                             const string& colorspace)
+{
+    return "The colorspace of the file, " + fileColorspace + ", is not in the OCIO config: its colors are read as "
+        + colorspace + ", without conversion (e.g. of their primaries). Use an OCIO config that has it, or set the Input "
+        + "Colorspace.";
+}
+
+string
+ReadOIIOPlugin::getPersistentWarning(const string& filename,
+                                     double time) const
+{
+#ifdef OFX_IO_USING_OCIO
+    if (_inputSpaceSet->getValue()) {
+        // (the user set the Input Colorspace)
+        return string();
+    }
+    ImageSpec spec;
+    {
+        std::lock_guard<std::mutex> lock(_lastSpecMutex);
+        if (_lastSpecFilename == filename) {
+            spec = _lastSpec;
+        }
+    }
+    if (spec.nchannels == 0) {
+        vector<ImageSpec> subimages;
+        getSpecs(filename, &subimages);
+        if (subimages.empty()) {
+            return string();
+        }
+        spec = subimages[0];
+    }
+    string defaultColorspace;
+    _ocio->getInputColorspaceDefault(defaultColorspace);
+    const ColorspaceGuess guess = guessColorspace(filename, spec, defaultColorspace);
+    if (guess.unconverted.empty()) {
+        return string();
+    }
+    string inputSpace;
+    _ocio->getInputColorspaceAtTime(time, inputSpace);
+    if (inputSpace != guess.colorspace) {
+        // (not the guess: e.g. the colorspace in the file name, see GenericReaderPlugin::changedFilename())
+        return string();
+    }
+
+    return unconvertedColorspaceWarning(guess.unconverted, guess.colorspace);
+#else
+    (void)filename;
+    (void)time;
+
+    return string();
+#endif
+}
+
+ReadOIIOPlugin::ColorspaceGuess
 ReadOIIOPlugin::guessColorspace(const string& filename,
                                 const ImageSpec& imagespec,
-                                string* colorspace) const
+                                const string& defaultColorspace) const
 {
+    ColorspaceGuess guess { defaultColorspace, string() };
     /// find-out the image color-space
     const ParamValue* colorSpaceValue = imagespec.find_attribute("oiio:ColorSpace", TypeDesc::STRING);
+    const string fileColorspace = colorSpaceValue ? colorSpaceValue->get_string() : string();
     const ParamValue* photoshopICCProfileValue = imagespec.find_attribute("photoshop:ICCProfile", TypeDesc::STRING);
 
     // photoshop:ICCProfile: "HDTV (Rec. 709)"
@@ -1113,13 +1205,24 @@ ReadOIIOPlugin::guessColorspace(const string& filename,
     const char* colorSpaceStr = NULL;
     float gamma = imagespec.get_float_attribute("oiio:Gamma");
     if (colorSpaceValue) {
-        colorSpaceStr = *(const char**)colorSpaceValue->data();
+        colorSpaceStr = fileColorspace.c_str();
         // OpenImageIO 3 names the color spaces with the color interop IDs (e.g. srgb_rec709_scene), OpenImageIO 2
         // with sRGB, Linear, GammaCorrected (and oiio:Gamma), AdobeRGB...: map the usual ones to the latter, which
         // are mapped to the color spaces of the usual OCIO configs below, unless the config has them
         bool hasIt = false;
 #ifdef OFX_IO_USING_OCIO
         hasIt = colorSpaceStr && ocio->hasColorspace(colorSpaceStr);
+        if (colorSpaceStr && !hasIt) {
+            // a config without that name, alias or role, but with the same colorspace (#644): e.g. lin_p3d65_scene,
+            // the HDR image of an Ultra HDR JPEG file, or srgb_rec709_scene, an 8-bit file of OpenImageIO 3, in a
+            // config of OCIO 2 colorspaces ("Linear P3-D65", "sRGB - Texture")
+            const string equivalent = ocio->equivalentColorspace(colorSpaceStr);
+            if (!equivalent.empty()) {
+                guess.colorspace = equivalent;
+
+                return guess;
+            }
+        }
 #endif
         if (colorSpaceStr && !hasIt) {
             const string cs = colorSpaceStr;
@@ -1136,8 +1239,10 @@ ReadOIIOPlugin::guessColorspace(const string& filename,
                 gamma = ((cs[1] - '0') * 10 + (cs[2] - '0')) / 10.f;
             } else if ((cs != "sRGB") && (cs != "Linear") && (cs != "GammaCorrected") && (cs != "AdobeRGB")
                        && (cs != "Rec709") && (cs != "KodakLog")) {
-                // another name that is not in the config (e.g. lin_ap1_scene, lin_rec2020_scene, srgb_p3d65_display,
-                // pq_rec2020_display): guess from the bit depth below, as for a file without a color space
+                // another name that the config has no equivalent of (e.g. lin_p3d65_scene or lin_rec2020_scene in a
+                // config of OCIO 1 colorspaces, pq_rec2020_display): guess from the bit depth below, as for a file
+                // without a color space, and warn that its colors are not converted (#644)
+                guess.unconverted = cs;
                 colorSpaceStr = NULL;
             }
         }
@@ -1175,7 +1280,7 @@ ReadOIIOPlugin::guessColorspace(const string& filename,
 #ifdef OFX_IO_USING_OCIO
                 if (ocio->hasColorspace("Gamma1.8")) {
                     // nuke-default
-                    *colorspace = "Gamma1.8";
+                    guess.colorspace = "Gamma1.8";
                     colorSpaceStr = NULL;
                 }
 #endif
@@ -1183,15 +1288,15 @@ ReadOIIOPlugin::guessColorspace(const string& filename,
 #ifdef OFX_IO_USING_OCIO
                 if (ocio->hasColorspace("Gamma2.2")) {
                     // nuke-default
-                    *colorspace = "Gamma2.2";
+                    guess.colorspace = "Gamma2.2";
                     colorSpaceStr = NULL;
                 } else if (ocio->hasColorspace("VD16")) {
                     // VD16 in blender
-                    *colorspace = "VD16";
+                    guess.colorspace = "VD16";
                     colorSpaceStr = NULL;
                 } else if (ocio->hasColorspace("vd16")) {
                     // vd16 in spi-anim and spi-vfx
-                    *colorspace = "vd16";
+                    guess.colorspace = "vd16";
                     colorSpaceStr = NULL;
                 } else
 #endif
@@ -1201,6 +1306,14 @@ ReadOIIOPlugin::guessColorspace(const string& filename,
             }
             if (colorSpaceStr && !strcmp(colorSpaceStr, "GammaCorrected")) {
                 // another gamma (e.g. 2.4), or no Gamma1.8 color space in the config: guess from the bit depth
+                if (fileColorspace == "GammaCorrected") {
+                    // (OpenImageIO 2: the gamma is oiio:Gamma)
+                    std::ostringstream oss;
+                    oss << fileColorspace << " (gamma " << gamma << ')';
+                    guess.unconverted = oss.str();
+                } else {
+                    guess.unconverted = fileColorspace;
+                }
                 colorSpaceStr = colorSpaceFromBitDepth(filename, imagespec);
             }
         }
@@ -1208,142 +1321,147 @@ ReadOIIOPlugin::guessColorspace(const string& filename,
         if (colorSpaceStr && !strcmp(colorSpaceStr, "sRGB")) {
             if (ocio->hasColorspace("sRGB")) {
                 // nuke-default, blender, natron
-                *colorspace = "sRGB";
+                guess.colorspace = "sRGB";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("sRGB D65")) {
                 // blender-cycles
-                *colorspace = "sRGB D65";
+                guess.colorspace = "sRGB D65";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("sRGB (D60 sim.)")) {
                 // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
-                *colorspace = "sRGB (D60 sim.)";
+                guess.colorspace = "sRGB (D60 sim.)";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("out_srgbd60sim")) {
                 // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
-                *colorspace = "out_srgbd60sim";
+                guess.colorspace = "out_srgbd60sim";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("rrt_Gamma2.2")) {
                 // rrt_Gamma2.2 in aces 0.7.1
-                *colorspace = "rrt_Gamma2.2";
+                guess.colorspace = "rrt_Gamma2.2";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("rrt_srgb")) {
                 // rrt_srgb in aces 0.1.1
-                *colorspace = "rrt_srgb";
+                guess.colorspace = "rrt_srgb";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("srgb8")) {
                 // srgb8 in spi-vfx
-                *colorspace = "srgb8";
+                guess.colorspace = "srgb8";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("Gamma2.2")) {
                 // nuke-default
-                *colorspace = "Gamma2.2";
+                guess.colorspace = "Gamma2.2";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("srgb8")) {
                 // srgb8 in spi-vfx
-                *colorspace = "srgb8";
+                guess.colorspace = "srgb8";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("vd16")) {
                 // vd16 in spi-anim
-                *colorspace = "vd16";
+                guess.colorspace = "vd16";
                 colorSpaceStr = NULL;
             }
         }
         if (colorSpaceStr && !strcmp(colorSpaceStr, "AdobeRGB")) {
             if (ocio->hasColorspace("AdobeRGB")) {
                 // natron
-                *colorspace = "AdobeRGB";
+                guess.colorspace = "AdobeRGB";
                 colorSpaceStr = NULL;
             }
         }
         if (colorSpaceStr && !strcmp(colorSpaceStr, "Rec709")) {
             if (ocio->hasColorspace("Rec709")) {
                 // nuke-default
-                *colorspace = "Rec709";
+                guess.colorspace = "Rec709";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("nuke_rec709")) {
                 // blender
-                *colorspace = "nuke_rec709";
+                guess.colorspace = "nuke_rec709";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("Rec 709 Curve")) {
                 // natron
-                *colorspace = "Rec 709 Curve";
+                guess.colorspace = "Rec 709 Curve";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("Rec.709 - Full")) {
                 // out_rec709full or "Rec.709 - Full" in aces 1.0.0
-                *colorspace = "Rec.709 - Full";
+                guess.colorspace = "Rec.709 - Full";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("out_rec709full")) {
                 // out_rec709full or "Rec.709 - Full" in aces 1.0.0
-                *colorspace = "out_rec709full";
+                guess.colorspace = "out_rec709full";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("rrt_rec709_full_100nits")) {
                 // rrt_rec709_full_100nits in aces 0.7.1
-                *colorspace = "rrt_rec709_full_100nits";
+                guess.colorspace = "rrt_rec709_full_100nits";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("rrt_rec709")) {
                 // rrt_rec709 in aces 0.1.1
-                *colorspace = "rrt_rec709";
+                guess.colorspace = "rrt_rec709";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("hd10")) {
                 // hd10 in spi-anim and spi-vfx
-                *colorspace = "hd10";
+                guess.colorspace = "hd10";
                 colorSpaceStr = NULL;
             }
         }
         if (colorSpaceStr && !strcmp(colorSpaceStr, "KodakLog")) {
             if (ocio->hasColorspace("Cineon")) {
                 // Cineon in nuke-default
-                *colorspace = "Cineon";
+                guess.colorspace = "Cineon";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("Cineon Log Curve")) {
                 // Curves/Cineon Log Curve in natron
-                *colorspace = "Cineon Log Curve";
+                guess.colorspace = "Cineon Log Curve";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("REDlogFilm")) {
                 // REDlogFilm in aces 1.0.0
-                *colorspace = "REDlogFilm";
+                guess.colorspace = "REDlogFilm";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("cineon")) {
                 // cineon in aces 0.7.1
-                *colorspace = "cineon";
+                guess.colorspace = "cineon";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("adx10")) {
                 // adx10 in aces 0.1.1
-                *colorspace = "adx10";
+                guess.colorspace = "adx10";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("lg10")) {
                 // lg10 in spi-vfx
-                *colorspace = "lg10";
+                guess.colorspace = "lg10";
                 colorSpaceStr = NULL;
             } else if (ocio->hasColorspace("lm10")) {
                 // lm10 in spi-anim
-                *colorspace = "lm10";
+                guess.colorspace = "lm10";
                 colorSpaceStr = NULL;
             } else {
-                *colorspace = OCIO::ROLE_COMPOSITING_LOG;
+                guess.colorspace = OCIO::ROLE_COMPOSITING_LOG;
                 colorSpaceStr = NULL;
             }
         }
         if (colorSpaceStr && !strcmp(colorSpaceStr, "Linear")) {
-            *colorspace = OCIO::ROLE_SCENE_LINEAR;
+            guess.colorspace = OCIO::ROLE_SCENE_LINEAR;
             colorSpaceStr = NULL;
             // lnf in spi-vfx
         }
         if (colorSpaceStr && ocio->hasColorspace(colorSpaceStr)) {
             // maybe we're lucky
-            *colorspace = colorSpaceStr;
+            guess.colorspace = colorSpaceStr;
             colorSpaceStr = NULL;
         }
         if (colorSpaceStr) {
             // unknown color-space: keep the default one (a color space that is not in the config would make
             // rendering fail)
+            if (colorSpaceValue) {
+                guess.unconverted = fileColorspace;
+            }
             colorSpaceStr = NULL;
         }
 #endif // OFX_IO_USING_OCIO
     }
     if (colorSpaceStr) {
-        *colorspace = colorSpaceStr;
+        guess.colorspace = colorSpaceStr;
     }
+
+    return guess;
 } // ReadOIIOPlugin::guessColorspace
 
 /**
@@ -1383,7 +1501,9 @@ ReadOIIOPlugin::guessParamsFromFilename(const string& filename,
         return false;
     }
 
-    guessColorspace(filename, subimages[0], colorspace);
+    // (the warning that the colors are not converted, if any, is set once GenericReader has set the Input Colorspace,
+    // see getPersistentWarning())
+    *colorspace = guessColorspace(filename, subimages[0], *colorspace).colorspace;
 
     ViewsLayersMap layersMap;
     LayersUnionVect layersUnion;
@@ -2915,6 +3035,12 @@ ReadOIIOPlugin::getFrameBoundsAndMipmapLevel(const string& filename,
     std::unique_ptr<ImageInput> img;
     vector<int> fileSubimages;
     getSpecs(filename, &specs, nullptr, (level > 0) ? &img : nullptr, &fileSubimages);
+    if (!specs.empty()) {
+        const ImageSpec spec = colorspaceSpec(specs[0]);
+        std::lock_guard<std::mutex> lock(_lastSpecMutex);
+        _lastSpecFilename = filename;
+        _lastSpec = spec;
+    }
 
     bool offsetNegativeDisplayWindow;
     _offsetNegativeDispWindow->getValue(offsetNegativeDisplayWindow);
