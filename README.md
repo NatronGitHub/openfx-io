@@ -81,7 +81,11 @@ on Windows with [MSYS2](https://www.msys2.org) [UCRT64](https://www.msys2.org/do
 [Xcode](https://developer.apple.com/xcode/)'s clang and [MacPorts](https://www.macports.org). It is the reference for the
 packages to install and the commands to run on each platform. It builds with [CMake](https://cmake.org) and tests with
 [`ctest`](https://cmake.org/cmake/help/latest/manual/ctest.1.html): a Release C++17 build on every push to master,
-`RB-*` and tags, and on pull requests once they are ready for review (draft pull requests run no CI). Weekly (on
+`RB-*` and tags, and on pull requests once they are ready for review (draft pull requests run no CI). A pull
+request labelled `ci:skip` (the local tier of the
+[Maintainer Guide](https://natron.readthedocs.io/en/rb-2.6/maintainers/guidelines.html#ci-and-packages), tested
+locally and on Linux) runs only the Windows job; set the label before marking it ready, since a label change starts no
+run. Pushes, tags, weekly and manual runs ignore the label. Weekly (on
 Saturdays) and on demand, it also builds a Debug C++20 variant, with the same tests. The weekly run builds on Linux,
 Windows and macOS every week, since Ubuntu's updates, MSYS2 and MacPorts move. Natron's testing bundles are built
 with Natron's prebuilt SDKs, except the one for hosts built on Ubuntu 24.04 (see [Natron's testing
@@ -319,8 +323,9 @@ SDK of the platform:
   Ubuntu 24.04's libpng 1.6.43 lacks, and its FFmpeg's librsvg needs `FcConfigSetDefaultSubstitute`, which Ubuntu
   24.04's fontconfig 2.15 lacks). So this bundle
   is built on `ubuntu-24.04` against Ubuntu's libraries, which it carries as Ubuntu's own files, with FFmpeg 9,
-  OpenColorIO and OpenImageIO, which Ubuntu 24.04 has too old, built from source at the versions and with the
-  patches of Natron's Linux SDK ([`ubuntu24_libs_build.sh`](.github/workflows/ubuntu24_libs_build.sh)), and
+  OpenColorIO and OpenImageIO, which Ubuntu 24.04 has too old, built from source
+  ([`ubuntu24_libs_build.sh`](.github/workflows/ubuntu24_libs_build.sh): FFmpeg 9.0.2 with the FFmpeg patches of
+  Natron's Linux SDK, OpenColorIO 2.6.0, OpenImageIO 3.1.17.0; the SDK has FFmpeg 9.1 and OpenImageIO 3.2.3), and
   SeExpr 2.11. It differs from the `rocky9` bundle in its other libraries, which are Ubuntu 24.04's: FFmpeg has all
   the SDK's external libraries except librsvg, libharfbuzz and libtheora (no SVG decoding, no drawtext filter, which
   the plug-ins don't use, and no Theora encoder: Ubuntu's libtheora links cairo), OpenEXR is 3.1 (no HTJ2K compression) and LibRaw 0.21 (fewer cameras than 0.22), and OpenImageIO reads
