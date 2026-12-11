@@ -1859,13 +1859,30 @@ GenericReaderPlugin::render(const RenderArguments& args)
     }
 
     OfxRectI renderWindowFullRes, renderWindowNotRounded;
-    OfxRectI frameBounds, format;
+    OfxRectI frameBounds = { 0, 0, 0, 0 }, format = { 0, 0, 0, 0 };
     double par = 1.;
-    int tile_width, tile_height;
+    int tile_width = 0, tile_height = 0;
     string error;
 
-    /// if the plug-in doesn't support tiles, just render the full rod
-    bool success = getFrameBounds(filename, sequenceTime, args.renderView, &frameBounds, &format, &par, &error, &tile_width, &tile_height);
+    // A file that stores or decodes reduced resolutions (#73): the MIP level of the file that the reader can read at
+    // the render scale (at most downscaleLevels), found along with the frame bounds
+    const unsigned int wantedFileLevel = (kSupportsRenderScale && !resample && !readsProxy && (downscaleLevels > 0)) ? (unsigned int)downscaleLevels : 0;
+    unsigned int fileLevel = 0;
+    // the frame bounds, and fileLevel (0 if clampProxyFrameBounds() changed the bounds the level was found for)
+    const auto getFrameBoundsAndLevel = [&]() {
+        if (!getFrameBoundsAndMipmapLevel(filename, sequenceTime, args.renderView, wantedFileLevel, &frameBounds, &format, &par, &error, &tile_width, &tile_height, &fileLevel)) {
+            return false;
+        }
+        const OfxRectI readerBounds = frameBounds;
+        clampProxyFrameBounds(downscaleLevels, &frameBounds);
+        if ((frameBounds.x1 != readerBounds.x1) || (frameBounds.y1 != readerBounds.y1) || (frameBounds.x2 != readerBounds.x2) || (frameBounds.y2 != readerBounds.y2)) {
+            fileLevel = 0;
+        }
+        fileLevel = (std::min)(fileLevel, wantedFileLevel);
+
+        return true;
+    };
+    bool success = getFrameBoundsAndLevel();
     /// We shouldve checked above for any failure, now this is too late.
     if (!success) {
         setPersistentMessage(Message::eMessageError, "", error);
@@ -1873,7 +1890,6 @@ GenericReaderPlugin::render(const RenderArguments& args)
 
         return;
     }
-    clampProxyFrameBounds(downscaleLevels, &frameBounds);
 
     // The render window, in the frame bounds (at the render scale, the smallest enclosing rectangle). It is not in
     // them if the file changed since the host got the RoD (a reader may update its cached frame bounds when it reads
@@ -1918,14 +1934,13 @@ GenericReaderPlugin::render(const RenderArguments& args)
             && ((hostWindow.x1 < frameWindow.x1) || (hostWindow.y1 < frameWindow.y1) || (hostWindow.x2 > frameWindow.x2) || (hostWindow.y2 > frameWindow.y2))
             && refreshFrameBounds(filename, sequenceTime, args.renderView)) {
             // the reader's cached frame bounds were older than the file: get the new ones
-            success = getFrameBounds(filename, sequenceTime, args.renderView, &frameBounds, &format, &par, &error, &tile_width, &tile_height);
+            success = getFrameBoundsAndLevel();
             if (!success) {
                 setPersistentMessage(Message::eMessageError, "", error);
                 throwSuiteStatusException(kOfxStatFailed);
 
                 return;
             }
-            clampProxyFrameBounds(downscaleLevels, &frameBounds);
             frameWindow = scaledFrameBounds();
         }
         if (readsProxy) {
@@ -1947,15 +1962,12 @@ GenericReaderPlugin::render(const RenderArguments& args)
         }
     }
 
-    // A tiled file that stores reduced resolutions (#73): read the MIP level the reader can, and halve only what is
-    // left. From here on, frameBounds and renderWindowFullRes are in the pixel coordinates of that level.
-    unsigned int fileLevel = 0;
-    if (kSupportsRenderScale && !resample && !readsProxy && (downscaleLevels > 0) && (tile_width > 0) && (tile_height > 0)) {
-        fileLevel = (std::min)(getMipmapLevel(filename, sequenceTime, args.renderView, frameBounds, (unsigned int)downscaleLevels), (unsigned int)downscaleLevels);
-        if (fileLevel > 0) {
-            frameBounds = Coords::downscalePowerOfTwoSmallestEnclosing(frameBounds, fileLevel);
-            downscaleLevels -= (int)fileLevel;
-        }
+    // A file that stores or decodes reduced resolutions (#73): read the MIP level the reader can (fileLevel, from
+    // getFrameBoundsAndMipmapLevel()), and halve only what is left. From here on, frameBounds and renderWindowFullRes
+    // are in the pixel coordinates of that level.
+    if (fileLevel > 0) {
+        frameBounds = Coords::downscalePowerOfTwoSmallestEnclosing(frameBounds, fileLevel);
+        downscaleLevels -= (int)fileLevel;
     }
     if (resample) {
         renderWindowFullRes = unscaleSmallestEnclosing(renderWindow, args.renderScale);

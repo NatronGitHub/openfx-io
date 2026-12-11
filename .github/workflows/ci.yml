@@ -1122,7 +1122,8 @@ jobs:
           grep -q -E '^ffmpeg version n?9\.' "$RUNNER_TEMP/ffmpeg-version.txt" || { echo "::error::the SDK's FFmpeg is not FFmpeg 9"; exit 1; }
           # The prefixes of Natron's GPL builds (tools/jenkins/build-plugins.sh). BUILD_EXAMPLE_HOSTS: openfx's C++
           # hostDemo (not built by default: openfx is EXCLUDE_FROM_ALL), and io_verify_plugin_loads, for the checks
-          # below. The tests are built too (with FFmpeg 9), but only the load checks of ctest run here.
+          # below. The tests are built too (with FFmpeg 9), but only the load checks of ctest run here, and the reduced
+          # resolutions of test-reader-window.
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME="$SDK_HOME" \
             -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PATH/lib/pkgconfig" -DCMAKE_PREFIX_PATH="$LIBRAW_PATH;$FFMPEG_PATH;$SDK_HOME" \
             -DCMAKE_INSTALL_PREFIX="$PWD" -DPLUGIN_INSTALLDIR=Bundle -DBUILD_EXAMPLE_HOSTS=ON -DOFX_IO_SDK_RPATH=ON
@@ -1135,6 +1136,16 @@ jobs:
         run: |
           . "$SDK_HOME/natron-sdk-env.sh"
           ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons)$'
+      - name: ReadOIIO's reduced resolutions with the SDK's OpenImageIO (ctest test-reader-window)
+        # (#73) the SDK's OpenImageIO has Natron's patches (NatronGitHub/Natron#2622): with the oiio:ReducedResolutions
+        # hint, it decodes the JPEG 2000, JPEG and RAW reduced resolutions as MIP levels, which the stock OpenImageIO of
+        # the PR jobs doesn't. Strict: a file without them fails. (The macOS SDK and windows-natron's NATRON_CI_COMMIT
+        # predate the patches.)
+        shell: scl enable gcc-toolset-14 -- bash -eo pipefail {0}
+        run: |
+          . "$SDK_HOME/natron-sdk-env.sh"
+          READER_WINDOW_ONLY="reduced resolutions" READER_WINDOW_REQUIRE_REDUCED=1 \
+            ctest --test-dir build --output-on-failure --no-tests=error -R '^test-reader-window$'
       - name: Load the build-tree and installed IO.ofx without LD_LIBRARY_PATH (OFX_IO_SDK_RPATH)
         run: |
           # The SDK's directories are implicit link directories (natron-sdk-env.sh's LIBRARY_PATH makes GCC pass them

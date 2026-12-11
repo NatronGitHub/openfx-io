@@ -15,8 +15,9 @@
  *    support render scale (decode() always reads full-resolution pixels), so that
  *    GenericReader halves the image once per level (scalePixelData, buildMipMapLevel).
  *    Before the fix, level 2 or more dereferenced a null temporary buffer.
- *  - getMipmapLevel() (#73): a reader whose tiled file has MIP levels 1 and 2 gets the render scale of the level and
- *    windows in its coordinates; the output is the level, halved beyond the last level; not asked for an untiled file.
+ *  - getFrameBoundsAndMipmapLevel() (#73): a reader whose file (tiled or not) has MIP levels 1 and 2 gets the render
+ *    scale of the level and windows in its coordinates; the output is the level, halved beyond the last level; the
+ *    hook is called once per render, asked for a level only at scales below 1.
  *  - refreshFrameBounds() (#163) is only called when the part of the render window in the host's RoD is out of the
  *    frame bounds, not for a render window larger than an up-to-date RoD (e.g. a display window); also for a RoD one
  *    pixel larger than frame bounds at 1920 pixels, and near INT_MAX and INT_MIN (#532).
@@ -148,7 +149,7 @@ struct MipmapContent {
     int tileWidth = 0; // the tile size that getFrameBounds() returns (0: no tiles)
     int tileHeight = 0;
     bool tilesBottomUp = false; // isTileOrientationTopDown() returns false (the tiles start at the bottom edge)
-    // MIP levels (#73): the levels 1 to fileLevels that getMipmapLevel() reports, the frame bounds at that level
+    // MIP levels (#73): the levels 1 to fileLevels that getFrameBoundsAndMipmapLevel() reports, the frame bounds at that level
     // (bounds must be on multiples of 2^fileLevels); levelValue gives their pixels, at (i, j) from the top left
     unsigned int fileLevels = 0;
     std::function<float(unsigned int level, int i, int j, int c)> levelValue;
@@ -193,7 +194,8 @@ public:
     std::vector<std::pair<std::string, double>> frameBoundsCalls;
     // refreshFrameBounds() calls
     int refreshCalls = 0;
-    // getMipmapLevel() calls
+    // getFrameBoundsAndMipmapLevel() calls: all, and those that ask for a level (level > 0)
+    int frameBoundsAndLevelCalls = 0;
     int mipmapLevelCalls = 0;
     // called from decode(), after recording
     std::function<void()> onDecode;
@@ -267,7 +269,7 @@ private:
             return;
         }
         if (_content && (renderScale.x < 1.)) {
-            // a MIP level (#73, getMipmapLevel()): its pixels in the render window, black elsewhere
+            // a MIP level (#73, getFrameBoundsAndMipmapLevel()): its pixels in the render window, black elsewhere
             const unsigned int level = getLevelFromScale(renderScale.x);
             const OfxRectI lb = levelBounds(level);
             OfxRectI window;
@@ -361,11 +363,13 @@ private:
     // the data window of the MIP level `level` (see MipmapContent::fileLevels)
     OfxRectI levelBounds(unsigned int level) const { return Coords::downscalePowerOfTwoSmallestEnclosing(_content->bounds, level); }
 
-    virtual unsigned int getMipmapLevel(const std::string& /*filename*/, OfxTime /*time*/, int /*view*/, const OfxRectI& /*frameBounds*/, unsigned int level) OVERRIDE FINAL
+    virtual bool getFrameBoundsAndMipmapLevel(const std::string& filename, OfxTime time, int view, unsigned int level, OfxRectI* bounds, OfxRectI* format, double* par, std::string* error, int* tile_width, int* tile_height, unsigned int* fileLevel) OVERRIDE FINAL
     {
-        ++mipmapLevelCalls;
+        ++frameBoundsAndLevelCalls;
+        mipmapLevelCalls += (level > 0) ? 1 : 0;
+        *fileLevel = (_content && (_content->fileLevels > 0)) ? (std::min)(level, _content->fileLevels) : 0;
 
-        return (_content && (_content->fileLevels > 0)) ? (std::min)(level, _content->fileLevels) : 0;
+        return getFrameBounds(filename, time, view, bounds, format, par, error, tile_width, tile_height);
     }
 
     virtual bool guessParamsFromFilename(const std::string& /*filename*/, std::string* colorspace, PreMultiplicationEnum* filePremult, PixelComponentEnum* components, int* componentCount) OVERRIDE FINAL
@@ -2442,13 +2446,16 @@ testMipmap(OfxPlugin* pMipmap, const std::string& still)
     }
 }
 
-// The MIP level hook (#73): a reader whose file has MIP levels 1 and 2 (GenericReaderPlugin::getMipmapLevel()), at
-// render scales 1/2, 1/4 and 1/8. decode() gets the render scale of the level (1/2, 1/4, then 1/4 again) and a window
-// in its pixel coordinates; the output is the level's pixels, halved once at scale 1/8 with GenericReader's 2x2 box.
-// Also for a render window of the bottom right pixel only, and at scale 1 (level 0). The hook is called only for a
-// file that getFrameBounds() reports tiled: without tiles, the same reader is not asked, and level 0 is halved.
+// The MIP level hook (#73): a reader whose file has MIP levels 1 and 2
+// (GenericReaderPlugin::getFrameBoundsAndMipmapLevel()), at render scales 1/2, 1/4 and 1/8. decode() gets the render
+// scale of the level (1/2, 1/4, then 1/4 again) and a window in its pixel coordinates; the output is the level's
+// pixels, halved once at scale 1/8 with GenericReader's 2x2 box. Also for a render window of the bottom right pixel
+// only, and at scale 1 (level 0). The same for a file that getFrameBounds() reports tiled or not (untiled files with
+// levels: DDS, JPEG 2000, JPEG, RAW). Each render calls the hook once (it gives the frame bounds too, so that the
+// reader opens the file once), asking for a level only at scales below 1. No level is read for frame bounds that
+// GenericReader clamps (on kOfxFlagInfiniteMax), or for a proxy file (proxy is its name, an existing file).
 void
-testMipmapLevels(OfxPlugin* pMipmap, const std::string& still)
+testMipmapLevels(OfxPlugin* pMipmap, const std::string& still, const std::string& proxy)
 {
     std::printf("==== render scale 1/2, 1/4, 1/8 with a reader that reads MIP levels (#73) ====\n");
     const float kFill = -7.f;
@@ -2464,7 +2471,7 @@ testMipmapLevels(OfxPlugin* pMipmap, const std::string& still)
             };
             gMipmapContent.tileWidth = gMipmapContent.tileHeight = tiled ? 4 : 0;
             for (unsigned int level = 0; level <= 3; ++level) {
-                const unsigned int m = tiled ? (std::min)(level, 2u) : 0; // the level read
+                const unsigned int m = (std::min)(level, 2u); // the level read
                 // the expected image: level m, halved level - m times
                 const OfxRectI lb = Coords::downscalePowerOfTwoSmallestEnclosing(frame, m);
                 MipmapContent levelContent;
@@ -2493,7 +2500,8 @@ testMipmapLevels(OfxPlugin* pMipmap, const std::string& still)
                     }
                     check(rod.x1 == frame.x1 && rod.y1 == frame.y1 && rod.x2 == frame.x2 && rod.y2 == frame.y2,
                           "%s: the RoD (%g,%g)-(%g,%g) is the full-resolution frame bounds", what, rod.x1, rod.y1, rod.x2, rod.y2);
-                    check((r.plugin->mipmapLevelCalls > 0) == (tiled && (level > 0)), "%s: getMipmapLevel() called %d times", what, r.plugin->mipmapLevelCalls);
+                    check((r.plugin->frameBoundsAndLevelCalls == 1) && (r.plugin->mipmapLevelCalls == ((level > 0) ? 1 : 0)),
+                          "%s: getFrameBoundsAndMipmapLevel() called %d times, %d for a level", what, r.plugin->frameBoundsAndLevelCalls, r.plugin->mipmapLevelCalls);
                     const double s = 1. / (1 << m);
                     const bool decodeOk = (r.plugin->records.size() == 1) && (r.plugin->records[0].renderScale.x == s) && (r.plugin->records[0].renderScale.y == s);
                     check(decodeOk, "%s: decode() called once, at the scale of level %u", what, m);
@@ -2513,6 +2521,54 @@ testMipmapLevels(OfxPlugin* pMipmap, const std::string& still)
                     check(bad == 0, "%s: the pixels of level %u%s, the window only (%d mismatches)", what, m, (m < level) ? ", halved" : "", bad);
                 }
             }
+        }
+    }
+
+    // The level is not read when render() doesn't read the frame bounds that the reader found it for: bounds on
+    // kOfxFlagInfiniteMax, which clampProxyFrameBounds() moves one pixel inside (the hook is asked for level 1, and
+    // decode() gets scale 1), and a proxy file (proxyThreshold and originalProxyScale 1/2, rendered at 1/4: the proxy
+    // file is halved once, and the hook is not asked for a level).
+    {
+        const OfxRectI frame = { kOfxFlagInfiniteMax - 16, kOfxFlagInfiniteMax - 8, kOfxFlagInfiniteMax, kOfxFlagInfiniteMax };
+        gMipmapContent.bounds = frame;
+        gMipmapContent.value = [](int x, int y, int c) -> float { return (float)((x & 7) + (y & 3) + c); };
+        Reader r;
+        if (r.create(pMipmap, still)) {
+            const OfxRectI ob = { floorDivPot(frame.x1, 1), floorDivPot(frame.y1, 1), ceilDivPot(frame.x2, 1), ceilDivPot(frame.y2, 1) };
+            OfxRectD rod = { 0., 0., 0., 0. };
+            OfxRectI bounds = { 0, 0, 0, 0 };
+            std::fflush(stdout); // in case it crashes
+            const OfxStatus st = r.renderAtScale(1., 1, ob, kFill, &rod, &bounds, kFnOfxImagePlaneColour, &ob);
+            check(ok(st) && (r.plugin->mipmapLevelCalls == 1) && (r.plugin->records.size() == 1) && (r.plugin->records[0].renderScale.x == 1.),
+                  "frame bounds on kOfxFlagInfiniteMax, scale 1/2: render = %d, a level asked %d times, decode() at scale %g (1: level 0)", st,
+                  r.plugin->mipmapLevelCalls, r.plugin->records.empty() ? 0. : r.plugin->records[0].renderScale.x);
+        } else {
+            ++gFailures;
+        }
+    }
+    {
+        const OfxRectI frame = { 0, 0, 16, 8 };
+        gMipmapContent.bounds = frame;
+        gMipmapContent.value = [](int x, int y, int c) -> float { return (c == 3) ? 1.f : (float)(x + 2 * y + c); };
+        Reader r;
+        if (r.create(pMipmap, still)) {
+            setOverrideString(&r.ctx, kOfxImageEffectProxyParamName, proxy);
+            for (const char* name : { "proxyThreshold", "originalProxyScale" }) {
+                ParamRec& pr = r.ctx.params[name];
+                pr.hasOv = true;
+                pr.ov.d = { 0.5, 0.5 };
+            }
+            const OfxRectI ob = Coords::downscalePowerOfTwoSmallestEnclosing(frame, 2);
+            OfxRectD rod = { 0., 0., 0., 0. };
+            OfxRectI bounds = { 0, 0, 0, 0 };
+            const OfxStatus st = r.renderAtScale(1., 2, ob, kFill, &rod, &bounds);
+            const bool readProxy = !r.plugin->frameBoundsCalls.empty() && (r.plugin->frameBoundsCalls.back().first == proxy);
+            check(ok(st) && readProxy && (r.plugin->mipmapLevelCalls == 0) && (r.plugin->records.size() == 1) && (r.plugin->records[0].renderScale.x == 1.),
+                  "a proxy file, scale 1/4: render = %d, %s, a level asked %d times, decode() at scale %g (1: level 0)", st,
+                  readProxy ? "the proxy file read" : "the proxy file not read", r.plugin->mipmapLevelCalls,
+                  r.plugin->records.empty() ? 0. : r.plugin->records[0].renderScale.x);
+        } else {
+            ++gFailures;
         }
     }
     gMipmapContent.fileLevels = 0;
@@ -2573,7 +2629,7 @@ main(int argc, char** argv)
     testDecodePlane(pMultiPlanar, still, video);
     testOpaquePlanes(pMultiPlanar, still);
     testMipmap(pMipmap, still);
-    testMipmapLevels(pMipmap, still);
+    testMipmapLevels(pMipmap, still, big);
     testRefreshFrameBounds(pTiles, still);
     testRefreshFrameBoundsPar(pTiles, prefix);
     testRefreshFrameBoundsIntLimits(pTiles, still);

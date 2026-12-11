@@ -133,7 +133,7 @@ test-writer-int-ranges # GenericWriter and WriteFFmpeg with host values out of t
 test-readffmpeg-views-concurrent # ReadFFmpeg: concurrent renders of the views of a stereo movie get their own view (#291)
 test-readffmpeg-views-concurrent-tsan # the same with ThreadSanitizer
 test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs); a multiView attribute that is not an array of strings is ignored (#557); which subimages are layers, and their indexes in the file (#563)
-test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getMipmapLevel() hooks (#96, #163, #232, #73); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568)
+test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getFrameBoundsAndMipmapLevel() hooks (#96, #163, #232, #73); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568)
 test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457); the mask weight clamped in version 2, not in version 1
 test-ocio-filetransform # OCIOFileTransform's CCC Id param, with AddressSanitizer
 test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402); the mask clamp of each masked OCIO plug-in, in both versions
@@ -152,7 +152,7 @@ test-exr      # ReadEXR: pixels, data/display windows, UINT, truncated file, con
 test-exr-tsan # test-exr, built with ThreadSanitizer
 test-exr-ubsan # test-exr, built with UndefinedBehaviorSanitizer
 test-exr-tsan-debug # test-exr and test-reader-hooks, DEBUG builds with ThreadSanitizer
-test-reader-window # ReadOIIO, ReadPFM, ReadPNG: narrow render windows, render scales (1/2, 1/4, 0.75, 1/3, 0.5 x 0.75, 1 x 0.5, 2), rewritten files, ReadOIIO windows at the limits of int (#466, #485), ReadOIIO display window params shown for the formats with a display window (#335), ReadOIIO multi-resolution files at scales below 1, from their MIP levels (#73, #563, #566) (ASan, UBSan, guard pages); test-reader-window-multiplane: its 2-part EXR run in a Natron-like host, and 2-part MIP-mapped EXRs written with the OpenEXR API (both parts with levels, or only the first) read at scales below 1 (#73)
+test-reader-window # ReadOIIO, ReadPFM, ReadPNG: narrow render windows, render scales (1/2, 1/4, 0.75, 1/3, 0.5 x 0.75, 1 x 0.5, 2), rewritten files, ReadOIIO windows at the limits of int (#466, #485), ReadOIIO display window params shown for the formats with a display window (#335), ReadOIIO multi-resolution files at scales below 1, from their MIP levels (#73, #563, #566), and the reduced resolutions of JPEG, JPEG 2000 and HTJ2K files (#73) (ASan, UBSan, guard pages); test-reader-window-multiplane: its 2-part EXR run in a Natron-like host, and 2-part MIP-mapped EXRs written with the OpenEXR API (both parts with levels, or only the first) read at scales below 1 (#73)
 test-oiio-layer-menu # ReadOIIO: the output-layer menu rebuilt by a file change while renders and isIdentity run on other threads (#298); the pages of a pyramid or multi-page TIFF are not layers (#563)
 test-oiio-layer-menu-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-oiio-one-channel # ReadOIIO: files of one channel (and of a channel and alpha) by channel name, as the reference host (tests/nuke): A (alpha) is Alpha, R, G or B that color only, any other channel (Y, a grey TIFF, PNG, JPEG or PNM file, Z, mask) grey RGB, rendered as guessed, as RGBA and as Alpha; a one-channel layer next to another layer (Y and Z) read as its layer; grey TIFF files whose PhotometricInterpretation is MinIsWhite read inverted in 8, 16 and 32 bits (not their alpha), a floating-point one as it is; test-oiio-one-channel-multiplane: also the Output Layer menu, a layer picked in it (depth.Z: RGB), and a Read restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change), in a Natron-like host
@@ -1064,12 +1064,13 @@ host of `ofx_test_host.h`, linked with `GenericReader.cpp` and its dependencies 
   the output image) and 1/2 (in GenericReader's buffer): alpha is 1 only where `decode()` wrote the image (the window
   that `clipToFile()` returned, or the one it reported with `setDecodedWindow()`), and the rest of the render window
   is transparent black.
-* **MIP levels** (`getMipmapLevel()`, [#73](https://github.com/NatronGitHub/openfx-io/issues/73)): the mipmap test
-  reader reports MIP levels 1 and 2, the frame bounds at that level, with their own pixels; frame bounds of 16x8 at
-  (0,0) and at (4,4), rendered at scales 1, 1/2, 1/4 and 1/8, the whole RoD and the bottom right pixel only: `decode()`
-  gets the render scale of the level (1/4 at scale 1/8), the RoD is the full-resolution frame bounds, and the output is
-  the level's pixels, halved once at scale 1/8 (the 2x2 box cut by the edges). Without tiles (`getFrameBounds()`
-  reports none), the hook is not called, and level 0 is halved.
+* **MIP levels** (`getFrameBoundsAndMipmapLevel()`, [#73](https://github.com/NatronGitHub/openfx-io/issues/73)): the
+  mipmap test reader reports MIP levels 1 and 2, the frame bounds at that level, with their own pixels; frame bounds
+  of 16x8 at (0,0) and at (4,4), rendered at scales 1, 1/2, 1/4 and 1/8, the whole RoD and the bottom right pixel
+  only: `decode()` gets the render scale of the level (1/4 at scale 1/8), the RoD is the full-resolution frame bounds,
+  and the output is the level's pixels, halved once at scale 1/8 (the 2x2 box cut by the edges). The same with and
+  without tiles (`getFrameBounds()` reports them or not). Each render calls the hook once, which also gives the frame
+  bounds (so that a reader opens the file once), asking for a level only at scales below 1.
 * **Frame bounds on the infinite flags** (#371): a test reader whose bounds touch `INT_MAX` or `INT_MIN`
   (`kOfxFlagInfiniteMax`/`kOfxFlagInfiniteMin`), rendered at scales 1/2 and 1/4: the render succeeds (GenericReader
   clamps the bounds one pixel inside the flags).
@@ -1647,6 +1648,26 @@ buffer, which it then premultiplies (UnPreMultiplied files):
   x = 2, and level 0 of the odd width, the black border and the pyramid TIFF. The
   RoD is the full-resolution one at every scale, and the PAR the file's. The TIFF files are also rendered at scale 1/2 in narrow
   windows (a box across tiles, the bottom rows, the last column): only the window is written.
+* **reduced resolutions** ([#73](https://github.com/NatronGitHub/openfx-io/issues/73)): 8-bit RGB JPEG, JPEG 2000 and
+  HTJ2K files of a smooth image (64x48, and JPEG 2000 files of 60x44 and 61x44), written with OpenImageIO; an
+  uncompressed 64x48 DDS file with 4 levels, each the rounded 2x2 box mean of the one above (OpenImageIO has no DDS
+  writer, the test writes it); and, with LibRaw, a 64x48 16-bit CFA DNG of a smooth gradient (`dng_writer.h`, also
+  used by `test-raw-unload`), without and with Auto Bright. They are rendered at scales 1 to 1/8 with an identity OCIO
+  conversion. ReadOIIO opens files with the `oiio:ReducedResolutions` hint, with which an OpenImageIO with Natron's
+  patches decodes the reduced resolutions of JPEG, JPEG 2000 and RAW files as MIP levels; others ignore it. At scale
+  1/2^L the pixels are those of the level m that OpenImageIO gives with the hint and ReadOIIO's open config (the
+  largest m <= L whose size is exactly level 0's divided by 2^m: levels 1 to 3 of the 64x48 files, level 1 of the DNG,
+  levels 1 and 2 of the 60x44 one, none of the 61x44 one), halved L - m times; with an OpenImageIO without the patch,
+  m = 0 except for the DDS file, and the log has a `NOTE:` line for each file (`READER_WINDOW_REQUIRE_REDUCED=1` makes
+  it a failure, as in the linux-natron job, whose SDK has the patches). A level differs from level 0 halved but stays
+  close to it: within 2/255, plus, for JPEG 2000, the shift of its samples, which are on the full-resolution pixels
+  2^m k, not in the middle of the boxes ((2^m - 1) / 2 pixels, times the image's gradient); level 0 halved is the
+  same. The R and B samples of RAW's half-size level are half a pixel off too, in the camera's colours, which the
+  camera-to-sRGB matrix then mixes: on the gradient DNG the difference (0.026 at most, about 1.6 times the shift times
+  the output's gradient) is logged, not checked; the flat DNG files must be level 0 halved within 2/255. The
+  mean brightness at scale 1/2 is that of scale 1 (within 2/255 plus 0.1 %), also with Auto Bright, which LibRaw
+  computes on the image it processes. At scale 1, the file read without the hint. A format that this OpenImageIO
+  can't write (e.g. HTJ2K without OpenJPH) is skipped with a `SKIP:` line, as the DNG without LibRaw.
 * **the file's pixels** at scale 1, including alpha: the file's alpha for RGBA files, 1 for Opaque RGB files (also in
   the black border that ReadOIIO adds around a data window, which is in the RoD), 0 out of the data window otherwise.
 * **narrow render windows**: a few columns, a few rows, a box, a pixel, the edges, at scale 1 and 1/2, in an output
@@ -2521,7 +2542,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ofx_test_host.h`           | Minimal in-process OFX host (suites, param values, image clips) and test helpers (`check()`, `instanceChanged()`...) shared by the test programs that link the plug-ins; its property and param suite calls lock the host's data (reads shared, writes exclusive), so that render threads may read params while the main thread sets them. |
 | `ofx_render_test.cpp`       | Full WriteFFmpeg encode -> ReadFFmpeg decode round-trip through the plugins, and the tests of WriteOIIO, WritePFM, ReadPFM, WritePNG and GenericWriter (with a test writer). |
 | `seexpr_test.cpp`           | SeExpr's frames needed, `cpixel()` domain and parameter variables at the render time, SeNoise and SeGrain with degenerate params (`test-seexpr`); `seexpr_test_pre176.inc`: the frames needed before #176 for the review corpus. |
-| `reader_hooks_test.cpp`     | GenericReader's `isOutputFrameVarying()`, `getRenderTime()`, `refreshFrameBounds()`, `clipToFile()` and `getMipmapLevel()` hooks, on test readers. |
+| `reader_hooks_test.cpp`     | GenericReader's `isOutputFrameVarying()`, `getRenderTime()`, `refreshFrameBounds()`, `clipToFile()` and `getFrameBoundsAndMipmapLevel()` hooks, on test readers. |
 | `sequence_parsing_utf8_test.cpp` | SequenceParsing on UTF-8 file names, the cases that SequenceParsing's own test (built as `sequence_parsing_test`) doesn't cover: 3-byte characters, `%v` of an empty view name, `%V` (`test-sequence-parsing`). With UBSan except on MS Windows, for SequenceParsing's arithmetic: UBSan can't detect #357. |
 | `ocio_cdl_test.cpp`         | OCIOCDLTransform's Export param: the .cc file it writes is read back by OCIO. |
 | `ocio_processor_cache_test.cpp` | The OCIO plug-ins' processor caches: concurrent renders with an animated param, a changed config or context, Reload and purge caches, and the mask clamp of both versions (`test-ocio-processor-cache`, `test-ocio-processor-cache-tsan`). |
@@ -2541,6 +2562,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `runscript_render_test.cpp` | RunScript's render: an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), a short write of the script file (RLIMIT_FSIZE of 64 bytes) fails the render with "cannot write the script" instead of running the truncated script, and a script file that can't be created (RLIMIT_NOFILE) with "cannot create the script file" (`test-runscript`, POSIX only). |
 | `runscript_win32_test.cpp`  | RunScript on MS Windows: quoting, program/batch/shebang launch, abort, the child's environment block sorted, WSL's bash.exe skipped by `#!bash` and rejected by its full path, also through an alias of the system directory (`System32\.`, `..`, `\\?\`, and an 8.3 name when it differs, which it does not on a standard install), which a Unix-style name skips in the PATH too (#131). The rest of #131: a line of stderr that is not valid UTF-8 is read in the OEM code page (`stderrLineToUtf8()`, and a batch file's `echo`, skipped if the OEM code page is not 437, 850 or 858), and is unchanged after `chcp 65001`; the private directory is removed with a file, a read-only file, a subdirectory and a junction that the script wrote in it, and the junction's target is kept; `removeStaleDirectories()` removes the private directory of a process that has exited, with a junction in it removed itself, and keeps a directory with an inherited DACL, a junction named `runscript<pid>_*`, the current process's directory and that of another running process (the exited process's handle is kept open until the check, so that its id is not reused) (skipped if the temporary directory has no ACLs); and each allowed Windows PowerShell 5.1 option (its shortest form, full name, `/` dash, other case) runs the script with `-File` in the real `powershell.exe`, with the arguments as literal strings, while the other options (a typo, `--name`, a Unicode dash, a missing value, a bare word, `-NoExit`, `-Version`, ...) are an error and run nothing, as is a control character (a NUL) on the shebang line. The check of the private directory after it is opened has only its normal path tested (#131): an owner mismatch and a junction in its place need a second account, and the skip on a file system without ACLs (FAT, exFAT) and the removal after a failed query need another file system or a failing system call (`test-runscript`, MS Windows only). |
 | `hostdemo/exit_without_unload.cpp`, `hostdemo/exit_without_unload.sh` | A host that renders ReadOIIO, destroys the instance and exits without kOfxActionUnload (`test-exit-without-unload`, #250). |
+| `dng_writer.h` | Writes a minimal uncompressed 16-bit CFA DNG file that LibRaw reads (`test-raw-unload`, `test-reader-window`). |
 | `hostdemo/raw_unload.cpp`, `hostdemo/raw_unload.sh` | A host that renders a DNG file with ReadOIIO (LibRaw, OpenMP), unloads the plug-ins and keeps running; the binary must be unmapped (`test-raw-unload`, #239, #264). |
 | `ofx14_names.h`             | The names defined by the OFX 1.4 headers, for the OFX 1.4-only mode of `ofx_test_host.h`. |
 | `oiio_layers_test.cpp`      | ReadOIIO's EXR channel name -> view/layer mapping (OpenEXR and Nuke multi-view layouts), on in-memory `ImageSpec`s, also with a `multiView` that is a float[5] (#557). |
