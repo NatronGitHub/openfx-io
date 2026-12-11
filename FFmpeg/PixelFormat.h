@@ -22,9 +22,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 extern "C" {
+#include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/mem.h>
 #include <libavutil/pixfmt.h>
@@ -68,6 +70,9 @@ namespace FFmpeg {
     int pixelFormatBPP(AVPixelFormat pixelFormat);
     PixelCodingEnum pixelFormatCoding(AVPixelFormat pixelFormat);
     bool pixelFormatAlpha(AVPixelFormat pixelFormat);
+    // The number of layers of the stream that an opened decoder exports (an alpha layer is one), or nullopt if the
+    // decoder exports none (its codec has no layers). See PixelFormat.cpp.
+    std::optional<unsigned> decoderLayers(const AVCodecContext* decoder);
 
     int pixelFormatBPPFromSpec(PixelCodingEnum coding, int bitdepth, bool alpha);
 

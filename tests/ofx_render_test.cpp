@@ -500,6 +500,10 @@ avcodec_find_decoder(enum AVCodecID id)
 // links its libraries with -Bsymbolic (configure, n9.0.2). On macOS (two-level namespace) only this program's calls
 // do. As the overrides above, it needs a shared libavcodec. Not on Windows, which has no dlsym(): the checks that
 // need it are skipped there (kCanFailEncoderOpen).
+// #650: with $OFX_IO_TEST_VT_NO_ALPHA set, an encoder that has an alpha_quality option (hevc_videotoolbox) is opened
+// with alpha_quality=0, whatever the options and the context say, so that it writes no alpha layer, as the
+// paravirtualized HEVC encoder of the macOS CI runners (virtual machines) does with alpha_quality=0.5 (see
+// testWriteFFmpegVideoToolbox()): the probe of the test and WriteFFmpeg's render both see it.
 extern "C" int
 avcodec_open2(AVCodecContext* avctx, const AVCodec* codec, AVDictionary** options)
 {
@@ -507,6 +511,11 @@ avcodec_open2(AVCodecContext* avctx, const AVCodec* codec, AVDictionary** option
     if (const char* failing = std::getenv("OFX_IO_TEST_FAIL_OPEN_ENCODERS")) {
         const std::string list = std::string(",") + failing + ",";
         if (c && av_codec_is_encoder(c) && (list.find(std::string(",") + c->name + ",") != std::string::npos)) return AVERROR(ENODEV);
+    }
+    if (std::getenv("OFX_IO_TEST_VT_NO_ALPHA") && c && av_codec_is_encoder(c) && avctx && avctx->priv_data
+        && av_opt_find(avctx->priv_data, "alpha_quality", nullptr, 0, 0)) {
+        if (options) av_dict_set(options, "alpha_quality", nullptr, 0);
+        av_opt_set_double(avctx->priv_data, "alpha_quality", 0., 0);
     }
     using OpenFunction = int (*)(AVCodecContext*, const AVCodec*, AVDictionary**);
     static const OpenFunction libavcodecOpen = reinterpret_cast<OpenFunction>(dlsym(RTLD_NEXT, "avcodec_open2"));
@@ -2663,7 +2672,8 @@ int testWriteFFmpegX265(const std::string& outFile, int W, int H, int prefCoding
             const AVPixFmtDescriptor* fd = av_pix_fmt_desc_get((AVPixelFormat)frame->format);
             written = written || (fd && (fd->flags & AV_PIX_FMT_FLAG_ALPHA));
         });
-        const bool warned = gMessages.find("can not write alpha") != std::string::npos;
+        // (#650: or the encoder opened with it but writes no alpha layer)
+        const bool warned = (gMessages.find("can not write alpha") != std::string::npos) || (gMessages.find("writes no alpha layer") != std::string::npos);
         std::printf("  alpha %s, warning: %s\n", written ? "written" : "dropped", warned ? "yes" : "no");
         if (!written && listsAlpha && !warned) { std::printf("  FAIL: alpha was dropped without a warning:\n%s", gMessages.c_str()); ++failures; }
         if (written && warned) { std::printf("  FAIL: alpha was written, but a warning says that it was dropped\n"); ++failures; }
@@ -8714,6 +8724,145 @@ std::optional<std::string> videoToolboxOpenOptions(const AVCodec* c, const std::
     return std::nullopt;
 }
 
+// #650: the error text of an FFmpeg error code (av_err2str() is a C compound literal).
+std::string ffmpegError(int error)
+{
+    char buf[AV_ERROR_MAX_STRING_SIZE] = {};
+    av_strerror(error, buf, sizeof(buf));
+    return buf;
+}
+
+// #650: encodes one black frame of the open encoder enc (its size and pixel format) and flushes it: the packets, or
+// an error text.
+std::string encodeOneFrame(AVCodecContext* enc, std::vector<AVPacket*>* packets)
+{
+    AVFrame* frame = av_frame_alloc();
+    AVPacket* pkt = av_packet_alloc();
+    std::string error;
+    int ret = 0;
+    if (!frame || !pkt) {
+        error = "out of memory";
+    } else {
+        frame->width = enc->width;
+        frame->height = enc->height;
+        frame->format = enc->pix_fmt;
+        frame->pts = 0;
+        if ((ret = av_frame_get_buffer(frame, 0)) < 0) error = "av_frame_get_buffer(): " + ffmpegError(ret);
+    }
+    if (error.empty()) {
+        ptrdiff_t linesizes[4] = {};
+        for (int i = 0; i < 4; ++i) linesizes[i] = frame->linesize[i];
+        if ((ret = av_image_fill_black(frame->data, linesizes, enc->pix_fmt, AVCOL_RANGE_MPEG, enc->width, enc->height)) < 0) {
+            error = "av_image_fill_black(): " + ffmpegError(ret);
+        } else if (((ret = avcodec_send_frame(enc, frame)) < 0) || ((ret = avcodec_send_frame(enc, nullptr)) < 0)) {
+            error = "avcodec_send_frame(): " + ffmpegError(ret);
+        }
+    }
+    while (error.empty() && ((ret = avcodec_receive_packet(enc, pkt)) >= 0)) {
+        packets->push_back(av_packet_clone(pkt));
+        av_packet_unref(pkt);
+    }
+    if (error.empty() && (ret != AVERROR_EOF)) error = "avcodec_receive_packet(): " + ffmpegError(ret);
+    av_packet_free(&pkt);
+    av_frame_free(&frame);
+    return error;
+}
+
+// #650: decodes the packets with the open decoder dec: the pixel format of its first frame, or AV_PIX_FMT_NONE and an
+// error text.
+AVPixelFormat decodeFirstFrame(AVCodecContext* dec, const std::vector<AVPacket*>& packets, std::string* error)
+{
+    AVFrame* frame = av_frame_alloc();
+    AVPixelFormat format = AV_PIX_FMT_NONE;
+    auto receive = [&]() {
+        while ((format == AV_PIX_FMT_NONE) && (avcodec_receive_frame(dec, frame) >= 0)) {
+            format = AVPixelFormat(frame->format);
+            av_frame_unref(frame);
+        }
+    };
+    for (size_t i = 0; frame && error->empty() && (i <= packets.size()); ++i) {
+        const int ret = avcodec_send_packet(dec, (i < packets.size()) ? packets[i] : nullptr); // (then the flush)
+        if (ret < 0) *error = "avcodec_send_packet(): " + ffmpegError(ret);
+        receive();
+    }
+    if (error->empty() && (format == AV_PIX_FMT_NONE)) {
+        *error = "the decoder output no frame (" + std::to_string(packets.size()) + " packet(s))";
+    }
+    av_frame_free(&frame);
+    return format;
+}
+
+// #650: the probe of whether this computer's encoder writes an alpha layer (videoToolboxAlphaProbe()).
+struct AlphaProbe {
+    std::string error;  // why the probe could not tell, else empty
+    bool alpha = false; // the decoded frame has an alpha plane
+    std::string detail; // the pixel formats, and the layers of the extradata (FFmpeg::decoderLayers())
+};
+
+// #650: whether this computer's encoder c, opened with the Codec Options options (space-separated key=value) and
+// alpha_quality=0.5, writes an alpha layer: one frame of the first of its Y'CbCr system-memory pixel formats with alpha
+// that it opens with (as WriteFFmpeg, which gives the hardware encoders Y'CbCr only: hevc_videotoolbox's ayuv, not its
+// bgra), encoded after a bare avcodec_open2() at 320x240 with a global header (as for the mov muxer), then decoded by
+// FFmpeg's decoder, whose frames have an alpha plane if the stream has an alpha layer. This does not go through
+// WriteFFmpeg, so that a WriteFFmpeg regression fails the test instead of skipping it. The paravirtualized HEVC encoder
+// of the macOS CI runners (virtual machines) writes no alpha layer, and gives no error; $OFX_IO_TEST_VT_NO_ALPHA makes
+// hevc_videotoolbox do so everywhere (see avcodec_open2() above). The detail has the layers that the decoder finds in
+// the extradata, which WriteFFmpeg's warning depends on, so that a run where the two disagree tells why.
+AlphaProbe videoToolboxAlphaProbe(const AVCodec* c, const std::string& options)
+{
+    AlphaProbe probe;
+    const AVCodec* decoder = c ? avcodec_find_decoder(c->id) : nullptr;
+    if (!decoder) return AlphaProbe { "no decoder" };
+    for (const AVPixelFormat* f = supportedPixelFormatsOf(c); f && (*f != AV_PIX_FMT_NONE); ++f) {
+        const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(*f);
+        if (!d || !(d->flags & AV_PIX_FMT_FLAG_ALPHA) || (d->flags & (AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_RGB))) continue;
+        AVCodecContext* enc = avcodec_alloc_context3(c);
+        if (!enc) return AlphaProbe { "avcodec_alloc_context3() failed" };
+        enc->width = 320;
+        enc->height = 240;
+        enc->pix_fmt = *f;
+        enc->time_base = av_make_q(1, 25);
+        enc->framerate = av_make_q(25, 1);
+        enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        AVDictionary* dict = nullptr;
+        av_dict_parse_string(&dict, (options + " alpha_quality=0.5").c_str(), "=", " ", 0);
+        const int level = av_log_get_level();
+        av_log_set_level(AV_LOG_QUIET);
+        const bool opened = avcodec_open2(enc, c, &dict) >= 0;
+        av_log_set_level(level);
+        av_dict_free(&dict);
+        if (!opened) {
+            avcodec_free_context(&enc);
+            continue;
+        }
+        std::vector<AVPacket*> packets;
+        probe.error = encodeOneFrame(enc, &packets);
+        AVCodecContext* dec = avcodec_alloc_context3(decoder);
+        AVCodecParameters* par = avcodec_parameters_alloc();
+        int ret = 0;
+        if (probe.error.empty()
+            && (!dec || !par || ((ret = avcodec_parameters_from_context(par, enc)) < 0) || ((ret = avcodec_parameters_to_context(dec, par)) < 0)
+                || ((ret = avcodec_open2(dec, decoder, nullptr)) < 0))) {
+            probe.error = "the decoder does not open: " + ffmpegError(ret);
+        }
+        if (probe.error.empty()) {
+            const std::optional<unsigned> layers = OFX::FFmpeg::decoderLayers(dec);
+            const AVPixelFormat decoded = decodeFirstFrame(dec, packets, &probe.error);
+            const char* name = av_get_pix_fmt_name(decoded);
+            probe.alpha = OFX::FFmpeg::pixelFormatAlpha(decoded);
+            probe.detail = std::string("given ") + d->name + ", it writes frames that FFmpeg decodes to " + (name ? name : "?") + ", and "
+                + (layers ? std::to_string(*layers) : std::string("no")) + " layers in the extradata";
+        }
+        if (!probe.error.empty()) probe.error = std::string("given ") + d->name + ": " + probe.error;
+        for (AVPacket*& p : packets) av_packet_free(&p);
+        avcodec_parameters_free(&par);
+        avcodec_free_context(&dec);
+        avcodec_free_context(&enc);
+        return probe;
+    }
+    return AlphaProbe { "it opens with no Y'CbCr pixel format with alpha" };
+}
+
 // #76: the movies of the hardware encoder tests: kPatternN frames of kPatternW x kPatternH of colorPattern() (with its
 // alpha ramp if alpha), and their PSNR read back by ReadFFmpeg.
 constexpr int kPatternW = 320, kPatternH = 240, kPatternN = 5;
@@ -8860,8 +9009,9 @@ int checkHardwareEncodersButton(const std::string& outFile, const std::vector<st
 // (a Y'CbCr format with alpha, WriteFFmpeg gives hardware encoders no RGB format; without alpha_quality the alpha is
 // dropped, and WriteFFmpeg warns, saying "(its default)" only without alpha_quality; with alpha_quality=0.5 it is
 // written, with no warning, and ReadFFmpeg reads it back within the PSNR bound; two copies of the alpha stream are two
-// RGBA views, and a stream without alpha after it is not a view), and with the RGB Pref. Pixel Coding (a Y'CbCr format; the PSNR
-// bound holds). An encoder that is not in this FFmpeg build, or
+// RGBA views, and a stream without alpha after it is not a view; where the encoder writes no alpha layer even with
+// alpha_quality=0.5, as on the CI runners (#650, videoToolboxAlphaProbe()), a SKIP line says so and WriteFFmpeg must
+// warn that the alpha is dropped), and with the RGB Pref. Pixel Coding (a Y'CbCr format; the PSNR bound holds). An encoder that is not in this FFmpeg build, or
 // that opens neither way, is skipped with a message; the test is skipped (exit status 77) if none ran.
 int testWriteFFmpegVideoToolbox(const std::string& outFile)
 {
@@ -8996,8 +9146,27 @@ int testWriteFFmpegVideoToolbox(const std::string& outFile)
             // Alpha: the alpha is only written with alpha_quality > 0 (videotoolboxenc.c n9.0.2 :528-530, :2877)
             const std::string aFile = outFile + ".i76.alpha.mov";
             const std::string noAlphaFile = outFile + ".i76.noalpha.mov"; // (written with alpha_quality=0)
+            // #650: and only where this computer's encoder writes an alpha layer (not the CI runners' paravirtualized
+            // one, see videoToolboxAlphaProbe()); elsewhere, WriteFFmpeg must warn that the alpha is dropped. With
+            // $OFX_IO_TEST_VT_NO_ALPHA (test-writeffmpeg-videotoolbox-no-alpha), the probe must find no alpha
+            const AlphaProbe probe = videoToolboxAlphaProbe(avcodec_find_encoder_by_name(encoder), *base);
+            const bool alphaMissing = probe.error.empty() && !probe.alpha;
+            if (!probe.error.empty()) {
+                std::printf("  FAIL: %s, the alpha_quality=0.5 probe: %s\n", encoder, probe.error.c_str());
+                ++failures;
+            } else if (alphaMissing) {
+                std::printf("  SKIP: %s writes no alpha layer on this computer with alpha_quality=0.5 (%s): its alpha and the views are "
+                            "not checked, only WriteFFmpeg's warning that the alpha channel is dropped\n",
+                            encoder, probe.detail.c_str());
+            } else {
+                std::printf("  %s, alpha_quality=0.5 probe: %s\n", encoder, probe.detail.c_str());
+            }
+            if (std::getenv("OFX_IO_TEST_VT_NO_ALPHA") && !alphaMissing) {
+                std::printf("  FAIL: %s: OFX_IO_TEST_VT_NO_ALPHA is set, but the probe does not find the alpha dropped\n", encoder);
+                ++failures;
+            }
             for (const char* alphaOptions : { "", "alpha_quality=0", "alpha_quality=0.5" }) {
-                const bool alphaWanted = !std::strcmp(alphaOptions, "alpha_quality=0.5");
+                const bool alphaWanted = !std::strcmp(alphaOptions, "alpha_quality=0.5") && !alphaMissing;
                 const std::string label = std::string(encoder) + ", Alpha" + (*alphaOptions ? std::string(", ") + alphaOptions : std::string());
                 if (encode(aFile, encoder, *base + " " + alphaOptions, {}, false, true, &error)) {
                     std::printf("  FAIL: %s: %s\n", label.c_str(), error.c_str());
@@ -9043,6 +9212,7 @@ int testWriteFFmpegVideoToolbox(const std::string& outFile)
             // stream without alpha after it is not a view (it decodes to another output pixel format). The ffmpeg CLI
             // copies the streams.
             for (const bool twoAlpha : { true, false }) {
+                if (alphaMissing) break; // (no stream with an alpha layer: see the SKIP line above)
                 const std::string vFile = outFile + (twoAlpha ? ".i76.views-alpha.mov" : ".i76.views-mixed.mov");
                 const std::string second = twoAlpha ? aFile : noAlphaFile;
                 const std::string cmd = "ffmpeg -y -loglevel error -i \"" + aFile + "\" -i \"" + second + "\" -map 0:v -map 1:v -c copy \"" + vFile + "\"";

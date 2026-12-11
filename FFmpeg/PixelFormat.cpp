@@ -47,6 +47,26 @@ namespace FFmpeg {
         return desc && (desc->flags & AV_PIX_FMT_FLAG_ALPHA);
     }
 
+    // The layers of a layered codec (HEVC: the views of MV-HEVC, or an auxiliary alpha layer) are not in the stream's
+    // pixel format, which is that of the base layer. The decoder exports them, from the extradata or the parameters of
+    // the stream, in its view_ids_available AVOption, informational after the open (FFmpeg n9.1
+    // libavcodec/hevc/hevcdec.c:401-438, 4070-4098 and 4487-4489; doc/decoders.texi:64-72): its size is the number of
+    // layers, 0 for the trivial case of one layer (hevcdec.c:409-411). A decoder without that option has no layers
+    // (nullopt). The option is read through the AVOption API, so no codec is named.
+    std::optional<unsigned>
+    decoderLayers(const AVCodecContext* decoder)
+    {
+        static constexpr const char* kLayers = "view_ids_available";
+        // (av_opt_find() and av_opt_get_array_size() take a non-const object, but only read it)
+        void* obj = const_cast<AVCodecContext*>(decoder);
+        if (!decoder || !av_opt_find(obj, kLayers, nullptr, 0, AV_OPT_SEARCH_CHILDREN)) {
+            return std::nullopt;
+        }
+        unsigned layers = 0;
+
+        return (av_opt_get_array_size(obj, kLayers, AV_OPT_SEARCH_CHILDREN, &layers) >= 0) ? layers : 0u;
+    }
+
     int
     pixelFormatBPP(const AVPixelFormat pixelFormat)
     {
