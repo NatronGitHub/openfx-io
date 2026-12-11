@@ -835,10 +835,21 @@ only): without `alpha_quality`, FFmpeg's decoder must find no alpha and WriteFFm
 `alpha_quality=0.5`, the decoder must find an alpha plane, WriteFFmpeg must not warn, and the alpha that ReadFFmpeg
 reads back (the alpha layer) must be within the PSNR bound. With `alpha_quality=0`, the warning must not call the value a
 default. Two copies of the alpha stream, muxed by the ffmpeg CLI, must be two RGBA views; the stream without alpha after
-the alpha stream must not be a view. It is also encoded with the RGB Pref. Pixel Coding (a Y'CbCr format is written; the PSNR bound holds). An
-encoder that is not in the FFmpeg build, or that opens neither way, is skipped with a message; the test is skipped
-(exit status 77) only if none ran. With `OFX_IO_TEST_VT_REQUIRE_SW` set, only Apple's software encoders are tried, to
-run the path of the CI runners on a Mac that has the hardware encoders.
+the alpha stream must not be a view. Whether the encoder writes the alpha layer with `alpha_quality=0.5` is first
+probed outside WriteFFmpeg: one frame of its Y'CbCr format with alpha, encoded and decoded by FFmpeg (the probe prints
+the decoded format and the layers of the extradata; a probe that fails is a failure). Where it writes no alpha layer
+(issue [#650](https://github.com/NatronGitHub/openfx-io/issues/650): the paravirtualized HEVC encoder of the macOS CI
+runners, which are virtual machines), a `SKIP:` line says so, the alpha and the views are not checked, and WriteFFmpeg
+must warn that the alpha channel is dropped. It is also encoded with the RGB Pref. Pixel Coding (a Y'CbCr format is
+written; the PSNR bound holds). An encoder that is not in the FFmpeg build, or that opens neither way, is skipped with
+a message; the test is skipped (exit status 77) only if none ran. With `OFX_IO_TEST_VT_REQUIRE_SW` set, only Apple's
+software encoders are tried, to run the path of the CI runners on a Mac that has the hardware encoders.
+
+`test-writeffmpeg-videotoolbox-no-alpha` (issue [#650](https://github.com/NatronGitHub/openfx-io/issues/650), macOS
+only) runs the same program with `OFX_IO_TEST_VT_NO_ALPHA=1`: the program's `avcodec_open2()` opens every encoder that
+has an `alpha_quality` option with `alpha_quality=0`, so hevc_videotoolbox writes no alpha layer, as on the CI runners.
+The probe must find no alpha (else the test fails), and WriteFFmpeg's warning is required on every Mac, not only on
+the runners.
 
 `test-writeffmpeg-format-from-filename` (issue [#382](https://github.com/NatronGitHub/openfx-io/issues/382)) runs
 `ofx_render_test OUT --format-from-filename`: for each extension that WriteFFmpeg declares, plus `MKV` and `WebM`, it

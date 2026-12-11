@@ -1575,8 +1575,8 @@ FFmpegFile::indexUntimedPackets(Stream& stream)
 // avformat_find_stream_info() kept (see probeStreamStart()). The seek to the start may read much of a file without an
 // index (e.g. a Matroska file without cues), so this is only done for a stream that has more layers than one: the
 // alpha layer is a layer. The decoder exports them, from the extradata or the parameters read by
-// avformat_find_stream_info(), in its view_ids_available AVOption (hevcdec.c:401-438 and 4487-4489; doc/decoders.texi:64-72, informational
-// after the open, which is enough to decide whether to probe); a decoder without that option has one layer. A VPS that
+// avformat_find_stream_info() (FFmpeg::decoderLayers(): informational after the open, which is enough to decide
+// whether to probe); a decoder that exports none has one layer. A VPS that
 // is only in-band (no extradata in the container, e.g. MPEG-TS) is in the extradata that avformat_find_stream_info()
 // extracts from the first packets (extract_extradata, libavformat/demux.c:1472-1480), which the decoder is opened
 // with. Returns the opened decoder's format otherwise, or if this fails.
@@ -1584,8 +1584,7 @@ AVPixelFormat
 FFmpegFile::decoderPixelFormat(const Stream& stream)
 {
     const AVPixelFormat opened = stream._codecContext->pix_fmt;
-    unsigned layers = 0;
-    if ((av_opt_get_array_size(stream._codecContext, "view_ids_available", AV_OPT_SEARCH_CHILDREN, &layers) < 0) || (layers < 2)) {
+    if (FFmpeg::decoderLayers(stream._codecContext).value_or(0) < 2) {
         return opened;
     }
     AVCodecContext* ctx = avcodec_alloc_context3(stream._videoCodec);
