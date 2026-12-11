@@ -1817,12 +1817,12 @@ GenericReaderPlugin::render(const RenderArguments& args)
         return;
 
     case eGetFileNameReturnedFullRes:
-        clearPersistentMessage();
+        setOrClearPersistentWarning(filename, args.time);
         useProxy = false;
         break;
 
     case eGetFileNameReturnedProxy:
-        clearPersistentMessage();
+        setOrClearPersistentWarning(filename, args.time);
         assert(useProxy && !proxyFile.empty());
         /// Use the proxy only if it is different from the original file
         useProxy = (proxyFile != filename);
@@ -2318,6 +2318,20 @@ GenericReaderPlugin::checkExtension(const string& ext)
     return std::find(_extensions.begin(), _extensions.end(), ext) != _extensions.end();
 }
 
+void
+GenericReaderPlugin::setOrClearPersistentWarning(const string& filename,
+                                                 double time)
+{
+    const string warning = getPersistentWarning(filename, time);
+    if (warning.empty()) {
+        clearPersistentMessage();
+    } else {
+        // (set once per render, not once per plane, and not after a clear: Natron does not signal a change for the
+        // same message)
+        setPersistentMessage(Message::eMessageWarning, "", warning);
+    }
+}
+
 /**
  * @brief Called from changedParam() when kParamFilename is changed for any reason other than eChangeTime.
  * Calls restoreStateFromParams() to update any non-persistent params that may depend on the filename.
@@ -2489,6 +2503,8 @@ GenericReaderPlugin::changedFilename(const InstanceChangedArgs& args)
         }
 
         _guessedParams->setValue(true); // do not try to guess params anymore on this instance
+        // (after the Input Colorspace was set)
+        setOrClearPersistentWarning(filename, args.time);
     } // if ( args.reason == eChangeUserEdit && !_guessedParams->getValue() ) {
 } // GenericReaderPlugin::changedFilename
 
