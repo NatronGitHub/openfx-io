@@ -75,6 +75,9 @@ concurrency:
 env:
   # Debug builds (C++20, CMake, in build-debug) are an extra variant: only on schedule or on demand.
   EXTRA_VARIANTS: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+  # So is the ACES 1.2 part of test-oiio-colorspace, which downloads its config from the test-assets release
+  # (IO_TESTS_ACES_1_2_DOWNLOAD; the Debug build reuses the Release build's download, IO_TESTS_ASSETS_DIR): an opt-in
+  # test that needs a download runs in the weekly and manual runs only (the Maintainer Guide, Tests).
   # The weekly and manual runs make the cached test inputs again (paff-assets, and x265 +highdepth on macOS) with this
   # week's toolchain (see "Weekly packages" above): they neither restore nor save them, so that they leave no cache
   # entry that no other run reads.
@@ -231,7 +234,8 @@ jobs:
           # hostDemo's command line (io-hostdemo), with Ubuntu's Python
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME=$PWD/SeExprBuild \
             -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PKG_CONFIG_PATH" -DCMAKE_INSTALL_PREFIX=$PWD -DPLUGIN_INSTALLDIR=Bundle -DIO_HOSTDEMO_TESTS=ON \
-            -DPython_EXECUTABLE=/usr/bin/python3
+            -DPython_EXECUTABLE=/usr/bin/python3 \
+            -DIO_TESTS_ACES_1_2_DOWNLOAD=${{ env.EXTRA_VARIANTS == 'true' && 'ON' || 'OFF' }} -DIO_TESTS_ASSETS_DIR="$RUNNER_TEMP/test-assets"
           cmake --build build -j"$(nproc)"
           # installs Bundle/IO.ofx.bundle
           cmake --install build
@@ -273,7 +277,8 @@ jobs:
         if: env.EXTRA_VARIANTS == 'true'
         run: |
           cmake -S . -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOFX_CXX_STANDARD=20 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME=$PWD/SeExprBuild \
-            -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PKG_CONFIG_PATH" -DCMAKE_INSTALL_PREFIX=$PWD/build-debug-install -DPLUGIN_INSTALLDIR=Bundle
+            -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PKG_CONFIG_PATH" -DCMAKE_INSTALL_PREFIX=$PWD/build-debug-install -DPLUGIN_INSTALLDIR=Bundle \
+            -DIO_TESTS_ACES_1_2_DOWNLOAD=ON -DIO_TESTS_ASSETS_DIR="$RUNNER_TEMP/test-assets"
           cmake --build build-debug -j"$(nproc)"
           # installs build-debug-install/Bundle/IO.ofx.bundle, for io-load-installed (#309)
           cmake --install build-debug
@@ -686,7 +691,8 @@ jobs:
           # builds. The tests that link ReadOIIO build its RAW support, as the bundle (IO_TESTS_WITH_LIBRAW).
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_IO_REQUIRE_ALL=ON -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DOFX_CXX_STANDARD=17 \
             -DSEEXPR_HOME=$SEEXPR_HOME -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PKG_CONFIG_PATH" -DOFX_DEPLOY_BUNDLES=ON \
-            -DCMAKE_INSTALL_PREFIX=$PWD -DPLUGIN_INSTALLDIR=Bundle -DIO_HOSTDEMO_TESTS=ON -DPython_EXECUTABLE=/opt/local/bin/python3.11
+            -DCMAKE_INSTALL_PREFIX=$PWD -DPLUGIN_INSTALLDIR=Bundle -DIO_HOSTDEMO_TESTS=ON -DPython_EXECUTABLE=/opt/local/bin/python3.11 \
+            -DIO_TESTS_ACES_1_2_DOWNLOAD=${{ env.EXTRA_VARIANTS == 'true' && 'ON' || 'OFF' }} -DIO_TESTS_ASSETS_DIR="$RUNNER_TEMP/test-assets"
           cmake --build build -j"$(sysctl -n hw.ncpu)"
           # installs Bundle/IO.ofx.bundle
           cmake --install build
@@ -696,7 +702,8 @@ jobs:
         run: |
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
           cmake -S . -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOFX_IO_REQUIRE_ALL=ON -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DOFX_CXX_STANDARD=20 \
-            -DSEEXPR_HOME=$SEEXPR_HOME -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PKG_CONFIG_PATH"
+            -DSEEXPR_HOME=$SEEXPR_HOME -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PKG_CONFIG_PATH" \
+            -DIO_TESTS_ACES_1_2_DOWNLOAD=ON -DIO_TESTS_ASSETS_DIR="$RUNNER_TEMP/test-assets"
           cmake --build build-debug -j"$(sysctl -n hw.ncpu)"
       - name: FFmpeg tools for the tests
         run: |
@@ -843,7 +850,8 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON \
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$ffpc" \
             -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD")" -DPLUGIN_INSTALLDIR=Bundle -DIO_HOSTDEMO_TESTS=ON \
-            -DPython_EXECUTABLE="$(cygpath -m "$MINGW_PREFIX/bin/python.exe")"
+            -DPython_EXECUTABLE="$(cygpath -m "$MINGW_PREFIX/bin/python.exe")" \
+            -DIO_TESTS_ACES_1_2_DOWNLOAD=${{ env.EXTRA_VARIANTS == 'true' && 'ON' || 'OFF' }} -DIO_TESTS_ASSETS_DIR="$(cygpath -m "$RUNNER_TEMP/test-assets")"
           cmake --build build -j"$(nproc)"
           # installs Bundle/IO.ofx.bundle
           cmake --install build
@@ -852,7 +860,8 @@ jobs:
         run: |
           ffpc=; [ -z "$FFMPEG_PKG_CONFIG_PATH" ] || ffpc="$(cygpath -m "$FFMPEG_PKG_CONFIG_PATH")"
           cmake -S . -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOFX_CXX_STANDARD=20 -DOFX_IO_REQUIRE_ALL=ON \
-            -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$ffpc"
+            -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$ffpc" \
+            -DIO_TESTS_ACES_1_2_DOWNLOAD=ON -DIO_TESTS_ASSETS_DIR="$(cygpath -m "$RUNNER_TEMP/test-assets")"
           cmake --build build-debug -j"$(nproc)"
       - name: Restore the field-coded H.264 test files
         id: cache-paff

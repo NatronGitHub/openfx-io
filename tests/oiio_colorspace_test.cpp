@@ -607,7 +607,7 @@ main(int argc,
         }
     } else {
         std::printf("SKIP: the ACES 1.2 config: $IO_TEST_ACES_1_2_OCIO is not set (the config.ocio of OpenColorIO-Configs' "
-                    "aces_1.2, with its luts; IO_TESTS_ACES_1_2_CONFIG in CMake)\n");
+                    "aces_1.2, with its luts; IO_TESTS_ACES_1_2_CONFIG or IO_TESTS_ACES_1_2_DOWNLOAD in CMake)\n");
         ++skipped;
     }
     // Ultra HDR JPEG files, if OpenImageIO writes them and reads the colorspace of their HDR image

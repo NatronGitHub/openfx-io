@@ -8,7 +8,8 @@
 # others, and assert() is enabled (no NDEBUG, no DEBUG).
 #
 # Options (IO_TESTS_WITH_LIBRAW, IO_TESTS_TIMEOUT, IO_TESTS_SANITIZERS and the tests that it adds,
-# IO_TESTS_TSAN_SUPPRESSIONS, IO_TEST_PAFF_DIR, IO_TESTS_ACES_1_2_CONFIG): see tests/README.md.
+# IO_TESTS_TSAN_SUPPRESSIONS, IO_TEST_PAFF_DIR, IO_TESTS_ACES_1_2_CONFIG, IO_TESTS_ACES_1_2_DOWNLOAD,
+# IO_TESTS_ACES_1_2_URL and IO_TESTS_ASSETS_DIR): see tests/README.md.
 # bench-exr is not a test: cmake --build <dir> --target bench-exr.
 # tests/nuke is not a ctest test either: a local pytest (tests/README.md, section 4b).
 
@@ -16,6 +17,18 @@ option(IO_TESTS_WITH_LIBRAW "Build ReadOIIO's RAW support in the tests that link
 option(IO_TESTS_SANITIZERS "Also build and run the ThreadSanitizer, UBSan and ASan variants of the tests" OFF)
 set(IO_TESTS_ACES_1_2_CONFIG "" CACHE FILEPATH
     "The config.ocio of OpenColorIO-Configs' aces_1.2, with its luts, for test-oiio-colorspace (empty: that part skipped)")
+option(IO_TESTS_ACES_1_2_DOWNLOAD
+       "Without IO_TESTS_ACES_1_2_CONFIG: download the ACES 1.2 config of test-oiio-colorspace (IO_TESTS_ACES_1_2_URL)" OFF)
+# the ACES 1.2 config archive of the test-assets release (tests/make_aces_1_2_archive.py) and its SHA-256, also in the
+# release's SHA256SUMS
+set(_io_aces12_name "ocio-aces_1.2-3af87f1")
+set(_io_aces12_sha256 "b43692a254eb254dd0ab0a75fdc9fc3838307e130ba0e319970e285323738e73")
+set(_io_aces12_luts 44) # the .spi1d files in its aces_1.2/luts: the name, the hash and this count change together
+set(IO_TESTS_ACES_1_2_URL
+    "https://github.com/NatronGitHub/openfx-io/releases/download/test-assets/${_io_aces12_name}.tar.xz" CACHE STRING
+    "The URL of the ACES 1.2 config archive for IO_TESTS_ACES_1_2_DOWNLOAD (a file:// URL for a local copy)")
+set(IO_TESTS_ASSETS_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-assets" CACHE PATH
+    "Where IO_TESTS_ACES_1_2_DOWNLOAD keeps the archive and unpacks it (shared by build directories that name the same)")
 
 set(S "${PROJECT_SOURCE_DIR}")
 set(T "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -687,8 +700,91 @@ if(TARGET io_tests_ofx)
   if(TARGET OpenEXR::OpenEXR)
     io_test_program(oiio_colorspace_test OFX SOURCES ${T}/oiio_colorspace_test.cpp ${S}/OIIO/ReadOIIO.cpp
                     ${S}/OIIO/OIIOGlobal.cpp ${_io_reader_srcs})
+    # IO_TESTS_ACES_1_2_DOWNLOAD: the config.ocio of OpenColorIO-Configs' aces_1.2 at 3af87f1, with its LICENSE.md and the
+    # .spi1d luts, but not the .spi3d ones (431 MB): a truncated config, whose Output colorspaces don't work (the test
+    # doesn't use them). Under a lock on IO_TESTS_ASSETS_DIR (build directories configured at the same time share it),
+    # the archive is downloaded there (3 tries, 5 s apart), unless it is there with its SHA-256, checked, and unpacked
+    # into a temporary directory, which is checked (config.ocio and the luts) and then renamed; the stamp .sha256 in
+    # it, written last, says that it is complete, and which archive it holds. Done again when the stamp is missing or
+    # differs. Any failure stops the configuration, without a stamp, and removes the partial files.
+    set(_io_aces12 "${IO_TESTS_ACES_1_2_CONFIG}")
+    if(NOT _io_aces12 AND IO_TESTS_ACES_1_2_DOWNLOAD)
+      set(_io_aces12_dir "${IO_TESTS_ASSETS_DIR}/${_io_aces12_name}")
+      set(_io_aces12_archive "${_io_aces12_dir}.tar.xz")
+      set(_io_aces12 "${_io_aces12_dir}/aces_1.2/config.ocio")
+      function(_io_aces12_fail _what)
+        file(REMOVE_RECURSE "${_io_aces12_dir}.tmp" "${_io_aces12_archive}.part")
+        message(FATAL_ERROR "${_what}\n"
+                "Set IO_TESTS_ACES_1_2_CONFIG to a local aces_1.2/config.ocio, or IO_TESTS_ACES_1_2_DOWNLOAD=OFF.")
+      endfunction()
+      file(MAKE_DIRECTORY "${IO_TESTS_ASSETS_DIR}")
+      file(LOCK "${IO_TESTS_ASSETS_DIR}/.lock" GUARD PROCESS TIMEOUT 600 RESULT_VARIABLE _io_lock)
+      if(NOT _io_lock EQUAL 0)
+        # (no cleanup: the partial files belong to the configure that holds the lock)
+        message(FATAL_ERROR "Failed to lock ${IO_TESTS_ASSETS_DIR}/.lock: ${_io_lock}")
+      endif()
+      set(_io_stamp "")
+      if(EXISTS "${_io_aces12_dir}/.sha256")
+        file(READ "${_io_aces12_dir}/.sha256" _io_stamp)
+        string(STRIP "${_io_stamp}" _io_stamp)
+      endif()
+      if(NOT _io_stamp STREQUAL _io_aces12_sha256)
+        set(_io_sha "")
+        if(EXISTS "${_io_aces12_archive}")
+          file(SHA256 "${_io_aces12_archive}" _io_sha)
+        endif()
+        set(_io_msg "")
+        foreach(_io_try 1 2 3)
+          if(_io_sha STREQUAL _io_aces12_sha256)
+            break()
+          endif()
+          if(_io_try GREATER 1)
+            execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 5)
+          endif()
+          message(STATUS "Downloading ${IO_TESTS_ACES_1_2_URL} (try ${_io_try} of 3)")
+          file(DOWNLOAD "${IO_TESTS_ACES_1_2_URL}" "${_io_aces12_archive}.part" STATUS _io_status TLS_VERIFY ON
+               INACTIVITY_TIMEOUT 60)
+          list(GET _io_status 0 _io_code)
+          if(_io_code EQUAL 0)
+            file(SHA256 "${_io_aces12_archive}.part" _io_sha)
+            if(_io_sha STREQUAL _io_aces12_sha256)
+              file(RENAME "${_io_aces12_archive}.part" "${_io_aces12_archive}" RESULT _io_result)
+              if(NOT _io_result EQUAL 0)
+                set(_io_msg "${_io_result}")
+                set(_io_sha "")
+              endif()
+            else()
+              set(_io_msg "SHA-256 ${_io_sha}, expected ${_io_aces12_sha256}")
+            endif()
+          else()
+            list(GET _io_status 1 _io_msg)
+          endif()
+          file(REMOVE "${_io_aces12_archive}.part")
+        endforeach()
+        if(NOT _io_sha STREQUAL _io_aces12_sha256)
+          _io_aces12_fail("Failed to download ${IO_TESTS_ACES_1_2_URL}: ${_io_msg}")
+        endif()
+        file(REMOVE_RECURSE "${_io_aces12_dir}.tmp" "${_io_aces12_dir}")
+        file(MAKE_DIRECTORY "${_io_aces12_dir}.tmp")
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E tar xf "${_io_aces12_archive}"
+                        WORKING_DIRECTORY "${_io_aces12_dir}.tmp" RESULT_VARIABLE _io_result)
+        # (cmake -E tar can exit with 0 on a truncated archive: the files are checked too)
+        file(GLOB _io_luts "${_io_aces12_dir}.tmp/aces_1.2/luts/*.spi1d")
+        list(LENGTH _io_luts _io_nluts)
+        if(NOT _io_result EQUAL 0 OR NOT EXISTS "${_io_aces12_dir}.tmp/aces_1.2/config.ocio"
+           OR NOT _io_nluts EQUAL _io_aces12_luts)
+          _io_aces12_fail("Failed to unpack ${_io_aces12_archive}: status ${_io_result}, ${_io_nluts} luts")
+        endif()
+        file(RENAME "${_io_aces12_dir}.tmp" "${_io_aces12_dir}" RESULT _io_result)
+        if(NOT _io_result EQUAL 0)
+          _io_aces12_fail("Failed to rename ${_io_aces12_dir}.tmp: ${_io_result}")
+        endif()
+        file(WRITE "${_io_aces12_dir}/.sha256" "${_io_aces12_sha256}\n")
+      endif()
+      file(LOCK "${IO_TESTS_ASSETS_DIR}/.lock" RELEASE)
+    endif()
     io_test(test-oiio-colorspace DIR "${B}/.oiio_colorspace" ENV "${_io_ocio_env}"
-            "IO_TEST_ACES_1_2_OCIO=${IO_TESTS_ACES_1_2_CONFIG}"
+            "IO_TEST_ACES_1_2_OCIO=${_io_aces12}"
             COMMAND $<TARGET_FILE:oiio_colorspace_test> "${B}/.oiio_colorspace")
   endif()
 
