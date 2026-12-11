@@ -187,7 +187,7 @@ jobs:
           # for OIIOText (io-hostdemo); python3-dev, nanobind and NumPy: openfx's ofxh module, the host of io-hostdemo;
           # libegl-mesa0 and libgl1-mesa-dri: Mesa's EGL and llvmpipe, the offscreen OpenGL context of the V1 overlay
           # draws (test-ofx14-overlays-glctx, test-ofx14-full-overlays-glctx, #575)
-          sudo apt-get install -y cmake bison flex libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
+          sudo apt-get install -y cmake ninja-build bison flex libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
             libgl-dev libegl-dev libegl-mesa0 libgl1-mesa-dri liblcms2-dev libraw-dev libwebp-dev libtiff-dev libopenjp2-7-dev libpng-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg patchelf libexpat1-dev fonts-freefont-ttf \
             python3-dev python3-nanobind nanobind-dev python3-numpy
@@ -199,7 +199,7 @@ jobs:
           log="$RUNNER_TEMP/io-archive.log"
           mkdir "$src"
           git archive HEAD | tar -x -C "$src"
-          if cmake -S "$src" -B "$RUNNER_TEMP/io-archive-build" > "$log" 2>&1; then
+          if cmake -S "$src" -B "$RUNNER_TEMP/io-archive-build" -G Ninja > "$log" 2>&1; then
             cat "$log"
             echo "::error::configuring a source archive without its submodules succeeded"
             exit 1
@@ -229,10 +229,10 @@ jobs:
         run: |
           # IO_HOSTDEMO_TESTS: ctest renders every plug-in of the installed bundle with openfx's Python host, with
           # hostDemo's command line (io-hostdemo), with Ubuntu's Python
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME=$PWD/SeExprBuild \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME=$PWD/SeExprBuild \
             -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PKG_CONFIG_PATH" -DCMAKE_INSTALL_PREFIX=$PWD -DPLUGIN_INSTALLDIR=Bundle -DIO_HOSTDEMO_TESTS=ON \
             -DPython_EXECUTABLE=/usr/bin/python3
-          cmake --build build -j4
+          cmake --build build -j"$(nproc)"
           # installs Bundle/IO.ofx.bundle
           cmake --install build
           # the V1 overlay draws with an OpenGL context (#575): both -glctx tests must be registered (CMake drops them,
@@ -272,9 +272,9 @@ jobs:
       - name: Build (debug, C++20, CMake)
         if: env.EXTRA_VARIANTS == 'true'
         run: |
-          cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug -DOFX_CXX_STANDARD=20 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME=$PWD/SeExprBuild \
+          cmake -S . -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOFX_CXX_STANDARD=20 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME=$PWD/SeExprBuild \
             -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PKG_CONFIG_PATH" -DCMAKE_INSTALL_PREFIX=$PWD/build-debug-install -DPLUGIN_INSTALLDIR=Bundle
-          cmake --build build-debug -j4
+          cmake --build build-debug -j"$(nproc)"
           # installs build-debug-install/Bundle/IO.ofx.bundle, for io-load-installed (#309)
           cmake --install build-debug
       - name: Restore the field-coded H.264 test files
@@ -400,15 +400,15 @@ jobs:
           # (tests/run_ffmpeg_leak_test.sh) reads clips that it makes; openimageio-tools: the
           # imported targets of OpenImageIO's CMake package (OpenImageIO::iconvert...) need its programs;
           # fonts-freefont-ttf: OIIOText's default font (test-ofx14-scan-asan renders it), as in the "linux" job
-          sudo apt-get install -y cmake libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
+          sudo apt-get install -y cmake ninja-build libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
             libgl-dev libegl-dev liblcms2-dev libraw-dev libpng-dev libavcodec-dev libavformat-dev libavutil-dev \
             libswscale-dev libexpat1-dev ffmpeg fonts-freefont-ttf
       - name: Build (C++17, CMake, IO_TESTS_SANITIZERS)
         run: |
           # OFX_IO_REQUIRE_ALL: a missing library fails here, instead of silently dropping its sanitizer tests
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DOFX_IO_WITH_SEEXPR=OFF \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DOFX_IO_WITH_SEEXPR=OFF \
             -DIO_TESTS_SANITIZERS=ON
-          cmake --build build -j4
+          cmake --build build -j"$(nproc)"
       - name: Sanitizer tests
         run: |
           # ThreadSanitizer's shadow memory needs at most 28 bits of mmap randomization: the runners' kernels may use
@@ -477,7 +477,7 @@ jobs:
           # other dependencies of openfx-io's build (as in linux-sanitizers); ffmpeg:
           # test-readffmpeg-views-concurrent-tsan makes its clip with the ffmpeg CLI
           # shellcheck disable=SC2086 # TSAN_LIBS_DEPS: a space-separated list
-          sudo apt-get install -y cmake $TSAN_LIBS_DEPS libgl-dev libegl-dev liblcms2-dev libavcodec-dev libavformat-dev \
+          sudo apt-get install -y cmake ninja-build $TSAN_LIBS_DEPS libgl-dev libegl-dev liblcms2-dev libavcodec-dev libavformat-dev \
             libavutil-dev libswscale-dev ffmpeg
           # ThreadSanitizer's shadow memory needs at most 28 bits of mmap randomization: the runners' kernels may use
           # more (vm.mmap_rnd_bits=32), and TSan programs then fail at start ("unexpected memory mapping")
@@ -499,7 +499,7 @@ jobs:
           key: ${{ steps.tsan-libs-key.outputs.key }}-${{ hashFiles('.github/workflows/tsan_libs_build.sh') }}-${{ env.TSAN_LIBS_VERSIONS }}-${{ env.TSAN_LIBS_FLAGS }}
       - name: Build OpenEXR, OpenColorIO and OpenImageIO with TSan
         if: steps.cache-tsan-libs.outputs.cache-hit != 'true'
-        run: CMAKE_BUILD_PARALLEL_LEVEL=4 .github/workflows/tsan_libs_build.sh "$GITHUB_WORKSPACE/TSanLibs"
+        run: .github/workflows/tsan_libs_build.sh "$GITHUB_WORKSPACE/TSanLibs"
       - name: Save the TSan libraries
         if: steps.cache-tsan-libs.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6.1.0
@@ -512,16 +512,15 @@ jobs:
           # IO_TESTS_TSAN_SUPPRESSIONS: tests/tsan-libs.supp, not tests/tsan.supp (its entries are for uninstrumented
           # libraries).
           # OIIO_THREAD_ALLOW_DCLP=0: as for TSanLibs' OpenImageIO, for the inline code of its thread.h.
-          # Unix Makefiles: the target list below parses their help target.
-          cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DOFX_IO_WITH_SEEXPR=OFF \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DOFX_IO_WITH_SEEXPR=OFF \
             -DIO_TESTS_SANITIZERS=ON -DIO_TESTS_TSAN_SUPPRESSIONS="$PWD/tests/tsan-libs.supp" -DCMAKE_PREFIX_PATH="$PWD/TSanLibs" \
             -DCMAKE_CXX_FLAGS=-DOIIO_THREAD_ALLOW_DCLP=0
-          # only the TSan programs (*_tsan, *_tsan_debug), from the "... <target>" lines of the generated Makefiles'
-          # help target
-          mapfile -t targets < <(cmake --build build --target help | sed -n 's/^\.\.\. \([A-Za-z0-9_]*_tsan\(_debug\)\{0,1\}\)$/\1/p')
+          # only the TSan programs (*_tsan, *_tsan_debug), from the "<target>: <rule>" lines of Ninja's help target
+          # (ninja -t targets)
+          mapfile -t targets < <(cmake --build build --target help | sed -n 's/^\([A-Za-z0-9_]*_tsan\(_debug\)\{0,1\}\): .*$/\1/p')
           echo "TSan programs: ${targets[*]}"
           [ "${#targets[@]}" -gt 0 ] || { echo "::error::no *_tsan target"; exit 1; }
-          cmake --build build -j4 --target "${targets[@]}"
+          cmake --build build -j"$(nproc)" --target "${targets[@]}"
       - name: Check that the TSan programs load TSanLibs' libraries
         run: |
           # not an uninstrumented copy (e.g. one that another package pulled in)
@@ -653,7 +652,7 @@ jobs:
         run: |
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
           # python311, py311-nanobind, py311-numpy: openfx's ofxh module, the host of io-hostdemo
-          sudo port -N install pkgconfig cmake bison flex gsed libomp openimageio opencolorio openexr libraw ffmpeg8 libpng lcms2 expat \
+          sudo port -N install pkgconfig cmake ninja bison flex gsed libomp openimageio opencolorio openexr libraw ffmpeg8 libpng lcms2 expat \
             python311 py311-nanobind py311-numpy
           port installed
       - name: Target the runner's macOS
@@ -685,10 +684,10 @@ jobs:
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
           # MacPorts' cmake, the system (Xcode) clang; OFX_DEPLOY_BUNDLES: osxDeploy.sh at install, as for release
           # builds. The tests that link ReadOIIO build its RAW support, as the bundle (IO_TESTS_WITH_LIBRAW).
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOFX_IO_REQUIRE_ALL=ON -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DOFX_CXX_STANDARD=17 \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_IO_REQUIRE_ALL=ON -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DOFX_CXX_STANDARD=17 \
             -DSEEXPR_HOME=$SEEXPR_HOME -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PKG_CONFIG_PATH" -DOFX_DEPLOY_BUNDLES=ON \
             -DCMAKE_INSTALL_PREFIX=$PWD -DPLUGIN_INSTALLDIR=Bundle -DIO_HOSTDEMO_TESTS=ON -DPython_EXECUTABLE=/opt/local/bin/python3.11
-          cmake --build build -j3
+          cmake --build build -j"$(sysctl -n hw.ncpu)"
           # installs Bundle/IO.ofx.bundle
           cmake --install build
           otool -L Bundle/IO.ofx.bundle/Contents/MacOS/IO.ofx | grep -v /System/Library
@@ -696,9 +695,9 @@ jobs:
         if: env.EXTRA_VARIANTS == 'true'
         run: |
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
-          cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug -DOFX_IO_REQUIRE_ALL=ON -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DOFX_CXX_STANDARD=20 \
+          cmake -S . -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOFX_IO_REQUIRE_ALL=ON -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DOFX_CXX_STANDARD=20 \
             -DSEEXPR_HOME=$SEEXPR_HOME -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PKG_CONFIG_PATH"
-          cmake --build build-debug -j3
+          cmake --build build-debug -j"$(sysctl -n hw.ncpu)"
       - name: FFmpeg tools for the tests
         run: |
           # the test scripts call ffmpeg and ffprobe: MacPorts' ffmpeg8 installs them with a suffix (ffmpeg8, ffprobe8)
@@ -845,7 +844,7 @@ jobs:
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$ffpc" \
             -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD")" -DPLUGIN_INSTALLDIR=Bundle -DIO_HOSTDEMO_TESTS=ON \
             -DPython_EXECUTABLE="$(cygpath -m "$MINGW_PREFIX/bin/python.exe")"
-          cmake --build build -j4
+          cmake --build build -j"$(nproc)"
           # installs Bundle/IO.ofx.bundle
           cmake --install build
       - name: Build (debug, C++20, CMake)
@@ -854,7 +853,7 @@ jobs:
           ffpc=; [ -z "$FFMPEG_PKG_CONFIG_PATH" ] || ffpc="$(cygpath -m "$FFMPEG_PKG_CONFIG_PATH")"
           cmake -S . -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOFX_CXX_STANDARD=20 -DOFX_IO_REQUIRE_ALL=ON \
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$ffpc"
-          cmake --build build-debug -j4
+          cmake --build build-debug -j"$(nproc)"
       - name: Restore the field-coded H.264 test files
         id: cache-paff
         # (not by the weekly and manual runs, which make them again, with this week's toolchain: FRESH_CACHES)
@@ -1124,11 +1123,11 @@ jobs:
           # The prefixes of Natron's GPL builds (tools/jenkins/build-plugins.sh). BUILD_EXAMPLE_HOSTS: openfx's C++
           # hostDemo (not built by default: openfx is EXCLUDE_FROM_ALL), and io_verify_plugin_loads, for the checks
           # below. The tests are built too (with FFmpeg 9), but only the load checks of ctest run here.
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME="$SDK_HOME" \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME="$SDK_HOME" \
             -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PATH/lib/pkgconfig" -DCMAKE_PREFIX_PATH="$LIBRAW_PATH;$FFMPEG_PATH;$SDK_HOME" \
             -DCMAKE_INSTALL_PREFIX="$PWD" -DPLUGIN_INSTALLDIR=Bundle -DBUILD_EXAMPLE_HOSTS=ON -DOFX_IO_SDK_RPATH=ON
-          cmake --build build -j4
-          cmake --build build -j4 --target hostDemo
+          cmake --build build -j"$(nproc)"
+          cmake --build build -j"$(nproc)" --target hostDemo
           # installs Bundle/IO.ofx.bundle
           cmake --install build
       - name: Load the build-tree IO.ofx (ctest io-load, io-icons)
@@ -1427,7 +1426,7 @@ jobs:
           # UBUNTU24_LIBS_DEPS, and for openfx-io: bison, flex (SeExpr), libgl-dev, libegl-dev; fonts-freefont-ttf for
           # OIIOText; libcairo2, libfontconfig1, libglib2.0-0t64, libpng16-16t64: HOST_PRELOAD
           # shellcheck disable=SC2086 # one package per word
-          sudo apt-get install -y cmake pkg-config bison flex $UBUNTU24_LIBS_DEPS libgl-dev libegl-dev patchelf \
+          sudo apt-get install -y cmake ninja-build pkg-config bison flex $UBUNTU24_LIBS_DEPS libgl-dev libegl-dev patchelf \
             fonts-freefont-ttf libcairo2 libfontconfig1 libglib2.0-0t64 libpng16-16t64 zip
       - name: The cache key of the libraries
         id: libs-key
@@ -1449,7 +1448,7 @@ jobs:
           key: ubuntu24-libs-${{ hashFiles('.github/workflows/ubuntu24_libs_build.sh') }}-${{ env.NATRON_CI_COMMIT }}-${{ steps.libs-key.outputs.deps }}
       - name: Build FFmpeg, OpenColorIO and OpenImageIO (ubuntu24_libs_build.sh)
         if: steps.cache-libs.outputs.cache-hit != 'true'
-        run: CMAKE_BUILD_PARALLEL_LEVEL=4 .github/workflows/ubuntu24_libs_build.sh "$UBUNTU24_LIBS" natron-ci
+        run: .github/workflows/ubuntu24_libs_build.sh "$UBUNTU24_LIBS" natron-ci
       - name: Cache SeExpr
         id: cache-seexpr
         uses: actions/cache@v6.1.0
@@ -1468,12 +1467,12 @@ jobs:
           # OFX_IO_SDK_RPATH: the FFmpeg's directory in IO.ofx's DT_RPATH, which also applies to the FFmpeg libraries'
           # own dependencies (they have no rpath). BUILD_EXAMPLE_HOSTS: openfx's C++ hostDemo and
           # io_verify_plugin_loads, for the checks below (only the load checks of ctest are run here).
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME="$PWD/SeExprBuild" \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME="$PWD/SeExprBuild" \
             -DFFMPEG_PKG_CONFIG_PATH="$UBUNTU24_LIBS/FFmpeg/lib/pkgconfig" \
             -DCMAKE_PREFIX_PATH="$UBUNTU24_LIBS/OpenColorIO;$UBUNTU24_LIBS/OpenImageIO" -DOFX_IO_SDK_RPATH=ON \
             -DCMAKE_INSTALL_PREFIX="$PWD" -DPLUGIN_INSTALLDIR=Bundle -DBUILD_EXAMPLE_HOSTS=ON
-          cmake --build build -j4
-          cmake --build build -j4 --target hostDemo
+          cmake --build build -j"$(nproc)"
+          cmake --build build -j"$(nproc)" --target hostDemo
           # installs Bundle/IO.ofx.bundle
           cmake --install build
       - name: Load the build-tree and installed IO.ofx (ctest io-load, io-icons, io-load-installed)
@@ -1688,7 +1687,7 @@ jobs:
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$(cygpath -m "$ffmpeg/lib/pkgconfig")" \
             -DCMAKE_PREFIX_PATH="$(cygpath -m "$libraw");$(cygpath -m "$ffmpeg");$(cygpath -m "$MINGW_PREFIX")" \
             -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD")" -DPLUGIN_INSTALLDIR=Bundle
-          cmake --build build -j4
+          cmake --build build -j"$(nproc)"
           # installs Bundle/IO.ofx.bundle
           cmake --install build
       - name: Load the build-tree IO.ofx (ctest io-load, io-icons)
@@ -1844,11 +1843,11 @@ jobs:
           # The SDK's CMake and libraries (SeExpr 2.11 is Natron's seexpr211 port, in /opt/local), the system (Xcode)
           # clang; OFX_DEPLOY_BUNDLES: osxDeploy.sh at install, as for release builds. BUILD_EXAMPLE_HOSTS: openfx's
           # C++ hostDemo and io_verify_plugin_loads, for the checks below.
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOFX_IO_REQUIRE_ALL=ON -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DOFX_CXX_STANDARD=17 \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_IO_REQUIRE_ALL=ON -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DOFX_CXX_STANDARD=17 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" -DSEEXPR_HOME=/opt/local -DOFX_DEPLOY_BUNDLES=ON \
             -DCMAKE_INSTALL_PREFIX="$PWD" -DPLUGIN_INSTALLDIR=Bundle -DBUILD_EXAMPLE_HOSTS=ON
-          cmake --build build -j3
-          cmake --build build -j3 --target hostDemo
+          cmake --build build -j"$(sysctl -n hw.ncpu)"
+          cmake --build build -j"$(sysctl -n hw.ncpu)" --target hostDemo
           # installs Bundle/IO.ofx.bundle
           cmake --install build
           otool -L Bundle/IO.ofx.bundle/Contents/MacOS/IO.ofx | grep -v /System/Library

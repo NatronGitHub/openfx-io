@@ -34,7 +34,8 @@
 #   HOSTDEMO_ARGS           more hostDemo arguments for every run, split on spaces, e.g. --ofx14 (io-hostdemo-ofx14:
 #                           an OFX 1.4 host, which renders one view, into <prefix>.<t>.ppm), or --ofx11
 #                           (io-hostdemo-ofx11, with the C++ hostDemo: an OFX 1.1 host, one view, no multiple
-#                           resolutions: every RoD is the project's)
+#                           resolutions: every RoD is the project's); in both, Choice params have no
+#                           kOfxParamPropChoiceEnum and clips no kOfxImageClipPropFormat
 #   PYTHON                  Python 3 (default: python3, or python), for compare.py
 #   OIIOTOOL                OpenImageIO's oiiotool (default: oiiotool, on PATH), which writes the EXR window files:
 #                           without it, those tests are skipped (they fail with IO_HOSTDEMO_STRICT=1)

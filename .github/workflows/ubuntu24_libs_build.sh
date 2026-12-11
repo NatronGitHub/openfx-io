@@ -29,7 +29,8 @@
 # the versions of the UBUNTU24_LIBS_DEPS packages: anything else that changes the build belongs here.
 #
 # Run from any directory: the sources are downloaded (and checked against their SHA-256) and built in a temporary
-# directory, with CMAKE_BUILD_PARALLEL_LEVEL jobs (default: one per processor).
+# directory, with CMAKE_BUILD_PARALLEL_LEVEL jobs (default: one per processor); the CMake builds use Ninja (ninja
+# must be in PATH).
 
 set -euo pipefail
 
@@ -65,7 +66,7 @@ licences() {
 }
 
 cmake_build() {
-    cmake -S "$1" -B "$1/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON "${@:2}"
+    cmake -S "$1" -B "$1/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON "${@:2}"
     cmake --build "$1/build" -j"$jobs"
     cmake --install "$1/build"
 }

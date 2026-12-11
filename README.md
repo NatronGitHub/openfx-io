@@ -169,10 +169,11 @@ them: the plug-ins don't use FFmpeg's hardware decoding, and neither does OpenIm
 
 [CMake](https://cmake.org) (3.21 or later) is the only build system: it builds the combined `IO.ofx` bundle and the
 tests. (Older release tags, e.g. `Natron-2.5.0`, carry their own Makefiles.) It needs an out-of-tree build
-directory:
+directory, and builds with [Ninja](https://ninja-build.org) (the Xcode generator is an alternative, see
+[IDE projects](#ide-projects)):
 
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release [-DSEEXPR_HOME=...] [-DFFMPEG_PKG_CONFIG_PATH=...]
-    cmake --build build
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release [-DSEEXPR_HOME=...] [-DFFMPEG_PKG_CONFIG_PATH=...]
+    cmake --build build -j<N>
     cmake --install build --prefix <prefix>   # installs <prefix>/OFX/Plugins/IO.ofx.bundle
 
 `PLUGIN_INSTALLDIR` (default `OFX/Plugins`) is relative to the install prefix. Use the prefix of the
@@ -208,7 +209,7 @@ libraries are not found, unless `OFX_IO_REQUIRE_ALL` is ON. Options:
 See the [CI workflow](.github/workflows/ci.yml) for the complete package lists and build commands.
 
 - **Linux**: install the development packages of the libraries above from the distribution. On [Ubuntu
-  26.04](https://packages.ubuntu.com/resolute/) (whose [FFmpeg](https://packages.ubuntu.com/resolute/libavcodec-dev) is 8.0.1): `cmake libgl-dev libegl-dev libopencolorio-dev libopenimageio-dev libopenexr-dev libimath-dev libraw-dev
+  26.04](https://packages.ubuntu.com/resolute/) (whose [FFmpeg](https://packages.ubuntu.com/resolute/libavcodec-dev) is 8.0.1): `cmake ninja-build libgl-dev libegl-dev libopencolorio-dev libopenimageio-dev libopenexr-dev libimath-dev libraw-dev
   liblcms2-dev libpng-dev libwebp-dev libtiff-dev libopenjp2-7-dev libavcodec-dev libavformat-dev libavutil-dev
   libswscale-dev`, plus `libfmt-dev libexpat1-dev ffmpeg openimageio-tools python3-dev python3-nanobind nanobind-dev python3-numpy` for the tests and
   openfx's Python host.
@@ -224,8 +225,8 @@ See the [CI workflow](.github/workflows/ci.yml) for the complete package lists a
   build-machine paths into the installed `IO.ofx` (`linuxCheckBundle.sh` reports them unless `OFX_ABI_RPATH_ALLOW`
   lists them), and a `DT_RPATH` takes precedence over `LD_LIBRARY_PATH`.
 - **macOS**: CI uses MacPorts and Xcode's clang (`/usr/bin/clang++`), with `/opt/local/bin` first in
-  `PATH` so that MacPorts' `pkg-config` and `cmake` are used:
-  `port install pkgconfig cmake openimageio opencolorio openexr libraw ffmpeg8 libpng lcms2 libomp` (and `python311 py311-nanobind py311-numpy` for `IO_HOSTDEMO_TESTS`).
+  `PATH` so that MacPorts' `pkg-config`, `cmake` and `ninja` are used:
+  `port install pkgconfig cmake ninja openimageio opencolorio openexr libraw ffmpeg8 libpng lcms2 libomp` (and `python311 py311-nanobind py311-numpy` for `IO_HOSTDEMO_TESTS`).
   Install `x265 +highdepth` first (CI does): MacPorts' default x265 is 8-bit only, and `test-ffmpeg-read-formats` needs
   libx265's 10-bit output.
   Link the FFmpeg plug-ins with the FFmpeg that OpenImageIO links
@@ -246,7 +247,7 @@ See the [CI workflow](.github/workflows/ci.yml) for the complete package lists a
   `-DOFX_DEPLOY_STRICT_MINOS=ON` (recommended for release packages).
 - **MS Windows**: build in an [MSYS2](https://www.msys2.org) [UCRT64](https://www.msys2.org/docs/environments/) shell, with the `mingw-w64-ucrt-x86_64-` packages of the
   libraries above. MSYS2 packages SeExpr 2.11 ([`mingw-w64-ucrt-x86_64-seexpr`](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-seexpr)), so `SEEXPR_HOME` is
-  `$MINGW_PREFIX`, as a Windows path for CMake (with [Ninja](https://ninja-build.org)):
+  `$MINGW_PREFIX`, as a Windows path for CMake (with the `mingw-w64-ucrt-x86_64-ninja` package):
   `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")"`.
 
 ## Known limitations
@@ -267,7 +268,7 @@ See the [CI workflow](.github/workflows/ci.yml) for the complete package lists a
 
 ## IDE projects
 
-The repository has no IDE project files. Generate one from the CMake build instead:
+The repository has no IDE project files. Generate one from the CMake build instead (as an alternative to Ninja):
 `cmake -S . -B build-xcode -G Xcode` for an [Xcode](https://developer.apple.com/xcode/) project on macOS, with the
 same `-D` options as above and `/opt/local/bin` first in `PATH` (the libraries are found through their CMake config files
 or `pkg-config`). [Xcode](https://cmake.org/cmake/help/latest/generator/Xcode.html) is a multi-configuration generator,

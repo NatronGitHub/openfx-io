@@ -23,8 +23,8 @@
 # OpenImageIO, "unlock of an unlocked mutex") and -DCMAKE_CXX_FLAGS=-DOIIO_THREAD_ALLOW_DCLP=0.
 #
 # Run from any directory: the sources are downloaded (and checked against their SHA-256) and built in a temporary
-# directory, with CMAKE_BUILD_PARALLEL_LEVEL jobs (default: one per processor). The caller's CMAKE_PREFIX_PATH (if any)
-# is searched after the prefix.
+# directory, with Ninja (ninja must be in PATH) and CMAKE_BUILD_PARALLEL_LEVEL jobs (default: one per processor). The
+# caller's CMAKE_PREFIX_PATH (if any) is searched after the prefix.
 
 set -euo pipefail
 
@@ -96,7 +96,7 @@ build() {
     tar -xzf "$archive" -C "$src" --strip-components=1
     # Release with -O2 -g1 (TSAN_LIBS_FLAGS) instead of Release's -O3: the build type's flags are only -DNDEBUG.
     # CMAKE_INSTALL_LIBDIR: lib, the directory that the rpath $ORIGIN and the caller expect.
-    cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" \
+    cmake -S "$src" -B "$src/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" \
         -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_PREFIX_PATH="$prefix${CMAKE_PREFIX_PATH:+;$CMAKE_PREFIX_PATH}" \
         -DCMAKE_C_FLAGS="$TSAN_LIBS_FLAGS" -DCMAKE_CXX_FLAGS="$TSAN_LIBS_FLAGS" \
         -DCMAKE_C_FLAGS_RELEASE=-DNDEBUG -DCMAKE_CXX_FLAGS_RELEASE=-DNDEBUG \

@@ -7,7 +7,7 @@ with the compiler, C++ standard (`OFX_CXX_STANDARD`) and FFmpeg (`FFMPEG_PKG_CON
 [`ctest`](https://cmake.org/cmake/help/latest/manual/ctest.1.html) runs them, as CI does:
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ...   # from the repository root
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ...   # from the repository root
 cmake --build build -j4
 ctest --test-dir build --output-on-failure          # everything (with io-load, io-icons, io-majors, io-plugin-unload, io-hostdemo: ../README.md)
 ctest --test-dir build -R '^test-ofx-actions$'        # one test
@@ -2373,9 +2373,9 @@ the same arguments as openfx's C++ `hostDemo` and writes the same images and `--
 `cmake --install`, on the installed bundle (it is skipped if the bundle is not installed):
 
 ```sh
-cmake -S . -B build -DIO_HOSTDEMO_TESTS=ON -DPython_EXECUTABLE=/opt/local/bin/python3.11 \
+cmake -S . -B build -G Ninja -DIO_HOSTDEMO_TESTS=ON -DPython_EXECUTABLE=/opt/local/bin/python3.11 \
   -DCMAKE_INSTALL_PREFIX=$PWD -DPLUGIN_INSTALLDIR=Bundle ...
-cmake --build build && cmake --install build
+cmake --build build -j4 && cmake --install build
 ctest --test-dir build -R io-hostdemo --output-on-failure
 # or directly:
 OFXHOST_PYTHON=/opt/local/bin/python3.11 PYTHONPATH=$PWD/build/openfx/HostSupport/python \
@@ -2388,15 +2388,16 @@ OFXHOST_PYTHON=/opt/local/bin/python3.11 PYTHONPATH=$PWD/build/openfx/HostSuppor
 
 `io-hostdemo-ofx14` runs the same tests with `--ofx14` (`HOSTDEMO_ARGS=--ofx14`, work directory
 `build/hostdemo-ofx14`), a host that implements only OFX 1.4: only the OFX 1.4 host properties and suites (no
-DrawSuite, plane suite V2 or Vegas suites), no `OfxSetHost`, no StrChoice or Bytes params, and one view (its output
-files are `<prefix>.<t>.ppm`, without the `l`/`r` suffix). Readers, writers and filters must work there as in the
-default host.
+DrawSuite, plane suite V2 or Vegas suites), no `OfxSetHost`, no StrChoice or Bytes params, no
+`kOfxParamPropChoiceEnum` on Choice params, no `kOfxImageClipPropFormat` on clips, and one view (its output files are
+`<prefix>.<t>.ppm`, without the `l`/`r` suffix). Readers, writers and filters must work there as in the default host.
 
 `io-hostdemo-ofx11` ([#478](https://github.com/NatronGitHub/openfx-io/issues/478)) runs them with openfx's C++
 `hostDemo` (`IO_HOSTDEMO_TESTS` turns on `BUILD_EXAMPLE_HOSTS`; the Python host has no OFX 1.1 profile) and `--ofx11`
 (work directory `build/hostdemo-ofx11`): a host that imitates an OFX 1.1 host such as VEGAS Pro, with only the OFX 1.1
 host properties and suites, no interact suite, no tiles, no multiple resolutions, no overlays, byte and float depths,
-a single clip PAR, no `kOfxImageEffectInstancePropSequentialRender`, no normalised defaults and one view. Every
+a single clip PAR, no `kOfxImageEffectInstancePropSequentialRender`, no normalised defaults, no
+`kOfxParamPropChoiceEnum` on Choice params, no `kOfxImageClipPropFormat` on clips, and one view. Every
 plug-in must work there too. In a host without multiple resolutions, the RoDs, images and project sizes "are exactly
 the same, always" (`ofxProcessingArch.rst`): HostSupport replaces each RoD with the project extent at the origin
 (`getSingleResolutionFrame()`), so the EXR data and display window tests check that RoD (hostDemo's PAL frame,

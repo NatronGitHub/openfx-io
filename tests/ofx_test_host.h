@@ -285,7 +285,7 @@ int defaultInt(OfxPropertySetHandle h, const char* n)
 {
     static const std::set<std::string> one = {
         kOfxParamPropEnabled, kOfxParamPropEvaluateOnChange, kOfxParamPropAnimates, kOfxParamPropCanUndo,
-        kOfxParamPropPersistent, kOfxParamPropGroupOpen, kOfxParamPropStringFilePathExists
+        kOfxParamPropPersistant, kOfxParamPropGroupOpen, kOfxParamPropStringFilePathExists
     };
     if (reinterpret_cast<const PropSet*>(h)->kind != PropSet::eParam) return 0;
     if (!std::strcmp(n, kOfxParamPropDigits)) return 2;
