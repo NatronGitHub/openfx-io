@@ -28,6 +28,10 @@
  *    render scales 1/2, 1/4 and 1/8: the pixels of the file's MIP level, where its pixels are exactly the boxes that
  *    GenericReader halves into one (#73), else level 0 downscaled (odd sizes, the black border of Edge Pixels, a
  *    pyramid TIFF); also with a pixel aspect ratio of 2 (#566)
+ *  - ReadOIIO, the reduced resolutions of JPEG, JPEG 2000, HTJ2K and DNG files (the oiio:ReducedResolutions hint,
+ *    #73), and the levels of an untiled DDS file, at render scales 1 to 1/8: the level that OpenImageIO gives with the
+ *    hint, where it is exact (none without Natron's OpenImageIO patches, except DDS), else level 0 downscaled; close
+ *    to level 0 downscaled, with the same mean brightness
  *  - render windows narrower than the image (a few columns, a few rows, a box, a pixel, at the edges), at scale 1
  *    (decode() writes in the output image, or in GenericReader's buffer if the image is premultiplied by
  *    GenericReader) and 1/2 (GenericReader's buffer): only the window is written, with the pixels of the whole
@@ -68,9 +72,12 @@
  *        $READER_WINDOW_ONLY: run only the tests whose title contains it (e.g. "ReadPFM", "rewrite", "scale 0.5")
  *        $READER_WINDOW_MULTIPLANE=1: only the 2-part EXR tests, in a Natron-like host (dynamic choices, plane suite):
  *        a part smaller than the other, and (with OpenEXR, HAVE_OPENEXR) MIP-mapped parts at render scales 1 to 1/8
+ *        $READER_WINDOW_REQUIRE_REDUCED=1: fail if OpenImageIO decodes no reduced resolution of a JPEG, JPEG 2000 or
+ *        RAW file (with Natron's OpenImageIO patches)
  *        $READER_WINDOW_DUMP: a directory where the render of the whole RoD of each test is written (raw RGBA float)
  * Exit status: 0 = all checks passed.
  */
+#include "dng_writer.h"
 #include "ofx_test_host.h"
 #include "ofxsCoords.h"
 
@@ -102,6 +109,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <string>
@@ -2237,9 +2245,356 @@ testMultiResolution(OfxPlugin* p,
     }
 }
 
+namespace {
+
+// An uncompressed 24-bit RGB DDS file with MIP levels (no OpenImageIO writer writes DDS): level 0 is
+// value8(i, j, c), (i, j) from the top left, and each level below is the 2x2 box mean of the level above, rounded,
+// down to nLevels levels (the sizes halve, rounded down). Returns false if it can't be written.
+bool
+writeDDS(const std::string& path,
+         int width,
+         int height,
+         int nLevels,
+         const std::function<unsigned char(int i, int j, int c)>& value8)
+{
+    std::vector<unsigned char> b;
+    const auto put32 = [&b](unsigned v) {
+        for (int k = 0; k < 4; ++k) {
+            b.push_back((unsigned char)((v >> (8 * k)) & 0xff));
+        }
+    };
+    b.insert(b.end(), { 'D', 'D', 'S', ' ' });
+    put32(124); // DDS_HEADER: dwSize
+    put32(0x1 | 0x2 | 0x4 | 0x8 | 0x1000 | 0x20000); // CAPS, HEIGHT, WIDTH, PITCH, PIXELFORMAT, MIPMAPCOUNT
+    put32((unsigned)height);
+    put32((unsigned)width);
+    put32((unsigned)width * 3); // the pitch of level 0
+    put32(0); // depth
+    put32((unsigned)nLevels);
+    for (int k = 0; k < 11; ++k) {
+        put32(0); // reserved
+    }
+    put32(32); // DDS_PIXELFORMAT: dwSize
+    put32(0x40); // DDPF_RGB
+    put32(0); // no FourCC
+    put32(24); // bits per pixel, B G R in memory order
+    put32(0x00ff0000);
+    put32(0x0000ff00);
+    put32(0x000000ff);
+    put32(0); // no alpha
+    put32(0x1000 | 0x8 | 0x400000); // TEXTURE, COMPLEX, MIPMAP
+    for (int k = 0; k < 4; ++k) {
+        put32(0); // caps 2 to 4, reserved
+    }
+    std::vector<unsigned char> level((size_t)width * height * 3);
+    for (int j = 0; j < height; ++j) {
+        for (int i = 0; i < width; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                level[((size_t)j * width + i) * 3 + c] = value8(i, j, c);
+            }
+        }
+    }
+    int w = width, h = height;
+    for (int l = 0; l < nLevels; ++l) {
+        for (int j = 0; j < h; ++j) {
+            for (int i = 0; i < w; ++i) {
+                for (int c = 2; c >= 0; --c) { // B G R
+                    b.push_back(level[((size_t)j * w + i) * 3 + c]);
+                }
+            }
+        }
+        const int nw = (std::max)(1, w / 2), nh = (std::max)(1, h / 2);
+        std::vector<unsigned char> next((size_t)nw * nh * 3);
+        for (int j = 0; j < nh; ++j) {
+            for (int i = 0; i < nw; ++i) {
+                for (int c = 0; c < 3; ++c) {
+                    int sum = 0;
+                    for (int dj = 0; dj < 2; ++dj) {
+                        for (int di = 0; di < 2; ++di) {
+                            sum += level[((size_t)(std::min)(2 * j + dj, h - 1) * w + (std::min)(2 * i + di, w - 1)) * 3 + c];
+                        }
+                    }
+                    next[((size_t)j * nw + i) * 3 + c] = (unsigned char)((sum + 2) / 4);
+                }
+            }
+        }
+        level.swap(next);
+        w = nw;
+        h = nh;
+    }
+    std::ofstream f(path, std::ios::binary);
+    f.write((const char*)b.data(), (std::streamsize)b.size());
+
+    return f.good();
+}
+
+} // namespace
+
+// ReadOIIO, the reduced resolutions that the JPEG, JPEG 2000, HTJ2K and RAW decoders make, and the MIP levels of an
+// untiled DDS file (#73). ReadOIIO opens files with the oiio:ReducedResolutions hint, with which an OpenImageIO with
+// Natron's patches (NatronGitHub/Natron#2622, #632) reports the decoded resolutions as MIP levels of an untiled file;
+// others ignore it (a NOTE line says so; $READER_WINDOW_REQUIRE_REDUCED=1 makes it a failure, for the jobs that build
+// against Natron's SDKs). At the render scale 1/2^L, the output is the level m that OpenImageIO gives (the largest
+// m <= L whose size is exactly level 0's divided by 2^m: none for an odd size, the largest exact one for 60x44), read
+// with OpenImageIO with the hint and ReadOIIO's open config, and halved L - m times; m = 0 without the patch (except
+// for DDS, whose levels are stored). Where m > 0, the output differs from level 0 halved L times (the decoders'
+// filters are not a 2x2 box, and the samples of a JPEG 2000 level are on the full-resolution pixels 2^m k, not in the
+// middle of the boxes; those of RAW's half-size level are Bayer quads, R and B half a full-resolution pixel off), but
+// stays close to it: the tolerance is that shift times the image's gradient, plus 2/255. The mean brightness at scale
+// 1/2 is that of scale 1 (within the same shift), also for flat DNG files, without and with Auto Bright (which LibRaw
+// computes on the image it processes). At scale 1, the output is the file read without the hint. The files are RGB
+// (8-bit, a 16-bit CFA DNG), read Opaque, with an identity OCIO conversion (x1 to x1 of swap.ocio).
+void
+testReducedResolutions(OfxPlugin* p,
+                       const std::string& dir)
+{
+    const std::string title = "ReadOIIO reduced resolutions";
+    if (!selected(title)) {
+        return;
+    }
+    std::printf("==== %s (#73) ====\n", title.c_str());
+    const bool requireReduced = std::getenv("READER_WINDOW_REQUIRE_REDUCED") && (std::string(std::getenv("READER_WINDOW_REQUIRE_REDUCED")) == "1");
+    enum class Siting {
+        eBox,
+        eEven,
+        eCFA,
+    };
+    enum class Writer {
+        eOIIO, // OpenImageIO's writer for the extension
+        eDDS, // writeDDS(), 4 levels
+        eDNG, // dng_writer.h
+    };
+    struct Case {
+        const char* name;
+        const char* ext; // (OpenImageIO writes HTJ2K for .j2c, with OpenJPH)
+        int width, height;
+        Writer writer = Writer::eOIIO;
+        const char* compression = nullptr; // the Compression attribute
+        // where the samples of level m are, in full-resolution pixels from the middle of their 2^m boxes:
+        // eBox, there (JPEG, and our box-mean DDS levels); eEven, on the pixels 2^m k, (2^m - 1) / 2 towards the
+        // box's first pixel (JPEG 2000's low-pass); eCFA, half a pixel off it on either side for R and B (each pixel
+        // of RAW's half-size level is a 2x2 Bayer quad, R at its top left, B at its bottom right)
+        Siting siting = Siting::eBox;
+        bool decoded = true; // the levels are decoded with the hint (not stored)
+        int autoBright = 0; // ReadOIIO's Auto Bright param (RAW)
+        bool flat = false; // a flat image (DNG): the mean brightness, without siting
+    };
+    std::vector<Case> cases = {
+        { "jpeg", ".jpg", 64, 48, Writer::eOIIO, "jpeg:100" },
+        { "jpeg2000", ".jp2", 64, 48, Writer::eOIIO, nullptr, Siting::eEven },
+        { "htj2k", ".j2c", 64, 48, Writer::eOIIO, nullptr, Siting::eEven },
+        // levels 1 and 2 are exact, level 3 is rounded: level 2, halved at 1/8
+        { "jpeg2000-60x44", ".jp2", 60, 44, Writer::eOIIO, nullptr, Siting::eEven },
+        // an odd width: every level is rounded, level 0 halved
+        { "jpeg2000-61x44", ".jp2", 61, 44, Writer::eOIIO, nullptr, Siting::eEven },
+        { "dds", ".dds", 64, 48, Writer::eDDS, nullptr, Siting::eBox, false },
+    };
+#ifdef OFX_IO_USING_LIBRAW
+    for (int autoBright : { 0, 1 }) {
+        for (bool flat : { false, true }) {
+            static const char* const names[2][2] = { { "dng", "dng-flat" }, { "dng-autobright", "dng-flat-autobright" } };
+            cases.push_back({ names[autoBright][flat ? 1 : 0], ".dng", 64, 48, Writer::eDNG, nullptr, Siting::eCFA, true, autoBright, flat });
+        }
+    }
+#else
+    std::printf("  SKIP: dng: ReadOIIO is built without LibRaw\n");
+#endif
+    // a smooth image (8-bit values), so that the levels are close to a 2x2 box downscale; the DNG's CFA samples are
+    // smooth too (16 bits, the same in every channel)
+    const auto value8 = [](int i, int j, int c) { return (unsigned char)(i + 2 * j + 40 * c); };
+    const auto sample16 = [](int x, int y) { return (unsigned)(4096 + 200 * x + 300 * y); };
+    const std::string ocio = std::getenv("OCIO") ? std::getenv("OCIO") : "";
+    const size_t slash = ocio.find_last_of("/\\");
+    const std::string swapOCIO = ((slash == std::string::npos) ? std::string() : ocio.substr(0, slash + 1)) + "swap.ocio";
+    for (const Case& c : cases) {
+        const std::string path = dir + "/reduced-" + c.name + c.ext;
+        bool written = false;
+        std::string writeError;
+        if (c.writer == Writer::eDDS) {
+            written = writeDDS(path, c.width, c.height, 4, value8);
+        } else if (c.writer == Writer::eDNG) {
+            written = dng_writer::writeDNG(path, c.width, c.height, [&](int x, int y) { return c.flat ? 20000u : sample16(x, y); });
+        } else {
+            std::vector<unsigned char> pixels;
+            for (int j = 0; j < c.height; ++j) {
+                for (int i = 0; i < c.width; ++i) {
+                    for (int k = 0; k < 3; ++k) {
+                        pixels.push_back(value8(i, j, k));
+                    }
+                }
+            }
+            OIIO::ImageSpec spec(c.width, c.height, 3, OIIO::TypeDesc::UINT8);
+            if (c.compression) {
+                spec.attribute("Compression", c.compression);
+            }
+            std::unique_ptr<OIIO::ImageOutput> out(OIIO::ImageOutput::create(path));
+            written = out && out->open(path, spec) && out->write_image(OIIO::TypeDesc::UINT8, pixels.data()) && out->close();
+            writeError = out ? out->geterror() : OIIO::geterror();
+        }
+        if (!written) {
+            // (e.g. an OpenImageIO without OpenJPEG or OpenJPH)
+            std::printf("  SKIP: %s: this OpenImageIO can't write it: %s\n", c.name, writeError.c_str());
+
+            continue;
+        }
+        // ReadOIIO's open config with its default params: keep in sync with ReadOIIOPlugin::getConfig()'s defaults
+        // (the RAW params change the image, so a drift fails compareMip); config has the hint, plain hasn't
+        OIIO::ImageSpec config, plain;
+        for (OIIO::ImageSpec* s : { &config, &plain }) {
+            s->attribute("oiio:UnassociatedAlpha", 1);
+            s->attribute("raw:adjust_maximum_thr", 0.f);
+            s->attribute("raw:ColorSpace", "sRGB");
+            s->attribute("raw:use_camera_matrix", 1);
+            s->attribute("raw:Demosaic", "AHD");
+            if (c.autoBright) {
+                s->attribute("raw:auto_bright", 1);
+            }
+        }
+        config.attribute("oiio:ReducedResolutions", 1);
+        // the pixels of each level that OpenImageIO gives with the hint (levels[0]: the file read without it), and
+        // their sizes
+        std::vector<std::vector<float>> levels;
+        std::vector<std::pair<int, int>> sizes;
+        {
+            std::unique_ptr<OIIO::ImageInput> in(OIIO::ImageInput::open(path, &plain));
+            const bool read = in && (in->spec().width == c.width) && (in->spec().height == c.height) && (in->spec().nchannels >= 3);
+            levels.emplace_back((size_t)c.width * c.height * 3);
+            if (read && !in->read_image(0, 0, 0, 3, OIIO::TypeDesc::FLOAT, levels[0].data())) {
+                check(false, "%s: read the file with OpenImageIO: %s", c.name, in->geterror().c_str());
+
+                continue;
+            }
+            sizes.push_back({ c.width, c.height });
+            in = OIIO::ImageInput::open(path, &config);
+            for (int m = 1; read && in && (m <= 3) && in->seek_subimage(0, m); ++m) {
+                const OIIO::ImageSpec ls = in->spec();
+                levels.emplace_back((size_t)ls.width * ls.height * 3);
+                sizes.push_back({ ls.width, ls.height });
+                if (!in->read_image(0, m, 0, 3, OIIO::TypeDesc::FLOAT, levels.back().data())) {
+                    check(false, "%s: read level %d with OpenImageIO: %s", c.name, m, in->geterror().c_str());
+                }
+            }
+            if (in) {
+                (void)in->geterror(); // (the failed seek past the last level)
+            }
+            (void)OIIO::geterror();
+            if (!read) {
+                check(false, "%s: read the %dx%d file with OpenImageIO", c.name, c.width, c.height);
+
+                continue;
+            }
+        }
+        const size_t nReduced = levels.size() - 1;
+        std::printf("  %s: OpenImageIO gives %zu reduced resolution%s with the hint\n", c.name, nReduced, (nReduced == 1) ? "" : "s");
+        if (c.decoded && (nReduced == 0)) {
+            // (an OpenImageIO without Natron's patches: the level path is not tested)
+            std::printf("  NOTE: %s: this OpenImageIO decodes no reduced resolution: level 0 is downscaled\n", c.name);
+            if (requireReduced) {
+                check(false, "%s: reduced resolutions decoded ($READER_WINDOW_REQUIRE_REDUCED=1)", c.name);
+            }
+        }
+        const OfxRectI frame = { 0, 0, c.width, c.height };
+        // the largest change of level 0 from a pixel to the next one in x plus in y (inside, away from the edges)
+        double gradient = 0.;
+        for (int j = 2; j + 3 < c.height; ++j) {
+            for (int i = 2; i + 3 < c.width; ++i) {
+                for (int k = 0; k < 3; ++k) {
+                    const auto at = [&](int ii, int jj) { return (double)levels[0][((size_t)jj * c.width + ii) * 3 + k]; };
+                    gradient = (std::max)(gradient, std::fabs(at(i + 1, j) - at(i, j)) + std::fabs(at(i, j + 1) - at(i, j)));
+                }
+            }
+        }
+        // the mean of each colour channel of the output at scale 1
+        double mean1[3] = { 0., 0., 0. };
+        for (int L = 0; L <= 3; ++L) {
+            const int pot = 1 << L;
+            // the level m that is read: the largest one up to L whose size is exactly level 0's divided by 2^m
+            int m = (std::min)(L, (int)nReduced);
+            while ((m > 0) && ((sizes[m].first << m) != c.width || (sizes[m].second << m) != c.height)) {
+                --m;
+            }
+            const auto pixelOf = [&](int level, int i, int j, int k) {
+                return (double)levels[level][((size_t)j * sizes[level].first + i) * 3 + k];
+            };
+            // the expected image: level m, halved L - m times; and level 0 halved L times
+            const OfxRectI dataM = OFX::Coords::downscalePowerOfTwoSmallestEnclosing(frame, (unsigned int)m);
+            OfxRectI b, b0;
+            std::vector<double> v, v0;
+            mipReference(dataM, dataM, L - m, 3, [&](int i, int j, int k) { return pixelOf(m, i, j, k); }, &b, &v);
+            mipReference(frame, frame, L, 3, [&](int i, int j, int k) { return pixelOf(0, i, j, k); }, &b0, &v0);
+            Reader r;
+            r.ocioConfig = swapOCIO;
+            r.ocioInput = "x1";
+            r.ocioOutput = "x1";
+            if (!r.create(p, path, 0)) { // (Opaque)
+                check(false, "%s: create", c.name);
+
+                continue;
+            }
+            setOverrideInt(&r.ctx, "rawAutoBright", c.autoBright);
+            const double scale = 1. / pot;
+            const OfxStatus st = r.getRoD(scale);
+            const OfxRectI e = OFX::Coords::downscalePowerOfTwoSmallestEnclosing(frame, (unsigned int)L);
+            check(ok(st) && (r.rod.x1 == e.x1) && (r.rod.y1 == e.y1) && (r.rod.x2 == e.x2) && (r.rod.y2 == e.y2),
+                  "%s, scale 1/%d: RoD (%d,%d)-(%d,%d), expected (%d,%d)-(%d,%d)", c.name, pot, r.rod.x1, r.rod.y1, r.rod.x2,
+                  r.rod.y2, e.x1, e.y1, e.x2, e.y2);
+            if (!ok(st)) {
+                continue;
+            }
+            r.setImage(r.rod, scale, false);
+            const OfxStatus rst = r.render(r.rod, scale, false);
+            check(ok(rst), "%s, scale 1/%d: render = %d %s", c.name, pot, rst, gPersistentError.c_str());
+            if (!ok(rst)) {
+                continue;
+            }
+            const int bad = compareMip(r, r.rod, b, v);
+            check(bad == 0, "%s, scale 1/%d: the pixels of level %d%s (%d wrong)", c.name, pot, m, (m < L) ? ", halved" : "", bad);
+            // the difference to level 0 halved L times, and the mean (the colour channels)
+            double maxDiff = 0., mean[3] = { 0., 0., 0. };
+            for (int y = b0.y1; y < b0.y2; ++y) {
+                for (int x = b0.x1; x < b0.x2; ++x) {
+                    for (int k = 0; k < 3; ++k) {
+                        const double d = std::fabs(r.pixel(x, y)[k] - v0[((size_t)(y - b0.y1) * (b0.x2 - b0.x1) + (x - b0.x1)) * 4 + k]);
+                        maxDiff = (std::max)(maxDiff, d);
+                        mean[k] += r.pixel(x, y)[k] / ((double)(b0.x2 - b0.x1) * (b0.y2 - b0.y1));
+                    }
+                }
+            }
+            if (L == 0) {
+                std::copy(mean, mean + 3, mean1);
+
+                continue;
+            }
+            // The tolerance: the shift of the samples of level m (c.siting, in full-resolution pixels in x and y) times
+            // the gradient of the image; plus 2/255 for the rounding and the filters. (A level of a flat image is level
+            // 0 halved.) RAW on a gradient: R and B are sited in the camera's colours, before the camera-to-sRGB
+            // matrix, which mixes them into each output channel with coefficients up to 3.24 (R row 3.24, -1.54,
+            // -0.50), so the shift counts 3.2 times (measured: 0.026 for "dng", 3.2 x 0.5 x its gradient 0.0164). A
+            // level misregistered by one level pixel (a Bayer quad parity or flip error) gives about twice that, and
+            // fails.
+            const double shift = (m == 0) ? 0. : ((c.siting == Siting::eEven) ? ((1 << m) - 1) / 2. : ((c.siting == Siting::eCFA) ? 0.5 : 0.));
+            const double shiftGain = (c.siting == Siting::eCFA) ? 3.2 : 1.;
+            const double tolerance = 2. / 255. + shiftGain * shift * gradient + 1e-6;
+            std::printf("  %s, scale 1/%d: level %d, difference to level 0 halved: max %.4f (tolerance %.4f: a shift of %g pixels, a gradient of %.4f)\n",
+                        c.name, pot, m, maxDiff, tolerance, shift, gradient);
+            check((m == 0) ? (maxDiff <= 1e-4) : (((maxDiff > 1e-4) || c.flat) && (maxDiff <= tolerance)),
+                  "%s, scale 1/%d: level %d is %s level 0 halved (max difference %g, tolerance %g)", c.name, pot, m,
+                  (m == 0) ? "exactly" : (c.flat ? "close to" : "close to, and not exactly,"), maxDiff, tolerance);
+            if (L == 1) {
+                // the mean brightness doesn't depend on the level (LibRaw's Auto Bright computes it on the image it
+                // processes), but for the shift of the samples on the gradient
+                for (int k = 0; k < 3; ++k) {
+                    check(std::fabs(mean[k] - mean1[k]) <= 2. / 255. + shift * gradient + 1e-3 * mean1[k],
+                          "%s, scale 1/2: mean of channel %d %.5f, at scale 1 %.5f", c.name, k, mean[k], mean1[k]);
+                }
+            }
+        }
+    }
+}
+
 #ifdef HAVE_OPENEXR
 // ReadOIIO, a 2-part tiled OpenEXR file (#73), in a Natron-like host: a level is read only if every part that ReadOIIO
-// reads has it (ReadOIIOPlugin::getMipmapLevel()), and the part of the Output Layer is read at that level, through
+// reads has it (ReadOIIOPlugin::getFrameBoundsAndMipmapLevel()), and the part of the Output Layer is read at that level, through
 // its index in the file. Both parts MIP-mapped: at the render scale 1/2^L, the pixels of level L of the part (levels 1
 // to 3 of 64x48); part 1 without levels: level 0 of either part, halved L times. Each part and level has its own
 // pixels (100 * part + 10 * level more than level 0's), so the output shows which was read.
@@ -2439,6 +2794,8 @@ main(int argc,
 
     // multi-resolution files, at scales 1/2, 1/4 and 1/8: their MIP levels, where they can be used (#73)
     testMultiResolution(oiio, dir);
+    // the reduced resolutions that the JPEG, JPEG 2000 and RAW decoders make, and DDS levels, as MIP levels (#73)
+    testReducedResolutions(oiio, dir);
 
     // files rewritten: smaller, then larger
     const File tiffSmall = { "fr.inria.openfx.ReadOIIO", eTIFF, 23, 19, 3, 0, 0, 0, 0 };

@@ -67,6 +67,8 @@
 #include "hostDemoHostDescriptor.h"
 #include "hostDemoEffectInstance.h"
 #include "hostDemoClipInstance.h"
+
+#include "../dng_writer.h"
 // clang-format on
 
 #include <chrono>
@@ -247,21 +249,8 @@ openMPRuntime()
 #endif
 }
 
-void
-put16(std::vector<unsigned char>& b, unsigned v)
-{
-    b.push_back((unsigned char)(v & 0xff));
-    b.push_back((unsigned char)((v >> 8) & 0xff));
-}
-
-void
-put32(std::vector<unsigned char>& b, unsigned v)
-{
-    put16(b, v & 0xffff);
-    put16(b, v >> 16);
-}
-
-// A minimal uncompressed little-endian DNG: one 16-bit CFA (RGGB) image of width x height, a smooth pattern
+// A minimal uncompressed little-endian DNG (dng_writer.h): one 16-bit CFA (RGGB) image of width x height, a smooth
+// pattern
 int
 writeDNG(const char* path, int width, int height)
 {
@@ -270,101 +259,9 @@ writeDNG(const char* path, int width, int height)
 
         return 2;
     }
-    struct Entry {
-        unsigned tag, type, count, value; // value: the value (<= 4 bytes) or the offset of the data
-        std::vector<unsigned char> data; // more than 4 bytes
-    };
-    std::vector<Entry> e;
-    auto add = [&e](unsigned tag, unsigned type, unsigned count, unsigned value) { e.push_back(Entry { tag, type, count, value, {} }); };
-    auto addData = [&e](unsigned tag, unsigned type, unsigned count, const std::vector<unsigned char>& data) {
-        e.push_back(Entry { tag, type, count, 0, data });
-    };
-    auto ascii = [](const char* s) {
-        std::vector<unsigned char> d(s, s + std::strlen(s) + 1);
-        return d;
-    };
-    const unsigned SHORT = 3, LONG = 4, ASCII = 2, BYTE = 1, SRATIONAL = 10;
-    const unsigned imageBytes = (unsigned)width * (unsigned)height * 2;
-    add(254, LONG, 1, 0); // NewSubFileType: main image
-    add(256, LONG, 1, (unsigned)width);
-    add(257, LONG, 1, (unsigned)height);
-    add(258, SHORT, 1, 16); // BitsPerSample
-    add(259, SHORT, 1, 1); // Compression: none
-    add(262, SHORT, 1, 32803); // PhotometricInterpretation: CFA
-    addData(271, ASCII, 10, ascii("openfx-io")); // Make
-    addData(272, ASCII, 11, ascii("raw_unload")); // Model
-    add(273, LONG, 1, 0); // StripOffsets (set below)
-    add(274, SHORT, 1, 1); // Orientation
-    add(277, SHORT, 1, 1); // SamplesPerPixel
-    add(278, LONG, 1, (unsigned)height); // RowsPerStrip
-    add(279, LONG, 1, imageBytes); // StripByteCounts
-    add(284, SHORT, 1, 1); // PlanarConfiguration
-    add(33421, SHORT, 2, 2 | (2u << 16)); // CFARepeatPatternDim: 2x2
-    add(33422, BYTE, 4, 0 | (1u << 8) | (1u << 16) | (2u << 24)); // CFAPattern: R G / G B
-    add(50706, BYTE, 4, 1 | (4u << 8)); // DNGVersion 1.4.0.0
-    add(50707, BYTE, 4, 1 | (1u << 8)); // DNGBackwardVersion 1.1.0.0
-    addData(50708, ASCII, 21, ascii("openfx-io raw_unload")); // UniqueCameraModel
-    add(50717, LONG, 1, 65535); // WhiteLevel
-    {
-        std::vector<unsigned char> m; // ColorMatrix1: identity
-        for (int i = 0; i < 9; ++i) {
-            put32(m, (i % 4 == 0) ? 1u : 0u);
-            put32(m, 1u);
-        }
-        addData(50721, SRATIONAL, 9, m);
-    }
-    add(50778, SHORT, 1, 21); // CalibrationIlluminant1: D65
-    // layout: header (8), IFD, the data of the entries, the image
-    const unsigned ifdSize = 2 + 12 * (unsigned)e.size() + 4;
-    unsigned offset = 8 + ifdSize;
-    for (Entry& x : e) {
-        if (!x.data.empty()) {
-            x.value = offset;
-            offset += (unsigned)x.data.size() + (x.data.size() & 1);
-        }
-    }
-    const unsigned imageOffset = offset;
-    for (Entry& x : e) {
-        if (x.tag == 273) {
-            x.value = imageOffset;
-        }
-    }
-    std::vector<unsigned char> b;
-    b.push_back('I');
-    b.push_back('I');
-    put16(b, 42);
-    put32(b, 8);
-    put16(b, (unsigned)e.size());
-    for (const Entry& x : e) {
-        put16(b, x.tag);
-        put16(b, x.type);
-        put32(b, x.count);
-        if ((x.type == SHORT) && (x.count == 1)) {
-            put16(b, x.value);
-            put16(b, 0);
-        } else {
-            put32(b, x.value);
-        }
-    }
-    put32(b, 0); // no next IFD
-    for (const Entry& x : e) {
-        if (!x.data.empty()) {
-            b.insert(b.end(), x.data.begin(), x.data.end());
-            if (x.data.size() & 1) {
-                b.push_back(0);
-            }
-        }
-    }
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            const unsigned v = 4096 + (unsigned)((x * 37 + y * 23 + ((x / 7) * (y / 5)) * 11) % 50000);
-            put16(b, v);
-        }
-    }
-    std::ofstream f(path, std::ios::binary);
-    f.write((const char*)b.data(), (std::streamsize)b.size());
+    const auto value = [](int x, int y) { return 4096 + (unsigned)((x * 37 + y * 23 + ((x / 7) * (y / 5)) * 11) % 50000); };
 
-    return f.good() ? 0 : 1;
+    return dng_writer::writeDNG(path, width, height, value) ? 0 : 1;
 }
 
 } // namespace

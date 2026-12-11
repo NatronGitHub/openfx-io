@@ -127,16 +127,22 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "parameter says that a black border should be added.\n\n"                           \
     "Multi-resolution files: at render scales below 1 (in proxy mode, or when the "     \
     "viewer is zoomed out), the image is read from the MIP level that the file "        \
-    "stores at that scale, if OpenImageIO reports MIP levels for it (tiled "            \
+    "stores, or that its decoder makes, at that scale, if OpenImageIO reports MIP "     \
+    "levels for it (tiled "                                                             \
     "MIP-mapped OpenEXR files, TIFF textures such as those of maketx or of "            \
-    "WriteOIIO's \"Texture Format\"), and if each pixel of the level covers exactly "   \
+    "WriteOIIO's \"Texture Format\", DDS files, and, with an OpenImageIO that "         \
+    "decodes reduced resolutions as MIP levels, as Natron's does, JPEG 2000, JPEG "     \
+    "and RAW files), and if each pixel of the level covers exactly "                    \
     "2x2 pixels of the level above: the width and height halve without rounding, "      \
     "the left and top edges of the data window are on that grid (a multiple of 2 "      \
     "at 1/2, of 4 at 1/4...), and the image has no black border from \"Edge "           \
     "Pixels\" (so an OpenEXR file whose data window is smaller than its display "       \
     "window never uses its levels with Edge Pixels set to Auto). Otherwise the "        \
     "largest level that does is read (the full-resolution image at worst), and "        \
-    "downscaled. "                                                                      \
+    "downscaled. The half-size level of a RAW file is not demosaiced (each pixel is "   \
+    "a 2x2 block of the sensor), so \"Demosaic\" applies only when the "                \
+    "full-resolution image is read. JPEG 2000 levels are shifted by up to half a "      \
+    "proxy pixel (RAW's R and B by a quarter of a proxy pixel); JPEG levels are not. "  \
     "The bounds are the same whichever level is read, and the image at full scale "     \
     "is always the full-resolution one. RIP-mapped OpenEXR files and pyramid TIFF "     \
     "files whose reduced images are plain pages are read at full resolution and "       \
@@ -451,11 +457,14 @@ private:
 
     virtual bool getFrameBounds(const string& filename, OfxTime time, int view, OfxRectI* bounds, OfxRectI* format, double* par, string* error, int* tile_width, int* tile_height) OVERRIDE FINAL;
 
-    virtual unsigned int getMipmapLevel(const string& filename, OfxTime time, int view, const OfxRectI& frameBounds, unsigned int level) OVERRIDE FINAL;
+    virtual bool getFrameBoundsAndMipmapLevel(const string& filename, OfxTime time, int view, unsigned int level, OfxRectI* bounds, OfxRectI* format, double* par, string* error, int* tile_width, int* tile_height, unsigned int* fileLevel) OVERRIDE FINAL;
 
     string metadata(const string& filename);
 
-    void getSpecs(const string& filename, vector<ImageSpec>* subimages, string* error = 0) const;
+    // The specs of the subimages that ReadOIIO reads (none if the file can't be opened, or has a deep subimage). If
+    // openImage is not null, the file stays open in it (null if there are no specs), and fileSubimages, if not null, are the
+    // indexes of the subimages in it (see getSpecsFromImageInput()).
+    void getSpecs(const string& filename, vector<ImageSpec>* subimages, string* error = 0, std::unique_ptr<ImageInput>* openImage = nullptr, vector<int>* fileSubimages = nullptr) const;
 
     void guessColorspace(const string& filename, const ImageSpec& imagespec, string* colorspace) const;
 
@@ -911,8 +920,8 @@ ReadOIIOPlugin::buildOutputLayerMenu(const vector<ImageSpec>& subimages)
 // name is a layer too, which getImageLayers() names Part1.<name>, as Natron 2.5.0 did. The others are not layers, and
 // are not read: the pages of a TIFF file (also the reduced pages of a pyramid TIFF file), the frames of an animated GIF,
 // WebP or HEIF file, the other icons of an ICO file. ReadOIIO reads the first page of a multi-resolution file, and at
-// render scales below 1 its MIP levels if OpenImageIO reports them (getMipmapLevel(), #73); else GenericReader
-// downscales it.
+// render scales below 1 its MIP levels if OpenImageIO reports them (getFrameBoundsAndMipmapLevel(), #73); else
+// GenericReader downscales it.
 static bool
 isLayerSubimage(const ImageSpec& spec)
 {
@@ -952,7 +961,9 @@ getSpecsFromImageInput(ImageInput& img,
 void
 ReadOIIOPlugin::getSpecs(const string& filename,
                          vector<ImageSpec>* subimages,
-                         string* error) const
+                         string* error,
+                         std::unique_ptr<ImageInput>* openImage,
+                         vector<int>* fileSubimages) const
 {
     subimages->clear();
     {
@@ -960,8 +971,12 @@ ReadOIIOPlugin::getSpecs(const string& filename,
         if (!img) {
             return;
         }
-        getSpecsFromImageInput(*img, subimages);
-        img->close();
+        getSpecsFromImageInput(*img, subimages, fileSubimages);
+        if (openImage && !subimages->empty()) {
+            *openImage = std::move(img);
+        } else {
+            img->close();
+        }
     }
     if (subimages->empty()) {
         if (error) {
@@ -978,6 +993,9 @@ ReadOIIOPlugin::getSpecs(const string& filename,
                 *error = "Cannot read deep image file " + filename;
             }
             subimages->clear();
+            if (openImage) {
+                openImage->reset();
+            }
 
             return;
         }
@@ -1419,6 +1437,11 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
     // which causes a lot of precision loss.
     // see also https://github.com/OpenImageIO/oiio/issues/960
     config->attribute("oiio:UnassociatedAlpha", 1);
+
+    // Ask for the reduced resolutions that a decoder can make (JPEG 2000, JPEG, RAW) as MIP levels (#73), which
+    // getFrameBoundsAndMipmapLevel() may then read at render scales below 1. Level 0 is read as without the hint. Only
+    // an OpenImageIO with Natron's patches knows it (NatronGitHub/Natron#2622, openfx-io #632); the others ignore it.
+    config->attribute("oiio:ReducedResolutions", 1);
 
     if (_rawAutoBright->getValue()) {
         config->attribute("raw:auto_bright", 1);
@@ -2144,8 +2167,8 @@ struct MipLevelWindow {
 
 // The windows of the MIP level `level` (> 0) of a subimage whose level 0 has the data window level0 (in OFX pixel
 // coordinates, specWindowsInt()), and whose level has the spec levelSpec (#73, see
-// GenericReaderPlugin::getMipmapLevel()). The level's top-left pixel is that of level 0's data window, whatever origin
-// the file gives the level (level 0's in OpenEXR, which has no windows per level, OpenImageIO 3.1.17
+// GenericReaderPlugin::getFrameBoundsAndMipmapLevel()). The level's top-left pixel is that of level 0's data window,
+// whatever origin the file gives the level (level 0's in OpenEXR, which has no windows per level, OpenImageIO 3.1.17
 // exrinput.cpp:1020-1036; 0 in the TIFF levels that maketx writes, maketexture.cpp:849-875): only levelSpec's size is
 // used for the windows, and its origin to read the file. The level is used only if its pixels are exactly the boxes of
 // 2^level pixels of level 0 that GenericReader halves into one: the left and top edges of level0 (y up) on multiples
@@ -2153,7 +2176,11 @@ struct MipLevelWindow {
 // (an odd size, in OpenEXR's levels and maketx's) is stretched over the whole image (maketx resizes each level over
 // the data window of the level above): its pixels would be up to half a level pixel off. Else nothing. This also
 // rejects OpenEXR's RIPMAP levels: OpenImageIO reads their diagonal levels, but reports them at the size of level 0
-// (the RIPMAP_LEVELS case of compute_mipres() leaves it, exrinput.cpp:1012-1013), so their size is not known.
+// (the RIPMAP_LEVELS case of compute_mipres() leaves it, exrinput.cpp:1012-1013), so their size is not known. Only
+// the size and the origin are checked, not where the decoder sites a level's samples: the JPEG 2000 and HTJ2K levels
+// are sited on the full-resolution pixels 2^level k, (2^level - 1) / 2 full-resolution pixels off the middle of the
+// boxes, and RAW's half-size R and B half a full-resolution pixel off, which is accepted (see
+// GenericReaderPlugin::getFrameBoundsAndMipmapLevel()).
 static std::optional<MipLevelWindow>
 mipLevelWindow(const OfxRectI& level0,
                const ImageSpec& levelSpec,
@@ -2266,7 +2293,7 @@ ReadOIIOPlugin::decodePlane(const string& filename,
                             const string& rawComponents,
                             int rowBytes)
 {
-    // the MIP level to read: 0, or the one that getMipmapLevel() returned, at the render scale 1/2^mipLevel (#73)
+    // the MIP level to read: 0, or the one that getFrameBoundsAndMipmapLevel() returned, at the render scale 1/2^mipLevel (#73)
     const unsigned int mipLevel = getLevelFromScale(renderScale.x);
     assert(renderScale.x == renderScale.y && renderScale.x == Coords::scaleFromMipmapLevel(mipLevel));
     unused(pixelComponentCount);
@@ -2494,7 +2521,7 @@ ReadOIIOPlugin::decodePlane(const string& filename,
         levelSpec = img->spec(fileSubimage, (int)mipLevel); // (an unknown format if there is no such level)
         const std::optional<MipLevelWindow> lw = mipLevelWindow(specBounds, levelSpec, mipLevel);
         if (!lw || (levelSpec.nchannels != subimages[subImageIndex].nchannels)) {
-            // (getMipmapLevel() found it)
+            // (getFrameBoundsAndMipmapLevel() found it)
             persistentErrorAndThrow(*this, string("File changed while it was read: ") + filename);
         }
         specBounds = lw->bounds;
@@ -2516,7 +2543,7 @@ ReadOIIOPlugin::decodePlane(const string& filename,
         OfxRectI fileBounds, fileFormat;
         getFrameBoundsOfSpecs(subimages, offsetNegativeDisplayWindow, edgePixelsMode, &fileBounds, &fileFormat);
         if (mipLevel > 0) {
-            fileBounds = specBounds; // (getMipmapLevel(): the frame bounds are the data window, without black border)
+            fileBounds = specBounds; // (getFrameBoundsAndMipmapLevel(): the frame bounds are the data window, without black border)
         }
         OfxRectI fileWindow;
         intersectWindow(renderWindow, fileBounds, &fileWindow);
@@ -2811,8 +2838,8 @@ ReadOIIOPlugin::decodePlane(const string& filename,
 
 bool
 ReadOIIOPlugin::getFrameBounds(const string& filename,
-                               OfxTime /*time*/,
-                               int /*view*/,
+                               OfxTime time,
+                               int view,
                                OfxRectI* bounds,
                                OfxRectI* format,
                                double* par,
@@ -2820,9 +2847,74 @@ ReadOIIOPlugin::getFrameBounds(const string& filename,
                                int* tile_width,
                                int* tile_height)
 {
-    assert(bounds && par);
+    unsigned int fileLevel;
+
+    return getFrameBoundsAndMipmapLevel(filename, time, view, 0, bounds, format, par, error, tile_width, tile_height, &fileLevel);
+}
+
+// #73: the MIP level of a multi-resolution file to read at the render scale 1/2^level: the largest m <= level that
+// every subimage that ReadOIIO reads (specs, at fileSubimages in img, see getSpecsFromImageInput()) has, exactly at
+// that scale (mipLevelWindow()); frameBounds are those of the specs. The levels are those that OpenImageIO reports as
+// MIP levels, ImageInput::spec_dimensions(subimage, miplevel): MIP-mapped OpenEXR files, TIFF files with a texture
+// format tag (maketx's and WriteOIIO's textures, whose pages OpenImageIO's TIFF reader reports as the MIP levels of one
+// subimage, tiffinput.cpp:80-93 and :1432-1435 in 3.1.17), DDS files, and the reduced resolutions that the JPEG 2000,
+// JPEG and RAW readers decode with the oiio:ReducedResolutions hint of getConfig() (OpenImageIO with Natron's patches).
+// No size or format is guessed: the reduced pages of a pyramid TIFF without that tag are subimages, not levels (they
+// are not read, and level 0 is downscaled), so the files whose pages only happen to halve are not taken for pyramids.
+// Only for a file whose subimages all have the frame bounds as their data window (no black border of the Edge Pixels
+// param, which a level doesn't have): else 0, and GenericReader halves level 0.
+static unsigned int
+mipmapLevelOfSpecs(ImageInput& img,
+                   const vector<ImageSpec>& specs,
+                   const vector<int>& fileSubimages,
+                   bool offsetNegativeDisplayWindow,
+                   const OfxRectI& frameBounds,
+                   unsigned int level)
+{
+    for (const ImageSpec& spec : specs) {
+        OfxRectI specBounds, specFormat;
+        int dataOffset;
+        specWindowsInt(spec, offsetNegativeDisplayWindow, &specBounds, &specFormat, &dataOffset);
+        if (spec.deep || (specBounds.x1 != frameBounds.x1) || (specBounds.y1 != frameBounds.y1) || (specBounds.x2 != frameBounds.x2) || (specBounds.y2 != frameBounds.y2)) {
+            return 0;
+        }
+    }
+    unsigned int m = (std::min)(level, kMaxMipLevel); // (mipLevelWindow() takes no higher level)
+    for (; m > 0; --m) {
+        bool found = true;
+        for (std::size_t s = 0; found && (s < specs.size()); ++s) {
+            const ImageSpec levelSpec = img.spec_dimensions(fileSubimages[s], (int)m); // (an unknown format if there is no such level)
+            found = (levelSpec.nchannels == specs[s].nchannels) && mipLevelWindow(frameBounds, levelSpec, m).has_value();
+        }
+        if (found) {
+            break;
+        }
+    }
+    (void)img.geterror(); // (the levels that don't exist)
+
+    return m;
+}
+
+bool
+ReadOIIOPlugin::getFrameBoundsAndMipmapLevel(const string& filename,
+                                             OfxTime /*time*/,
+                                             int /*view*/,
+                                             unsigned int level,
+                                             OfxRectI* bounds,
+                                             OfxRectI* format,
+                                             double* par,
+                                             string* error,
+                                             int* tile_width,
+                                             int* tile_height,
+                                             unsigned int* fileLevel)
+{
+    assert(bounds && par && fileLevel);
+    *fileLevel = 0;
     vector<ImageSpec> specs;
-    getSpecs(filename, &specs);
+    // (the file stays open to find the level: one opening of the file per render, #73)
+    std::unique_ptr<ImageInput> img;
+    vector<int> fileSubimages;
+    getSpecs(filename, &specs, nullptr, (level > 0) ? &img : nullptr, &fileSubimages);
 
     bool offsetNegativeDisplayWindow;
     _offsetNegativeDispWindow->getValue(offsetNegativeDisplayWindow);
@@ -2846,74 +2938,13 @@ ReadOIIOPlugin::getFrameBounds(const string& filename,
         *tile_width = *tile_height = 0;
         *par = 1.;
     }
+    if (img) {
+        *fileLevel = mipmapLevelOfSpecs(*img, specs, fileSubimages, offsetNegativeDisplayWindow, *bounds, level);
+        img->close();
+    }
 
     return true;
-} // ReadOIIOPlugin::getFrameBounds
-
-// #73: the MIP level of a tiled, multi-resolution file to read at the render scale 1/2^level: the largest m <= level
-// that every subimage that ReadOIIO reads (getSpecsFromImageInput()) has, exactly at that scale (mipLevelWindow()).
-// The levels are those that OpenImageIO reports as MIP levels, ImageInput::spec_dimensions(subimage, miplevel):
-// tiled MIP-mapped OpenEXR files, and TIFF files with a texture format tag (maketx's and WriteOIIO's textures, whose
-// pages OpenImageIO's TIFF reader reports as the MIP levels of one subimage, tiffinput.cpp:80-93 and :1432-1435 in
-// 3.1.17). No size or format is guessed: the reduced pages of a pyramid TIFF without that tag are subimages, not
-// levels (they are not read, and level 0 is downscaled), so the files whose pages only happen to halve are not taken
-// for pyramids. Only for a file whose subimages all have the frame bounds as their data window (no black border of
-// the Edge Pixels param, which a level doesn't have): else 0, and GenericReader halves level 0.
-unsigned int
-ReadOIIOPlugin::getMipmapLevel(const string& filename,
-                               OfxTime /*time*/,
-                               int /*view*/,
-                               const OfxRectI& frameBounds,
-                               unsigned int level)
-{
-    std::unique_ptr<ImageInput> img = openWithConfig(filename, nullptr); // (decodePlane() reports an error)
-    if (!img) {
-        return 0;
-    }
-    vector<ImageSpec> subimages;
-    vector<int> fileSubimages;
-    getSpecsFromImageInput(*img, &subimages, &fileSubimages);
-    bool offsetNegativeDisplayWindow;
-    _offsetNegativeDispWindow->getValue(offsetNegativeDisplayWindow);
-    const EdgePixelsEnum edgePixelsMode = ofxsChoiceToEnum(_edgePixels->getValue(), eEdgePixelsBlack).value_or(eEdgePixelsAuto); // (as getFrameBounds())
-    // (GenericReader calls it only for tiled files; OpenEXR's levels are tiled, and so are maketx's)
-    if (subimages.empty() || (subimages[0].tile_width <= 0) || !subimagesWindowsError(subimages, offsetNegativeDisplayWindow, filename).empty()) {
-        return 0;
-    }
-    const auto sameRect = [](const OfxRectI& a, const OfxRectI& b) {
-        return (a.x1 == b.x1) && (a.y1 == b.y1) && (a.x2 == b.x2) && (a.y2 == b.y2);
-    };
-    {
-        OfxRectI fileBounds, fileFormat;
-        getFrameBoundsOfSpecs(subimages, offsetNegativeDisplayWindow, edgePixelsMode, &fileBounds, &fileFormat);
-        if (!sameRect(fileBounds, frameBounds)) {
-            return 0; // (a black border, or the file changed)
-        }
-        for (const ImageSpec& spec : subimages) {
-            OfxRectI specBounds, specFormat;
-            int dataOffset;
-            specWindowsInt(spec, offsetNegativeDisplayWindow, &specBounds, &specFormat, &dataOffset);
-            if (spec.deep || !sameRect(specBounds, frameBounds)) {
-                return 0;
-            }
-        }
-    }
-    unsigned int m = (std::min)(level, kMaxMipLevel); // (mipLevelWindow() takes no higher level)
-    for (; m > 0; --m) {
-        bool found = true;
-        for (std::size_t s = 0; found && (s < subimages.size()); ++s) {
-            const ImageSpec levelSpec = img->spec_dimensions(fileSubimages[s], (int)m); // (an unknown format if there is no such level)
-            found = (levelSpec.nchannels == subimages[s].nchannels) && mipLevelWindow(frameBounds, levelSpec, m).has_value();
-        }
-        if (found) {
-            break;
-        }
-    }
-    (void)img->geterror(); // (the levels that don't exist)
-    img->close();
-
-    return m;
-}
+} // ReadOIIOPlugin::getFrameBoundsAndMipmapLevel
 
 string
 ReadOIIOPlugin::metadata(const string& filename)

@@ -618,7 +618,8 @@ if(TARGET io_tests_ofx)
   io_test(test-oiio-edge ENV "${_io_ocio_env}" COMMAND oiio_edge_test)
 
   # test-reader-window: ReadOIIO, ReadPFM and ReadPNG (with libpng): render windows narrower than the image, render
-  # scale 1/2, files rewritten while rendering, ReadOIIO's multi-resolution files (#73, #563, #566), with AddressSanitizer
+  # scale 1/2, files rewritten while rendering, ReadOIIO's multi-resolution files (#73, #563, #566) and the reduced
+  # resolutions of JPEG, JPEG 2000 and HTJ2K files (#73), with AddressSanitizer
   set(_io_rw_srcs ${S}/OIIO/ReadOIIO.cpp ${S}/OIIO/OIIOGlobal.cpp ${S}/PFM/ReadPFM.cpp)
   set(_io_rw_defs "")
   set(_io_rw_libs "")
