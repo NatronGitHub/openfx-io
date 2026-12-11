@@ -9,7 +9,7 @@ with the compiler, C++ standard (`OFX_CXX_STANDARD`) and FFmpeg (`FFMPEG_PKG_CON
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ...   # from the repository root
 cmake --build build -j4
-ctest --test-dir build --output-on-failure          # everything (with io-load, io-icons, io-plugin-unload, io-hostdemo: ../README.md)
+ctest --test-dir build --output-on-failure          # everything (with io-load, io-icons, io-majors, io-plugin-unload, io-hostdemo: ../README.md)
 ctest --test-dir build -R '^test-ofx-actions$'        # one test
 ctest --test-dir build -R '^test-ofx14([-](11|gl|resolve|full|no-ocio|scale075|scale05|11-setvalue|full-setvalue|full-setvalue-create|full-overlays|overlays-glctx|full-overlays-glctx))?$'   # the 14 runs of the test-ofx14 group below (not test-ofx14-scan*, -rowbytes*, -choices)
 ctest --test-dir build -R '^test-ofx14([-]|$)'          # every test-ofx14* test, those groups too (19; 21 with IO_TESTS_SANITIZERS)
@@ -2558,6 +2558,8 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `hostdemo/run.sh`           | Renders every plug-in of the installed bundle with a host with hostDemo's command line: openfx's Python host, `ofxhost.hostdemo` (ctest `io-hostdemo`), or the C++ hostDemo (ctest `io-hostdemo-ofx11`). |
 | `verify_plugin_loads.cpp`   | Loads an `IO.ofx` with openfx's HostSupport and lists its plug-ins (ctest `io-load`, the CI load checks, `tools/compare_bundles.sh`); linked with a copy of openfx's `ofxhBinary.cpp` that uses `RTLD_NOW` instead of `RTLD_LAZY`, so that a missing symbol makes loading fail, and with `ofxhUtilities.cpp` (its `OFX::Host::logMessage()`). |
 | `check_icons.cmake`         | Every plug-in of the CMake build tree's bundle has its icon, `Contents/Resources/<identifier>.png` (ctest `io-icons`). |
+| `check_majors.cmake`        | No plug-in of the CMake build tree's bundle has a major more than 1 above its identifier's highest major in the previous release, `released-versions.txt`, and a plug-in that the release did not ship is major 1, with `io_verify_plugin_loads` (ctest `io-majors`); it warns, without failing, when the git tags have a newer `Natron-X.Y.Z` release than the file's. |
+| `released-versions.txt`     | The highest major of each plug-in identifier in the previous release (its first line names it), for `check_majors.cmake`; after each release (the post-release step in the Maintainer Guide's Releases checklist), `.github/tools/released-versions.py > tests/released-versions.txt` regenerates it from the sources at the release tag. |
 | `hostdemo/compare.py`       | Compares a reader's images with its writer's, from hostDemo's `--report` files (for `run.sh`). |
 | `hostdemo/check_report.py`  | Checks the param values and keys, and the mean of each render, in a hostDemo `--report` file (for `run.sh`). |
 | `hostdemo/hang.sh`          | Writes the native stacks of a hung test program with gdb or lldb, then kills it (sourced by `run.sh`, `reader_window.sh` and `raw_unload.sh`, #244). |

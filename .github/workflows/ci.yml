@@ -309,7 +309,7 @@ jobs:
           path: paff-assets
           key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Tests
-        # the tests of tests/ (tests/CMakeLists.txt), io-load, io-icons, and io-hostdemo (on the installed bundle), run
+        # the tests of tests/ (tests/CMakeLists.txt, io-majors too), io-load, io-icons, and io-hostdemo (on the installed bundle), run
         # by ctest. -j: the test-ffmpeg-read-* tests run in parallel with the others, which still run one at a time (they
         # share a RESOURCE_LOCK, tests/CMakeLists.txt); the same in the other jobs
         run: ctest --test-dir build --output-on-failure -j "$(nproc)"
@@ -740,7 +740,7 @@ jobs:
       - name: Tests
         run: |
           export PATH="$RUNNER_TEMP/ffbin":/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
-          # the tests of tests/ (tests/CMakeLists.txt), io-load, io-icons, io-load-installed and io-hostdemo (on the
+          # the tests of tests/ (tests/CMakeLists.txt, io-majors too), io-load, io-icons, io-load-installed and io-hostdemo (on the
           # installed, deployed bundle), run by ctest
           ctest --test-dir build --output-on-failure -j "$(sysctl -n hw.ncpu)"
       - name: Upload the hostDemo test outputs
@@ -888,7 +888,7 @@ jobs:
           path: paff-assets
           key: paff-assets-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/make_paff_ramp.sh') }}
       - name: Tests
-        # the tests of tests/ (tests/CMakeLists.txt; test-ffmpeg-read-* run a bash script, which calls MSYS2's ffmpeg), io-load,
+        # the tests of tests/ (tests/CMakeLists.txt, io-majors too; test-ffmpeg-read-* run a bash script, which calls MSYS2's ffmpeg), io-load,
         # io-icons, io-hostdemo and io-reader-window (on the installed bundle; bash scripts, which call MSYS2's ffmpeg and
         # oiiotool), run by ctest. The DLLs are found in $MINGW_PREFIX/bin, on PATH.
         run: |
