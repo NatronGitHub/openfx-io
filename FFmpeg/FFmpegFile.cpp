@@ -1561,6 +1561,65 @@ FFmpegFile::indexUntimedPackets(Stream& stream)
     stream._seekFallsBackToStart = true;
 }
 
+// The pixel format that the decoder of the stream outputs, which may have an alpha channel that the stream parameters
+// do not have: the parameters of an HEVC stream with an alpha layer (an auxiliary layer) are those of its base layer
+// (e.g. yuv420p, from the SPS of the extradata, FFmpeg n9.1 libavcodec/hevc/hevcdec.c:4070-4098), and
+// avformat_find_stream_info() decodes nothing once they are known (libavformat/demux.c:2222-2225), but the decoder
+// selects the alpha format (e.g. yuva420p) from the first slice (hevcdec.c:3900-3933; get_format() lists it first,
+// hevcdec.c:592-596 and 737-739, and the default get_format() takes it, libavcodec/decode.c:1025-1060), and the
+// decoded frames have alpha, as ffmpeg and ffplay show. As avformat_find_stream_info() does (demux.c:2193-2219), the
+// first packet of the stream is sent to a single-threaded decoder with skip_frame = AVDISCARD_ALL, which the decoders
+// that can (FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM, libavcodec/codec_internal.h:51-55) use to set their parameters
+// without decoding the picture. This does not depend on the codec: the pixel format is the decoder's. The demuxer is
+// read (_readAtOpen), so this is done after the other probes of the stream, which read the packets that
+// avformat_find_stream_info() kept (see probeStreamStart()). The seek to the start may read much of a file without an
+// index (e.g. a Matroska file without cues), so this is only done for a stream that has more layers than one: the
+// alpha layer is a layer. The decoder exports them, from the extradata or the parameters read by
+// avformat_find_stream_info(), in its view_ids_available AVOption (hevcdec.c:401-438 and 4487-4489; doc/decoders.texi:64-72, informational
+// after the open, which is enough to decide whether to probe); a decoder without that option has one layer. A VPS that
+// is only in-band (no extradata in the container, e.g. MPEG-TS) is in the extradata that avformat_find_stream_info()
+// extracts from the first packets (extract_extradata, libavformat/demux.c:1472-1480), which the decoder is opened
+// with. Returns the opened decoder's format otherwise, or if this fails.
+AVPixelFormat
+FFmpegFile::decoderPixelFormat(const Stream& stream)
+{
+    const AVPixelFormat opened = stream._codecContext->pix_fmt;
+    unsigned layers = 0;
+    if ((av_opt_get_array_size(stream._codecContext, "view_ids_available", AV_OPT_SEARCH_CHILDREN, &layers) < 0) || (layers < 2)) {
+        return opened;
+    }
+    AVCodecContext* ctx = avcodec_alloc_context3(stream._videoCodec);
+    if (!ctx) {
+        return opened;
+    }
+    AVPixelFormat pixFmt = opened;
+    ctx->thread_count = 1;
+    ctx->skip_frame = AVDISCARD_ALL;
+    if ((avcodec_parameters_to_context(ctx, stream._avstream->codecpar) >= 0) && (avcodec_open2(ctx, stream._videoCodec, nullptr) >= 0) &&
+        (seekToStreamStart(stream) >= 0)) {
+        MyAVPacket avPacket;
+        AVFrame* avFrame = av_frame_alloc();
+        for (int packets = 0; avFrame && (packets < kMaxOpenScanPackets) && (readPacket(stream, avPacket.pkt()) >= 0); ++packets) {
+            const bool inStream = (avPacket->stream_index == stream._idx);
+            const int sent = inStream ? avcodec_send_packet(ctx, avPacket.pkt()) : AVERROR(EAGAIN);
+            av_packet_unref(avPacket.pkt());
+            if (!inStream) {
+                continue;
+            }
+            if ((sent >= 0) && (avcodec_receive_frame(ctx, avFrame) >= 0)) {
+                pixFmt = AVPixelFormat(avFrame->format); // (a decoder that does not skip the picture)
+            } else if (ctx->pix_fmt != AV_PIX_FMT_NONE) {
+                pixFmt = ctx->pix_fmt;
+            }
+            break;
+        }
+        av_frame_free(&avFrame);
+    }
+    avcodec_free_context(&ctx);
+
+    return pixFmt;
+}
+
 int
 FFmpegFile::readPacket(const Stream& stream,
                        AVPacket* pkt)
@@ -3153,6 +3212,19 @@ BlackFilledBuffer(AVCodecContext* ctx,
     return ret;
 }
 
+// The pixel format that the decoded frames are converted to: 8 or 16 bits per component, RGBA if alpha, else RGB.
+// TODO: This will sometimes be sub-optimal for the timeline, which can deal directly with 3 x 10 bit pixel formats.
+static AVPixelFormat
+OutputPixelFormat(int bitDepth,
+                  bool alpha)
+{
+    if (bitDepth > 8) {
+        return alpha ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGB48LE; // 16-bit
+    }
+
+    return alpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24; // 8-bit
+}
+
 // Before avcodec_open2(): the buffer callback of the decoder (see BlackFilledBuffer())
 static void
 SetDecoderBuffers(AVCodecContext* ctx)
@@ -3233,6 +3305,9 @@ FFmpegFile::FFmpegFile(const string& filename)
         }
     };
 
+    // the output pixel format of the first stream from its opened decoder's format, before decoderPixelFormat() (the
+    // early check of the views, below)
+    AVPixelFormat firstOpenedOutputPixelFormat = AV_PIX_FMT_NONE;
     // find all streams that the library is able to decode
     for (unsigned i = 0; i < _context->nb_streams; ++i) {
 #if TRACE_FILE_OPEN
@@ -3363,24 +3438,20 @@ FFmpegFile::FFmpegFile(const string& filename)
                 continue;
             }
             stream->_bitDepth = bitDepth;
-            // The output is RGBA if the pixel format has an alpha channel (AV_PIX_FMT_FLAG_ALPHA), else RGB. This is
+            // The output is RGBA if the pixel format has an alpha channel (AV_PIX_FMT_FLAG_ALPHA), else RGB (an alpha
+            // layer that the opened decoder's format does not show yet is found after the probes, see below). This is
             // the flag, not the component count: the palette of PAL8 has an alpha channel, but its descriptor has 1
             // component (the index), and gray + alpha (ya8, ya16) has 2 (FFmpeg n9.0.2 libavutil/pixdesc.h:138-147,
             // libavutil/pixdesc.c:427-436 and 1836-1863). Every descriptor with 4 components has the flag.
             stream->_numberOfComponents = FFmpeg::pixelFormatAlpha(stream->_codecContext->pix_fmt) ? 4 : 3;
         }
-
-        if (stream->_bitDepth > 8) {
-            // TODO: This will sometimes be sub-optimal for the timeline, which can deal directly with 3 x 10 bit pixel
-            // formats.
-            stream->_outputPixelFormat = (4 == stream->_numberOfComponents) ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGB48LE; // 16-bit.
-        } else {
-            stream->_outputPixelFormat = (4 == stream->_numberOfComponents) ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24; // 8-bit
-        }
+        stream->_outputPixelFormat = OutputPixelFormat(stream->_bitDepth, stream->_numberOfComponents == 4);
         // ReadFFmpeg sizes the decode buffer of every view from the first stream (its bit depth and component count,
         // which give the output pixel format): a stream that decodes to another output pixel format (e.g. a 10-bit
-        // stream after an 8-bit one) is not a view.
-        if (!_streams.empty() && (stream->_outputPixelFormat != _streams[0]->_outputPixelFormat)) {
+        // stream after an 8-bit one) is not a view. Checked early on the opened decoders' formats, so that a stream
+        // that is not a view is not probed: against the first stream's before its probe (two streams with an alpha
+        // layer both open without alpha), and again after the probes (below).
+        if (!_streams.empty() && (stream->_outputPixelFormat != firstOpenedOutputPixelFormat)) {
 #if TRACE_FILE_OPEN
             std::cout << "Output pixel format differs from that of the first video stream, ignoring this stream." << std::endl;
 #endif
@@ -3457,6 +3528,27 @@ FFmpegFile::FFmpegFile(const string& filename)
         stream->_timestampsMayShift = timestampsMayShift(*stream);
         stream->_correctHighRuns = stream->_timestampsMayShift && packetsInPresentationOrder(*stream);
         stream->_frames = getStreamFrames(*stream);
+
+        // The decoder's format may have an alpha channel that the opened decoder's does not have yet (see
+        // decoderPixelFormat(), after the probes of the stream, and only for a stream of several layers): the output
+        // is then RGBA. Every stream is checked again against the first one, which may have become RGBA.
+        const AVPixelFormat openedOutputPixelFormat = stream->_outputPixelFormat;
+        if ((stream->_numberOfComponents == 3) && FFmpeg::pixelFormatAlpha(decoderPixelFormat(*stream))) {
+            stream->_numberOfComponents = 4;
+            stream->_outputPixelFormat = OutputPixelFormat(stream->_bitDepth, true);
+#if TRACE_FILE_OPEN
+            std::cout << "      NumberOfComponents=4 (the decoder's format has alpha)" << std::endl;
+#endif
+        }
+        if (!_streams.empty() && (stream->_outputPixelFormat != _streams[0]->_outputPixelFormat)) {
+#if TRACE_FILE_OPEN
+            std::cout << "Output pixel format differs from that of the first video stream, ignoring this stream." << std::endl;
+#endif
+            continue;
+        }
+        if (_streams.empty()) {
+            firstOpenedOutputPixelFormat = openedOutputPixelFormat;
+        }
 
         // save the stream
         _streams.push_back(std::move(stream));

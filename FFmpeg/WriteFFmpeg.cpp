@@ -129,7 +129,7 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 // AVCodec::pix_fmts is deprecated (n8.0 libavcodec/codec.h:200: "use avcodec_get_supported_config()") and removed in
 // FFmpeg 9.
 static const AVPixelFormat*
-codecPixelFormats(const AVCodec* codec)
+supportedPixelFormats(const AVCodec* codec)
 {
     if (!codec) {
         return nullptr;
@@ -141,6 +141,86 @@ codecPixelFormats(const AVCodec* codec)
     }
 
     return static_cast<const AVPixelFormat*>(configs);
+}
+
+// Whether an encoder uses hardware (AV_CODEC_CAP_HARDWARE, e.g. NVENC and AMF, FFmpeg n9.0.2
+// libavcodec/nvenc_h264.c:229, amfenc_h264.c:662) or may use it (AV_CODEC_CAP_HYBRID, e.g. VideoToolbox, QSV and
+// MediaFoundation, videotoolboxenc.c:2857, qsvenc_h264.c:201, mfenc.c:1444); codec.h:127-134 (#76). Such an encoder
+// may fail to open on a computer that has no device it supports, or whose device has no free encoding session.
+static bool
+isHardwareEncoder(const AVCodec* codec)
+{
+    return codec && (codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID));
+}
+
+// The pixel formats of an encoder that are in system memory, terminated by AV_PIX_FMT_NONE, or nullptr if unknown or
+// if there is none. WriteFFmpeg converts the image with swscale, so it can not give frames in a hardware pixel format
+// (AV_PIX_FMT_FLAG_HWACCEL, FFmpeg n9.0.2 libavutil/pixdesc.h:128, e.g. videotoolbox_vld or cuda), which the hardware
+// encoders also list (e.g. libavcodec/videotoolboxenc.c:2723-2728, qsvenc_h264.c:202): they are removed (#76).
+// The RGB formats of a hardware encoder are removed too: the hardware encoders convert RGB to Y'CbCr themselves, and the
+// stream keeps the RGB tags that WriteFFmpeg gives an RGB format (setColorTags()), which the bitstream contradicts, e.g.
+// hevc_videotoolbox with BGRA writes Y'CbCr tagged GBR (ReadFFmpeg then decodes it as RGB), and NVENC writes BT.470BG
+// in the VUI of packed RGB (nvenc.c:1147-1151). They get the Y'CbCr formats, which swscale converts to exactly.
+// NVENC's planar RGB formats (GBRP, GBRP10MSB, GBRP16), which it does code as 4:4:4 RGB (nvenc.c:1153), are removed too,
+// on purpose: the rule stays one generic flag, and no hardware encoder gets an RGB format.
+static const AVPixelFormat*
+codecPixelFormats(const AVCodec* codec)
+{
+    const AVPixelFormat* const formats = supportedPixelFormats(codec);
+    if (!formats) {
+        return nullptr;
+    }
+    // The lists of the encoders that list a format that is removed, without it, computed once (the encoders of an
+    // FFmpeg build do not change), when first used (thread-safe: C++ Core Guidelines I.22,
+    // https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#ri-global-init). Never freed, so that no static
+    // destructor runs when the plug-in is unloaded (see #503).
+    static const std::map<const AVCodec*, vector<AVPixelFormat>>* const kSoftwareFormats = [] {
+        auto* lists = new std::map<const AVCodec*, vector<AVPixelFormat>>();
+        void* opaque = nullptr;
+        while (const AVCodec* c = av_codec_iterate(&opaque)) {
+            const AVPixelFormat* all = av_codec_is_encoder(c) ? supportedPixelFormats(c) : nullptr;
+            if (!all) {
+                continue;
+            }
+            const unsigned removed = AV_PIX_FMT_FLAG_HWACCEL | (isHardwareEncoder(c) ? AV_PIX_FMT_FLAG_RGB : 0u);
+            vector<AVPixelFormat> software;
+            bool hasRemoved = false;
+            for (const AVPixelFormat* f = all; *f != AV_PIX_FMT_NONE; ++f) {
+                const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(*f);
+                if (desc && (desc->flags & removed)) {
+                    hasRemoved = true;
+                } else {
+                    software.push_back(*f);
+                }
+            }
+            if (hasRemoved) {
+                software.push_back(AV_PIX_FMT_NONE);
+                (*lists)[c] = std::move(software);
+            }
+        }
+        return lists;
+    }();
+    const auto it = kSoftwareFormats->find(codec);
+    if (it == kSoftwareFormats->end()) {
+        return formats;
+    }
+
+    return (it->second.size() > 1) ? it->second.data() : nullptr;
+}
+
+// Whether a hardware encoder (isHardwareEncoder()) is offered in the Codec menu (#76): it takes frames in system memory
+// (codecPixelFormats() has a format), and it is not experimental (avcodec_open2() refuses those at the default
+// strictness). This excludes the encoders that only take hardware frames, which need a device and frames context that
+// WriteFFmpeg does not create (e.g. VAAPI, libavcodec/vaapi_encode_h264.c:1182, Vulkan and D3D12), and the encoders
+// that list no pixel format, whose input WriteFFmpeg can not choose (the V4L2 mem2mem encoders, the device tells
+// which formats it takes at run time: libavcodec/v4l2_m2m_enc.c:422-440 has no pixel format list). The encoders' hw
+// configs (avcodec_get_hw_config()) do not tell more: an encoder's config never has AV_CODEC_HW_CONFIG_METHOD_INTERNAL
+// (libavcodec/hwconfig.h:83-99), and a device config of a system-memory format is optional, e.g. QSV, which creates its
+// own session without one (qsvenc.c:2764, :1626), and NVENC (nvenc.c:87).
+static bool
+isHardwareEncoderOffered(const AVCodec* codec)
+{
+    return isHardwareEncoder(codec) && !(codec->capabilities & AV_CODEC_CAP_EXPERIMENTAL) && (codecPixelFormats(codec) != nullptr);
 }
 
 // The pixel formats that WriteFFmpeg writes rawvideo with in a container, terminated by AV_PIX_FMT_NONE, or nullptr if
@@ -245,6 +325,8 @@ rawvideoPixelFormats(const AVOutputFormat* fmt)
 }
 
 // The pixel formats that an encoder can write in a container (see codecPixelFormats() and rawvideoPixelFormats()).
+// nullptr does not mean "any format": the list is unknown, or the encoder only takes hardware frames (and is not in the
+// Codec menu, #76).
 static const AVPixelFormat*
 encoderPixelFormats(const AVCodec* codec,
                     const AVOutputFormat* fmt)
@@ -366,7 +448,7 @@ rawvideoFallbackMessage(const AVOutputFormat* fmt,
 
 #define kPluginIdentifier "fr.inria.openfx.WriteFFmpeg"
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 4 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 5 // Increment this when you have fixed a bug or made it faster.
 #define kPluginEvaluation 0 // plugin quality from 0 (bad) to 100 (perfect) or -1 if not evaluated
 
 #define kSupportsRGBA true
@@ -389,6 +471,21 @@ rawvideoFallbackMessage(const AVOutputFormat* fmt,
                         "Uncompressed in QuickTime: v210 needs an even width. QuickTime Player (AVFoundation) only decodes "    \
                         "rawvideo (2vuy, raw, v410) if the width is a multiple of 8 pixels (v210 pads its rows, so any even "  \
                         "width works), and does not decode v308 and v408 (FFmpeg reads all of them).\n"                        \
+                        "Hardware encoders (e.g. h264_videotoolbox, hevc_nvenc, h264_qsv, h264_amf) are at the end of the "    \
+                        "menu, if this FFmpeg has them. They are faster, but only open on a computer that has a device and "  \
+                        "driver that they support, and their output differs between devices. When the selected one does not " \
+                        "open here without the Codec Options, a warning says so (Hardware Encoders... checks all of them), "   \
+                        "and with Software Fallback a render whose device is not available uses a software encoder of the "  \
+                        "same codec instead. The H.264, HEVC and AV1 ones "     \
+                        "take the Bitrate, Quality (min/max quantizer), Keyframe Interval and Max B-Frames settings (not all " \
+                        "of them read each one); prores_videotoolbox takes none of them, and its profile is set in the Codec " \
+                        "Options (e.g. profile=hq). Their quality modes are options of each encoder, set in the Codec Options " \
+                        "with Bitrate set to 0 (e.g. global_quality=65, from 0 to 100, for VideoToolbox H.264 and HEVC, cq=23 " \
+                        "for NVENC, global_quality=25 for the constant quality mode of QSV, from 1 to 51): see the FFmpeg "     \
+                        "documentation of the encoder. They are given Y'CbCr only (the RGB Pref. Pixel Coding gives a Y'CbCr "     \
+                        "format), and may drop the alpha channel, which a warning then says (e.g. hevc_videotoolbox only "  \
+                        "writes it with alpha_quality=0.5 or another value above 0 in the Codec Options). With Alpha "     \
+                        "checked, hevc_videotoolbox is given an 8-bit format (instead of 10-bit), even if it writes no alpha.\n" \
                         "Please refer to the FFmpeg documentation http://ffmpeg.org/ffmpeg-codecs.html for codec options."
 
 // a string param holding the short name of the codec (used to disambiguiate the codec choice when using different
@@ -518,7 +615,7 @@ codecReplacedMessage(const MissingCodecReplacement& replacement,
 #define kParamPrefShowLabel "Show Avail.", "Show available pixel codings for this codec."
 
 #define kParamInfoPixelFormat "infoPixelFormat"
-#define kParamInfoPixelFormatLabel "Selected Pixel Coding", "Pixel coding of images passed to the encoder. If several pixel codings are available, the coding which causes less data loss is selected. Other pixel formats may be available by transcoding with ffmpeg on the command-line, as can be seen by executing 'ffmpeg --help encoder=codec_name' on the command-line."
+#define kParamInfoPixelFormatLabel "Selected Pixel Coding", "Pixel coding of images passed to the encoder, chosen among the encoder's pixel formats from Pref. Pixel Coding, Bit Depth and Alpha (except where the profile sets it, as for ProRes and DNxHD): the one with the fewest bits per pixel that has at least the preferred coding and bit depth, or, if none has that bit depth, the deepest one of at least the preferred coding. If the encoder has no format of the preferred coding (or a better one), the preferred bit depth is kept, among the color formats for a color preference (not gray, palette or Bayer): of the formats of that bit depth, the best coding, then the fewest bits per pixel; if there is none, of the deeper ones, the best coding, then the smallest bit depth. Otherwise, the format closest in bits per pixel is selected. With Software Fallback, the software encoder writes the chroma subsampling, bit depth and alpha of the hardware encoder's format, shown here (for ProRes, those of the profile). An encoder may not write the alpha of a format that has it (e.g. hevc_videotoolbox writes it only with alpha_quality above 0 in the Codec Options): a warning then says that the alpha channel is dropped. Other pixel formats may be available by transcoding with ffmpeg on the command-line, as can be seen by executing 'ffmpeg --help encoder=codec_name' on the command-line."
 
 #define kParamInfoBitDepth "infoBitDepth"
 #define kParamInfoBitDepthLabel "Bit Depth", "Bit depth (number of bits per component) of the pixel format."
@@ -552,6 +649,21 @@ codecReplacedMessage(const MissingCodecReplacement& replacement,
     "Options contain write_tmcd=0), and other formats that support it (e.g. MXF) "     \
     "write it in their own way. A tmcd track can not have a timecode above 255 fps.\n" \
     "Leave empty to write no timecode."
+
+#define kParamSoftwareFallback "softwareFallback"
+#define kParamSoftwareFallbackLabel "Software Fallback"
+#define kParamSoftwareFallbackHint                                                                                      \
+    "When the hardware encoder selected in the Codec menu can not be opened at render because the device is not "      \
+    "available (it does not open without the Codec Options either: no device or driver that it supports, or no free "  \
+    "encoding session), encode with a software encoder of the same codec instead: the first one of the Codec menu "   \
+    "(e.g. libx264 for H.264, libx265 for HEVC, and for ProRes the prores_ks entry of the hardware encoder's profile, "  \
+    "the profile option of the Codec Options or the one it chooses by default), in a pixel format "                    \
+    "of the chroma subsampling, bit depth and alpha of the hardware encoder's (the Info's Selected Pixel Coding; for " \
+    "ProRes, the profile's), "                                                                                        \
+    "and say so in a warning. It is given the settings shown for the hardware "                                        \
+    "encoder (Bitrate, Quality, Keyframe Interval, Max B-Frames; with Bitrate 0, its own default rate control), but "  \
+    "not the Codec Options, which are for the hardware encoder. Any other failure to open (e.g. a wrong Codec Option) " \
+    "still fails the render. Uncheck to make the render fail instead. Only shown for hardware encoders."
 
 #define kParamAdvanced "advanced"
 #define kParamAdvancedLabel "Advanced"
@@ -700,6 +812,13 @@ enum X26xSpeedEnum {
 
 #define kParamLibraryInfo "libraryInfo"
 #define kParamLibraryInfoLabel "FFmpeg Info...", "Display information about the underlying library."
+
+#define kParamHardwareEncoders "hardwareEncoders"
+#define kParamHardwareEncodersLabel "Hardware Encoders..."
+#define kParamHardwareEncodersHint                                                                                     \
+    "Check which hardware encoders in the Codec menu can be used on this computer: each one is opened once, without " \
+    "the Codec Options, and reported as available or unavailable, with FFmpeg's reason. A driver that hangs or "       \
+    "crashes when its encoder is opened also hangs or crashes the host here, as it would at render."
 
 // Removed from panel - should never have been exposed as very low level control.
 #if OFX_FFMPEG_MBDECISION
@@ -1284,6 +1403,15 @@ codecMenuLabel(const AVCodec* codec)
     char fourcc[AV_FOURCC_MAX_STRING_SIZE] = { 0 };
 
     return string(tag ? av_fourcc_make_string(fourcc, tag) : "") + '\t' + codecMenuDescription(codec) + " [" + codec->name + ']';
+}
+
+// Whether the encoder is prores_ks, whose ProRes profiles are Codec menu entries (prores_ksapch, ...): WriteFFmpeg sets
+// its pixel format and options from the profile (a profile menu, #335). Another ProRes encoder (prores_videotoolbox,
+// #76) gets the generic settings, and its own options in the Codec Options (e.g. profile=hq).
+static bool
+isProresKs(const AVCodec* codec)
+{
+    return codec && !std::strcmp(codec->name, kProresCodec);
 }
 
 static const char*
@@ -1881,6 +2009,87 @@ avErrorString(int errnum)
     return szError;
 }
 
+// #76: whether a hardware encoder opens on this computer (probeHardwareEncoder()).
+struct HardwareEncoderProbe
+{
+    bool opens = false;
+    string error; // FFmpeg's reason, if it does not open
+};
+
+// The probes of the hardware encoders for the process, under hardwareEncoderProbesMutex(): the devices and drivers of
+// a computer do not change while it runs, and a probe opens the device. Created when first used (thread-safe: C++
+// Core Guidelines I.22), never freed (see #503).
+static IOMutex&
+hardwareEncoderProbesMutex()
+{
+    static IOMutex* const mutex = new IOMutex();
+
+    return *mutex;
+}
+
+static std::map<const AVCodec*, HardwareEncoderProbe>&
+hardwareEncoderProbes()
+{
+    static auto* const probes = new std::map<const AVCodec*, HardwareEncoderProbe>();
+
+    return *probes;
+}
+
+// #76: whether the hardware encoder opens on this computer: one avcodec_open2() without options, at 320x240 (some
+// encoders refuse smaller images, e.g. NVENC's HEVC), with its first system-memory pixel format (codecPixelFormats()),
+// cached for the process, or done again if fresh (the Hardware Encoders button). It opens the device on the calling
+// thread, the main thread (instance creation, changedParam()): it is only done for the encoder selected in the Codec
+// menu, and for the button, not for the whole menu (which stays the same on every computer). No time limit is set: a
+// driver that hangs or crashes in avcodec_open2() does so here as at render (the hint of the button says so).
+// The lock is held across avcodec_open2(), so that two probes (e.g. the button and a render's, see beginEncode()) do
+// not open the same device at once: a slow driver delays the others, which is acceptable for these rare calls. No other
+// lock is taken under it, and the open logs nothing (log_level_offset), so it takes no lock of the host.
+static HardwareEncoderProbe
+probeHardwareEncoder(const AVCodec* codec,
+                     bool fresh = false)
+{
+    IOAutoMutex lock(hardwareEncoderProbesMutex());
+    std::map<const AVCodec*, HardwareEncoderProbe>& probes = hardwareEncoderProbes();
+    if (!fresh) {
+        const auto it = probes.find(codec);
+        if (it != probes.end()) {
+            return it->second;
+        }
+    }
+    HardwareEncoderProbe probe;
+    const AVPixelFormat* const formats = codecPixelFormats(codec);
+    AVCodecContext* ctx = formats ? avcodec_alloc_context3(codec) : nullptr;
+    if (!ctx) {
+        probe.error = formats ? "could not allocate the codec context" : "no pixel format in system memory";
+    } else {
+        ctx->width = 320;
+        ctx->height = 240;
+        ctx->pix_fmt = formats[0];
+        ctx->time_base = av_make_q(1, 25);
+        ctx->framerate = av_make_q(25, 1);
+        ctx->bits_per_raw_sample = FFmpeg::pixelFormatBitDepth(formats[0]);
+        ctx->log_level_offset = 1000; // (above AV_LOG_TRACE: nothing is printed, as encoderOpens())
+        const int error = avcodec_open2(ctx, codec, nullptr);
+        probe.opens = (error >= 0);
+        if (!probe.opens) {
+            probe.error = avErrorString(error);
+        }
+        avcodec_free_context(&ctx);
+    }
+    probes[codec] = probe;
+
+    return probe;
+}
+
+// #76: the hardware encoder opened at render (with the Codec Options, which the probe does not use): its probe says so
+// from now on, for this process.
+static void
+setHardwareEncoderOpens(const AVCodec* codec)
+{
+    IOAutoMutex lock(hardwareEncoderProbesMutex());
+    hardwareEncoderProbes()[codec] = HardwareEncoderProbe { true, string() };
+}
+
 // Parse a user option string (see kParamOptionsSyntaxHint) into dict.
 // Returns false and sets *error on a syntax error.
 static bool
@@ -2086,6 +2295,7 @@ private:
     bool getStartTimecode(const AVOutputFormat* fmt, string* canonical, string* error) const;
     string fieldOrderError() const;
     string fieldOrderWarnings(const AVCodec* videoCodec, AVPixelFormat target) const;
+    string hardwareEncoderWarning(const AVCodec* videoCodec) const;
     bool setFieldCoding(AVCodecContext* avCodecContext, const AVCodec* videoCodec) const;
     string getSettingsErrors() const;
     string getSettingsWarnings() const;
@@ -2110,14 +2320,16 @@ private:
                          bool alpha,
                          AVPixelFormat& outRgbBufferPixelFormat,
                          AVPixelFormat& outTargetPixelFormat,
-                         AVPixelFormat* outDroppedAlphaFormat = nullptr) const;
+                         AVPixelFormat* outDroppedAlphaFormat = nullptr,
+                         const string* codecShortName = nullptr) const;
     void getPixelFormatsFromList(const AVOutputFormat* fmt,
                                  const AVCodec* videoCodec,
                                  FFmpeg::PixelCodingEnum pixelCoding,
                                  int bitdepth,
                                  bool alpha,
                                  AVPixelFormat& outRgbBufferPixelFormat,
-                                 AVPixelFormat& outTargetPixelFormat) const;
+                                 AVPixelFormat& outTargetPixelFormat,
+                                 const string* codecShortName = nullptr) const;
 
     void updateBitrateToleranceRange();
     static bool isRec709Format(AVCodecID codecId, int height);
@@ -2139,10 +2351,10 @@ private:
     ActiveRateControl activeRateControl(const CodecParams& p) const;
 
     void configureAudioStream(const AVCodec* avCodec, AVStream* avStream);
-    void configureVideoStream(const AVCodec* avCodec, MyAVStream* avStream);
+    void configureVideoStream(const AVCodec* avCodec, MyAVStream* avStream, const AVCodec* settingsOf = nullptr);
     void addStream(AVFormatContext* avFormatContext, const AVCodec* avCodec, MyAVStream* myStreamOut);
     int openCodec(AVFormatContext* avFormatContext, const AVCodec* avCodec, MyAVStream* myAVStream, AVDictionary** options = nullptr,
-                  string* warnings = nullptr);
+                  string* warnings = nullptr, string* failureMessage = nullptr);
     int writeAudio(AVFormatContext* avFormatContext, AVStream* avStream, bool flush);
     int writeVideo(AVFormatContext* avFormatContext, MyAVStream* myAVStream, bool flush, double time, const float* pixelData = nullptr, const OfxRectI* bounds = nullptr, int pixelDataNComps = 0, int dstNComps = 0, int rowBytes = 0);
     int writeToFile(AVFormatContext* avFormatContext, bool finalise, double time, const float* pixelData = nullptr, const OfxRectI* bounds = nullptr, int pixelDataNComps = 0, int dstNComps = 0, int rowBytes = 0);
@@ -2265,6 +2477,7 @@ private:
     ChoiceParam* _mbDecision;
 #endif
     BooleanParam* _fastStart;
+    BooleanParam* _softwareFallback; // (#76)
     StringParam* _codecOptions;
     StringParam* _formatOptions;
     StringParam* _startTimecode;
@@ -2389,11 +2602,21 @@ FFmpegSingleton::FFmpegSingleton()
     _codecsKnobLabels.push_back(kProresProfile4444XQFourCC "\t" kProresProfile4444XQName);
     _codecsIds.push_back(AV_CODEC_ID_PRORES);
 
+    // The hardware encoders (#76) are selected by their capabilities (isHardwareEncoderOffered()), not by the
+    // allowlist of FFmpegFile.cpp, and come after all the other entries, so that the index of every other entry does
+    // not change. The menu depends on the FFmpeg build (and the hardware encoders also on its configuration): a saved
+    // project gets its codec from the codecShortName param (selectedCodec()) or, in Natron, from the option ID, which
+    // is the same name.
+    vector<const AVCodec*> hardwareEncoders;
     void* opaqueCodecIter = nullptr;
     const AVCodec* c = nullptr;
     while ((c = av_codec_iterate(&opaqueCodecIter))) {
         if ((c->type == AVMEDIA_TYPE_VIDEO) && av_codec_is_encoder(c)) {
-            if (FFmpegFile::isCodecAllowedForWriting(c->name) && (c->long_name)) {
+            if (isHardwareEncoder(c)) {
+                if (isHardwareEncoderOffered(c) && c->long_name) {
+                    hardwareEncoders.push_back(c);
+                }
+            } else if (FFmpegFile::isCodecAllowedForWriting(c->name) && (c->long_name)) {
 #if OFX_FFMPEG_PRINT_CODECS
                 std::cout << "Codec[" << _codecsLongNames.size() << "]: " << c->name << " = " << c->long_name << std::endl;
 #endif //  FFMPEG_PRINT_CODECS
@@ -2411,6 +2634,15 @@ FFmpegSingleton::FFmpegSingleton()
             }
 #endif //  FFMPEG_PRINT_CODECS
         }
+    }
+    for (const AVCodec* hw : hardwareEncoders) {
+#if OFX_FFMPEG_PRINT_CODECS
+        std::cout << "Hardware Codec[" << _codecsLongNames.size() << "]: " << hw->name << " = " << hw->long_name << std::endl;
+#endif //  FFMPEG_PRINT_CODECS
+        _codecsLongNames.push_back(hw->long_name);
+        _codecsShortNames.push_back(hw->name);
+        _codecsKnobLabels.push_back(codecMenuLabel(hw));
+        _codecsIds.push_back(hw->id);
     }
 
     // find out compatible formats/codecs
@@ -2569,6 +2801,7 @@ WriteFFmpegPlugin::WriteFFmpegPlugin(OfxImageEffectHandle handle,
 #if OFX_FFMPEG_MBDECISION
     , _mbDecision(nullptr)
 #endif
+    , _softwareFallback(nullptr)
     , _codecOptions(nullptr)
     , _formatOptions(nullptr)
 {
@@ -2604,6 +2837,7 @@ WriteFFmpegPlugin::WriteFFmpegPlugin(OfxImageEffectHandle handle,
     _mbDecision = fetchChoiceParam(kParamMBDecision);
 #endif
     _fastStart = fetchBooleanParam(kParamFastStart);
+    _softwareFallback = fetchBooleanParam(kParamSoftwareFallback);
     _codecOptions = fetchStringParam(kParamCodecOptions);
     _formatOptions = fetchStringParam(kParamFormatOptions);
     _startTimecode = fetchStringParam(kParamStartTimecode);
@@ -3157,6 +3391,33 @@ WriteFFmpegPlugin::setRenderActive(bool active)
     ++_shownSettingsMessageGeneration;
 }
 
+// #76: whether the encoder, given a pixel format with alpha, drops the alpha channel with these Codec Options: an
+// encoder with an alpha_quality AVOption writes the alpha only if it is above 0 (hevc_videotoolbox, whose default is 0:
+// videotoolboxenc.c:589-597, 1420-1432 and 2963 in FFmpeg n9.1). The option is read through the AVOption API, on a
+// context given the Codec Options, so no encoder is named; an encoder without it writes the alpha of the format.
+static bool
+encoderOptionDropsAlpha(const AVCodec* videoCodec,
+                        const string& codecOptions)
+{
+    static const char* const kAlphaQuality = "alpha_quality";
+    AVCodecContext* ctx = videoCodec ? avcodec_alloc_context3(videoCodec) : nullptr;
+    bool drops = false;
+    if (ctx && ctx->priv_data && av_opt_find(ctx->priv_data, kAlphaQuality, nullptr, 0, 0)) {
+        AVDictionary* dict = nullptr;
+        string error;
+        const AVDictionaryEntry* entry = parseOptionString(codecOptions, &dict, &error) ? av_dict_get(dict, kAlphaQuality, nullptr, 0) : nullptr;
+        if (entry) {
+            av_opt_set(ctx->priv_data, kAlphaQuality, entry->value, 0);
+        }
+        double quality = 0.;
+        drops = (av_opt_get_double(ctx->priv_data, kAlphaQuality, 0, &quality) >= 0) && !(quality > 0.);
+        av_dict_free(&dict);
+    }
+    avcodec_free_context(&ctx);
+
+    return drops;
+}
+
 // The message shown when the encoder can not write alpha (see getPixelFormats()).
 static string
 alphaDroppedMessage(const AVCodec* videoCodec,
@@ -3198,8 +3459,19 @@ WriteFFmpegPlugin::encodeWarnings(const AVOutputFormat* fmt,
     if (!warnings.empty() && (warnings.back() != '\n')) {
         warnings += "\n";
     }
+    string codecOptions;
+    _codecOptions->getValue(codecOptions);
     if (videoCodec && (alphaFormat != AV_PIX_FMT_NONE)) {
         warnings += alphaDroppedMessage(videoCodec, alphaFormat, target);
+    } else if (videoCodec && prefAlpha && FFmpeg::pixelFormatAlpha(target) && encoderOptionDropsAlpha(videoCodec, codecOptions)) {
+        // #76: the format has alpha, but an option of the encoder drops it (see encoderOptionDropsAlpha())
+        AVDictionary* dict = nullptr;
+        string error;
+        const bool set = parseOptionString(codecOptions, &dict, &error) && av_dict_get(dict, "alpha_quality", nullptr, 0);
+        av_dict_free(&dict);
+        warnings += string("Alpha is checked, but the ") + videoCodec->name + " encoder writes no alpha channel with its alpha_quality option at 0"
+            + (set ? "" : " (its default)") + ": the alpha channel is dropped. Set alpha_quality above 0 in the " + kParamCodecOptionsLabel
+            + " (e.g. alpha_quality=0.5) to write it.";
     } else if (videoCodec && prefAlpha && (target != AV_PIX_FMT_NONE) && !FFmpeg::pixelFormatAlpha(target)
                && (videoCodec->id != AV_CODEC_ID_RAWVIDEO)) {
         // #149: alpha is wanted, but the pixel format has none (the encoder, or the profile, lists no pixel format with
@@ -3227,8 +3499,10 @@ WriteFFmpegPlugin::getSettingsWarnings() const
         return encodeWarnings(nullptr, nullptr, FFmpeg::ePixelCodingNone, 0, false, AV_PIX_FMT_NONE, AV_PIX_FMT_NONE);
     }
     const bool alpha = alphaEnabled();
+    // #76: a hardware encoder is probed once (probeHardwareEncoder()), when it is selected or loaded
+    const bool hardwareUnavailable = isHardwareEncoder(videoCodec) && !probeHardwareEncoder(videoCodec).opens;
     if (!alpha && codecReplaced().empty() && (videoCodec->id != AV_CODEC_ID_RAWVIDEO)
-        && (fieldOrderOption() == eFieldOrderProgressive)) {
+        && (fieldOrderOption() == eFieldOrderProgressive) && !hardwareUnavailable) {
         // (no warning)
         return string();
     }
@@ -3239,7 +3513,11 @@ WriteFFmpegPlugin::getSettingsWarnings() const
     AVPixelFormat targetPixelFormat = AV_PIX_FMT_NONE;
     AVPixelFormat rgbBufferPixelFormat = AV_PIX_FMT_NONE;
     getPixelFormats(fmt, videoCodec, pixelCoding, bitdepth, alpha, rgbBufferPixelFormat, targetPixelFormat, &alphaFormat);
-    string warnings = encodeWarnings(fmt, videoCodec, pixelCoding, bitdepth, alpha, targetPixelFormat, alphaFormat);
+    string warnings = hardwareEncoderWarning(videoCodec);
+    const string otherWarnings = encodeWarnings(fmt, videoCodec, pixelCoding, bitdepth, alpha, targetPixelFormat, alphaFormat);
+    if (!otherWarnings.empty()) {
+        warnings += (warnings.empty() ? "" : "\n") + otherWarnings;
+    }
     const string fieldWarnings = fieldOrderWarnings(videoCodec, targetPixelFormat);
     if (!fieldWarnings.empty()) {
         warnings += (warnings.empty() ? "" : "\n") + fieldWarnings;
@@ -3466,12 +3744,20 @@ openEncoder(AVCodecContext* ctx,
 // av_vlog() adds, FFmpeg n9.0.2 libavutil/log.c:465-467), and an encoder with an "x265-params" option (libx265, which
 // logs through x265's own logger, at the level that get_x265_log_level() derives from the same offset, in the other
 // direction: libavcodec/libx265.c:254-268 and 307) gets log-level=none, which x265-params applies after it (:520-536).
+// A hardware encoder (isHardwareEncoder()) is not opened, and is said to open: this probe would open the device on the
+// main thread for each pixel format and Codec Options (which may be slow, crash in a driver, or take one of the
+// device's limited encoding sessions), whereas probeHardwareEncoder() opens it once per process; and on a computer
+// without the device both probes of the alpha check would fail, which gives the same answer (#76). The field coding
+// check does not ask (encoderCodesFields()).
 static bool
 encoderOpens(const AVCodec* codec,
              AVPixelFormat pixelFormat,
              const string& codecOptions,
              int flags = 0)
 {
+    if (isHardwareEncoder(codec)) {
+        return true;
+    }
     static IOMutex mutex;
     static std::map<std::tuple<const AVCodec*, int, string, int>, bool> cache;
     IOAutoMutex lock(mutex);
@@ -3522,11 +3808,18 @@ constexpr int kFieldCodingFlags = AV_CODEC_FLAG_INTERLACED_DCT | AV_CODEC_FLAG_I
 
 // Whether the encoder takes the flags of field coding with this pixel format: it opens with them, or it does not open
 // without them either on the small image of encoderOpens() (e.g. dnxhd, whose sizes are fixed), which says nothing.
+// A hardware encoder is not asked for field coding (#76): it can not be probed (encoderOpens()), some refuse to open with
+// the flags on a device that has no field coding (NVENC, nvenc.c:483-488 in n9.0.2), and VideoToolbox ignores them
+// (videotoolboxenc.c reads neither flag). Its stream is then only marked interlaced, with the warning of
+// fieldOrderWarnings(); flags=+ildct+ilme in the Codec Options asks for field coding.
 static bool
 encoderCodesFields(const AVCodec* codec,
                    AVPixelFormat pixelFormat,
                    const string& codecOptions)
 {
+    if (isHardwareEncoder(codec)) {
+        return false;
+    }
     return encoderOpens(codec, pixelFormat, codecOptions, kFieldCodingFlags) || !encoderOpens(codec, pixelFormat, codecOptions);
 }
 
@@ -3566,8 +3859,14 @@ WriteFFmpegPlugin::fieldOrderWarnings(const AVCodec* videoCodec,
     string codecOptions;
     _codecOptions->getValue(codecOptions);
     if (videoCodec && (target != AV_PIX_FMT_NONE) && !encoderCodesFields(videoCodec, target, codecOptions)) {
-        warnings = string("The ") + videoCodec->name + " encoder can not code interlaced pictures: each image is coded as one "
-            "progressive picture, and the stream is only marked interlaced.";
+        if (isHardwareEncoder(videoCodec)) {
+            warnings = string("The ") + videoCodec->name + " encoder uses hardware, and is not asked to code interlaced pictures: "
+                "each image is coded as one progressive picture, and the stream is only marked interlaced (unless "
+                "flags=+ildct+ilme is in the Codec Options, which some hardware encoders take to code fields).";
+        } else {
+            warnings = string("The ") + videoCodec->name + " encoder can not code interlaced pictures: each image is coded as one "
+                "progressive picture, and the stream is only marked interlaced.";
+        }
     }
     const FieldEnum inputFieldOrder = _inputClip ? _inputClip->getFieldOrder() : eFieldNone;
     if (((inputFieldOrder == eFieldLower) && (fieldOrder == eFieldOrderTFF)) || ((inputFieldOrder == eFieldUpper) && (fieldOrder == eFieldOrderBFF))) {
@@ -3579,10 +3878,148 @@ WriteFFmpegPlugin::fieldOrderWarnings(const AVCodec* videoCodec,
     return warnings;
 }
 
+// #76: the Codec menu entry that a render with the hardware encoder hw falls back to (Software Fallback), or "" if
+// there is none: the first entry of the Codec menu (so only the encoders that WriteFFmpeg writes with, FFmpegFile's
+// allowlist) that is an encoder of the same codec ID, by its own name, and is neither a hardware nor an experimental
+// encoder. "By its own name" reuses the menu's mapping (getCodecFromShortName()) and names no codec: it skips the
+// entries that map to another encoder, whose settings come from the entry. Chosen by capabilities and codec ID, never
+// by name; the fallback's pixel format follows the hardware encoder's (beginEncode()).
+// The one exception is ProRes (#335, #637): prores_ks's entries are its profiles (prores_ksapch, ...), and there is no
+// generic way to choose one, so a hardware ProRes encoder falls back to the prores_ks entry of proresKsProfile
+// (proresKsProfileOfHardware()), or with -1 to the first one.
+static string
+softwareFallbackShortName(const AVCodec* hw,
+                          const int proresKsProfile)
+{
+    if (!hw) {
+        return string();
+    }
+    for (const string& shortName : FFmpegSingleton::Instance().getCodecsShortNames()) {
+        const char* const name = getCodecFromShortName(shortName);
+        const AVCodec* c = name ? avcodec_find_encoder_by_name(name) : nullptr;
+        if (!c || (c->id != hw->id) || isHardwareEncoder(c) || (c->capabilities & AV_CODEC_CAP_EXPERIMENTAL)) {
+            continue;
+        }
+        if (shortName == name) {
+            return shortName;
+        }
+        if ((hw->id == AV_CODEC_ID_PRORES) && isProresKs(c) && ((proresKsProfile < 0) || (getProfileFromShortName(shortName) == proresKsProfile))) {
+            return shortName;
+        }
+    }
+
+    return string();
+}
+
+// The encoder of softwareFallbackShortName() (for ProRes, prores_ks), or nullptr.
+static const AVCodec*
+softwareFallbackEncoder(const AVCodec* hw)
+{
+    const string shortName = softwareFallbackShortName(hw, -1);
+
+    return shortName.empty() ? nullptr : avcodec_find_encoder_by_name(getCodecFromShortName(shortName));
+}
+
+// #637 (a #335 case): the prores_ks profile (kProresProfile*) of the profile that the hardware ProRes encoder hw writes
+// with these Codec Options and its pixel format hwTarget: its "profile" AVOption, read through the AVOption API
+// (prores_videotoolbox: proxy, lt, standard, hq, 4444, xq, videotoolboxenc.c:2913-2920 in n9.0.2), and for its
+// default, auto, the profile it resolves it to: 4444 for a format with alpha or 4:4:4 chroma, else 422
+// (videotoolboxenc.c:553-559). An encoder without that option counts as auto.
+static int
+proresKsProfileOfHardware(const AVCodec* hw,
+                          const AVDictionary* codecOptions,
+                          const AVPixelFormat hwTarget)
+{
+    int64_t profile = AV_PROFILE_UNKNOWN;
+    AVCodecContext* ctx = hw ? avcodec_alloc_context3(hw) : nullptr;
+    if (ctx && ctx->priv_data) {
+        const AVDictionaryEntry* entry = av_dict_get(codecOptions, "profile", nullptr, 0);
+        if (entry) {
+            av_opt_set(ctx->priv_data, "profile", entry->value, 0); // (a named constant or a number)
+        }
+        if (av_opt_get_int(ctx->priv_data, "profile", 0, &profile) < 0) {
+            profile = AV_PROFILE_UNKNOWN;
+        }
+    }
+    avcodec_free_context(&ctx);
+    switch (profile) {
+    case AV_PROFILE_PRORES_PROXY:
+        return kProresProfileProxy;
+    case AV_PROFILE_PRORES_LT:
+        return kProresProfileLT;
+    case AV_PROFILE_PRORES_STANDARD:
+        return kProresProfileSQ;
+    case AV_PROFILE_PRORES_HQ:
+        return kProresProfileHQ;
+    case AV_PROFILE_PRORES_4444:
+        return kProresProfile4444;
+    case AV_PROFILE_PRORES_XQ:
+        return kProresProfile4444XQ;
+    default: {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(hwTarget);
+
+        return (desc && ((desc->flags & AV_PIX_FMT_FLAG_ALPHA) || (desc->log2_chroma_w == 0))) ? kProresProfile4444 : kProresProfileSQ;
+    }
+    }
+}
+
+// #76: the warning about the selected hardware encoder, if it does not open on this computer without the Codec Options
+// (probeHardwareEncoder(), which does not use them: they may make it open, e.g. require_sw=1 for VideoToolbox), and
+// what a render does then (Software Fallback, softwareFallbackEncoder()), or "".
+string
+WriteFFmpegPlugin::hardwareEncoderWarning(const AVCodec* videoCodec) const
+{
+    if (!isHardwareEncoder(videoCodec)) {
+        return string();
+    }
+    const HardwareEncoderProbe probe = probeHardwareEncoder(videoCodec);
+    if (probe.opens) {
+        return string();
+    }
+    string warning = string(videoCodec->name) + " does not open on this computer without " + kParamCodecOptionsLabel
+        + " (no device or driver?): " + probe.error + ".";
+    const AVCodec* fallback = _softwareFallback->getValue() ? softwareFallbackEncoder(videoCodec) : nullptr;
+    if (fallback) {
+        warning += string(" If it does not open at render, the movie is encoded with ") + fallback->name + " (" + kParamSoftwareFallbackLabel
+            + "), with the settings shown here but without the " + kParamCodecOptionsLabel + ".";
+    } else if (_softwareFallback->getValue()) {
+        warning += string(" If it does not open at render, the render fails: the Codec menu has no software encoder of ")
+            + avcodec_get_name(videoCodec->id) + " to fall back to.";
+    } else {
+        warning += string(" If it does not open at render, the render fails (") + kParamSoftwareFallbackLabel + " is unchecked).";
+    }
+
+    return warning;
+}
+
+// #76: the report of the Hardware Encoders button: each hardware encoder of the Codec menu, probed again
+// (probeHardwareEncoder(), whose results the warning of the selected encoder uses too).
+static string
+hardwareEncodersReport()
+{
+    string report;
+    for (const string& shortName : FFmpegSingleton::Instance().getCodecsShortNames()) {
+        const AVCodec* codec = avcodec_find_encoder_by_name(getCodecFromShortName(shortName));
+        if (!isHardwareEncoder(codec)) {
+            continue;
+        }
+        const HardwareEncoderProbe probe = probeHardwareEncoder(codec, /*fresh=*/true);
+        report += string(codec->name) + " (" + (codec->long_name ? codec->long_name : "") + "): "
+            + (probe.opens ? string("available") : "unavailable: " + probe.error) + "\n";
+    }
+    if (report.empty()) {
+        return "This FFmpeg has no hardware encoder in the Codec menu.";
+    }
+
+    return report + "These are opened without the " + kParamCodecOptionsLabel + ". A render whose hardware encoder is unavailable uses a software"
+        " encoder of the same codec instead when " + kParamSoftwareFallbackLabel + " is checked.";
+}
+
 // The pixel format to encode with, and the RGB pixel format to convert from.
 // If alpha is wanted, but the encoder can not be opened with the selected format with alpha, whereas it can
 // with the format selected without alpha, the latter is selected, and *outDroppedAlphaFormat is set to the format with
-// alpha (else to AV_PIX_FMT_NONE).
+// alpha (else to AV_PIX_FMT_NONE). codecShortName: the Codec menu entry, if not the selected one (a prores_ks profile
+// entry of Software Fallback, #637).
 void
 WriteFFmpegPlugin::getPixelFormats(const AVOutputFormat* fmt,
                                    const AVCodec* videoCodec,
@@ -3591,13 +4028,14 @@ WriteFFmpegPlugin::getPixelFormats(const AVOutputFormat* fmt,
                                    bool prefAlpha,
                                    AVPixelFormat& outRgbBufferPixelFormat,
                                    AVPixelFormat& outTargetPixelFormat,
-                                   AVPixelFormat* outDroppedAlphaFormat) const
+                                   AVPixelFormat* outDroppedAlphaFormat,
+                                   const string* codecShortName) const
 {
     if (outDroppedAlphaFormat) {
         *outDroppedAlphaFormat = AV_PIX_FMT_NONE;
     }
-    getPixelFormatsFromList(fmt, videoCodec, prefPixelCoding, prefBitDepth, prefAlpha, outRgbBufferPixelFormat, outTargetPixelFormat);
-    if (!videoCodec || !prefAlpha || !FFmpeg::pixelFormatAlpha(outTargetPixelFormat) || (videoCodec->id == AV_CODEC_ID_PRORES)) {
+    getPixelFormatsFromList(fmt, videoCodec, prefPixelCoding, prefBitDepth, prefAlpha, outRgbBufferPixelFormat, outTargetPixelFormat, codecShortName);
+    if (!videoCodec || !prefAlpha || !FFmpeg::pixelFormatAlpha(outTargetPixelFormat) || isProresKs(videoCodec)) {
         return;
     }
     AVPixelFormat rgbBufferPixelFormat = AV_PIX_FMT_NONE;
@@ -3627,7 +4065,8 @@ WriteFFmpegPlugin::getPixelFormatsFromList(const AVOutputFormat* fmt,
                                            int prefBitDepth,
                                            bool prefAlpha,
                                            AVPixelFormat& outRgbBufferPixelFormat,
-                                           AVPixelFormat& outTargetPixelFormat) const
+                                           AVPixelFormat& outTargetPixelFormat,
+                                           const string* codecShortName) const
 {
     assert(videoCodec);
     if (!videoCodec) {
@@ -3636,8 +4075,8 @@ WriteFFmpegPlugin::getPixelFormatsFromList(const AVOutputFormat* fmt,
 
         return;
     }
-    if (AV_CODEC_ID_PRORES == videoCodec->id) {
-        const int profile = getProfileFromShortName(selectedCodecShortName());
+    if (isProresKs(videoCodec)) {
+        const int profile = getProfileFromShortName(codecShortName ? *codecShortName : selectedCodecShortName());
         if (profile == kProresProfile4444 || profile == kProresProfile4444XQ) {
             // ProRes 4444 and 4444 XQ are Y'CbCr 4:4:4, with an optional alpha channel
             if (prefAlpha) {
@@ -3767,6 +4206,8 @@ WriteFFmpegPlugin::getPixelFormatsFromList(const AVOutputFormat* fmt,
         int selectedBPP;
         AVPixelFormat selectedFormat;
 
+        // no format has the Pref. pixel coding (or a better one): keep the Pref. bit depth (#76)
+        const AVPixelFormat keptDepthFormat = (prefFound || depthFound) ? AV_PIX_FMT_NONE : FFmpeg::pixelFormatKeepingBitDepth(pixFormats, prefPixelCoding, prefBitDepth, prefAlpha);
         if (prefFound) {
             selectedBitDepth = prefFoundBitDepth;
             selectedBPP = prefFoundBPP;
@@ -3775,6 +4216,10 @@ WriteFFmpegPlugin::getPixelFormatsFromList(const AVOutputFormat* fmt,
             selectedBitDepth = depthFoundBitDepth;
             selectedBPP = depthFoundBPP;
             selectedFormat = depthFoundFormat;
+        } else if (keptDepthFormat != AV_PIX_FMT_NONE) {
+            selectedBitDepth = FFmpeg::pixelFormatBitDepth(keptDepthFormat);
+            selectedBPP = FFmpeg::pixelFormatBPP(keptDepthFormat);
+            selectedFormat = keptDepthFormat;
         } else if (higherFound) {
             selectedBitDepth = higherFoundBitDepth;
             selectedBPP = higherFoundBPP;
@@ -3791,7 +4236,7 @@ WriteFFmpegPlugin::getPixelFormatsFromList(const AVOutputFormat* fmt,
         // call best_pix_fmt using the full list.
         const int hasAlphaInt = prefAlpha ? 1 : 0;
 
-        if (prefFound || depthFound) {
+        if (prefFound || depthFound || (keptDepthFormat != AV_PIX_FMT_NONE)) {
             outTargetPixelFormat = selectedFormat;
         } else {
             // gather the formats that have the target BPP (avcodec_find_best_pix_fmt_of_list doesn't do the best job:
@@ -3925,8 +4370,9 @@ WriteFFmpegPlugin::GetCodecSupportedParams(const AVCodec* codec)
     // B-frames: the codec reorders frames (AV_CODEC_PROP_REORDER), and the encoder can delay its output
     // (AV_CODEC_CAP_DELAY), which is what the mpegvideo encoders check (FFmpeg n9.1 libavcodec/mpegvideo_enc.c:605:
     // "B-frames not supported by codec"). This is necessary, not sufficient: libkvazaar and libvvenc have both and
-    // ignore max_b_frames, and the AV1 hardware encoders write B-frames without AV_CODEC_PROP_REORDER (none of them
-    // is in the Codec menu). libxvid writes B-frames (libxvid.c:675) without AV_CODEC_CAP_DELAY (:912), so the frames
+    // ignore max_b_frames, and the AV1 hardware encoders write B-frames without AV_CODEC_PROP_REORDER (e.g. av1_nvenc,
+    // av1_qsv and av1_amf, which are in the Codec menu when FFmpeg has them, #76: their Max B-Frames is hidden, and
+    // "bf" in the Codec Options sets it). libxvid writes B-frames (libxvid.c:675) without AV_CODEC_CAP_DELAY (:912), so the frames
     // that it holds back are never flushed, and lost at the end of the movie: it gets no B-frames.
     p.interB = (codecDesc->props & AV_CODEC_PROP_REORDER) && (codec->capabilities & AV_CODEC_CAP_DELAY);
 
@@ -4027,10 +4473,14 @@ WriteFFmpegPlugin::configureAudioStream(AVCodec* avCodec,
 // @param avCodec A pointer reference to an AVCodec to receive the AVCodec if
 //                the codec can be located and is on the codec white list.
 // @param avStream A reference to an AVStream of a audio stream.
+// @param settingsOf If not null, only the settings that this encoder shows are applied (Software Fallback, #76: the
+//        hardware encoder's, so that the software encoder gets the settings that the user saw, e.g. the Bitrate, and
+//        not the hidden Output Quality and Encoding Speed).
 //
 void
 WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
-                                        MyAVStream* myAVStream)
+                                        MyAVStream* myAVStream,
+                                        const AVCodec* settingsOf)
 {
     assert(avCodec && myAVStream && myAVStream->stream && _formatContext);
     if (!avCodec || !myAVStream || !myAVStream->stream || !_formatContext) {
@@ -4047,7 +4497,18 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
 
     // Only update the relevant context variables where the user is able to set them.
     // This deals with cases where values are left on an old value when knob disabled.
-    const CodecParams p = GetCodecSupportedParams(avCodec);
+    CodecParams p = GetCodecSupportedParams(avCodec);
+    if (settingsOf) {
+        const CodecParams shown = GetCodecSupportedParams(settingsOf);
+        p.crf = p.crf && shown.crf;
+        p.x26xSpeed = p.x26xSpeed && shown.x26xSpeed;
+        p.bitrate = p.bitrate && shown.bitrate;
+        p.bitrateTol = p.bitrateTol && shown.bitrateTol;
+        p.qscale = p.qscale && shown.qscale;
+        p.qrange = p.qrange && shown.qrange;
+        p.interGOP = p.interGOP && shown.interGOP;
+        p.interB = p.interB && shown.interB;
+    }
 
     assert(_crf && _x26xSpeed && _qscale && _bitrate && _bitrateTolerance && _quality);
     const ActiveRateControl rc = activeRateControl(p);
@@ -4581,6 +5042,8 @@ oddSizeHint(const AVCodecContext* avCodecContext,
 // @param options The user's Codec Options (video only): the recognized options are removed.
 // @param warnings If not null, gets the warnings about the settings that were corrected (video only, see
 //        correctEncoderSettings()).
+// @param failureMessage If not null, gets the error if the video encoder does not open, which is then not set as the
+//        persistent message (the caller sets it, unless Software Fallback replaces the encoder, #76).
 //
 // @return 0 if successful,
 //         <0 otherwise.
@@ -4590,7 +5053,8 @@ WriteFFmpegPlugin::openCodec(AVFormatContext* avFormatContext,
                              const AVCodec* avCodec,
                              MyAVStream* myAVStream,
                              AVDictionary** options,
-                             string* warnings)
+                             string* warnings,
+                             string* failureMessage)
 {
     assert(avFormatContext && avCodec && myAVStream && myAVStream->stream);
     if (!avFormatContext || !avCodec || !myAVStream || !myAVStream->stream) {
@@ -4618,7 +5082,7 @@ WriteFFmpegPlugin::openCodec(AVFormatContext* avFormatContext,
         int error = openEncoder(avCodecContext, avCodec, options, warnings);
         if (error < 0) {
             // Report the error.
-            string msg = string("Could not open video codec: ") + avErrorString(error);
+            string msg = string("Could not open video codec ") + avCodec->name + ": " + avErrorString(error);
             const CodecParams p = GetCodecSupportedParams(avCodec);
             if (p.crf && !p.crfLossless && (crfOption() == eCRFLossless)) {
                 // e.g. libvpx (VP8), whose CRF 0 is out of its quantizer range (FFmpeg n9.1
@@ -4627,10 +5091,23 @@ WriteFFmpegPlugin::openCodec(AVFormatContext* avFormatContext,
                        + " encoder: it has no lossless mode. Choose another " + kParamCRFLabel + ".";
             }
             msg += oddSizeHint(avCodecContext, avCodec);
+            if (isHardwareEncoder(avCodec)) {
+                // #76: e.g. no device, no driver, or no free session (NVENC limits the number of concurrent sessions on
+                // some GPUs): FFmpeg's reason is only in its log (see oddSizeHint())
+                msg += string("\nThe ") + avCodec->name
+                       + " encoder uses hardware: it may also fail to open if this computer has no device or driver that it"
+                         " supports, or if the device has no free encoding session. Choose another codec, or render on a"
+                         " computer that has the device.";
+            }
             if (hasOptions) {
                 msg += string("\nCheck the values in ") + kParamCodecOptionsLabel + ".";
             }
-            setPersistentMessage(Message::eMessageError, "", msg);
+            if (failureMessage) {
+                // (the caller reports it, or not: Software Fallback, #76)
+                *failureMessage = msg;
+            } else {
+                setPersistentMessage(Message::eMessageError, "", msg);
+            }
 
             return -4;
         }
@@ -5678,7 +6155,8 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     if (codecIndex < 0) {
         persistentErrorAndThrow(*this, unavailableCodecError());
     }
-    const string& codecShortName = FFmpegSingleton::Instance().getCodecsShortNames()[codecIndex];
+    // (the prores_ks profile entry of Software Fallback for a hardware ProRes encoder replaces it, #637)
+    string codecShortName = FFmpegSingleton::Instance().getCodecsShortNames()[codecIndex];
 
     // Parse the user codec and format options before allocating anything, so that a syntax error
     // is reported immediately. The holders free the dictionaries on every path.
@@ -5858,130 +6336,204 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
         av_dict_set(&_streamVideo.stream->metadata, "timecode", startTimecode.c_str(), 0);
     }
 
-    AVCodecContext* avCodecContext = _streamVideo.codecContext;
-    avCodecContext->pix_fmt = targetPixelFormat;
-    // #332: an interlaced image is converted field by field (colourSpaceConvert()), so both fields must have the same
-    // number of lines, and of chroma lines with a vertical chroma subsampling (4:2:0)
-    if (isInterlaced(avCodecContext)) {
-        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(targetPixelFormat);
-        const int multiple = 2 << (desc ? desc->log2_chroma_h : 0);
+    // The configuration of the video codec context of the encoder codec, and its opening with the options
+    // (which avcodec_open2() removes from the dictionary when it recognizes them): 0, or <0 if avcodec_open2() fails
+    // (the error is set as the persistent message, or in *failureMessage if not null, see openCodec()). Done again
+    // with the software encoder of Software Fallback (#76).
+    auto configureAndOpen = [&](const AVCodec* codec, AVDictionary** optionsLeft, string* corrected, string* failureMessage) -> int {
+        AVCodecContext* avCodecContext = _streamVideo.codecContext;
+        avCodecContext->pix_fmt = targetPixelFormat;
+        // #332: an interlaced image is converted field by field (colourSpaceConvert()), so both fields must have the same
+        // number of lines, and of chroma lines with a vertical chroma subsampling (4:2:0)
+        if (isInterlaced(avCodecContext)) {
+            const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(targetPixelFormat);
+            const int multiple = 2 << (desc ? desc->log2_chroma_h : 0);
+            const int srcHeight = rodPixel.y2 - rodPixel.y1;
+            if ((srcHeight % 2 != 0) || (avCodecContext->height % multiple != 0)) {
+                persistentErrorAndThrow(*this, "An interlaced image must have an even number of lines" + string(multiple > 2 ? ", a multiple of " + std::to_string(multiple) + " with the " + string(desc->name) + " pixel format," : string())
+                                        + " and it has " + std::to_string((srcHeight % 2 != 0) ? srcHeight : avCodecContext->height)
+                                        + ": crop or pad the image, or set the " + kParamFieldOrderLabel + " to Progressive.");
+            }
+        }
+        // #449: FFmpeg's prores_ks takes the width of the 4:2:2 chroma planes as width >> 1, rounded down (n9.0.2
+        // libavcodec/proresenc_kostya.c:363 and 593, still in n9.1 and master), so the last chroma sample of an odd width
+        // is outside of the planes that it reads. At other odd widths its edge emulation repeats the previous sample
+        // (proresenc_kostya.c:84-90), but when the width is 16n+1 that sample starts a new 8-sample macroblock, which it
+        // codes as zeroes (:67-70): the last column of the movie is green. No option avoids it, and padding would change
+        // the size of the movie. ProRes 4444 is 4:4:4, and not affected.
+        if (isProresKs(codec)) {
+            const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(targetPixelFormat);
+            if (desc && (desc->log2_chroma_w == 1) && (avCodecContext->width % 16 == 1)) {
+                persistentErrorAndThrow(*this, "FFmpeg's ProRes 422 encoder writes a wrong (green) last column when the width is a multiple of 16 plus 1, and the image is "
+                                        + std::to_string(avCodecContext->width) + " pixels wide: crop or pad the image by one pixel, or choose ProRes 4444.");
+            }
+        }
+        setColorTags(avCodecContext, _streamVideo.stream, targetPixelFormat);
+
+        avCodecContext->bits_per_raw_sample = FFmpeg::pixelFormatBitDepth(targetPixelFormat);
+        // #514: an image that configureVideoStream() resized (e.g. DNxHD, to 1920x1080) keeps its shape: the pixel aspect
+        // ratio, times srcWidth*dstHeight/(dstWidth*srcHeight) (e.g. 1:1 for 1440x1080 at 4/3)
+        const int srcWidth = rodPixel.x2 - rodPixel.x1;
         const int srcHeight = rodPixel.y2 - rodPixel.y1;
-        if ((srcHeight % 2 != 0) || (avCodecContext->height % multiple != 0)) {
-            persistentErrorAndThrow(*this, "An interlaced image must have an even number of lines" + string(multiple > 2 ? ", a multiple of " + std::to_string(multiple) + " with the " + string(desc->name) + " pixel format," : string())
-                                    + " and it has " + std::to_string((srcHeight % 2 != 0) ? srcHeight : avCodecContext->height)
-                                    + ": crop or pad the image, or set the " + kParamFieldOrderLabel + " to Progressive.");
+        double sar = pixelAspectRatio;
+        if ((srcWidth > 0) && (srcHeight > 0) && (avCodecContext->width > 0) && (avCodecContext->height > 0)
+            && ((srcWidth != avCodecContext->width) || (srcHeight != avCodecContext->height))) {
+            sar *= ((double)srcWidth * avCodecContext->height) / ((double)avCodecContext->width * srcHeight);
         }
-    }
-    // #449: FFmpeg's prores_ks takes the width of the 4:2:2 chroma planes as width >> 1, rounded down (n9.0.2
-    // libavcodec/proresenc_kostya.c:363 and 593, still in n9.1 and master), so the last chroma sample of an odd width
-    // is outside of the planes that it reads. At other odd widths its edge emulation repeats the previous sample
-    // (proresenc_kostya.c:84-90), but when the width is 16n+1 that sample starts a new 8-sample macroblock, which it
-    // codes as zeroes (:67-70): the last column of the movie is green. No option avoids it, and padding would change
-    // the size of the movie. ProRes 4444 is 4:4:4, and not affected.
-    if (!std::strcmp(videoCodec->name, kProresCodec)) {
-        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(targetPixelFormat);
-        if (desc && (desc->log2_chroma_w == 1) && (avCodecContext->width % 16 == 1)) {
-            persistentErrorAndThrow(*this, "FFmpeg's ProRes 422 encoder writes a wrong (green) last column when the width is a multiple of 16 plus 1, and the image is "
-                                    + std::to_string(avCodecContext->width) + " pixels wide: crop or pad the image by one pixel, or choose ProRes 4444.");
+        avCodecContext->sample_aspect_ratio = av_d2q(sar, 255);
+        // configureVideoStream() set the stream's sample aspect ratio to QuickTime's value for the usual pixel aspect
+        // ratios, or else to 1:1. avformat_write_header() fails ("Aspect ratio mismatch between muxer and encoder
+        // layer") if the stream's and the codec's differ (by more than 0.4%), e.g. for a PAR of 16/15 (PAL SD,
+        // 768/720): the stream gets the codec's, so that they always match.
+        _streamVideo.stream->sample_aspect_ratio = avCodecContext->sample_aspect_ratio;
+
+        // Now that the stream has been created, and the pixel format
+        // is known, for DNxHD, set the YUV range.
+        if (AV_CODEC_ID_DNXHD == avCodecContext->codec_id) {
+            int encodeVideoRange = _encodeVideoRange->getValue();
+            // Set the metadata for the YUV range. The mov muxer writes it in the 'ACLR' atom of the
+            // video sample description: 1 for legal range, 2 for full range (libavformat/movenc.c says that they
+            // correspond to "709" and "RGB" in the official encoder), and colourSpaceConvert() converts to
+            // this range. FFmpeg's dnxhd encoder only declares the legal range (color_ranges), but it encodes
+            // the samples as they are.
+            // RGB (DNxHR 444, gbrp10) is tagged full range, since swscale writes RGB in full range (it does not
+            // scale RGB to video levels).
+            if (!FFmpeg::pixelFormatIsYUV(targetPixelFormat)) {
+                avCodecContext->color_range = AVColorRange::AVCOL_RANGE_JPEG;
+            } else {
+                avCodecContext->color_range = encodeVideoRange ? AVColorRange::AVCOL_RANGE_MPEG : AVColorRange::AVCOL_RANGE_JPEG;
+            }
         }
-    }
-    setColorTags(avCodecContext, _streamVideo.stream, targetPixelFormat);
-
-    avCodecContext->bits_per_raw_sample = FFmpeg::pixelFormatBitDepth(targetPixelFormat);
-    // #514: an image that configureVideoStream() resized (e.g. DNxHD, to 1920x1080) keeps its shape: the pixel aspect
-    // ratio, times srcWidth*dstHeight/(dstWidth*srcHeight) (e.g. 1:1 for 1440x1080 at 4/3)
-    const int srcWidth = rodPixel.x2 - rodPixel.x1;
-    const int srcHeight = rodPixel.y2 - rodPixel.y1;
-    double sar = pixelAspectRatio;
-    if ((srcWidth > 0) && (srcHeight > 0) && (avCodecContext->width > 0) && (avCodecContext->height > 0)
-        && ((srcWidth != avCodecContext->width) || (srcHeight != avCodecContext->height))) {
-        sar *= ((double)srcWidth * avCodecContext->height) / ((double)avCodecContext->width * srcHeight);
-    }
-    avCodecContext->sample_aspect_ratio = av_d2q(sar, 255);
-    // configureVideoStream() set the stream's sample aspect ratio to QuickTime's value for the usual pixel aspect
-    // ratios, or else to 1:1. avformat_write_header() fails ("Aspect ratio mismatch between muxer and encoder
-    // layer") if the stream's and the codec's differ (by more than 0.4%), e.g. for a PAR of 16/15 (PAL SD,
-    // 768/720): the stream gets the codec's, so that they always match.
-    _streamVideo.stream->sample_aspect_ratio = avCodecContext->sample_aspect_ratio;
-
-    // Now that the stream has been created, and the pixel format
-    // is known, for DNxHD, set the YUV range.
-    if (AV_CODEC_ID_DNXHD == avCodecContext->codec_id) {
-        int encodeVideoRange = _encodeVideoRange->getValue();
-        // Set the metadata for the YUV range. The mov muxer writes it in the 'ACLR' atom of the
-        // video sample description: 1 for legal range, 2 for full range (libavformat/movenc.c says that they
-        // correspond to "709" and "RGB" in the official encoder), and colourSpaceConvert() converts to
-        // this range. FFmpeg's dnxhd encoder only declares the legal range (color_ranges), but it encodes
-        // the samples as they are.
-        // RGB (DNxHR 444, gbrp10) is tagged full range, since swscale writes RGB in full range (it does not
-        // scale RGB to video levels).
-        if (!FFmpeg::pixelFormatIsYUV(targetPixelFormat)) {
-            avCodecContext->color_range = AVColorRange::AVCOL_RANGE_JPEG;
-        } else {
-            avCodecContext->color_range = encodeVideoRange ? AVColorRange::AVCOL_RANGE_MPEG : AVColorRange::AVCOL_RANGE_JPEG;
+        // The range of every other Y'CbCr stream is the one that colourSpaceConvert() converts to (#344), so that every
+        // Y'CbCr stream is tagged (e.g. v210 and rawvideo for the Matroska and NUT readers, and H.264 in its VUI):
+        // - full range for a deprecated YUVJ pixel format, which avcodec_open2() tags full range (FFmpeg n9.0.2
+        //   libavcodec/encode.c:633-638), and for an encoder that only writes full range Y'CbCr, e.g. mjpeg at the default
+        //   strictness (libavcodec/mjpegenc.c:666-680);
+        // - else video range, which swscale writes when the range is not full (initConvertCtx()).
+        if ((avCodecContext->color_range == AVCOL_RANGE_UNSPECIFIED) && FFmpeg::pixelFormatIsYUV(targetPixelFormat)) {
+            const void* ranges = nullptr;
+            int nRanges = 0;
+            const bool fullRangeOnly = (avcodec_get_supported_config(avCodecContext, nullptr, AV_CODEC_CONFIG_COLOR_RANGE, 0, &ranges, &nRanges) >= 0)
+                && (nRanges == 1) && (static_cast<const AVColorRange*>(ranges)[0] == AVCOL_RANGE_JPEG);
+            const bool yuvj = (FFmpeg::nonJpegPixelFormat(targetPixelFormat) != targetPixelFormat);
+            avCodecContext->color_range = (fullRangeOnly || yuvj) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
         }
-    }
-    // The range of every other Y'CbCr stream is the one that colourSpaceConvert() converts to (#344), so that every
-    // Y'CbCr stream is tagged (e.g. v210 and rawvideo for the Matroska and NUT readers, and H.264 in its VUI):
-    // - full range for a deprecated YUVJ pixel format, which avcodec_open2() tags full range (FFmpeg n9.0.2
-    //   libavcodec/encode.c:633-638), and for an encoder that only writes full range Y'CbCr, e.g. mjpeg at the default
-    //   strictness (libavcodec/mjpegenc.c:666-680);
-    // - else video range, which swscale writes when the range is not full (initConvertCtx()).
-    if ((avCodecContext->color_range == AVCOL_RANGE_UNSPECIFIED) && FFmpeg::pixelFormatIsYUV(targetPixelFormat)) {
-        const void* ranges = nullptr;
-        int nRanges = 0;
-        const bool fullRangeOnly = (avcodec_get_supported_config(avCodecContext, nullptr, AV_CODEC_CONFIG_COLOR_RANGE, 0, &ranges, &nRanges) >= 0)
-            && (nRanges == 1) && (static_cast<const AVColorRange*>(ranges)[0] == AVCOL_RANGE_JPEG);
-        const bool yuvj = (FFmpeg::nonJpegPixelFormat(targetPixelFormat) != targetPixelFormat);
-        avCodecContext->color_range = (fullRangeOnly || yuvj) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-    }
 
-    // Bug 45010 The following flags must be set BEFORE calling
-    // openCodec (avcodec_open2). This will ensure that codec
-    // specific data is created and initialized. (E.g. for MPEG4
-    // the AVCodecContext::extradata will contain Elementary Stream
-    // Descriptor which is required for QuickTime to decode the
-    // stream.)
-    // Some formats want stream headers to be separate.
-    // see fftools/ffmpeg_mux_init.c:1593 (n9.1), :1521 (n8.0)
-    if (_formatContext->oformat->flags & AVFMT_GLOBALHEADER) {
-        avCodecContext->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    }
-    if (videoCodec->id == AV_CODEC_ID_PRORES) {
-        av_opt_set(avCodecContext->priv_data, "profile", getProfileStringFromShortName(codecShortName), 0);
-        av_opt_set(avCodecContext->priv_data, "bits_per_mb", "8000", 0);
-        // ProRes vendor should be apl0
-        // ref: https://ffmpeg.org/ffmpeg-all.html#toc-Private-Options-for-prores_002dks
-        av_opt_set(avCodecContext->priv_data, "vendor", "apl0", 0);
-    }
-    // Activate multithreaded decoding. This must be done before opening the codec; see
-    // http://lists.gnu.org/archive/html/bino-list/2011-08/msg00019.html
-    avCodecContext->thread_count = (std::min)((int)MultiThread::getNumCPUs(), OFX_FFMPEG_MAX_THREADS);
-    if (avCodecContext->codec->capabilities & AV_CODEC_CAP_SLICE_THREADS) {
-        // multiple threads are used to decode a single frame. Reduces delay
-        // also, mjpeg prefers this, see libavfocodec/frame_thread_encoder.c:ff_frame_thread_encoder_init()
-        avCodecContext->thread_type = FF_THREAD_SLICE;
-    }
+        // Bug 45010 The following flags must be set BEFORE calling
+        // openCodec (avcodec_open2). This will ensure that codec
+        // specific data is created and initialized. (E.g. for MPEG4
+        // the AVCodecContext::extradata will contain Elementary Stream
+        // Descriptor which is required for QuickTime to decode the
+        // stream.)
+        // Some formats want stream headers to be separate.
+        // see fftools/ffmpeg_mux_init.c:1593 (n9.1), :1521 (n8.0)
+        if (_formatContext->oformat->flags & AVFMT_GLOBALHEADER) {
+            avCodecContext->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        }
+        if (isProresKs(codec)) {
+            av_opt_set(avCodecContext->priv_data, "profile", getProfileStringFromShortName(codecShortName), 0);
+            av_opt_set(avCodecContext->priv_data, "bits_per_mb", "8000", 0);
+            // ProRes vendor should be apl0
+            // ref: https://ffmpeg.org/ffmpeg-all.html#toc-Private-Options-for-prores_002dks
+            av_opt_set(avCodecContext->priv_data, "vendor", "apl0", 0);
+        }
+        // Activate multithreaded decoding. This must be done before opening the codec; see
+        // http://lists.gnu.org/archive/html/bino-list/2011-08/msg00019.html
+        avCodecContext->thread_count = (std::min)((int)MultiThread::getNumCPUs(), OFX_FFMPEG_MAX_THREADS);
+        if (avCodecContext->codec->capabilities & AV_CODEC_CAP_SLICE_THREADS) {
+            // multiple threads are used to decode a single frame. Reduces delay
+            // also, mjpeg prefers this, see libavfocodec/frame_thread_encoder.c:ff_frame_thread_encoder_init()
+            avCodecContext->thread_type = FF_THREAD_SLICE;
+        }
 
 #if OFX_FFMPEG_PRINT_CODECS
-    std::cout << "Format: " << _formatContext->oformat->name << " Codec: " << videoCodec->name << " rgbBufferPixelFormat: " << av_get_pix_fmt_name(rgbBufferPixelFormat) << " targetPixelFormat: " << av_get_pix_fmt_name(targetPixelFormat) << " infoBitDepth: " << _infoBitDepth->getValue() << " Profile: " << _streamVideo->codec->profile << std::endl;
+        std::cout << "Format: " << _formatContext->oformat->name << " Codec: " << codec->name << " rgbBufferPixelFormat: " << av_get_pix_fmt_name(rgbBufferPixelFormat) << " targetPixelFormat: " << av_get_pix_fmt_name(targetPixelFormat) << " infoBitDepth: " << _infoBitDepth->getValue() << " Profile: " << _streamVideo->codec->profile << std::endl;
 #endif //  FFMPEG_PRINT_CODECS
-    // the flags of field coding, if the encoder takes them (#332)
-    setFieldCoding(avCodecContext, videoCodec);
+        // the flags of field coding, if the encoder takes them (#332)
+        setFieldCoding(avCodecContext, codec);
+
+        return openCodec(_formatContext, codec, &_streamVideo, optionsLeft, corrected, failureMessage);
+    };
     // avcodec_open2() removes the options that it recognizes from the dictionary.
     AVDictionaryHolder codecOptionsLeft;
     av_dict_copy(codecOptionsLeft.ptr(), codecOptions.get(), 0);
     string correctedSettings;
-    if (openCodec(_formatContext, videoCodec, &_streamVideo, codecOptionsLeft.ptr(), &correctedSettings) < 0) {
-        throwSuiteStatusException(kOfxStatFailed);
+    string fallbackWarning;
+    {
+        // #76: Software Fallback, when the hardware encoder does not open because the device is not available: a
+        // fresh probe (probeHardwareEncoder(), on this render thread), without the Codec Options, does not open it
+        // either (no device or driver, or no free encoding session). Any other failure (e.g. a wrong Codec Option)
+        // fails the render with its error, as for a software encoder. The error of the first open is only set once
+        // it is known that there is no fallback.
+        const bool mayFallBack = isHardwareEncoder(videoCodec) && _softwareFallback->getValue();
+        string failure;
+        if (configureAndOpen(videoCodec, codecOptionsLeft.ptr(), &correctedSettings, mayFallBack ? &failure : nullptr) < 0) {
+            const HardwareEncoderProbe probe = mayFallBack ? probeHardwareEncoder(videoCodec, /*fresh=*/true) : HardwareEncoderProbe();
+            // (for ProRes, the prores_ks entry of the hardware encoder's profile, #637)
+            const string fallbackShortName = (mayFallBack && !probe.opens)
+                ? softwareFallbackShortName(videoCodec, (videoCodec->id == AV_CODEC_ID_PRORES) ? proresKsProfileOfHardware(videoCodec, codecOptions.get(), targetPixelFormat) : -1)
+                : string();
+            const AVCodec* fallback = fallbackShortName.empty() ? nullptr : avcodec_find_encoder_by_name(getCodecFromShortName(fallbackShortName));
+            if (!fallback) {
+                if (!failure.empty()) {
+                    persistentErrorAndThrow(*this, failure);
+                }
+                throwSuiteStatusException(kOfxStatFailed);
 
-        return;
+                return;
+            }
+            // the software encoder of the same codec, with its own pixel format for the chroma subsampling, bit depth
+            // and alpha of the hardware encoder's format (its AVPixFmtDescriptor, through pixelFormatCoding(),
+            // pixelFormatBitDepth() and pixelFormatAlpha()), so that the movie has the coding that the Info shows and
+            // that a working render would have written (e.g. nv12 gives yuv420p, High rather than High 4:2:2, for the
+            // default 4:2:2 Pref.; the conversion is set up at the first frame, initConvertCtx()), a new codec context
+            // on the same stream (avformat_new_stream() does not use the codec: the stream's parameters are set from
+            // the context once it is open, see openCodec()), the settings shown for the hardware encoder, and no
+            // Codec Options
+            // (the warnings below keep the Pref. settings, and the alpha that the hardware encoder dropped)
+            const AVPixelFormat hardwareTarget = targetPixelFormat;
+            AVPixelFormat fallbackDroppedAlpha = AV_PIX_FMT_NONE;
+            codecShortName = fallbackShortName; // (configureAndOpen() sets prores_ks's profile from it)
+            getPixelFormats(avOutputFormat, fallback, FFmpeg::pixelFormatCoding(hardwareTarget), FFmpeg::pixelFormatBitDepth(hardwareTarget),
+                            FFmpeg::pixelFormatAlpha(hardwareTarget), rgbBufferPixelFormat, targetPixelFormat, &fallbackDroppedAlpha, &codecShortName);
+            if (fallbackDroppedAlpha != AV_PIX_FMT_NONE) {
+                droppedAlphaFormat = fallbackDroppedAlpha;
+            }
+            avcodec_free_context(&_streamVideo.codecContext);
+            _streamVideo.codecContext = avcodec_alloc_context3(fallback);
+            if (!_streamVideo.codecContext) {
+                persistentErrorAndThrow(*this, "could not allocate codec context");
+            }
+            configureVideoStream(fallback, &_streamVideo, /*settingsOf=*/videoCodec);
+            AVDictionaryHolder noOptions;
+            correctedSettings.clear();
+            if (configureAndOpen(fallback, noOptions.ptr(), &correctedSettings, nullptr) < 0) {
+                throwSuiteStatusException(kOfxStatFailed);
+
+                return;
+            }
+            const string profile = isProresKs(fallback) ? string(" ") + getProfileStringFromShortName(fallbackShortName) : string();
+            fallbackWarning = string(videoCodec->name) + " does not open on this computer (" + probe.error + "): encoded with "
+                + fallback->name + profile + " (" + kParamSoftwareFallbackLabel + "), with the settings shown for " + videoCodec->name
+                + " but without the " + kParamCodecOptionsLabel + ".";
+            videoCodec = fallback;
+            av_dict_free(codecOptionsLeft.ptr()); // (not reported as not applied: they were not given)
+        } else if (isHardwareEncoder(videoCodec)) {
+            if (av_dict_count(codecOptions.get()) == 0) {
+                // it opens without the Codec Options, which is what the probe tells (not marked when it opened only
+                // thanks to them, e.g. require_sw=1)
+                setHardwareEncoderOpens(videoCodec);
+            }
+        }
     }
     if (av_dict_count(codecOptionsLeft.get()) > 0) {
         unrecognizedOptions += string(kParamCodecOptionsLabel) + " not applied by the " + videoCodec->name + " encoder: " + dictToString(codecOptionsLeft.get()) + "\n";
     }
     // shown again by endEncode(), since GenericWriterPlugin::render() clears the persistent message
     _encodeWarnings = encodeWarnings(avOutputFormat, videoCodec, pixelCoding, bitdepth, alpha, targetPixelFormat, droppedAlphaFormat);
+    if (!fallbackWarning.empty()) {
+        _encodeWarnings = fallbackWarning + (_encodeWarnings.empty() ? "" : "\n") + _encodeWarnings;
+    }
     if (!correctedSettings.empty()) {
         _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + correctedSettings;
     }
@@ -6087,7 +6639,7 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     // - https://lists.ffmpeg.org/pipermail/ffmpeg-user/2015-May/026742.html
     // - https://forum.blackmagicdesign.com/viewtopic.php?f=21&t=51457#p355458
     const char* encoder = nullptr;
-    if (videoCodec->id == AV_CODEC_ID_PRORES) {
+    if (isProresKs(videoCodec)) {
         switch (getProfileFromShortName(codecShortName)) {
         case kProresProfile4444XQ:
             encoder = "Apple ProRes 4444 (XQ)";
@@ -6514,6 +7066,8 @@ WriteFFmpegPlugin::updateVisibility()
 
     const bool ishap = codec && (codec->id == AV_CODEC_ID_HAP);
     _hapFormat->setIsSecretAndDisabled(!ishap);
+
+    _softwareFallback->setIsSecretAndDisabled(!isHardwareEncoder(codec)); // (#76)
 
     /// Do not allow custom channel shuffling for the user, it's either RGB or RGBA
     for (int i = 0; i < 4; ++i) {
@@ -6986,6 +7540,10 @@ WriteFFmpegPlugin::changedParam(const InstanceChangedArgs& args,
 {
     if (paramName == kParamLibraryInfo) {
         sendMessage(Message::eMessageMessage, "", ffmpeg_versions());
+    } else if (paramName == kParamHardwareEncoders) {
+        // (#76: a deliberate action, so the devices are opened here, on the main thread; the warning of the selected
+        // encoder is updated below)
+        sendMessage(Message::eMessageMessage, "", hardwareEncodersReport());
     } else if (paramName == kParamCodec) {
         // update the secret parameter
         int codec = _codec->getValue();
@@ -7786,6 +8344,17 @@ WriteFFmpegPluginFactory::describeInContext(ImageEffectDescriptor& desc,
             page->addChild(*param);
         }
     }
+    {
+        // (#76: on by default, since no project of an older version uses a hardware encoder)
+        BooleanParamDescriptor* param = desc.defineBooleanParam(kParamSoftwareFallback);
+        param->setLabel(kParamSoftwareFallbackLabel);
+        param->setHint(kParamSoftwareFallbackHint);
+        param->setDefault(true);
+        param->setAnimates(false);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
 
     /////////// Advanced group
     {
@@ -8017,6 +8586,14 @@ WriteFFmpegPluginFactory::describeInContext(ImageEffectDescriptor& desc,
     {
         PushButtonParamDescriptor* param = desc.definePushButtonParam(kParamLibraryInfo);
         param->setLabelAndHint(kParamLibraryInfoLabel);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        PushButtonParamDescriptor* param = desc.definePushButtonParam(kParamHardwareEncoders);
+        param->setLabel(kParamHardwareEncodersLabel);
+        param->setHint(kParamHardwareEncodersHint);
         if (page) {
             page->addChild(*param);
         }
