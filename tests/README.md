@@ -53,7 +53,29 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
   the same tests without the purges while 3 threads render, so that the concurrent renders are checked on every pull
   request. On macOS, TSan ignores uninstrumented libraries (`ignore_noninstrumented_modules=1` by default on Darwin),
   so all the TSan tests run with MacPorts' libraries.
-* `IO_TESTS_ACES_1_2_CONFIG` (empty): the `config.ocio` of [OpenColorIO-Configs](https://github.com/colour-science/OpenColorIO-Configs)' `aces_1.2`, with its `luts` (the `.spi1d` and `.spimtx` files are enough), for the ACES 1.2 part of `test-oiio-colorspace`; empty: that part is skipped, with a `SKIP:` line;
+* `IO_TESTS_ACES_1_2_CONFIG` (empty): the `config.ocio` of [OpenColorIO-Configs](https://github.com/colour-science/OpenColorIO-Configs)' `aces_1.2`, with its `luts` (the `.spi1d` files are enough), for the ACES 1.2 part of `test-oiio-colorspace`; empty: the config of `IO_TESTS_ACES_1_2_DOWNLOAD`, else that part is skipped, with a `SKIP:` line;
+* `IO_TESTS_ACES_1_2_DOWNLOAD` (`OFF`; CI's `linux`, `macos` and `windows` jobs: `ON` in the weekly and manual runs
+  only, as every opt-in test that needs a download): without `IO_TESTS_ACES_1_2_CONFIG`, configuring downloads
+  `ocio-aces_1.2-3af87f1.tar.xz` (4 MB) from `IO_TESTS_ACES_1_2_URL` (default: the
+  [test-assets release](https://github.com/NatronGitHub/openfx-io/releases/tag/test-assets); a `file://` URL for a
+  local copy) into `IO_TESTS_ASSETS_DIR` (default: `test-assets` in the tests build directory; build directories that
+  name the same one share the download, under a lock, also when configured at the same time), with 3 tries 5 s
+  apart, checks its SHA-256 (in `tests/CMakeLists.txt`, and in the release's `SHA256SUMS`) and unpacks it there. The download goes through CMake's libcurl, which honours the
+  `https_proxy`, `HTTPS_PROXY`, `all_proxy` and `no_proxy` environment variables. A stamp file (`.sha256`) marks a
+  complete unpack: configuring again downloads and unpacks nothing, unless the stamp is missing or the archive changed.
+  A failed download, a SHA-256 that differs or a failed unpack stops the configuration, without a stamp. The archive
+  holds `aces_1.2/config.ocio`, its `.spi1d` luts and its `LICENSE.md` (the
+  [ACES licence](https://github.com/colour-science/OpenColorIO-Configs/blob/3af87f1d70ca3ea2a19cfd431b80de8014a00763/aces_1.2/LICENSE.md))
+  from OpenColorIO-Configs at
+  [3af87f1](https://github.com/colour-science/OpenColorIO-Configs/tree/3af87f1d70ca3ea2a19cfd431b80de8014a00763/aces_1.2).
+  It is a truncated config: it leaves out the 431 MB of `.spi3d` luts of its Output colorspaces, which therefore don't
+  work (the test doesn't use them; a test that does needs the full config, through `IO_TESTS_ACES_1_2_CONFIG`).
+  [`make_aces_1_2_archive.py`](make_aces_1_2_archive.py) makes it, the same byte for byte (LF line endings):
+  ```sh
+  git -c core.autocrlf=false clone https://github.com/colour-science/OpenColorIO-Configs.git
+  git -C OpenColorIO-Configs checkout 3af87f1d70ca3ea2a19cfd431b80de8014a00763
+  python3 tests/make_aces_1_2_archive.py OpenColorIO-Configs ocio-aces_1.2-3af87f1.tar.xz
+  ```
 * `IO_TEST_PAFF_DIR` (`paff-assets` in the tests build directory): the field-coded H.264 files of `test-ffmpeg-read-paff`,
   which `make_paff_ramp.sh` makes ("Field-coded H.264 test files" below); without them, its PAFF checks are skipped;
 * `IO_TESTS_TSAN_SUPPRESSIONS` (`tests/tsan.supp`): the ThreadSanitizer suppressions file of the TSan tests
@@ -2564,7 +2586,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `reader_window_test.cpp`    | ReadOIIO, ReadPFM and ReadPNG (`test-reader-window`): narrow render windows, windows out of the RoD, render scale 1/2, scales that are not a power of two (#194), PNG offsets near the int limits at scales 1/2 and 1/4, rewritten files, with ASan, UBSan (signed-integer-overflow) and guard pages. |
 | `oiio_layer_menu_test.cpp`  | ReadOIIO's output-layer menu, rebuilt by file changes on the main thread while 4 threads render one instance and call isIdentity, in a Natron-like host (`test-oiio-layer-menu`, `test-oiio-layer-menu-tsan`, #298); the subimages that are layers (#563). |
 | `oiio_one_channel_test.cpp` | ReadOIIO's output components, pixels (as guessed, as RGBA and as Alpha) and Output Layer menu for files of one channel and of a channel and alpha: OpenEXR Y, R, G, B, A, alpha, Z and mask, grey TIFF, 8- and 16-bit PNG, JPEG, PGM and PBM, grey and alpha PNG and OpenEXR, R and A OpenEXR; a one-channel layer next to another layer (OpenEXR Y and Z, R and Z); grey and grey-and-alpha TIFF files whose PhotometricInterpretation is MinIsWhite, in 8, 16 and 32 bits and float; in a Natron-like host, a layer picked in the Output Layer menu (depth.Z: RGB) and Reads restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change) (`test-oiio-one-channel`, `test-oiio-one-channel-multiplane`). |
-| `oiio_colorspace_test.cpp` | ReadOIIO's Input Colorspace, warning and pixels for files whose oiio:ColorSpace is a Color Interop ID, in OCIO's built-in config (names and aliases), a copy of it without aliases (Color Interop IDs), the built-in studio config for OCIO 2.1 and the ACES 1.2 config (`IO_TESTS_ACES_1_2_CONFIG`, else a `SKIP:` line) (IdentifyBuiltinColorSpace()), and tests/test.ocio (no equivalent: the warning; no pixel check, its colorspaces are identities); OpenEXR files written with OpenEXR (colorInteropID and oiio:ColorSpace, read by OpenImageIO 3 and 2.5), and Ultra HDR JPEG files when OpenImageIO writes them and reads their colorspace back, else a `SKIP:` line (`test-oiio-colorspace`, #644). |
+| `oiio_colorspace_test.cpp` | ReadOIIO's Input Colorspace, warning and pixels for files whose oiio:ColorSpace is a Color Interop ID, in OCIO's built-in config (names and aliases), a copy of it without aliases (Color Interop IDs), the built-in studio config for OCIO 2.1 and the ACES 1.2 config (`IO_TESTS_ACES_1_2_CONFIG` or `IO_TESTS_ACES_1_2_DOWNLOAD`, else a `SKIP:` line) (IdentifyBuiltinColorSpace()), and tests/test.ocio (no equivalent: the warning; no pixel check, its colorspaces are identities); OpenEXR files written with OpenEXR (colorInteropID and oiio:ColorSpace, read by OpenImageIO 3 and 2.5), and Ultra HDR JPEG files when OpenImageIO writes them and reads their colorspace back, else a `SKIP:` line (`test-oiio-colorspace`, #644). |
 | `png_corrupt_test.cpp`      | ReadPNG and WritePNG on libpng errors (`test-png-corrupt`): corrupt and truncated PNG files, an image too wide for libpng, an oFFs offset out of range, text chunk labels, an 8 TB image, with ASan, UBSan (signed overflow) and a leak check. |
 | `nuke/*.py`, `nuke/pytest.ini` | ReadOIIO and the reference host on multi-resolution and one-channel files: samples, cases, harness and tests (a local pytest, section 4b). |
 | `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (ctest `io-reader-window`, or `test-reader-window-host` without `IO_HOSTDEMO_TESTS`). |
@@ -2587,6 +2609,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ofx_stubs.cpp`             | Minimal OFX Support stub (`getNumCPUs`) for the reader-core harness. |
 | `run_ffmpeg_read_test.sh`   | Generates known clips and runs the reader harness, by part (`run_ffmpeg_read_test.sh [PART]`, ctest `test-ffmpeg-read-PART`). |
 | `make_paff_ramp.sh`         | Makes the field-coded H.264 test files of test-ffmpeg-read-paff with the H.264 reference encoder (JM) (see "Field-coded H.264 test files"). |
+| `make_aces_1_2_archive.py`  | Makes the ACES 1.2 config archive of test-oiio-colorspace on the test-assets release (`IO_TESTS_ACES_1_2_DOWNLOAD`), a truncated config (no `.spi3d` luts). |
 | `run_ffmpeg_leak_test.sh`   | Runs the AddressSanitizer reader harness on one clip with LeakSanitizer on (`test-ffmpeg-leaks-asan`, Linux, #519). |
 | `tsan.supp`                 | ThreadSanitizer suppressions of the `*-tsan` tests (`IO_TESTS_TSAN_SUPPRESSIONS`): races ordered by uninstrumented libraries, each with its reason and what it hides. |
 | `tsan-libs.supp`            | ThreadSanitizer suppressions of the `*-tsan` tests against libraries built with TSan (CI's `linux-tsan`): races inside them that a newer upstream release fixes, each with the upstream fix and what it hides. |
