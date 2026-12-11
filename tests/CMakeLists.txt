@@ -679,8 +679,10 @@ if(TARGET io_tests_ofx)
   # test-oiio-colorspace (#644): ReadOIIO's Input Colorspace from the oiio:ColorSpace of a file (lin_p3d65_scene,
   # lin_rec2020_scene, lin_rec709_scene, srgb_rec709_scene, g22_rec709_scene...): the colorspace of the config by name
   # or alias, by Color Interop ID, or as OCIO identifies it (built-in configs, and the ACES 1.2 config of
-  # IO_TESTS_ACES_1_2_CONFIG, else a SKIP line), else the guess with a persistent warning (tests/test.ocio); the pixels
-  # against OCIO's conversion; OpenEXR files, and Ultra HDR JPEG files (a SKIP line without libuhdr)
+  # IO_TESTS_ACES_1_2_CONFIG, else a SKIP line), else the guess from the bit depth with a persistent warning
+  # (tests/test.ocio, and a copy without rec709 for 8-bit PPM and TIFF files); the pixels against OCIO's conversion;
+  # OpenEXR files, Ultra HDR JPEG files (a SKIP line without libuhdr), a PPM file (a SKIP line if OpenImageIO doesn't
+  # read it as Rec709), and a TIFF file with an ICC profile name
   # (the test writes its EXR files with OpenEXR, linked by io_tests_ofx when found)
   if(TARGET OpenEXR::OpenEXR)
     io_test_program(oiio_colorspace_test OFX SOURCES ${T}/oiio_colorspace_test.cpp ${S}/OIIO/ReadOIIO.cpp
