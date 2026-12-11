@@ -20,8 +20,8 @@
 # CMake build of the IO.ofx bundle, openfx-io's only build system. A group of plug-ins is left out when its libraries
 # are not found (unless OFX_IO_REQUIRE_ALL is ON).
 #
-#   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release [-DSEEXPR_HOME=...] [-DFFMPEG_PKG_CONFIG_PATH=...]
-#   cmake --build build
+#   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release [-DSEEXPR_HOME=...] [-DFFMPEG_PKG_CONFIG_PATH=...]
+#   cmake --build build -j<N>
 #   cmake --install build --prefix /usr     # installs /usr/OFX/Plugins/IO.ofx.bundle (PLUGIN_INSTALLDIR)
 #
 # The bundle is also assembled in build/Plugins/IO.ofx.bundle. Options:
@@ -804,12 +804,14 @@ if(BUILD_TESTING)
       endfunction()
       _io_hostdemo_test(io-hostdemo "${_io_hd_host}" hostdemo ${_io_hd_env})
       # io-hostdemo-ofx14: the same tests with --ofx14, a host that implements only OFX 1.4 (its host properties and
-      # suites, no OfxSetHost, no StrChoice or Bytes params, one view)
+      # suites, no OfxSetHost, no StrChoice or Bytes params, no kOfxParamPropChoiceEnum on Choice params, no
+      # kOfxImageClipPropFormat on clips, one view)
       _io_hostdemo_test(io-hostdemo-ofx14 "${_io_hd_host}" hostdemo-ofx14 ${_io_hd_env} HOSTDEMO_ARGS=--ofx14)
       # io-hostdemo-ofx11 (#478): the same tests with --ofx11, a host that imitates an OFX 1.1 host such as VEGAS Pro
       # (only the OFX 1.1 host properties and suites, no interact suite, no tiles, no multiple resolutions, no
-      # overlays, byte and float depths, no kOfxImageEffectInstancePropSequentialRender, no normalised defaults, one
-      # view), which only openfx's C++ hostDemo has (not the Python host's variables)
+      # overlays, byte and float depths, no kOfxImageEffectInstancePropSequentialRender, no normalised defaults, no
+      # kOfxParamPropChoiceEnum on Choice params, no kOfxImageClipPropFormat on clips, one view), which only openfx's
+      # C++ hostDemo has (not the Python host's variables)
       if(NOT TARGET hostDemo)
         message(FATAL_ERROR "IO_HOSTDEMO_TESTS: openfx's hostDemo is not built (BUILD_EXAMPLE_HOSTS)")
       endif()

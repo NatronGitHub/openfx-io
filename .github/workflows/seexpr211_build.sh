@@ -10,8 +10,9 @@
 # caches are keyed on this script's hash, the pin, the patch list and the extra arguments: anything else that changes
 # the build belongs here.
 #
-# Run from any directory: SeExpr is cloned and built in a temporary directory. The caller's PATH picks bison, flex and
-# sed: SeExpr's build (src/build/macros.cmake) finds them with find_program() and takes no CMake variable for them.
+# Run from any directory: SeExpr is cloned and built in a temporary directory, with Ninja. The caller's PATH picks
+# ninja, and bison, flex and sed: SeExpr's build (src/build/macros.cmake) finds them with find_program() and takes no
+# CMake variable for them.
 
 set -euo pipefail
 
@@ -30,8 +31,9 @@ case $2 in
 esac
 shift 2
 : "${NATRON_SEEXPR_COMMIT:?}" "${NATRON_SEEXPR_PATCHES:?}"
-if ! command -v bison >/dev/null || ! command -v flex >/dev/null || ! command -v sed >/dev/null; then
-    echo "$0: bison, flex and sed must be in PATH" >&2
+if ! command -v bison >/dev/null || ! command -v flex >/dev/null || ! command -v sed >/dev/null \
+    || ! command -v ninja >/dev/null; then
+    echo "$0: bison, flex, sed and ninja must be in PATH" >&2
     exit 1
 fi
 
@@ -49,7 +51,7 @@ sed -e "/SeExprEditor/d" -e "/demos/d" -e "/tests/d" -e "/doc/d" CMakeLists.txt 
 mv CMakeLists.txt.new CMakeLists.txt
 # CMAKE_INSTALL_NAME_DIR (macOS only): an absolute install name, like MacPorts' libraries, so that osxDeploy.sh finds
 # and bundles libSeExpr.
-cmake . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
+cmake . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
     -DCMAKE_INSTALL_NAME_DIR="$prefix/lib" -DCMAKE_CXX_STANDARD=11 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 "$@"
 cmake --build build -j"$(getconf _NPROCESSORS_ONLN)"
 cmake --install build
