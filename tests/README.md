@@ -113,6 +113,7 @@ test-writeffmpeg-field-order # WriteFFmpeg: ProRes and v210 movies have the fiel
 test-writeffmpeg-generic-tags # WriteFFmpeg: Codec menu FourCCs, Y'CbCr range and NCLC tags from FFmpeg's generic API (#344, #340)
 test-writeffmpeg-rawvideo-riff # WriteFFmpeg rawvideo in AVI and Matroska: the RIFF pixel formats round-trip, and the selected formats (#344)
 test-ffmpeg-refusal-messages # WriteFFmpeg and ReadFFmpeg: a refused codec or container says why (#209)
+test-readffmpeg-webm-alpha # ReadFFmpeg: the alpha of VP9 in WebM with the libvpx-vp9 decoder, else a warning that it is read as opaque (#642)
 test-writeffmpeg-alpha-follow-ups # WriteFFmpeg: alpha-dropped warning, persistent message not set again, silent open test (#149)
 test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while other threads wait (#288)
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
@@ -533,6 +534,13 @@ persistent message and in beginSequenceRender. Then ReadFFmpeg renders a ProRes 
 `OFX_IO_TEST_HIDE_DECODERS=prores`: `ofx_render_test` defines its own `avcodec_find_decoder()`, which FFmpegFile calls
 (as for `avcodec_find_encoder_by_name()` in `test-writeffmpeg-missing-encoder`, it needs a shared libavcodec), and the
 error must say that this FFmpeg build has no prores decoder.
+
+`test-readffmpeg-webm-alpha` (issue [#642](https://github.com/NatronGitHub/openfx-io/issues/642)) runs
+`ofx_render_test OUT --webm-alpha`: a lossless VP9 yuva420p movie in WebM, whose alpha FFmpeg's native vp9 decoder
+drops, must be read by ReadFFmpeg with its alpha and no persistent warning where FFmpeg has the libvpx-vp9 decoder,
+and otherwise as RGB with the persistent warning that the alpha is read as opaque (with a `SKIP:` line: the alpha
+is not checked); an opaque VP9 movie with the `alpha_mode` tag must give RGB and that warning. Skipped (exit status
+77) without the libvpx-vp9 encoder.
 
 `test-writeffmpeg-alpha-follow-ups` (issue [#149](https://github.com/NatronGitHub/openfx-io/issues/149)) runs
 `ofx_render_test OUT --alpha-follow-ups`: with Alpha checked, ProRes 422 HQ, which has no alpha, gets a warning that
@@ -1946,7 +1954,15 @@ controls a GIF (FFmpeg decodes GIF to bgra) and PNG rgba; a ya16be clip made fro
 (alpha 65280, mean 127.00) must fail `--alpha 127.5`. An opaque PNG pal8 gives RGBA with an alpha of
 255, and PNG gray and rgb24 give RGB. Raw pal8 in MOV and AVI (an uncompressed DIB, as "BMP in AVI"),
 whose palette is only in the first packet (issue #375), must give the colors of the clip with an alpha
-of 255, also in an out-of-order decode (`--order`).
+of 255, also in an out-of-order decode (`--order`). VP8 and VP9 with alpha in WebM (issue #642), whose alpha is in
+the BlockAdditional of each block and which only the libvpx decoders output, must give RGBA with the alpha of the clip,
+also in an out-of-order decode, where the ffmpeg CLI lists the libvpx decoder (the harness links the same libavcodec),
+and otherwise RGB with the warning that the alpha is read as opaque, and a `SKIPPED:` line (the alpha is not
+checked); an opaque VP9 clip with the `alpha_mode` tag must give RGB and that warning. `--warning TEXT` checks that
+the warning of the file (`FFmpegFile::getWarning()`, ReadFFmpeg's persistent warning) contains TEXT, and
+`--no-warning` that there is none.
+HEVC with an alpha layer is only checked on macOS (`test-writeffmpeg-videotoolbox`): libx265 encodes alpha only when
+x265 is built with `ENABLE_ALPHA`, which none of the CI platforms' x265 is (Ubuntu, MSYS2 and MacPorts).
 `--min-sample V` checks that no color sample of the first frame is below V (0-255 scale); if some are, the harness
 decodes that frame again with libavcodec alone, and exits with status 3 instead of 1 if the decoder itself gives
 samples below V, and at least as many as the reader (a bug of the linked libavcodec, to which the reader adds

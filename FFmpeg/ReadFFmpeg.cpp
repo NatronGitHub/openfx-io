@@ -219,6 +219,7 @@ private:
     virtual bool getSequenceTimeDomain(const string& filename, OfxRangeI& range) OVERRIDE FINAL;
     virtual bool getFrameBounds(const string& filename, OfxTime time, int view, OfxRectI* bounds, OfxRectI* format, double* par, string* error, int* tile_width, int* tile_height) OVERRIDE FINAL;
     virtual bool getFrameRate(const string& filename, double* fps) const OVERRIDE FINAL;
+    virtual string getPersistentWarning(const string& filename, double time) const OVERRIDE FINAL;
 };
 
 ReadFFmpegPlugin::ReadFFmpegPlugin(FFmpegFileManager& manager,
@@ -568,7 +569,7 @@ ReadFFmpegPlugin::decode(const string& filename,
 
         return;
     }
-    clearPersistentMessage();
+    // (the persistent message was set to getPersistentWarning(), or cleared, by GenericReaderPlugin::render())
 
     /// we only support RGB or RGBA output clip
     if ((pixelComponents != ePixelComponentRGB) && (pixelComponents != ePixelComponentRGBA) && (pixelComponents != ePixelComponentAlpha)) {
@@ -716,6 +717,16 @@ ReadFFmpegPlugin::getFrameRate(const string& filename,
     bool gotFps = file->getFPS(*fps);
 
     return gotFps;
+}
+
+// The warning of the file (FFmpegFile::getWarning(), e.g. its alpha is read as opaque, #642)
+string
+ReadFFmpegPlugin::getPersistentWarning(const string& filename,
+                                       double /*time*/) const
+{
+    auto file = _manager.getOrCreate(this, filename);
+
+    return (file && !file->isInvalid()) ? file->getWarning() : string();
 }
 
 bool

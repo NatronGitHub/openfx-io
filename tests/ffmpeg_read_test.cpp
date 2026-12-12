@@ -95,6 +95,9 @@
  *      3 = RGB, 4 = RGBA), and (--alpha A[,TOL]) that it gives 4 components and that the mean alpha of the first and
  *      the last frame is A (on a 0-255 scale) within TOL (default 0.1: the alpha of the test clips is exact), e.g. a
  *      palette or gray + alpha clip that is half transparent (issue #321). --alpha with --components 3 is an error.
+ *      With --warning TEXT, the warning of the file (FFmpegFile::getWarning(), ReadFFmpeg's persistent warning) must
+ *      contain TEXT, and with --no-warning it must be empty: e.g. the alpha that a stream signals, which no decoder
+ *      outputs, is read as opaque (issue #642).
  *  22. optionally (--min-sample V) checks that no color sample of the first frame is below V (on a 0-255 scale), e.g.
  *      a clip whose samples are all bright, which must not decode to black (issue #266). If some are, the harness decodes
  *      the first frame again with libavcodec alone (libavcodecSamplesBelow(): only an RGB decoder, e.g. gbrp10, whose
@@ -187,7 +190,7 @@ constexpr int kExitSkipped = 77;
 constexpr int kExitLibavcodecFailure = 3;
 
 // The arguments (the checks are described at the top of this file)
-constexpr const char* kUsage = "--image-files NAME=0|1... | <file> [--tol N] [--monotonic] [--nearest] [--ramp OFFSET,STEP] [--frames N] [--fps F] [--positions P0,P1,...] [--max-seeks N] [--no-seek-check F1,F2,...] [--max-open-bytes N] [--open-only] [--seek-bytes F,N] [--max-indexed-frame N] [--fail F1,F2,...] [--gaps F1,F2,...] [--concealed F1,F2,...] [--fresh F1,F2,...] [--max-seq-bytes N] [--max-reverse-bytes N] [--max-random-bytes N] [--order F1,F2,...] [--order-seek F1,F2,...] [--order-no-seek F1,F2,...] [--order-no-start-seek] [--order-max-seeks N] [--reference CLEAN --reference-frames F1,F2,...] [--matrix N] [--range N] [--rgb R,G,B[,TOL]] [--bit-depth N] [--fine-ramp MAX_STEP,MIN_LEVELS] [--components N] [--alpha A[,TOL]] [--min-sample V] [--skip-without-decoder] [--verbose]";
+constexpr const char* kUsage = "--image-files NAME=0|1... | <file> [--tol N] [--monotonic] [--nearest] [--ramp OFFSET,STEP] [--frames N] [--fps F] [--positions P0,P1,...] [--max-seeks N] [--no-seek-check F1,F2,...] [--max-open-bytes N] [--open-only] [--seek-bytes F,N] [--max-indexed-frame N] [--fail F1,F2,...] [--gaps F1,F2,...] [--concealed F1,F2,...] [--fresh F1,F2,...] [--max-seq-bytes N] [--max-reverse-bytes N] [--max-random-bytes N] [--order F1,F2,...] [--order-seek F1,F2,...] [--order-no-seek F1,F2,...] [--order-no-start-seek] [--order-max-seeks N] [--reference CLEAN --reference-frames F1,F2,...] [--matrix N] [--range N] [--rgb R,G,B[,TOL]] [--bit-depth N] [--fine-ramp MAX_STEP,MIN_LEVELS] [--components N] [--alpha A[,TOL]] [--warning TEXT | --no-warning] [--min-sample V] [--skip-without-decoder] [--verbose]";
 
 // Whether v contains x
 template <typename T>
@@ -421,6 +424,8 @@ main(int argc, char** argv)
     double expectedAlpha = -1.; // --alpha
     double alphaTol = 0.1; // the alpha of the test clips is exact
     bool skipWithoutDecoder = false; // --skip-without-decoder
+    bool checkWarning = false; // --warning or --no-warning
+    std::string expectedWarning; // --warning (empty: --no-warning)
     double minSample = -1.; // --min-sample (negative: not checked)
     double expectedFps = -1.; // --fps (to 0.001 fps; negative: not checked)
     for (int i = 2; i < argc; ++i) {
@@ -484,6 +489,12 @@ main(int argc, char** argv)
                 std::fprintf(stderr, "bad --min-sample value: %s\n", argv[i]);
                 return 2;
             }
+        } else if (a == "--warning" && i + 1 < argc && argv[i + 1][0] != '\0') {
+            checkWarning = true;
+            expectedWarning = argv[++i];
+        } else if (a == "--no-warning") {
+            checkWarning = true;
+            expectedWarning.clear();
         } else if (a == "--skip-without-decoder") {
             skipWithoutDecoder = true;
         } else if (a == "--tol" && i + 1 < argc) {
@@ -681,6 +692,15 @@ main(int argc, char** argv)
         std::printf("  decoding frame %d after the open read %lld bytes\n", seekBytesFrame, bytes);
         if (!ok || (bytes > maxSeekBytes)) {
             std::fprintf(stderr, "FAIL: decoding frame %d after the open %s, and read %lld bytes, expected at most %lld\n", seekBytesFrame, ok ? "succeeded" : "failed", bytes, maxSeekBytes);
+            return 1;
+        }
+    }
+    if (checkWarning) {
+        const std::string warning = file.getWarning();
+        std::printf("  warning: %s\n", warning.empty() ? "-" : warning.c_str());
+        if (expectedWarning.empty() ? !warning.empty() : (warning.find(expectedWarning) == std::string::npos)) {
+            std::fprintf(stderr, "FAIL: --warning/--no-warning: the warning is \"%s\", expected %s%s%s\n", warning.c_str(),
+                         expectedWarning.empty() ? "none" : "one containing \"", expectedWarning.c_str(), expectedWarning.empty() ? "" : "\"");
             return 1;
         }
     }

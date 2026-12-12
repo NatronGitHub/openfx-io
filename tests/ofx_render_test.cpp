@@ -326,6 +326,12 @@
  *       must be the expected one (the guessed muxer, or a matroska, mpeg, mpegts, mov, mp4, 3gp, 3g2, avi, flv or ogv
  *       menu entry)
  *
+ *   ReadFFmpeg, VP9 with alpha in WebM (issue #642), with the option --webm-alpha (only this test; skipped, exit
+ *   status 77, without the libvpx-vp9 encoder):
+ *     - with the libvpx-vp9 decoder, the alpha of a lossless yuva420p movie, and no persistent warning; without it,
+ *       RGB and the persistent warning that the alpha is read as opaque
+ *     - an opaque movie with the alpha_mode tag: RGB and that warning
+ *
  *   WriteFFmpeg, a Codec menu encoder missing from the FFmpeg build (issue #388), with the option --missing-encoder
  *   (only this test), run with OFX_IO_TEST_HIDE_ENCODERS=prores_ks (see avcodec_find_encoder_by_name(), below):
  *     - the Codec menu must still list the six ProRes entries (the indices of a saved project do not change)
@@ -7087,10 +7093,12 @@ int writePackets(AvSession& s, AVStream* st)
 // component's plane (chroma coordinates for Cb and Cr), in frame t.
 using SampleFunction = std::function<uint32_t(int c, int x, int y, int t)>;
 
-// Writes nFrames frames in pixFmt with a lossless codec (rawvideo or FFV1), tagged with the BT.601 (SMPTE 170M) matrix
-// and the range, into file (the container is given by its extension), without swscale: the decoded samples are the
-// ones of sample().
-int writeLosslessVideo(const std::string& file, AVCodecID codecId, AVPixelFormat pixFmt, int W, int H, int nFrames, bool fullRange, const SampleFunction& sample)
+// Writes nFrames frames in pixFmt with a lossless codec (rawvideo or FFV1, or another with the encoder options that
+// make it lossless, e.g. "lossless=1" for libvpx-vp9), tagged with the BT.601 (SMPTE 170M) matrix and the range, and
+// with the stream metadata streamTags ("key=value:..."), into file (the container is given by its extension), without
+// swscale: the decoded samples are the ones of sample().
+int writeLosslessVideo(const std::string& file, AVCodecID codecId, AVPixelFormat pixFmt, int W, int H, int nFrames, bool fullRange, const SampleFunction& sample,
+                       const char* encoderOptions = nullptr, const char* streamTags = nullptr)
 {
     AvSession s;
     s.output = true;
@@ -7105,8 +7113,14 @@ int writeLosslessVideo(const std::string& file, AVCodecID codecId, AVPixelFormat
     s.codec->color_range = fullRange ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
     s.codec->colorspace = AVCOL_SPC_SMPTE170M;
     if (s.fmt->oformat->flags & AVFMT_GLOBALHEADER) s.codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER; // (FFV1 in Matroska)
-    if ((avcodec_open2(s.codec, enc, nullptr) < 0) || (avcodec_parameters_from_context(st->codecpar, s.codec) < 0)) {
-        std::printf("  FAIL: cannot open the %s encoder for %s\n", enc->name, av_get_pix_fmt_name(pixFmt));
+    AVDictionary* options = nullptr;
+    const bool opened = (!encoderOptions || (av_dict_parse_string(&options, encoderOptions, "=", ":", 0) >= 0)) &&
+                        (avcodec_open2(s.codec, enc, &options) >= 0) && (av_dict_count(options) == 0);
+    av_dict_free(&options);
+    if (!opened || (avcodec_parameters_from_context(st->codecpar, s.codec) < 0) ||
+        (streamTags && (av_dict_parse_string(&st->metadata, streamTags, "=", ":", 0) < 0))) {
+        std::printf("  FAIL: cannot open the %s encoder for %s%s%s\n", enc->name, av_get_pix_fmt_name(pixFmt), encoderOptions ? " with " : "",
+                    encoderOptions ? encoderOptions : "");
         return 1;
     }
     st->time_base = s.codec->time_base;
@@ -7309,6 +7323,80 @@ int testReadExact(const std::string& outFile, const ReadExactCase& c)
     if (!(std::fabs(bias) <= c.biasTolerance)) { std::printf("  FAIL: the mean R'G'B' error is %+.4f/255\n", bias); ++failures; }
     if (alpha && !(maxAlphaErr <= c.tolerance)) { std::printf("  FAIL: an alpha error is %.4f/255\n", maxAlphaErr); ++failures; }
     std::printf(failures ? "  FAIL (%s)\n" : "  PASS (%s)\n", c.label);
+    return failures;
+}
+
+// #642: VP9 with alpha in WebM, whose alpha is in the BlockAdditional of each block (the stream parameters say yuv420p),
+// which FFmpeg's native vp9 decoder drops and only the libvpx-vp9 decoder outputs. Where this FFmpeg has that decoder,
+// ReadFFmpeg must give RGBA with the alpha of the movie (the left half transparent, the right half opaque, exact: the
+// movie is lossless), and no persistent warning; otherwise RGB, with the persistent warning that the alpha is read as
+// opaque. An opaque VP9 movie with the alpha_mode tag (AlphaMode, but no alpha in the blocks) must give RGB and that
+// warning with any decoder. Skipped (exit status 77) without the libvpx-vp9 encoder.
+int testReadFFmpegWebMAlpha(const std::string& outFile)
+{
+    const int W = 64, H = 48, N = 3;
+    if (!avcodec_find_encoder_by_name("libvpx-vp9")) {
+        std::printf("SKIP: no libvpx-vp9 encoder\n");
+        std::exit(77);
+    }
+    const bool alphaDecoder = avcodec_find_decoder_by_name("libvpx-vp9") != nullptr;
+    if (alphaDecoder) {
+        std::printf("  the libvpx-vp9 decoder is there: the alpha must be read\n");
+    } else {
+        // (a visible skip, listed by tests/ctest_skips.sh: the warning is checked instead)
+        std::printf("SKIP: no libvpx-vp9 decoder: the alpha of VP9 in WebM is not checked, only the warning that it is read as opaque\n");
+    }
+    int failures = 0;
+    for (const bool tagOnly : { false, true }) {
+        const std::string file = outFile + (tagOnly ? ".i642tag.webm" : ".i642.webm");
+        const bool alpha = !tagOnly && alphaDecoder;
+        std::printf("  -- %s\n", tagOnly ? "opaque VP9 with the alpha_mode tag" : "VP9 yuva420p");
+        // gray, and the alpha of yuva420p: 0 in the left half, 255 in the right one
+        const SampleFunction sample = [W](int c, int x, int, int) -> uint32_t { return (c == 3) ? ((x < W / 2) ? 0u : 255u) : 128u; };
+        if (writeLosslessVideo(file, AV_CODEC_ID_VP9, tagOnly ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_YUVA420P, W, H, N, false, sample, "lossless=1",
+                               tagOnly ? "alpha_mode=1" : nullptr)) {
+            ++failures;
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(gMessagesMutex);
+            gPersistentWarning.clear();
+        }
+        std::vector<std::vector<float>> frames;
+        const int rf = readFFmpegFrames(file, W, H, N, alpha, "Auto", &frames);
+        std::remove(file.c_str());
+        std::string warning;
+        {
+            std::lock_guard<std::mutex> lock(gMessagesMutex);
+            warning = gPersistentWarning;
+        }
+        std::printf("  persistent warning: \"%s\"\n", warning.c_str());
+        if (rf || (frames.size() != (size_t)N)) {
+            ++failures;
+            continue;
+        }
+        if (alpha != warning.empty()) {
+            std::printf("  FAIL: %s\n", alpha ? "the alpha is read, but there is a warning" : "the alpha is read as opaque, but there is no warning that says it");
+            ++failures;
+        }
+        if (alpha) {
+            double maxErr = 0.;
+            for (const std::vector<float>& f : frames) {
+                for (int y = 0; y < H; ++y) {
+                    for (int x = 0; x < W; ++x) {
+                        const double e = std::fabs(f[((size_t)y * W + x) * 4 + 3] - ((x < W / 2) ? 0. : 1.)) * 255.;
+                        if (!(e <= maxErr)) maxErr = e;
+                    }
+                }
+            }
+            std::printf("  alpha: largest error (x 255) %.4f\n", maxErr);
+            if (!(maxErr <= 0.5)) {
+                std::printf("  FAIL: the alpha is not that of the movie\n");
+                ++failures;
+            }
+        }
+    }
+    std::printf(failures ? "  FAIL\n" : "  PASS\n");
     return failures;
 }
 
@@ -12134,6 +12222,9 @@ main(int argc, char** argv)
         } else if (mode == "--refusal-messages") {
             std::printf("==== WriteFFmpeg and ReadFFmpeg: a refused codec says why (issue #209) ====\n");
             failures = testRefusalMessages(outFile);
+        } else if (mode == "--webm-alpha") {
+            std::printf("==== ReadFFmpeg: the alpha of VP9 in WebM, or a warning that it is read as opaque (issue #642) ====\n");
+            failures = testReadFFmpegWebMAlpha(outFile);
         } else if (mode == "--alpha-follow-ups") {
             std::printf("==== WriteFFmpeg alpha: warning without alpha, message not set again, silent open test (issue #149) ====\n");
             failures = testWriteFFmpegAlphaFollowUps(outFile);

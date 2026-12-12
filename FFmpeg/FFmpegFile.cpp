@@ -37,6 +37,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -1587,14 +1588,25 @@ FFmpegFile::decoderPixelFormat(const Stream& stream)
     if (FFmpeg::decoderLayers(stream._codecContext).value_or(0) < 2) {
         return opened;
     }
-    AVCodecContext* ctx = avcodec_alloc_context3(stream._videoCodec);
+    const AVPixelFormat probed = probeDecoderPixelFormat(stream, stream._videoCodec);
+
+    return (probed != AV_PIX_FMT_NONE) ? probed : opened;
+}
+
+// The pixel format that codec, a decoder of the stream's codec, outputs for the first packet of the stream (see
+// decoderPixelFormat()), or AV_PIX_FMT_NONE if this fails.
+AVPixelFormat
+FFmpegFile::probeDecoderPixelFormat(const Stream& stream,
+                                    const AVCodec* codec)
+{
+    AVCodecContext* ctx = avcodec_alloc_context3(codec);
     if (!ctx) {
-        return opened;
+        return AV_PIX_FMT_NONE;
     }
-    AVPixelFormat pixFmt = opened;
+    AVPixelFormat pixFmt = AV_PIX_FMT_NONE;
     ctx->thread_count = 1;
     ctx->skip_frame = AVDISCARD_ALL;
-    if ((avcodec_parameters_to_context(ctx, stream._avstream->codecpar) >= 0) && (avcodec_open2(ctx, stream._videoCodec, nullptr) >= 0) &&
+    if ((avcodec_parameters_to_context(ctx, stream._avstream->codecpar) >= 0) && (avcodec_open2(ctx, codec, nullptr) >= 0) &&
         (seekToStreamStart(stream) >= 0)) {
         MyAVPacket avPacket;
         AVFrame* avFrame = av_frame_alloc();
@@ -3233,6 +3245,90 @@ SetDecoderBuffers(AVCodecContext* ctx)
     }
 }
 
+// Opens codec, a video decoder, in ctx (which has the stream parameters), as every stream's decoder is opened: with
+// multithreaded decoding and the buffer callback of SetDecoderBuffers(). Returns avcodec_open2()'s result.
+static int
+OpenVideoDecoder(AVCodecContext* ctx,
+                 const AVCodec* codec)
+{
+    // source: http://git.savannah.gnu.org/cgit/bino.git/tree/src/media_object.cpp
+
+    // Some codecs support multi-threaded decoding (eg mpeg). Its fast but causes problems when opening many
+    // readers simultaneously since each opens as many threads as you have cores. This leads to resource
+    // starvation and failed reads. Hopefully, getNumCPUs() will give us the right number of usable cores
+
+    // Activate multithreaded decoding. This must be done before opening the codec; see
+    // http://lists.gnu.org/archive/html/bino-list/2011-08/msg00019.html
+    ctx->thread_count = (std::min)((int)MultiThread::getNumCPUs(), OFX_FFMPEG_MAX_THREADS); // ask for the number of available cores for multithreading
+    // The thread type is FFmpeg's default (frame and slice threads, as the codec supports them).
+    // Slice threads only were asked here for codecs that support them, but the test was always
+    // false (codecCtx->codec is set by avcodec_open2()), and frame threads have been used.
+    SetDecoderBuffers(ctx);
+
+    return avcodec_open2(ctx, codec, nullptr);
+}
+
+// The stream signals an alpha channel that its parameters may not show (#642): the alpha_mode tag of the stream, set
+// by the Matroska and WebM demuxer from the AlphaMode of the track (FFmpeg n9.1 libavformat/matroskadec.c:3079-3081;
+// its muxer writes it for a stream with an alpha pixel format or that tag, libavformat/matroskaenc.c:1811-1822). The
+// alpha of such a VP8 or VP9 stream is not in the bitstream but in the BlockAdditional of each block, which the
+// demuxer gives as AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL side data (matroskadec.c:4155-4161), and the stream parameters
+// say yuv420p: only a decoder that reads the side data outputs the alpha (yuva420p in libavcodec/libvpxdec.c:248-266
+// and 136-138; the native vp8 and vp9 decoders ignore it).
+static bool
+StreamSignalsAlpha(const AVStream* avstream)
+{
+    const AVDictionaryEntry* tag = av_dict_get(avstream->metadata, "alpha_mode", nullptr, 0);
+
+    return tag && (std::strtol(tag->value, nullptr, 0) != 0);
+}
+
+// For a stream that signals an alpha channel (StreamSignalsAlpha()) that its decoder, avcodec_find_decoder()'s, does
+// not output: opens another decoder of the same codec ID that outputs it instead, and returns true. A decoder lists no
+// pixel formats (avcodec_get_supported_config() gives none for most, e.g. libavcodec/libvpxdec.c:362-376 and 386-400:
+// the format depends on the stream), so each one is asked for the format of the first packet
+// (probeDecoderPixelFormat()), in the order of av_codec_iterate(), which avcodec_find_decoder() also follows
+// (libavcodec/allcodecs.c:972-1001). Only the decoders that FFmpeg itself probes with: not those with
+// AV_CODEC_CAP_AVOID_PROBING or AV_CODEC_CAP_EXPERIMENTAL (the mask of ff_find_probe_decoder(), FFmpeg n9.1
+// libavformat/demux.c:88-96, e.g. the hybrid QSV decoders), nor the hardware ones (AV_CODEC_CAP_HARDWARE), which need a
+// device. As decoderPixelFormat(), this is done after the other probes of the stream (whose packets read at open it
+// would make them read again), and only on a seekable input: the probe reads the first packet again. The decoder is
+// opened as the first one was (OpenVideoDecoder()). The ffmpeg CLI decodes the alpha only when it is given the
+// decoder (-c:v libvpx-vp9 before -i).
+bool
+FFmpegFile::openAlphaDecoder(Stream& stream)
+{
+    if (!IsSeekableInput(_context)) {
+        return false;
+    }
+    const AVCodec* const first = stream._videoCodec;
+    void* it = nullptr;
+    for (const AVCodec* codec = av_codec_iterate(&it); codec; codec = av_codec_iterate(&it)) {
+        if (!av_codec_is_decoder(codec) || (codec->id != first->id) || (codec == first) ||
+            (codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_AVOID_PROBING | AV_CODEC_CAP_EXPERIMENTAL)) ||
+            !FFmpeg::pixelFormatAlpha(probeDecoderPixelFormat(stream, codec))) {
+            continue;
+        }
+        AVCodecContext* ctx = avcodec_alloc_context3(nullptr);
+        if (ctx && (avcodec_parameters_to_context(ctx, stream._avstream->codecpar) >= 0)) {
+            ctx->pkt_timebase = stream._codecContext->pkt_timebase;
+            if (OpenVideoDecoder(ctx, codec) >= 0) {
+#if TRACE_FILE_OPEN
+                std::cout << "      Decoder \"" << codec->name << "\" outputs the alpha channel that the stream signals, instead of \"" << first->name << "\"" << std::endl;
+#endif
+                avcodec_free_context(&stream._codecContext);
+                stream._codecContext = ctx;
+                stream._videoCodec = codec;
+
+                return true;
+            }
+        }
+        avcodec_free_context(&ctx);
+    }
+
+    return false;
+}
+
 // constructor
 FFmpegFile::FFmpegFile(const string& filename)
     : _filename(filename)
@@ -3240,6 +3336,7 @@ FFmpegFile::FFmpegFile(const string& filename)
     , _streams()
     , _demuxedStream(nullptr)
     , _errorMsg()
+    , _warning()
     , _invalidState(false)
     , _seekCount(0)
     , _startSeekCount(0)
@@ -3368,24 +3465,8 @@ FFmpegFile::FFmpegFile(const string& filename)
             continue;
         }
 
-        if (codecCtx->codec_type == AVMEDIA_TYPE_VIDEO) {
-            // source: http://git.savannah.gnu.org/cgit/bino.git/tree/src/media_object.cpp
-
-            // Some codecs support multi-threaded decoding (eg mpeg). Its fast but causes problems when opening many
-            // readers simultaneously since each opens as many threads as you have cores. This leads to resource
-            // starvation and failed reads. Hopefully, getNumCPUs() will give us the right number of usable cores
-
-            // Activate multithreaded decoding. This must be done before opening the codec; see
-            // http://lists.gnu.org/archive/html/bino-list/2011-08/msg00019.html
-            codecCtx->thread_count = (std::min)((int)MultiThread::getNumCPUs(), OFX_FFMPEG_MAX_THREADS); // ask for the number of available cores for multithreading
-            // The thread type is FFmpeg's default (frame and slice threads, as the codec supports them).
-            // Slice threads only were asked here for codecs that support them, but the test was always
-            // false (codecCtx->codec is set by avcodec_open2()), and frame threads have been used.
-        }
-
-        SetDecoderBuffers(codecCtx);
         // skip if the codec can't be open
-        if ((ret = avcodec_open2(codecCtx, videoCodec, nullptr)) < 0) {
+        if ((ret = OpenVideoDecoder(codecCtx, videoCodec)) < 0) {
 #if TRACE_FILE_OPEN
             std::cout << "Decoder \"" << videoCodec->name << "\" failed to open, skipping..." << std::endl;
 #endif
@@ -3529,10 +3610,14 @@ FFmpegFile::FFmpegFile(const string& filename)
         stream->_frames = getStreamFrames(*stream);
 
         // The decoder's format may have an alpha channel that the opened decoder's does not have yet (see
-        // decoderPixelFormat(), after the probes of the stream, and only for a stream of several layers): the output
-        // is then RGBA. Every stream is checked again against the first one, which may have become RGBA.
+        // decoderPixelFormat(), after the probes of the stream, and only for a stream of several layers), or a stream
+        // that signals an alpha channel that its decoder drops is decoded by one that outputs it, if this FFmpeg build
+        // has one (see openAlphaDecoder(); otherwise its alpha is dropped, with a warning, below): the output is then
+        // RGBA. Every stream is checked again against the first one, which may have become RGBA.
         const AVPixelFormat openedOutputPixelFormat = stream->_outputPixelFormat;
-        if ((stream->_numberOfComponents == 3) && FFmpeg::pixelFormatAlpha(decoderPixelFormat(*stream))) {
+        if ((stream->_numberOfComponents == 3) &&
+            (FFmpeg::pixelFormatAlpha(decoderPixelFormat(*stream)) || (StreamSignalsAlpha(avstream) && openAlphaDecoder(*stream)))) {
+            codecCtx = stream->_codecContext; // (openAlphaDecoder() freed the first one)
             stream->_numberOfComponents = 4;
             stream->_outputPixelFormat = OutputPixelFormat(stream->_bitDepth, true);
 #if TRACE_FILE_OPEN
@@ -3547,6 +3632,14 @@ FFmpegFile::FFmpegFile(const string& filename)
         }
         if (_streams.empty()) {
             firstOpenedOutputPixelFormat = openedOutputPixelFormat;
+        }
+        if ((stream->_numberOfComponents == 3) && StreamSignalsAlpha(avstream) && _warning.empty()) {
+            // (no decoder of the codec outputs the alpha of this stream, or the input is not seekable, see
+            // openAlphaDecoder())
+            _warning = string("The ") + avcodec_get_name(codecCtx->codec_id) + " video signals an alpha channel" +
+                       (IsSeekableInput(_context) ? " that no decoder of this FFmpeg build outputs for it"
+                                                  : ", but this input can't be read twice to find a decoder that outputs it") +
+                       ": it is read as opaque.";
         }
 
         // save the stream
@@ -4083,6 +4176,12 @@ FFmpegFile::getError() const
 #endif
 
     return _errorMsg;
+}
+
+string
+FFmpegFile::getWarning() const
+{
+    return _warning;
 }
 
 // return true if the reader can't decode the frame
