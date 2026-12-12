@@ -3305,7 +3305,7 @@ ReadOIIOPluginFactory::load()
         "m4v",
         "mpg", // FFmpeg extensions - better supported by ReadFFmpeg
         "gif", // animated GIFs are only supported by FFmpeg
-        "bmp", // OpenImageIO does not read correctly https://raw.githubusercontent.com/NatronGitHub/Natron-Tests/master/TestImageBMP/input.bmp, which is better handled by ImageMagick/ReadMisc from Arena.ofx
+        "bmp", // OpenImageIO does not read correctly https://raw.githubusercontent.com/NatronGitHub/Natron-Tests/3332d1f43407558e1033a504244a9fe36e15cfd2/TestImageBMP/input.bmp, which is better handled by ImageMagick/ReadMisc from Arena.ofx
         NULL
     };
     for (const char* const* e = extensions_denylist; *e != NULL; ++e) {
