@@ -47,6 +47,7 @@
 #include <cstdio>
 #include <cstring> // strncpy
 #include <filesystem> // std::filesystem::weakly_canonical
+#include <iterator> // std::size
 #include <map>
 #include <mutex>
 #include <optional>
@@ -221,6 +222,50 @@ static bool
 isHardwareEncoderOffered(const AVCodec* codec)
 {
     return isHardwareEncoder(codec) && !(codec->capabilities & AV_CODEC_CAP_EXPERIMENTAL) && (codecPixelFormats(codec) != nullptr);
+}
+
+// The first sentence of the hint of a hardware encoder's Codec menu entry (isHardwareEncoder()), or "" for another
+// encoder (#660). The menu lists the encoders of the FFmpeg that the plug-in is linked with, so a plug-in reference
+// generated from one build (Natron's --export-docs prints each option's hint) would show that platform's hardware
+// encoders as if every build had them. The hint says where the encoder works, from the device types of its hw configs
+// (avcodec_get_hw_config(), AVCodecHWConfig::device_type, FFmpeg n9.1 libavcodec/codec.h:330-345). FFmpeg has no API
+// that names the platform or vendor of a device type (av_hwdevice_get_type_name() gives "cuda", "qsv",
+// libavutil/hwcontext.h:238), hence this table, keyed on the device type (not on encoder names), in order of
+// preference: the vendor APIs come before the MS Windows ones that the same encoders also list (NVENC: CUDA then
+// D3D11VA, libavcodec/nvenc.c:92-102; AMF: D3D11VA and DXVA2 then AMF, amfenc.c:720-731). An encoder with no hw config
+// in the table (e.g. MediaFoundation, which has none, mfenc.c:1527-1533) gets the hint without a platform.
+static string
+hardwareEncoderHint(const AVCodec* codec)
+{
+    if (!isHardwareEncoder(codec)) {
+        return string();
+    }
+    static const struct {
+        AVHWDeviceType type;
+        const char* platform;
+    } kPlatforms[] = {
+        { AV_HWDEVICE_TYPE_VIDEOTOOLBOX, "macOS only" },
+        { AV_HWDEVICE_TYPE_CUDA, "NVIDIA GPUs only" },
+        { AV_HWDEVICE_TYPE_QSV, "Intel GPUs only" },
+        { AV_HWDEVICE_TYPE_AMF, "AMD GPUs only" },
+        { AV_HWDEVICE_TYPE_MEDIACODEC, "Android only" },
+        { AV_HWDEVICE_TYPE_D3D11VA, "Windows only" },
+        { AV_HWDEVICE_TYPE_D3D12VA, "Windows only" },
+        { AV_HWDEVICE_TYPE_DXVA2, "Windows only" },
+    };
+    const size_t kNone = std::size(kPlatforms);
+    size_t best = kNone;
+    for (int i = 0; const AVCodecHWConfig* config = avcodec_get_hw_config(codec, i); ++i) {
+        for (size_t p = 0; p < best; ++p) {
+            if (kPlatforms[p].type == config->device_type) {
+                best = p;
+                break;
+            }
+        }
+    }
+    const string platform = (best == kNone) ? string() : string(" (") + kPlatforms[best].platform + ')';
+
+    return "Hardware encoder" + platform + ": only in some FFmpeg builds, and it only opens on a computer with a device that it supports.";
 }
 
 // The pixel formats that WriteFFmpeg writes rawvideo with in a container, terminated by AV_PIX_FMT_NONE, or nullptr if
@@ -8134,10 +8179,13 @@ WriteFFmpegPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         const vector<vector<size_t>>& codecsFormats = FFmpegSingleton::Instance().getCodecsFormats();
         const vector<string>& formatsV = FFmpegSingleton::Instance().getFormatsShortNames();
         for (unsigned int i = 0; i < codecsV.size(); ++i) {
+            // a project stores the option ID (codecsVs[i]: the encoder name, or a ProRes profile entry's name such as
+            // prores_ksapch), never the hint (#660)
+            const string hardwareHint = hardwareEncoderHint(avcodec_find_encoder_by_name(codecsVs[i].c_str()));
             if (codecsFormats[i].empty()) {
-                param->appendOption(codecsV[i], "", codecsVs[i]);
+                param->appendOption(codecsV[i], hardwareHint, codecsVs[i]);
             } else {
-                string hint = "Compatible with ";
+                string hint = hardwareHint.empty() ? string("Compatible with ") : hardwareHint + " Compatible with ";
                 for (unsigned int j = 0; j < codecsFormats[i].size(); ++j) {
                     if (j != 0) {
                         hint.append(", ");

@@ -521,6 +521,11 @@ if(TARGET io_tests_ofx)
   # menu, selected by capability, after every other entry; a project saved with a hardware encoder that this FFmpeg
   # does not have fails with an error that names it (no encoder is opened: no device is needed)
   io_render_test(test-writeffmpeg-hardware-encoders --hardware-encoders OUT "${B}/.render_out.i76")
+  # test-writeffmpeg-encoder-platform-hints (#660): the hint of each hardware encoder of the Codec menu says that it is
+  # one and where it works (from its hw configs' device types, e.g. macOS for VideoToolbox, NVIDIA for NVENC), so that
+  # a plug-in reference generated from one FFmpeg build says which entries depend on the platform; a software
+  # encoder's hint does not (a SKIP line when this FFmpeg has no hardware encoder in the menu)
+  io_render_test(test-writeffmpeg-encoder-platform-hints --encoder-platform-hints)
   # test-writeffmpeg-hardware-fallback (#76): the hardware H.264, HEVC and ProRes encoders that do not open (made to
   # fail through $OFX_IO_TEST_FAIL_OPEN_ENCODERS, which the test sets itself, or on Windows the ones without their
   # device): the warning of the probe, Software Fallback on and off, and the Hardware Encoders button; skipped (exit
