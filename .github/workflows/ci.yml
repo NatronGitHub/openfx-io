@@ -43,13 +43,14 @@ name: Continuous Integration
 # validated locally; CI runs once, when the PR is marked ready (ready_for_review). Superseded runs are cancelled,
 # except for tags. Artifacts only for tags, weekly and manual runs.
 # A pull request labelled ci:skip (the local tier of the Maintainer Guide's "CI and packages", tested locally and on
-# Linux on the EC2 hosts) skips linux, linux-sanitizers and so macos, and keeps windows, which has no local build:
-# windows runs on every labelled PR, for any change (more than the guide's "C or C++ change"), as
-# https://github.com/NatronGitHub/openfx-arena/pull/383 does. The weekly-pins check is a step of linux, so it is skipped
-# too: a workflow PR is CI tier and must not carry the label. Pushes, tags, weekly and manual runs are unaffected. A
-# label change starts no run (no "labeled" type), and a re-run keeps the labels its run started with: label the PR
-# before "gh pr ready", or the label takes effect on the next push, reopen or ready_for_review (gh pr ready --undo, then
-# gh pr ready).
+# Linux on the EC2 hosts) skips linux, linux-sanitizers and so macos. It keeps windows, which has no local build, only
+# if it changes C or C++ code (the guide: MSVC's and MinGW's headers define macros such as near), as the changes job
+# finds (see there for what counts). One that changes only test scripts, Python or test data skips windows too, though
+# ctest runs them there: the weekly run covers them on Windows. The weekly-pins check is a step of linux, so it is
+# skipped too: a workflow PR is CI tier and must not carry the label. Pushes, tags, weekly and manual runs are
+# unaffected. A label change starts no run (no "labeled" type), and a re-run keeps the labels its run started with:
+# label the PR before "gh pr ready", or the label takes effect on the next push, reopen or ready_for_review (gh pr ready
+# --undo, then gh pr ready).
 on:
   workflow_dispatch: {}
   schedule:
@@ -806,11 +807,66 @@ jobs:
           # doesn't use the macOS bundle, see README "Natron's testing bundles")
           retention-days: 90
 
+  changes:
+    # Only for pull requests labelled ci:skip (see "Frugal CI" above): does the PR change C or C++ code, so that windows
+    # runs? It does if it changes a C, C++ or Objective-C++ source or header (.inc: included C++), a CMakeLists.txt or
+    # .cmake file (they choose the sources, flags and defines that MinGW compiles; such PRs are CI tier anyway), or a
+    # submodule pointer (a bump of openfx, SupportExt or SequenceParsing changes their C++ code), or a file under
+    # .github (CI tier too: a mislabelled workflow PR still runs a CI job). The diff is that of the merge commit that the
+    # other jobs build (refs/pull/N/merge) against its first parent, the base branch's head: git lists every file, with
+    # no limit on their number (the REST API's list of a PR's files stops at 3000). cxx is false only when the diff was
+    # made and matches nothing; on any doubt (no merge commit, a failed step) windows runs. continue-on-error: a failure
+    # here leaves cxx empty, so windows runs, and doesn't make the run red.
+    name: C/C++ changes (ci:skip pull requests)
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:skip') }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      cxx: ${{ steps.diff.outputs.cxx }}
+    steps:
+      - name: Checkout the merge commit and its parents
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: List the changed files
+        id: diff
+        run: |
+          set -euo pipefail
+          files="$RUNNER_TEMP/changed-files"
+          raw="$RUNNER_TEMP/changed-raw"
+          cxx=true
+          if git rev-parse -q --verify 'HEAD^2^{commit}' >/dev/null; then
+            git diff --name-only --no-renames -z 'HEAD^1' HEAD > "$files"
+            git diff --raw --no-renames 'HEAD^1' HEAD > "$raw"
+            { echo '### Files changed by this pull request'; echo '```'; tr '\0' '\n' < "$files"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            # files first (grep -q on a file, not a pipe, which pipefail would fail on SIGPIPE); a gitlink (mode 160000)
+            # on either side is a submodule pointer change
+            if grep -qziE '(\.(c|cc|cpp|cxx|h|hh|hpp|hxx|inl|inc|mm)|(^|/)CMakeLists\.txt|\.cmake)$' "$files"; then
+              echo "C or C++ change: windows runs"
+            elif grep -qzE '(^|/)\.github/' "$files"; then
+              echo "CI file change: windows runs"
+            elif grep -qE '^:(160000 [0-7]{6}|[0-7]{6} 160000) ' "$raw"; then
+              echo "Submodule pointer change: windows runs"
+            else
+              echo "No C or C++ change: windows is skipped"
+              cxx=false
+            fi
+          else
+            echo "::warning::HEAD is not a merge commit, so the PR's changes are unknown: windows runs"
+          fi
+          echo "cxx=$cxx" >> "$GITHUB_OUTPUT"
+
   windows:
     name: Windows (MSYS2 UCRT64)
-    # No CI for draft pull requests. MSYS2 is a rolling distribution (e.g. its FFmpeg moves): the weekly run builds on
-    # Windows every week, even if master didn't change.
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    # No CI for draft pull requests, nor for those labelled ci:skip that change no C or C++ code (the changes job: its
+    # cxx is false only then, and empty when it is skipped, on every other event and PR, or when it fails). It needs
+    # changes, so its if starts with !cancelled(): without it, the skipped changes job would skip windows on every other
+    # event too. MSYS2 is a rolling distribution (e.g. its FFmpeg moves): the weekly run builds on Windows every week,
+    # even if master didn't change.
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.cxx != 'false')) }}
     runs-on: windows-latest
     timeout-minutes: 120
     env:

@@ -84,12 +84,12 @@ packages to install and the commands to run on each platform. It builds with [CM
 `RB-*` and tags, and on pull requests once they are ready for review (draft pull requests run no CI). A pull
 request labelled `ci:skip` (the local tier of the
 [Maintainer Guide](https://natron.readthedocs.io/en/rb-2.6/maintainers/guidelines.html#ci-and-packages), tested
-locally and on Linux) runs only the Windows job; set the label before marking it ready, since a label change starts no
-run. Pushes, tags, weekly and manual runs ignore the label. Weekly (on
-Saturdays) and on demand, it also builds a Debug C++20 variant, with the same tests. The weekly run builds on Linux,
-Windows and macOS every week, since Ubuntu's updates, MSYS2 and MacPorts move. Natron's testing bundles are built
-with Natron's prebuilt SDKs, except the one for hosts built on Ubuntu 24.04 (see [Natron's testing
-bundles](#natrons-testing-bundles)).
+locally and on Linux) runs only the Windows job, and only if it changes C or C++ code (sources, headers, CMake files
+or a submodule) or a CI file (under `.github`); set the label before marking it ready, since a label change starts
+no run. Pushes, tags, weekly and manual runs ignore the label. Weekly (on Saturdays) and on demand, it also builds a
+Debug C++20 variant, with the same tests. The weekly run builds on Linux, Windows and macOS every week, since
+Ubuntu's updates, MSYS2 and MacPorts move. Natron's testing bundles are built with Natron's prebuilt SDKs, except the
+one for hosts built on Ubuntu 24.04 (see [Natron's testing bundles](#natrons-testing-bundles)).
 [Natron](https://github.com/NatronGitHub/Natron) 2.6 builds the plug-ins on [Rocky Linux](https://rockylinux.org) 9 (see [Linux runtime requirements](#linux-runtime-requirements)), on macOS 14 and later (arm64 and x86_64), and on
 MSYS2 UCRT64.
 
