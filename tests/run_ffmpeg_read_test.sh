@@ -127,7 +127,8 @@
 #   * Alpha and palettes (see check_alpha, issues #321 and #375): half-transparent PNG pal8 (MOV, NUT), PNG ya8 and
 #     ya16be (MOV) and FFV1 ya8 (NUT) must give RGBA with the alpha of the clip; GIF and PNG rgba are controls, and opaque
 #     PNG gray and rgb24 give RGB. Opaque pal8 (PNG in MOV, raw in MOV and AVI) must give its colors with an
-#     alpha of 255, also after seeks (AVI and MOV give the palette only with the first packet).
+#     alpha of 255, also after seeks (AVI and MOV give the palette only with the first packet). VP8 and VP9 with
+#     alpha in WebM (#642) give RGBA with their alpha where the libvpx decoders are, else RGB and a warning.
 # Clips whose encoder is not available in the ffmpeg CLI are skipped (a "SKIPPED: " line; the last line gives their
 # number).
 #
@@ -233,6 +234,12 @@ have_encoder() {
     local help
     help="$(ffmpeg -hide_banner -h "encoder=$1" 2>/dev/null)" || return 1
     [[ "$help" == "Encoder $1 "* || "$help" == *$'\n'"Encoder $1 "* ]]
+}
+have_decoder() {
+    # (as have_encoder)
+    local help
+    help="$(ffmpeg -hide_banner -h "decoder=$1" 2>/dev/null)" || return 1
+    [[ "$help" == "Decoder $1 "* || "$help" == *$'\n'"Decoder $1 "* ]]
 }
 X264="-c:v libx264 -g 8 -bf 2 -pix_fmt yuv420p"
 
@@ -3165,6 +3172,30 @@ check_alpha alpha_pal8_opaque.mov "Alpha: PNG pal8 without a transparent entry i
     --open-only --alpha 255 --rgb 48,128,192,0.1
 check_alpha alpha_gray.mov "Alpha: PNG gray in MOV (opaque control: RGB)" half gray png gray --open-only --components 3
 check_alpha alpha_rgb24.mov "Alpha: PNG rgb24 in MOV (opaque control: RGB)" opaque rgb24 png rgb24 --open-only --components 3 --rgb 48,128,192,0.1
+# VP8 and VP9 with alpha in WebM (#642): the alpha is in the BlockAdditional of each block, signalled by the AlphaMode
+# of the track, and the stream parameters (ffprobe) say yuv420p; FFmpeg's native decoders drop it, and only the libvpx
+# ones output it. Where the linked libavcodec (the ffmpeg CLI's) has the libvpx decoder, the reader must use it: RGBA
+# with the alpha of the clip, also after seeks (--order), and no warning; otherwise RGB, with the warning that the alpha
+# is read as opaque, and a SKIPPED line (the alpha is not checked). An opaque VP9 stream with the alpha_mode tag
+# (AlphaMode, but no alpha in the blocks: the libvpx decoder outputs yuv420p) must give RGB and the warning, with any
+# decoder.
+for vpx in vp9:libvpx-vp9 vp8:libvpx; do
+    if have_decoder "${vpx#*:}"; then
+        vpxRead=(--alpha 127.5 --no-warning --order 6,1,4,2,5,3,1)
+    else
+        # (a visible skip: the alpha is not checked, only the warning)
+        skip "no ${vpx#*:} decoder in the ffmpeg CLI: the alpha of ${vpx%%:*} in WebM is not checked, only the warning"
+        vpxRead=(--components 3 --warning "read as opaque" --order 6,1,4,2,5,3,1)
+    fi
+    vpxArgs=(-auto-alt-ref 0 -crf 4 -b:v 10M)
+    if [ "${vpx%%:*}" = vp9 ]; then
+        vpxArgs=(-lossless 1)
+    fi
+    check_alpha "alpha_${vpx%%:*}.webm" "Alpha: ${vpx%%:*} yuva420p in WebM (with the ${vpx#*:} decoder: RGBA, else RGB and a warning)" \
+        half yuva420p "${vpx#*:}" yuv420p "${vpxRead[@]}" -- "${vpxArgs[@]}"
+done
+check_alpha alpha_vp9_tag_only.webm "Alpha: opaque VP9 in WebM with the alpha_mode tag (RGB and a warning)" opaque yuv420p libvpx-vp9 yuv420p \
+    --open-only --components 3 --rgb 48,128,192,1.5 --warning "read as opaque" -- -lossless 1 -metadata:s:v:0 alpha_mode=1
 # Raw pal8 in AVI is also "BMP in AVI" (an uncompressed DIB, codec tag 0); the ffmpeg CLI's bmp encoder in AVI writes
 # whole BMP files with that tag, which FFmpeg itself decodes as raw (black), so it is not a test clip.
 check_alpha palette_raw.mov "Palette: raw pal8 in MOV (palette in the first packet only, #375), out of order" opaque pal8 rawvideo pal8 \

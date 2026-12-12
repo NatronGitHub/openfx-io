@@ -1290,6 +1290,7 @@ private:
 
     // reader error state
     std::string _errorMsg; // internal decoding error string
+    std::string _warning; // set by the constructor only (see getWarning())
     bool _invalidState; // true if the reader is in an invalid state
     unsigned long _seekCount; // number of seeks by decode(), for tests
     unsigned long _startSeekCount; // number of those seeks to the start of the file, for tests
@@ -1364,6 +1365,10 @@ private:
     int seekToStreamStart(const Stream& stream);
     // The pixel format that the decoder outputs, from the first packet of the stream (see FFmpegFile.cpp)
     AVPixelFormat decoderPixelFormat(const Stream& stream);
+    // The pixel format that codec outputs for the first packet of the stream, or AV_PIX_FMT_NONE
+    AVPixelFormat probeDecoderPixelFormat(const Stream& stream, const AVCodec* codec);
+    // Opens a decoder that outputs the alpha channel that the stream signals (see FFmpegFile.cpp)
+    bool openAlphaDecoder(Stream& stream);
     void indexUntimedPackets(Stream& stream);
     // av_read_frame(), which gives a packet of stream without timestamps the DTS of its rank, and skips the packets of
     // that stream before its first keyframe (Stream::_untimedPackets)
@@ -1414,6 +1419,10 @@ public:
     // The error message (of the file, or of the last frame that failed); by value, since another thread may
     // decode a frame meanwhile (see also the errorMsg argument of decode())
     std::string getError() const;
+
+    // A warning about the file, empty if none: the alpha channel that a stream signals, which no decoder of this FFmpeg
+    // build outputs, is read as opaque (#642)
+    std::string getWarning() const;
 
     // return true if the reader can't decode the frame
     bool isInvalid() const;

@@ -368,6 +368,11 @@ if(TARGET io_tests_ofx)
   # test-ffmpeg-refusal-messages (#209): WriteFFmpeg says why a codec is refused in a container, and where it is
   # supported; ReadFFmpeg says which decoder is missing (hidden with OFX_IO_TEST_HIDE_DECODERS; needs a shared libavcodec)
   io_render_test(test-ffmpeg-refusal-messages --refusal-messages)
+  # test-readffmpeg-webm-alpha (#642): ReadFFmpeg reads the alpha of VP9 in WebM with the libvpx-vp9 decoder, else
+  # warns that it is read as opaque, as for an opaque movie with the alpha_mode tag; skipped (exit status 77) without
+  # the libvpx-vp9 encoder
+  io_render_test(test-readffmpeg-webm-alpha --webm-alpha OUT "${B}/.render_out.i642")
+  set_tests_properties(test-readffmpeg-webm-alpha PROPERTIES SKIP_RETURN_CODE 77)
   # test-writeffmpeg-alpha-follow-ups (#149): a warning when Alpha is checked and the pixel format has none; the
   # persistent message is not set again when it did not change; the open test of libx265 prints nothing
   io_render_test(test-writeffmpeg-alpha-follow-ups --alpha-follow-ups)
