@@ -24,7 +24,8 @@
  *
  * Also the render path that the six OCIO plug-ins share (OCIOPluginBase): premult, a source with alpha < 1, Mix 0.5
  * and a Mask, checked pixel by pixel; and, in a host with OpenGL render (test-ocio-cdl-gl), that the OpenGL render is
- * off while Mix is not 1 or has keys, or a Mask is connected (the GPU render applies neither). The mask has values
+ * off while Mix is not 1 or has keys, or a Mask is connected (the GPU render applies neither). Mix decides as the render,
+ * which clamps it to [0, 1]: Mix 2 keeps the OpenGL render, and a Mix below 0 is an identity (#639). The mask has values
  * outside [0, 1]: version 2 clamps the weight of the effect, Mix times the mask, to [0, 1] (as the reference host;
  * a mask of 2 or more with Mix 0.5 applies it fully, a negative mask not at all); version 1, kept for old projects,
  * doesn't (a mask of 4 with Mix 0.5 extrapolates the effect, with a weight of 2).
@@ -816,6 +817,12 @@ testMaskMix(OfxPlugin* p,
         setOverrideDoubles(&ctx, "mix", { 1. });
         instanceChanged(p, inst, "mix");
         check(glSupported() == "true", "Mix 1 again: OpenGL render supported (got \"%s\")", glSupported().c_str());
+        // Mix 2, which the render clamps to 1 (eMixClamp; Mix has no hard range): no mix, the OpenGL render (#639)
+        setOverrideDoubles(&ctx, "mix", { 2. });
+        instanceChanged(p, inst, "mix");
+        check(glSupported() == "true", "Mix 2 (rendered as 1): OpenGL render supported (got \"%s\")", glSupported().c_str());
+        setOverrideDoubles(&ctx, "mix", { 1. });
+        instanceChanged(p, inst, "mix");
         // Mix keyed 1 at frame 1 and 0.5 at frame 10, edited at frame 1: the OpenGL render support (an instance
         // property) holds at every frame, so it is off
         ParamRec& mix = ctx.params["mix"];
@@ -827,6 +834,13 @@ testMaskMix(OfxPlugin* p,
         mix.numberAtTime = nullptr;
         instanceChanged(p, inst, "mix");
         check(glSupported() == "true", "Mix not keyed again: OpenGL render supported (got \"%s\")", glSupported().c_str());
+    }
+    // isIdentity decides on Mix as the render, which clamps it to [0, 1]: a Mix below 0 is the Source, as Mix 0 (#639)
+    for (const double mixValue : { -0.5, 0., kMix }) {
+        setOverrideDoubles(&ctx, "mix", { mixValue });
+        instanceChanged(p, inst, "mix");
+        const OfxStatus st = isIdentity(p, inst);
+        check(st == ((mixValue <= 0.) ? kOfxStatOK : kOfxStatReplyDefault), "Mix %g: isIdentity = %d", mixValue, st);
     }
     setOverrideInt(&ctx, "premult", 1);
     setOverrideDoubles(&ctx, "mix", { kMix });
