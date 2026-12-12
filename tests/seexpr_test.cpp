@@ -35,6 +35,8 @@
  *    mask, to [0, 1], as the reference host (with Mix 0.5, a mask of 2 or more applies the effect fully, a negative
  *    mask not at all); their versions 2 (SeExpr, SeExprSimple) and 1 (SeGrain, SeNoise), kept for old projects, don't
  *    (a mask of 4 with Mix 0.5 extrapolates the effect, with a weight of 2).
+ *  - isIdentity: SeGrain and SeNoise decide on Mix as the render, which clamps it to [0, 1]: a Mix below 0 is the
+ *    Source, as a Mix of 0 (#639).
  *
  * Exit status: 0 = all checks passed.
  */
@@ -756,6 +758,60 @@ testMaskClamp()
     }
 }
 
+// isIdentity decides on Mix as the render does, which clamps it to [0, 1] (eMixClamp): SeGrain and SeNoise are the
+// Source at a Mix of 0 or less (Mix has no hard range), not above 0 (#639: a Mix below 0 was not an identity)
+void
+testMixIdentity()
+{
+    const struct { double mix; bool identity; } cases[] = { { -0.5, true }, { 0., true }, { 0.5, false }, { 2., false } };
+    for (const char* id : { kPluginIdentifierSeGrain, kPluginIdentifierSeNoise }) {
+        OfxPlugin* p = findPlugin(id);
+        if (!p) {
+            check(false, "%s not found", id);
+            continue;
+        }
+        Effect describeEffect;
+        p->setHost(&gOfxHost);
+        if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(describeEffect), nullptr, nullptr))) {
+            check(false, "load/describe");
+            continue;
+        }
+        for (const auto& c : cases) {
+            std::printf("==== %s, Mix %g: %s ====\n", id, c.mix, c.identity ? "the Source (identity)" : "not an identity");
+            Effect ctx;
+            PropSet inArgs;
+            pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
+            if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
+                check(false, "describeInContext");
+                continue;
+            }
+            ctx.params["mix"].hasOv = true;
+            ctx.params["mix"].ov.d = { c.mix };
+            ctx.clips[kOfxImageEffectSimpleSourceClipName]->connected = true;
+            ctx.clips[kOfxImageEffectOutputClipName]->connected = true;
+            Effect inst;
+            inst.delegate = &ctx;
+            setInstanceProps(inst, kMaskW, kMaskH, 100, kOfxImageEffectContextFilter);
+            if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+                check(false, "createInstance");
+                continue;
+            }
+            PropSet a;
+            pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
+            pSetString(PH(&a), kOfxImageEffectPropFieldToRender, 0, kOfxImageFieldNone);
+            int win[4] = { 0, 0, kMaskW, kMaskH };
+            pSetIntN(PH(&a), kOfxImageEffectPropRenderWindow, 4, win);
+            double rs[2] = { 1., 1. };
+            pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
+            PropSet o;
+            const OfxStatus st = p->mainEntry(kOfxImageEffectActionIsIdentity, EH(inst), PH(&a), PH(&o));
+            check(st == (c.identity ? kOfxStatOK : kOfxStatReplyDefault), "isIdentity = %d", st);
+            p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+        }
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    }
+}
+
 int
 main(int /*argc*/,
      char** /*argv*/)
@@ -1380,6 +1436,7 @@ main(int /*argc*/,
 
     testSeNoise();
     testMaskClamp();
+    testMixIdentity();
 
     std::printf("Result: failures=%d\n", gFailures);
     std::printf(gFailures == 0 ? "PASS\n" : "FAIL\n");

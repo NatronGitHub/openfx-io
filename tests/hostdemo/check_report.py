@@ -3,23 +3,34 @@
 #
 # Usage: check_report.py <report.json> <check>...
 # Checks:
+#   type:<param>=<type>     the param's type, e.g. OfxParamTypeStrChoice
 #   value:<param>=<value>   the param's value after the run (at time 0)
 #   keys:<param>=<keys>     the param's keys after the run, [[time, value], ...] ([] if none)
 #   mean@<t>=<r,g,b,a>      the per-component mean of the output image of every render (each view) at time t,
 #                           within 1e-4
+#   crc=<other.json>        every render has the same image (CRC-32) as the other report's render at the same time
+#                           and view, and both have the same renders
+#   crc!=<other.json>       the images are not all the same as the other report's
+#                           (<other.json>: relative to the directory of <report.json>)
 # <value> and <keys> are JSON (e.g. 1, [[0,1],[1,3]]); a <value> that is not JSON is a string (e.g. x2).
 # Exit status: 0 if all checks pass, 1 otherwise.
 import json
+import os
 import sys
 
 TOLERANCE = 1e-4
+
+
+def crcs(renders):
+    """Returns the CRC-32 of the output image of each render, keyed by (time, view)."""
+    return {(r.get("time"), r.get("view")): (r.get("output") or {}).get("crc32") for r in renders}
 
 
 def main():
     if len(sys.argv) < 3:
         print("Usage: check_report.py <report.json> <check>...")
         return 1
-    with open(sys.argv[1]) as f:
+    with open(sys.argv[1], encoding="utf-8") as f:
         report = json.load(f)
     params = report.get("params") or {}
     renders = report.get("renders") or []
@@ -30,7 +41,23 @@ def main():
             print("check_report: invalid check %r" % check)
             ok = False
             continue
-        if what.startswith("value:") or what.startswith("keys:"):
+        if what in ("crc", "crc!"):
+            try:
+                with open(os.path.join(os.path.dirname(sys.argv[1]), expected), encoding="utf-8") as f:
+                    other = json.load(f).get("renders") or []
+            except (OSError, ValueError) as e:
+                print("check_report: no report %s to compare with: %s" % (expected, e))
+                ok = False
+                continue
+            got, want = crcs(renders), crcs(other)
+            if not got or not want or None in got.values() or None in want.values():
+                print("check_report: no CRC-32 to compare with %s: %s, %s" % (expected, got, want))
+                ok = False
+            elif (got == want) != (what == "crc"):
+                print("check_report: images %s those of %s: %s, %s" % ("differ from" if what == "crc" else "same as",
+                                                                      expected, got, want))
+                ok = False
+        elif what.startswith("value:") or what.startswith("keys:") or what.startswith("type:"):
             field, _, name = what.partition(":")
             try:
                 value = json.loads(expected)
