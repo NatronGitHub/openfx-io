@@ -8812,6 +8812,26 @@ int testWriteFFmpegEncoderPlatformHints()
             }
         }
         if (platform) expect(hint.find(platform) != std::string::npos, id + " says " + platform);
+        // #668: a VideoToolbox encoder that lists a pixel format with alpha, of a codec whose decoder has layers (the
+        // alpha is a layer: HEVC), says it may write none in a VM
+        const void* fmts = nullptr;
+        int nFmts = 0;
+        bool listsAlpha = false;
+        if (avcodec_get_supported_config(nullptr, c, AV_CODEC_CONFIG_PIX_FORMAT, 0, &fmts, &nFmts) >= 0) {
+            for (int k = 0; k < nFmts; ++k) {
+                const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(static_cast<const AVPixelFormat*>(fmts)[k]);
+                listsAlpha = listsAlpha || (d && (d->flags & AV_PIX_FMT_FLAG_ALPHA));
+            }
+        }
+        const bool vmNote = hint.find("In a macOS virtual machine, it may write no alpha.") != std::string::npos;
+        bool layered = false;
+        if (const AVCodec* dec = avcodec_find_decoder(c->id)) {
+            AVCodecContext* dctx = avcodec_alloc_context3(dec);
+            layered = dctx && OFX::FFmpeg::decoderLayers(dctx);
+            avcodec_free_context(&dctx);
+        }
+        const bool wantVmNote = platform && (std::string(platform) == "(macOS only)") && listsAlpha && layered;
+        expect(vmNote == wantVmNote, id + (wantVmNote ? " says" : " does not say") + " that it may write no alpha in a VM");
     }
     expect(nSoftware > 0, std::to_string(nSoftware) + " software encoders have no hardware hint");
     if (!nHardware) {
@@ -8961,7 +8981,8 @@ struct AlphaProbe {
 // WriteFFmpeg, so that a WriteFFmpeg regression fails the test instead of skipping it. The paravirtualized HEVC encoder
 // of the macOS CI runners (virtual machines) writes no alpha layer, and gives no error; $OFX_IO_TEST_VT_NO_ALPHA makes
 // hevc_videotoolbox do so everywhere (see avcodec_open2() above). The detail has the layers that the decoder finds in
-// the extradata, which WriteFFmpeg's warning depends on, so that a run where the two disagree tells why.
+// the extradata, which do not tell whether the alpha is written: the runners' encoder lists 2 layers there, and writes
+// frames without alpha (#668), so WriteFFmpeg's warning depends on the decoded first packet, as this probe does.
 AlphaProbe videoToolboxAlphaProbe(const AVCodec* c, const std::string& options)
 {
     AlphaProbe probe;

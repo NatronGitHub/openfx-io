@@ -224,6 +224,19 @@ isHardwareEncoderOffered(const AVCodec* codec)
     return isHardwareEncoder(codec) && !(codec->capabilities & AV_CODEC_CAP_EXPERIMENTAL) && (codecPixelFormats(codec) != nullptr);
 }
 
+// Whether the decoder of a codec has layers (FFmpeg::decoderLayers()), where the alpha is a layer (HEVC: an auxiliary
+// layer) that an encoder given a pixel format with alpha may not write, with no error (#668; see decodesWithoutAlpha())
+static bool
+hasLayeredDecoder(AVCodecID codecId)
+{
+    const AVCodec* decoder = avcodec_find_decoder(codecId);
+    AVCodecContext* ctx = decoder ? avcodec_alloc_context3(decoder) : nullptr;
+    const bool layered = ctx && FFmpeg::decoderLayers(ctx); // (before the open, the option is there, empty)
+    avcodec_free_context(&ctx);
+
+    return layered;
+}
+
 // The first sentence of the hint of a hardware encoder's Codec menu entry (isHardwareEncoder()), or "" for another
 // encoder (#660). The menu lists the encoders of the FFmpeg that the plug-in is linked with, so a plug-in reference
 // generated from one build (Natron's --export-docs prints each option's hint) would show that platform's hardware
@@ -264,8 +277,20 @@ hardwareEncoderHint(const AVCodec* codec)
         }
     }
     const string platform = (best == kNone) ? string() : string(" (") + kPlatforms[best].platform + ')';
+    string hint = "Hardware encoder" + platform + ": only in some FFmpeg builds, and it only opens on a computer with a device that it supports.";
+    // #668: the paravirtualized VideoToolbox of a macOS virtual machine writes no alpha layer (hevc_videotoolbox), with
+    // no error; WriteFFmpeg warns after the first frame (decodesWithoutAlpha(), for a codec with layers only)
+    if ((best != kNone) && (kPlatforms[best].type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX) && hasLayeredDecoder(codec->id)) {
+        const AVPixelFormat* fmts = supportedPixelFormats(codec);
+        for (; fmts && (*fmts != AV_PIX_FMT_NONE); ++fmts) {
+            if (FFmpeg::pixelFormatAlpha(*fmts)) {
+                hint += " In a macOS virtual machine, it may write no alpha.";
+                break;
+            }
+        }
+    }
 
-    return "Hardware encoder" + platform + ": only in some FFmpeg builds, and it only opens on a computer with a device that it supports.";
+    return hint;
 }
 
 // The pixel formats that WriteFFmpeg writes rawvideo with in a container, terminated by AV_PIX_FMT_NONE, or nullptr if
@@ -2352,7 +2377,7 @@ private:
                           bool prefAlpha,
                           AVPixelFormat target,
                           AVPixelFormat alphaFormat,
-                          const AVCodecParameters* written = nullptr) const;
+                          bool* checkFirstPacketAlpha = nullptr) const;
     void updatePersistentMessage();
     void forgetShownSettingsMessage();
     void setRenderActive(bool active);
@@ -2438,6 +2463,9 @@ private:
     std::filesystem::path _tempPath;
     string _tempInfix;
     int64_t _packetsWritten; // the number of video packets written since beginEncode()
+    // #650: whether writeVideo() checks that the next video packet decodes with alpha (set by beginEncode(), see
+    // encodeWarnings(), and cleared at the first packet)
+    bool _checkFirstPacketAlpha;
     WriterError _error;
     AVFormatContext* _formatContext;
     SwsContext* _convertCtx;
@@ -2809,6 +2837,7 @@ WriteFFmpegPlugin::WriteFFmpegPlugin(OfxImageEffectHandle handle,
     , _pts_counter(0)
     , _lastDts(AV_NOPTS_VALUE)
     , _packetsWritten(0)
+    , _checkFirstPacketAlpha(false)
     , _error(IGNORE_FINISH)
     , _formatContext(nullptr)
     , _convertCtx(nullptr)
@@ -3465,37 +3494,51 @@ encoderOptionDropsAlpha(const AVCodec* videoCodec,
     return drops;
 }
 
-// #650: whether the stream that the opened encoder writes, of parameters written (those of the muxer's stream, set from
-// the encoder's context once it is open, see openCodec()), has no alpha layer. The alpha of a layered codec is a layer
-// (HEVC: an auxiliary layer), not a channel of the stream's pixel format, and an encoder given a format with alpha may
-// write no such layer without an error: hevc_videotoolbox asks VideoToolbox for kCMVideoCodecType_HEVCWithAlpha
-// (FFmpeg n9.1 libavcodec/videotoolboxenc.c:587-597), and the paravirtualized encoder of a macOS virtual machine (the
-// GitHub arm64 runners) writes a plain HEVC stream. The decoder of the codec, opened with the extradata (the parameter
-// sets, which an encoder writes at open for a muxer that wants a global header, e.g. videotoolboxenc.c:1813-1822),
-// tells the layers of the stream (FFmpeg::decoderLayers()): fewer than 2 is no alpha layer. The parameter sets are
-// enough, no packet needs to be decoded: the decoder outputs alpha only for a stream whose VPS has an auxiliary alpha
-// layer (ff_hevc_is_alpha_video(), hevcdec.c:440-457, which selects the alpha format, :595-596), so a stream whose
-// parameter sets have no such layer decodes without alpha, whatever slices its packets carry. There is no conclusion
-// (false) for a decoder without layers (a codec whose alpha is a channel of the pixel format, e.g. ProRes 4444), or
-// without extradata (the parameter sets are then only in the packets, e.g. in MPEG-TS).
+// #650, #668: whether the first packet pkt of the opened encoder, given a pixel format with alpha, decodes without
+// alpha. An encoder may write no alpha layer without an error (hevc_videotoolbox in a macOS virtual machine), and the
+// parameter sets may still list one, so the packet is decoded, single-threaded, with the parameters of the written
+// stream: the format is the decoded frame's, or, if the decoder delays its output, the one it selected. Only for a
+// decoder with layers (hasLayeredDecoder()): elsewhere the alpha is a channel of the pixel format, or side data that
+// the decoder ignores (VP9 in WebM), which this would report as dropped. False if it does not decode.
 static bool
-writesNoAlphaLayer(const AVCodecParameters* written)
+decodesWithoutAlpha(const AVCodecParameters* written,
+                    const AVPacket* pkt)
 {
-    if (!written || !written->extradata || (written->extradata_size <= 0)) {
+    if (!written || !pkt) {
+        return false;
+    }
+    if (!hasLayeredDecoder(written->codec_id)) {
         return false;
     }
     const AVCodec* decoder = avcodec_find_decoder(written->codec_id);
-    AVCodecContext* ctx = decoder ? avcodec_alloc_context3(decoder) : nullptr;
-    bool noLayer = false;
-    if (ctx && FFmpeg::decoderLayers(ctx)) { // (a decoder with layers: before the open, the option is there, empty)
+    AVCodecContext* ctx = avcodec_alloc_context3(decoder);
+    bool noAlpha = false;
+    if (ctx) {
         ctx->thread_count = 1;
-        if ((avcodec_parameters_to_context(ctx, written) >= 0) && (avcodec_open2(ctx, decoder, nullptr) >= 0)) {
-            noLayer = FFmpeg::decoderLayers(ctx).value_or(0) < 2;
+        AVFrame* frame = av_frame_alloc();
+        if (frame && (avcodec_parameters_to_context(ctx, written) >= 0) && (avcodec_open2(ctx, decoder, nullptr) >= 0)
+            && (avcodec_send_packet(ctx, pkt) >= 0)) {
+            const AVPixelFormat decoded = (avcodec_receive_frame(ctx, frame) >= 0) ? AVPixelFormat(frame->format) : ctx->pix_fmt;
+            noAlpha = (decoded != AV_PIX_FMT_NONE) && !FFmpeg::pixelFormatAlpha(decoded);
         }
+        av_frame_free(&frame);
     }
     avcodec_free_context(&ctx);
 
-    return noLayer;
+    return noAlpha;
+}
+
+// #650: the warning when the encoder, given the pixel format target with alpha, writes a stream without alpha (see
+// decodesWithoutAlpha())
+static string
+noAlphaWrittenMessage(const AVCodec* videoCodec,
+                      AVPixelFormat target)
+{
+    const char* targetName = av_get_pix_fmt_name(target);
+
+    return string("Alpha is checked, but the ") + (videoCodec ? videoCodec->name : "?") + " encoder, given the " + (targetName ? targetName : "?")
+        + " pixel format, writes no alpha layer: the alpha channel is dropped. This encoder may not write alpha on this"
+          " computer (e.g. in a virtual machine): choose another codec to keep the alpha.";
 }
 
 // The message shown when the encoder can not write alpha (see getPixelFormats()).
@@ -3516,7 +3559,8 @@ alphaDroppedMessage(const AVCodec* videoCodec,
 // codec of the project was replaced (codecReplacedMessage()), rawvideo has no pixel format with the Pref. params in
 // this container (rawvideoFallbackMessage()), or the encoder can not write alpha (alphaDroppedMessage(), if
 // alphaFormat, the format with alpha that it lists, is not AV_PIX_FMT_NONE), or alpha is wanted (prefAlpha) and target
-// has none, or (once the encoder is open, written: the parameters of the stream) it writes no alpha layer.
+// has none. If alpha is wanted and target has it, with no such warning, *checkFirstPacketAlpha (if not null, once the
+// encoder is open) is set: whether the alpha is written is then checked on the first packet (noAlphaWrittenMessage()).
 string
 WriteFFmpegPlugin::encodeWarnings(const AVOutputFormat* fmt,
                                   const AVCodec* videoCodec,
@@ -3525,8 +3569,11 @@ WriteFFmpegPlugin::encodeWarnings(const AVOutputFormat* fmt,
                                   bool prefAlpha,
                                   AVPixelFormat target,
                                   AVPixelFormat alphaFormat,
-                                  const AVCodecParameters* written) const
+                                  bool* checkFirstPacketAlpha) const
 {
+    if (checkFirstPacketAlpha) {
+        *checkFirstPacketAlpha = false;
+    }
     string warnings;
     const string replaced = codecReplaced();
     if (!replaced.empty()) {
@@ -3553,12 +3600,10 @@ WriteFFmpegPlugin::encodeWarnings(const AVOutputFormat* fmt,
         warnings += string("Alpha is checked, but the ") + videoCodec->name + " encoder writes no alpha channel with its alpha_quality option at 0"
             + (set ? "" : " (its default)") + ": the alpha channel is dropped. Set alpha_quality above 0 in the " + kParamCodecOptionsLabel
             + " (e.g. alpha_quality=0.5) to write it.";
-    } else if (videoCodec && prefAlpha && FFmpeg::pixelFormatAlpha(target) && writesNoAlphaLayer(written)) {
-        // #650: the encoder opened with a format with alpha, but writes no alpha layer (see writesNoAlphaLayer())
-        const char* targetName = av_get_pix_fmt_name(target);
-        warnings += string("Alpha is checked, but the ") + videoCodec->name + " encoder, given the " + (targetName ? targetName : "?")
-            + " pixel format, writes no alpha layer: the alpha channel is dropped. This encoder may not write alpha on this"
-              " computer (e.g. in a virtual machine): choose another codec to keep the alpha.";
+    } else if (videoCodec && prefAlpha && FFmpeg::pixelFormatAlpha(target) && checkFirstPacketAlpha) {
+        // #650: the encoder opens with a format with alpha: whether it writes the alpha is known from its first packet
+        // (see decodesWithoutAlpha() and writeVideo())
+        *checkFirstPacketAlpha = true;
     } else if (videoCodec && prefAlpha && (target != AV_PIX_FMT_NONE) && !FFmpeg::pixelFormatAlpha(target)
                && (videoCodec->id != AV_CODEC_ID_RAWVIDEO)) {
         // #149: alpha is wanted, but the pixel format has none (the encoder, or the profile, lists no pixel format with
@@ -5798,6 +5843,16 @@ WriteFFmpegPlugin::writeVideo(AVFormatContext* avFormatContext,
                     break;
                 }
 
+                if (_checkFirstPacketAlpha) {
+                    // #650, #668: the encoder, given a pixel format with alpha, may write none (see
+                    // decodesWithoutAlpha()); shown again by endEncode(), as the other warnings of beginEncode()
+                    _checkFirstPacketAlpha = false;
+                    if (decodesWithoutAlpha(avStream->codecpar, pkt.pkt())) {
+                        _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + noAlphaWrittenMessage(avCodecContext->codec, avCodecContext->pix_fmt);
+                        setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
+                    }
+                }
+
                 // libx265 leaves the dts of the first packets uninitialized if fewer frames were encoded than its
                 // B-frame delay (bframes ? (b-pyramid ? 2 : 1) : 0, so 2 by default): x265's Encoder sets
                 // m_bframeDelayTime only when frame number m_bframeDelay is received (x265 4.2 and 4.3,
@@ -6393,6 +6448,7 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
 
     clearPersistentMessage();
     _encodeWarnings.clear();
+    _checkFirstPacketAlpha = false;
 
     FFmpeg::PixelCodingEnum pixelCoding;
     int bitdepth;
@@ -6618,7 +6674,7 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     }
     // shown again by endEncode(), since GenericWriterPlugin::render() clears the persistent message
     _encodeWarnings = encodeWarnings(avOutputFormat, videoCodec, pixelCoding, bitdepth, alpha, targetPixelFormat, droppedAlphaFormat,
-                                     _streamVideo.stream->codecpar);
+                                     &_checkFirstPacketAlpha);
     if (!fallbackWarning.empty()) {
         _encodeWarnings = fallbackWarning + (_encodeWarnings.empty() ? "" : "\n") + _encodeWarnings;
     }
