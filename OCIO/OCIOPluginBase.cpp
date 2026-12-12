@@ -204,7 +204,9 @@ OCIOPluginBase::maskMixActive(std::optional<double> time,
     }
     const double mix = time ? _mix->getValueAtTime(*time) : _mix->getValue();
 
-    return (keyed && (_mix->getNumKeys() > 0)) || (mix != 1.) || maskApplied(time, keyed);
+    // the render clamps Mix to [0, 1] (eMixClamp): a Mix above 1 is 1, no mix
+    return (keyed && (_mix->getNumKeys() > 0)) || (OFX::ofxsMixClamped(mix, OFX::MixClampEnum::eMixClamp) != 1.) ||
+           maskApplied(time, keyed);
 }
 
 bool
@@ -217,7 +219,8 @@ OCIOPluginBase::isMaskMixIdentity(const IsIdentityArguments& args,
     double mix;
     _mix->getValueAtTime(args.time, mix);
 
-    if (mix == 0.) {
+    // the render clamps Mix to [0, 1] (eMixClamp): a Mix below 0 is 0, the source
+    if (OFX::ofxsMixClamped(mix, OFX::MixClampEnum::eMixClamp) == 0.) {
         identityClip = _srcClip;
 
         return true;

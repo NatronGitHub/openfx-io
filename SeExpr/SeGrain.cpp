@@ -646,7 +646,8 @@ SeGrainPlugin::isIdentity(const IsIdentityArguments& args,
 
     _mix->getValueAtTime(time, mix);
 
-    if (mix == 0. /*|| (!processR && !processG && !processB && !processA)*/) {
+    // the render clamps Mix to [0, 1] (eMixClamp): a Mix below 0 is 0, the source
+    if (OFX::ofxsMixClamped(mix, OFX::MixClampEnum::eMixClamp) == 0. /*|| (!processR && !processG && !processB && !processA)*/) {
         identityClip = _srcClip;
 
         return true;

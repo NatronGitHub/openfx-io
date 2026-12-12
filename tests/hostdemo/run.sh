@@ -16,7 +16,8 @@
 # ReadEXR and ReadOIIO also read EXR files that oiiotool writes with various data and display windows: ReadEXR's images
 # must be the same as ReadOIIO's, with the expected bounds (see below).
 # OCIOColorSpace swaps colorspaces: check_report.py checks its parameters' keys and values, and its images, in
-# hostDemo's --report file (see below).
+# hostDemo's --report file (see below). The choice params defined by option ID are checked as Choice params and, with
+# hostDemo --strchoice, as StrChoice params (see below).
 # A test fails on any load, describe, instance or render error (hostDemo's exit status), on a crash, on an error
 # message of the plug-in (OfxMessageError, OfxMessageFatal), on a timeout, if an output frame of hostDemo is missing,
 # if a writer's file is missing or empty, or if a reader's images differ from its writer's. A reader whose input file
@@ -387,6 +388,27 @@ run SeExpr            $P.SeExpr            filter -- -s validate=1
 run SeExprSimple      $P.SeExprSimple      filter -- -s validate=1
 run SeGrain           net.sf.openfx.SeGrain filter
 run SeNoise           net.sf.openfx.SeNoise filter
+# The choice params that SupportExt defines by option ID (defineChoiceParamByID(): By of the OCIO plug-ins, Ramp Type
+# and Skew Order of SeNoise) are Choice params, set by index, in a host that doesn't restore Choice params as StrChoice
+# params, and StrChoice params, set by option ID, in one that does, as Natron 2.6 does: hostDemo --strchoice (a test
+# hook of Natron-extension builds, not with --ofx14 or --ofx11). Ramp Type Smooth renders differently from the default
+# (None), and the same with both param types (the CRC-32 of each image, check_report.py); both runs set the same Skew
+# Order (YX, index 1). By has no effect yet (it is for deep compositing): only its type and value are checked. The
+# Choice case runs in every profile, the StrChoice cases only in the default one.
+CHECK="type:rampType=OfxParamTypeChoice value:rampType=4 type:transformSkewOrder=OfxParamTypeChoice
+    value:transformSkewOrder=1 crc!=SeNoise.json" \
+    run SeNoise-choice net.sf.openfx.SeNoise filter -- -s rampType=4 -s transformSkewOrder=1
+case " $HOSTDEMO_ARGS " in
+    *" --ofx14 "*|*" --ofx11 "*)
+        echo "--   SeNoise-strchoice, OCIOColorSpace-strchoice: no hostDemo --strchoice with $HOSTDEMO_ARGS" ;;
+    *)
+        CHECK="type:rampType=OfxParamTypeStrChoice value:rampType=smooth type:transformSkewOrder=OfxParamTypeStrChoice
+            value:transformSkewOrder=YX crc=SeNoise-choice.json" HOSTDEMO_ARGS="$HOSTDEMO_ARGS --strchoice" \
+            run SeNoise-strchoice net.sf.openfx.SeNoise filter -- -s rampType=smooth -s transformSkewOrder=YX
+        CHECK="type:premultChannel=OfxParamTypeStrChoice value:premultChannel=r" \
+            HOSTDEMO_ARGS="$HOSTDEMO_ARGS --strchoice" \
+            run OCIOColorSpace-strchoice $P.OCIOColorSpace filter -- -s premult=1 -s premultChannel=r ;;
+esac
 run RunScript         $P.RunScript         filter -- -s validate=1
 # the same in the generator context, where their optional inputs "1".."10" are defined too (they read them unfetched,
 # and crashed), with none connected (hostDemo connects every input by default): black
