@@ -5,22 +5,25 @@
 #   ubuntu24_libs_build.sh <root> <Natron checkout>
 #
 # Ubuntu 24.04's FFmpeg, OpenColorIO (2.1) and OpenImageIO (2.4) are older than the plug-ins' minimums (FFmpeg 8.0.1,
-# OpenColorIO 2.5, OpenImageIO 2.5.3). Their versions and checksums are this script's: FFmpeg 9.0.2, OpenColorIO
-# 2.6.0 and OpenImageIO 3.1.17.0 (Natron's Linux SDK at NATRON_CI_COMMIT in ci.yml has FFmpeg 9.1 and OpenImageIO
-# 3.2.3: tools/jenkins/include/scripts/pkg/ffmpeg.sh, opencolorio.sh and openimageio.sh); FFmpeg gets the SDK's
-# patches, from <Natron checkout> (tools/jenkins/include/patches/FFmpeg); every other library is Ubuntu's (the -dev
-# packages of UBUNTU24_LIBS_DEPS in ci.yml). So this bundle differs from the rocky9 one:
+# OpenColorIO 2.5, OpenImageIO 2.5.3). They are built in the versions of Natron's Linux SDK at NATRON_CI_COMMIT in
+# ci.yml (tools/jenkins/include/scripts/pkg/ffmpeg.sh, opencolorio.sh and openimageio.sh), with the same checksums:
+# FFmpeg 9.1, OpenColorIO 2.6.0 and OpenImageIO 3.2.3.0 (https://github.com/NatronGitHub/Natron/issues/2770), and with
+# the SDK's patches, from <Natron checkout> (tools/jenkins/include/patches/FFmpeg and OpenImageIO/3.2); every other
+# library is Ubuntu's (the -dev packages of UBUNTU24_LIBS_DEPS in ci.yml). So this bundle differs from the rocky9 one:
 # - in the libraries that a host built on Ubuntu has already loaded in its own version: FFmpeg has no librsvg (which
 #   brings pango, cairo, fontconfig and GLib: the SDK's pangoft2 needs FcConfigSetDefaultSubstitute, which Ubuntu
-#   24.04's fontconfig 2.15 lacks), no libharfbuzz (which brings GLib; it is only used by the drawtext filter) and no
-#   libtheora (Ubuntu's libtheoradec and libtheoraenc link cairo, for the decoder's telemetry; FFmpeg's own decoder
-#   reads Theora, so only the Theora encoder is missing), and
-#   OpenImageIO uses Ubuntu's libpng (the SDK's uses png_get_cICP and png_set_cICP, which Ubuntu 24.04's libpng 1.6.43
-#   lacks);
-# - in the other libraries, which are Ubuntu 24.04's versions, e.g. OpenEXR 3.1.5 and LibRaw 0.21.2 (the SDK has 3.5
-#   and 0.22: no HTJ2K EXR compression, fewer RAW cameras), and in OpenImageIO's formats: no JPEG XL (Ubuntu 24.04's
-#   libjxl is 0.7) and no HEIF (libheif would bring its codecs).
-# FFmpeg has the SDK's other external libraries (--disable-autodetect: nothing else that the runner happens to have).
+#   24.04's fontconfig 2.15 lacks) and no libtheora (Ubuntu's libtheoradec and libtheoraenc link cairo, for the
+#   decoder's telemetry; FFmpeg's own decoder reads Theora, so only the Theora encoder is missing), and
+#   OpenImageIO uses Ubuntu's libpng 1.6.43, which has no cICP chunk (OpenImageIO's PNG plug-in then reads and writes
+#   no CICP attribute: its png_get_cICP and png_set_cICP calls are under PNG_cICP_SUPPORTED);
+# - in the other libraries, which are Ubuntu 24.04's versions, e.g. OpenEXR 3.1.5, LibRaw 0.21.2 and libvpl 2023.3.0
+#   (the SDK has 3.5, 0.22 and 2.17.0: no HTJ2K EXR compression, fewer RAW cameras), and in OpenImageIO's formats: no
+#   JPEG XL (Ubuntu 24.04's libjxl is 0.7), no HEIF (libheif would bring its codecs), no HTJ2K JPEG 2000 (OpenJPH)
+#   and no Ultra HDR JPEG (libultrahdr), so the SDK's patch for Ultra HDR colour spaces
+#   (oiio-3.2.3-jpeg-uhdr-colorspace.patch) is not applied.
+# FFmpeg has the SDK's other external libraries (--disable-autodetect: nothing else that the runner happens to have),
+# including the NVENC, AMF and QSV hardware encoders: the nv-codec-headers and AMF headers are the SDK's, libvpl is
+# Ubuntu's.
 #
 # Each library is installed into its own prefix, <root>/FFmpeg, <root>/OpenColorIO and <root>/OpenImageIO, with
 # CMAKE_INSTALL_LIBDIR lib, and with its licence files (and those of the sources built into it) in the only directory
@@ -41,8 +44,10 @@ if [ $# -ne 2 ]; then
 fi
 mkdir -p "$1"
 root=$(cd "$1" && pwd)
-patches=$(cd "$2" && pwd)/tools/jenkins/include/patches/FFmpeg
-test -d "$patches" || { echo "$0: $patches not found" >&2; exit 2; }
+patches=$(cd "$2" && pwd)/tools/jenkins/include/patches
+for d in FFmpeg OpenImageIO/3.2; do
+    test -d "$patches/$d" || { echo "$0: $patches/$d not found" >&2; exit 2; }
+done
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -72,24 +77,53 @@ cmake_build() {
     cmake --install "$1/build"
 }
 
-# FFmpeg 9.0.2 with the SDK's two patches (the 10-bit simple IDCT saturation, and the dnxhd encoder's 16-bit
-# mb_qscale), a GPL build as the SDK's ffmpeg-gpl2; the patches come from the SDK's FFmpeg 9.1 tree and must still apply
-# to 9.0.2
-fetch ffmpeg https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+# FFmpeg 9.1 with the SDK's two patches (the 10-bit simple IDCT saturation, and the dnxhd encoder's 16-bit
+# mb_qscale), a GPL build as the SDK's ffmpeg-gpl2, with the SDK's nv-codec-headers 13.0.19.0 and AMF headers 1.5.3
+# (header-only: NVENC and AMF load the driver at run time) in a private prefix
+ext="$work/ffmpeg-ext"
+fetch nvcodec https://github.com/FFmpeg/nv-codec-headers/archive/n13.0.19.0.tar.gz 86d15d1a7c0ac73a0eafdfc57bebfeba7da8264595bf531cf4d8db1c22940116
+make -C "$src" PREFIX="$ext" LIBDIR=lib install
+nvcodec=$src
+fetch amf https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/v1.5.3/AMF-headers-v1.5.3.tar.gz 0f521ad98041f8001147cded4a660127f18b1c27a801a5cd691bda1fa48381be
+mkdir -p "$ext/include"
+cp -R "$src/AMF" "$ext/include/"
+amf=$src
+fetch ffmpeg https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 (
     cd "$src"
-    patch -p0 -i "$patches/patch-libavcodec-simple_idct10-saturate.diff"
-    patch -p0 -i "$patches/patch-libavcodec-dnxhdenc-mb_qscale.diff"
-    # (the SDK's options, without --enable-librsvg, --enable-libharfbuzz and --enable-libtheora, see above)
-    ./configure --prefix="$root/FFmpeg" --libdir="$root/FFmpeg/lib" --enable-shared --disable-static --disable-programs \
-        --disable-doc --disable-autodetect --enable-gpl --enable-zlib --enable-libmp3lame --enable-libvorbis \
-        --enable-libopus --enable-libopenh264 --enable-libopenjpeg --enable-libsnappy \
-        --enable-libmodplug --enable-libvpx --enable-libsoxr --enable-libspeex --enable-lzma --enable-libaom \
-        --enable-libdav1d --enable-lcms2 --enable-libwebp --enable-libx264 --enable-libx265 --enable-libxvid --disable-debug
+    patch -p0 -i "$patches/FFmpeg/patch-libavcodec-simple_idct10-saturate.diff"
+    patch -p0 -i "$patches/FFmpeg/patch-libavcodec-dnxhdenc-mb_qscale.diff"
+    # (the SDK's options, without --enable-librsvg and --enable-libtheora, see above)
+    PKG_CONFIG_PATH="$ext/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" ./configure --prefix="$root/FFmpeg" \
+        --libdir="$root/FFmpeg/lib" --enable-shared --disable-static --disable-programs --disable-doc \
+        --extra-cflags="-I$ext/include" --disable-autodetect --enable-pthreads --enable-x86asm --enable-avfilter \
+        --enable-swscale --enable-swresample --enable-zlib --enable-bzlib --enable-lzma --enable-lcms2 --enable-libaom \
+        --enable-libdav1d --enable-libvpx --enable-libopenh264 --enable-libopenjpeg --enable-libsnappy --enable-libwebp \
+        --enable-libmp3lame --enable-libopus --enable-libvorbis --enable-libspeex --enable-libsoxr --enable-libmodplug \
+        --enable-ffnvcodec --enable-nvenc --enable-amf --enable-libvpl --disable-iconv --disable-debug \
+        --enable-gpl --enable-libx264 --enable-libx265 --enable-libxvid
+    # (as the SDK's ffmpeg_check_license: GPL version 2 or later, no version3 or nonfree code)
+    grep -q -F '#define FFMPEG_LICENSE "GPL version 2 or later"' config.h ||
+        { echo "$0: FFmpeg is not configured as GPL version 2 or later: $(grep FFMPEG_LICENSE config.h)" >&2; exit 1; }
+    if grep -q -E -e '--enable-(nonfree|version3)' config.h; then
+        echo "$0: FFmpeg is configured with version3 or nonfree code" >&2
+        exit 1
+    fi
+    # (as the SDK: configure leaves out an encoder whose headers lack something, instead of failing)
+    for e in H264_NVENC HEVC_NVENC AV1_NVENC H264_AMF HEVC_AMF AV1_AMF H264_QSV HEVC_QSV AV1_QSV; do
+        grep -q -x "#define CONFIG_${e}_ENCODER 1" config_components.h ||
+            { echo "$0: FFmpeg has no ${e} encoder" >&2; exit 1; }
+    done
     make -j"$jobs"
     make install
 )
 licences FFmpeg "$src"/LICENSE.md "$src"/COPYING.*
+# (the header tarballs have no licence file: the notices of the headers, as the SDK's share/licenses)
+for h in nvEncodeAPI.h dynlink_loader.h; do
+    awk '{ print } /\*\//{ exit }' "$nvcodec/include/ffnvcodec/$h"
+    echo
+done > "$root/FFmpeg/share/licenses/FFmpeg/LICENSE.nv-codec-headers"
+awk '/^\/\//{ print; next } { exit }' "$amf/AMF/core/Version.h" > "$root/FFmpeg/share/licenses/FFmpeg/LICENSE.amf-headers"
 
 # OpenColorIO 2.6.0 (Ubuntu's expat, yaml-cpp, Imath and zlib), with pystring 1.1.4 and minizip-ng 4.2.2 built into it
 ext="$work/ocio-ext"
@@ -115,18 +149,27 @@ licences OpenColorIO "$src/LICENSE" "$src/THIRD-PARTY.md"
 cp "$pystring/LICENSE" "$root/OpenColorIO/share/licenses/OpenColorIO/LICENSE.pystring"
 cp "$minizip/LICENSE" "$root/OpenColorIO/share/licenses/OpenColorIO/LICENSE.minizip-ng"
 
-# OpenImageIO 3.1.17.0 (Ubuntu's OpenEXR, Imath, libtiff, libjpeg-turbo, libpng, libwebp, OpenJPEG, giflib, FreeType
-# and LibRaw), with fmt 12.1.0 (copied into its headers) and robin-map 1.4.0 (used internally). Its tools too:
-# oiiotool writes the EXR window files of tests/hostdemo/run.sh. USE_<PKG>=OFF: the SDK's other options (no FFmpeg,
-# OpenCV, OpenVDB...), and no JPEG XL or HEIF (see above), so
-# that what the cached library links doesn't depend on what the runner happens to have; OpenImageIO_REQUIRED_DEPS:
-# the formats it must have. The rpath: its own and OpenColorIO's prefixes (for oiiotool; the bundle gets $ORIGIN).
+# OpenImageIO 3.2.3.0 (Ubuntu's OpenEXR, Imath, libtiff, libdeflate, zstd, libjpeg-turbo, libpng, libwebp, OpenJPEG,
+# giflib, FreeType and LibRaw), with fmt 12.1.0 (copied into its headers) and robin-map 1.4.1 (used internally), and
+# the SDK's patches but the Ultra HDR one (see above). Its tools too: oiiotool writes the EXR window files of
+# tests/hostdemo/run.sh.
+# USE_<PKG>=OFF: the SDK's other options (no FFmpeg, OpenCV, OpenVDB...), and no JPEG XL, HEIF, OpenJPH or libultrahdr
+# (see above), so that what the cached library links doesn't depend on what the runner happens to have;
+# OpenImageIO_REQUIRED_DEPS: the formats it must have. The rpath: its own and OpenColorIO's prefixes (for oiiotool;
+# the bundle gets $ORIGIN).
 ext="$work/oiio-ext"
 fetch fmt https://github.com/fmtlib/fmt/archive/12.1.0.tar.gz ea7de4299689e12b6dddd392f9896f08fb0777ac7168897a244a6d6085043fea
 fmt=$src
-fetch robinmap https://github.com/Tessil/robin-map/archive/v1.4.0.tar.gz 7930dbf9634acfc02686d87f615c0f4f33135948130b8922331c16d90a03250c
+fetch robinmap https://github.com/Tessil/robin-map/archive/v1.4.1.tar.gz 0e3f53a377fdcdc5f9fed7a4c0d4f99e82bbb64175233bd13427fef9a771f4a1
 robinmap=$src
-fetch openimageio https://github.com/AcademySoftwareFoundation/OpenImageIO/archive/v3.1.17.0.tar.gz 92a26c0af4ffc6676d72d9dfe0e991eb45fdf3192abee3d0855a24d6c721b013
+fetch openimageio https://github.com/AcademySoftwareFoundation/OpenImageIO/archive/v3.2.3.0.tar.gz c6d1211d3869852032eaaffe9a22f964ff2fe0feeee6b93b115dfb57c50a816e
+# (in name order, as the SDK: oiio-3.2.3-jpeg-ioproxy-reopen.patch must come before
+# oiio-3.2.3-jpeg-reducedresolutions.patch)
+while IFS= read -r p; do
+    [ "$(basename "$p")" = oiio-3.2.3-jpeg-uhdr-colorspace.patch ] && continue
+    echo "*** applying $p"
+    patch -d "$src" -p1 -i "$p"
+done < <(find "$patches/OpenImageIO/3.2" -type f | LC_ALL=C sort)
 cmake_build "$fmt" -DCMAKE_INSTALL_PREFIX="$ext" -DCMAKE_INSTALL_LIBDIR=lib -DFMT_DOC=OFF -DFMT_TEST=OFF
 cmake_build "$robinmap" -DCMAKE_INSTALL_PREFIX="$ext"
 cmake_build "$src" -DCMAKE_CXX_STANDARD=17 -DCMAKE_INSTALL_PREFIX="$root/OpenImageIO" -DCMAKE_INSTALL_LIBDIR=lib \

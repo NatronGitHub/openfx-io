@@ -324,12 +324,13 @@ SDK of the platform:
   24.04's fontconfig 2.15 lacks). So this bundle
   is built on `ubuntu-24.04` against Ubuntu's libraries, which it carries as Ubuntu's own files, with FFmpeg 9,
   OpenColorIO and OpenImageIO, which Ubuntu 24.04 has too old, built from source
-  ([`ubuntu24_libs_build.sh`](.github/workflows/ubuntu24_libs_build.sh): FFmpeg 9.0.2 with the FFmpeg patches of
-  Natron's Linux SDK, OpenColorIO 2.6.0, OpenImageIO 3.1.17.0; the SDK has FFmpeg 9.1 and OpenImageIO 3.2.3), and
+  ([`ubuntu24_libs_build.sh`](.github/workflows/ubuntu24_libs_build.sh), in the versions of Natron's Linux SDK:
+  FFmpeg 9.1 and OpenImageIO 3.2.3 with the SDK's patches, and OpenColorIO 2.6.0), and
   SeExpr 2.11. It differs from the `rocky9` bundle in its other libraries, which are Ubuntu 24.04's: FFmpeg has all
-  the SDK's external libraries except librsvg, libharfbuzz and libtheora (no SVG decoding, no drawtext filter, which
-  the plug-ins don't use, and no Theora encoder: Ubuntu's libtheora links cairo), OpenEXR is 3.1 (no HTJ2K compression) and LibRaw 0.21 (fewer cameras than 0.22), and OpenImageIO reads
-  and writes neither JPEG XL nor HEIF.
+  the SDK's external libraries except librsvg and libtheora (no SVG decoding, which the plug-ins don't use, and no
+  Theora encoder: Ubuntu's libtheora links cairo), OpenEXR is 3.1 (no HTJ2K compression) and LibRaw 0.21 (fewer
+  cameras than 0.22), and OpenImageIO reads and writes neither JPEG XL, HEIF, HTJ2K JPEG 2000 nor Ultra HDR JPEG, and
+  no PNG CICP (Ubuntu 24.04's libpng 1.6.43 has no cICP chunk).
   The job loads it (with `RTLD_NOW`) without `LD_LIBRARY_PATH`, also in a process that has loaded Ubuntu's cairo,
   fontconfig, GLib and libpng16 first; checks that every undefined symbol of the bundle is defined when the libraries
   that Ubuntu also has come from Ubuntu

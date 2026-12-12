@@ -1446,8 +1446,9 @@ jobs:
     # librsvg chain needs a newer fontconfig and its OpenImageIO a newer libpng than Ubuntu 24.04's, whose copies
     # the process uses (same sonames). So this bundle is built on ubuntu-24.04 against Ubuntu's libraries, which it
     # carries (identical to the system's, so they can't clash), with FFmpeg, OpenColorIO and OpenImageIO, which
-    # Ubuntu 24.04 has too old, built from source (ubuntu24_libs_build.sh, cached; FFmpeg with the SDK's patches,
-    # without librsvg, libharfbuzz and libtheora; see the script for how it differs from rocky9), and SeExpr 2.11. It is checked
+    # Ubuntu 24.04 has too old, built from source in the SDK's versions (ubuntu24_libs_build.sh, cached; FFmpeg 9.1
+    # and OpenImageIO 3.2.3 with the SDK's patches, FFmpeg without librsvg and libtheora; see the script for how it
+    # differs from rocky9), and SeExpr 2.11. It is checked
     # without LD_LIBRARY_PATH: loaded (verify_plugin_loads), also with
     # Ubuntu's cairo, fontconfig, GLib and libpng16 preloaded, as in Natron; its symbols resolved against Ubuntu's
     # libraries (check_host_symbols.py); every plug-in rendered (hostDemo); and loaded in a clean ubuntu:24.04
@@ -1462,13 +1463,15 @@ jobs:
       # OIIOText's default font (FreeMono, from fonts-freefont-ttf), as in the "linux" job
       OPENIMAGEIO_FONTS: /usr/share/fonts/truetype/freefont
       # The -dev packages that ubuntu24_libs_build.sh builds against (FFmpeg: nasm and the SDK's external libraries but
-      # librsvg, libharfbuzz and libtheora; OpenColorIO: expat, yaml-cpp, Imath; OpenImageIO: OpenEXR, libtiff, libjpeg-turbo,
-      # libpng, libwebp, OpenJPEG, giflib, FreeType, LibRaw): their versions are in the libraries' cache key
+      # librsvg, libtheora and the hardware encoders' headers; OpenColorIO: expat, yaml-cpp, Imath; OpenImageIO:
+      # OpenEXR, libtiff (and libdeflate and zstd, which OpenImageIO's TIFF plug-in links too), libjpeg-turbo, libpng,
+      # libwebp, OpenJPEG, giflib, FreeType, LibRaw): their versions are in the libraries' cache key
       UBUNTU24_LIBS_DEPS: >-
-        nasm zlib1g-dev libmp3lame-dev libvorbis-dev libopus-dev libopenh264-dev libopenjp2-7-dev
+        nasm zlib1g-dev libbz2-dev libvpl-dev libmp3lame-dev libvorbis-dev libopus-dev libopenh264-dev libopenjp2-7-dev
         libsnappy-dev libmodplug-dev libvpx-dev libsoxr-dev libspeex-dev liblzma-dev libaom-dev libdav1d-dev
         liblcms2-dev libwebp-dev libx264-dev libx265-dev libxvidcore-dev libexpat1-dev libyaml-cpp-dev libimath-dev
-        libopenexr-dev libtiff-dev libjpeg-turbo8-dev libpng-dev libgif-dev libfreetype-dev libraw-dev
+        libopenexr-dev libtiff-dev libdeflate-dev libzstd-dev libjpeg-turbo8-dev libpng-dev libgif-dev libfreetype-dev
+        libraw-dev
       # The libraries that Natron, built on Ubuntu 24.04, has loaded before the plug-ins (with their dependencies:
       # freetype, pixman, expat...): the load check preloads them
       HOST_PRELOAD: libcairo.so.2 libfontconfig.so.1 libglib-2.0.so.0 libpng16.so.16
@@ -1501,14 +1504,16 @@ jobs:
             tools/license/bundled-libraries.txt
             tools/license/components
           sparse-checkout-cone-mode: false
-      - name: Checkout Natron's FFmpeg patches
+      - name: Checkout Natron's FFmpeg and OpenImageIO patches
         uses: actions/checkout@v7.0.1
         with:
           repository: NatronGitHub/Natron
           ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-ci
           persist-credentials: false
-          sparse-checkout: tools/jenkins/include/patches/FFmpeg
+          sparse-checkout: |
+            tools/jenkins/include/patches/FFmpeg
+            tools/jenkins/include/patches/OpenImageIO/3.2
           sparse-checkout-cone-mode: false
       - name: Install Ubuntu system packages
         run: |
@@ -1575,7 +1580,7 @@ jobs:
       - name: Generate testing bundle
         run: |
           cp -r Bundle TestingBundle
-          printf '%s\n' "Ubuntu 24.04 testing build (FFmpeg 9.0.2, OpenColorIO 2.6.0, OpenImageIO 3.1.17.0), not a release." \
+          printf '%s\n' "Ubuntu 24.04 testing build (FFmpeg 9.1, OpenColorIO 2.6.0, OpenImageIO 3.2.3), not a release." \
             "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             "For hosts built on Ubuntu 24.04's libraries (Natron's Linux CI). It carries FFmpeg, OpenColorIO, OpenImageIO," \
             "SeExpr and Ubuntu's libraries, but no system libraries: glibc, libstdc++, libgcc_s, libgomp, libatomic," \
