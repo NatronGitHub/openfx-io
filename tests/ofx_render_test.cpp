@@ -8668,6 +8668,72 @@ int testWriteFFmpegHardwareEncoders(const std::string& outFile)
     return failures;
 }
 
+// #660: the hint of each hardware encoder's Codec menu entry says that it is a hardware encoder, and where it works,
+// from the device types of its hw configs (VideoToolbox: macOS, CUDA: NVIDIA, QSV: Intel, AMF: AMD); a software
+// encoder's hint does not. The option ID, which a project stores, stays the encoder's name. It uses the encoders of
+// this FFmpeg build: without a hardware encoder in the menu, that part is skipped (with a SKIP line).
+int testWriteFFmpegEncoderPlatformHints()
+{
+    std::printf("==== WriteFFmpeg: the hints of the hardware encoders say where they work (issue #660) ====\n");
+    OfxPlugin* p = findPlugin("fr.inria.openfx.WriteFFmpeg");
+    if (!p) { std::printf("  FAIL: WriteFFmpeg not found\n"); return 1; }
+    Effect ctx;
+    if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextWriter) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+    int failures = 0;
+    Expect expect { failures };
+    const auto codec = ctx.params.find("codec");
+    if (codec == ctx.params.end()) {
+        std::printf("  FAIL: no param codec\n");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    const auto& props = codec->second.props->props;
+    const auto labels = props.find(kOfxParamPropChoiceOption);
+    const auto ids = props.find(kOfxParamPropChoiceEnum);
+    const auto hints = props.find(kOfxParamPropChoiceLabelOption);
+    const size_t n = (labels == props.end()) ? 0 : labels->second.s.size();
+    expect((n > 0) && (ids != props.end()) && (ids->second.s.size() == n) && (hints != props.end()) && (hints->second.s.size() == n),
+           "the Codec menu has " + std::to_string(n) + " options, each with an ID and a hint");
+    if (failures) {
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return failures;
+    }
+    const struct { AVHWDeviceType type; const char* platform; } platforms[] = {
+        { AV_HWDEVICE_TYPE_VIDEOTOOLBOX, "(macOS only)" }, { AV_HWDEVICE_TYPE_CUDA, "(NVIDIA GPUs only)" },
+        { AV_HWDEVICE_TYPE_QSV, "(Intel GPUs only)" }, { AV_HWDEVICE_TYPE_AMF, "(AMD GPUs only)" },
+    };
+    size_t nHardware = 0;
+    size_t nSoftware = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const std::string& id = ids->second.s[i];
+        const std::string& hint = hints->second.s[i];
+        const AVCodec* c = avcodec_find_encoder_by_name(encoderOfShortName(id).c_str());
+        const bool marked = hint.find("Hardware encoder") != std::string::npos;
+        if (!isHardwareEncoder(c)) {
+            ++nSoftware;
+            if (marked) expect(false, id + " (software) has no hardware hint: \"" + hint + "\"");
+            continue;
+        }
+        ++nHardware;
+        expect(marked, id + " (hardware) has a hardware hint: \"" + hint + "\"");
+        expect(id == c->name, "the option ID " + id + " is its encoder name (" + c->name + ")");
+        const char* platform = nullptr;
+        for (int k = 0; const AVCodecHWConfig* config = avcodec_get_hw_config(c, k); ++k) {
+            for (const auto& pl : platforms) {
+                if (!platform && (pl.type == config->device_type)) platform = pl.platform;
+            }
+        }
+        if (platform) expect(hint.find(platform) != std::string::npos, id + " says " + platform);
+    }
+    expect(nSoftware > 0, std::to_string(nSoftware) + " software encoders have no hardware hint");
+    if (!nHardware) {
+        std::printf("  SKIP: no hardware encoder in this FFmpeg's Codec menu: the hardware hints are not checked\n");
+    }
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    std::printf(failures ? "  FAIL\n" : "  PASS\n");
+    return failures;
+}
+
 // The pixel formats that the encoder lists (avcodec_get_supported_config()), terminated by AV_PIX_FMT_NONE, or nullptr.
 const AVPixelFormat* supportedPixelFormatsOf(const AVCodec* c)
 {
@@ -12174,6 +12240,8 @@ main(int argc, char** argv)
             failures = testWriteFFmpegMissingEncoder(outFile);
         } else if (mode == "--hardware-encoders") {
             failures = testWriteFFmpegHardwareEncoders(outFile);
+        } else if (mode == "--encoder-platform-hints") {
+            failures = testWriteFFmpegEncoderPlatformHints();
         } else if (mode == "--hardware-fallback") {
             failures = testWriteFFmpegHardwareFallback(outFile);
         } else if (mode == "--videotoolbox") {

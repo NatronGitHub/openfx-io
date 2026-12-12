@@ -134,6 +134,7 @@ test-writeffmpeg-pixfmt-choice # WriteFFmpeg: the selected pixel format fits the
 test-writeffmpeg-selected-encoder # WriteFFmpeg encodes with the encoder selected in the Codec menu (#348)
 test-writeffmpeg-missing-encoder # WriteFFmpeg fails the render if the selected encoder is missing (#388)
 test-writeffmpeg-hardware-encoders # WriteFFmpeg: the hardware encoders of the Codec menu, by capability, at its end; a project with a missing one fails (#76)
+test-writeffmpeg-encoder-platform-hints # WriteFFmpeg: the hint of each hardware encoder of the Codec menu says where it works, a software one's does not (#660)
 test-writeffmpeg-hardware-fallback # WriteFFmpeg: a hardware encoder that does not open: the warning, Software Fallback on and off, the Hardware Encoders button (#76)
 test-writeffmpeg-videotoolbox # WriteFFmpeg: VideoToolbox round trips, PSNR bound, hardware or Apple's software encoder (#76; macOS only, skipped where neither opens)
 test-writeffmpeg-format-from-filename # WriteFFmpeg: the Format menu entry chosen from the output filename (#382)
@@ -806,6 +807,14 @@ not. The hardware entries must come after every other entry, so that the other i
 with a hardware encoder that this FFmpeg does not have (at an index past the end of the menu) must fail with an error
 that names it, and a project saved with mpeg4 at the index of the last entry must be encoded with mpeg4. The tests
 over the whole Codec menu (`codecMenuShortNames()`) leave the hardware encoders out, by the same capability flags.
+
+`test-writeffmpeg-encoder-platform-hints` (issue [#660](https://github.com/NatronGitHub/openfx-io/issues/660)) runs
+`ofx_render_test OUT --encoder-platform-hints`. It only describes WriteFFmpeg. The hint of each hardware encoder's
+Codec menu entry must start with "Hardware encoder" and, when one of its hw configs (`avcodec_get_hw_config()`) has the
+VideoToolbox, CUDA, QSV or AMF device type, name macOS, NVIDIA, Intel or AMD, so that a plug-in reference generated
+from one FFmpeg build says which entries depend on the platform. The option ID (what a project stores) must still be the
+encoder's name, and no software encoder's hint may say "Hardware encoder". Without a hardware encoder in the menu, a
+SKIP line says that the hardware part is not checked.
 
 `test-writeffmpeg-hardware-fallback` (issue [#76](https://github.com/NatronGitHub/openfx-io/issues/76)) runs
 `ofx_render_test OUT --hardware-fallback` with the hardware H.264, HEVC and ProRes encoders of the Codec menu, which it
