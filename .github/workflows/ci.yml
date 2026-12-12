@@ -51,6 +51,13 @@ name: Continuous Integration
 # unaffected. A label change starts no run (no "labeled" type), and a re-run keeps the labels its run started with:
 # label the PR before "gh pr ready", or the label takes effect on the next push, reopen or ready_for_review (gh pr ready
 # --undo, then gh pr ready).
+# ccache (linux, linux-sanitizers, windows): each job keeps its compiler cache (CCACHE_DIR, at most CCACHE_MAXSIZE) in
+# an actions/cache entry. Pushes, weekly and manual runs save it (a new entry per run: an entry can't be updated);
+# pull requests only restore it, the newest entry of the job (restore-keys), usually master's, as a PR's cache entries
+# are visible to that PR only and would evict the other caches (10 GB per repository; the older ccache entries, which
+# no run restores again, are the least recently used, so evicted first). The weekly and manual runs start from an
+# empty cache (FRESH_CACHES: a clean build with this week's toolchain), and save what they build. The build steps'
+# "ccache -s" shows the hit rate.
 on:
   workflow_dispatch: {}
   schedule:
@@ -62,13 +69,21 @@ on:
     paths-ignore:
       - LICENSE
       - README.md
+      - CONTRIBUTING.md
       - 'Documentation/**'
+      - tests/README.md
+      # the reference-host parity tests: a local pytest, which no job runs (tests/CMakeLists.txt)
+      - 'tests/nuke/**'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - LICENSE
       - README.md
+      - CONTRIBUTING.md
       - 'Documentation/**'
+      - tests/README.md
+      # the reference-host parity tests: a local pytest, which no job runs (tests/CMakeLists.txt)
+      - 'tests/nuke/**'
 
 permissions:
   contents: read
@@ -147,6 +162,9 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     env:
+      # the compiler cache (see "ccache" above): the Release build, and the Debug one in the weekly and manual runs
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
       # pkg-config directory of the FFmpeg to build against; empty: Ubuntu's (libavcodec-dev, ...: FFmpeg 8.0.1)
       FFMPEG_PKG_CONFIG_PATH: ""
       # OIIOText's default font (OpenImageIO's FreeMono, from fonts-freefont-ttf): OpenImageIO 2.5 only looks for fonts
@@ -207,7 +225,7 @@ jobs:
           sudo apt-get install -y cmake ninja-build bison flex libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
             libgl-dev libegl-dev libegl-mesa0 libgl1-mesa-dri liblcms2-dev libraw-dev libwebp-dev libtiff-dev libopenjp2-7-dev libpng-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg patchelf libexpat1-dev fonts-freefont-ttf \
-            python3-dev python3-nanobind nanobind-dev python3-numpy
+            python3-dev python3-nanobind nanobind-dev python3-numpy ccache
       - name: Configure a source archive (no .git, no submodules)
         # Like GitHub's source tarballs, git archive has no .git and empty submodule directories: the configure must
         # stop and say how to get the submodules without git (#224), not "git submodule update", which needs .git.
@@ -242,15 +260,27 @@ jobs:
           # with the patches of Natron's Linux SDK (see NATRON_SEEXPR_PATCHES)
           # shellcheck disable=SC2086 # SEEXPR_CMAKE_ARGS: a space-separated list
           .github/workflows/seexpr211_build.sh "$GITHUB_WORKSPACE/SeExprBuild" LinuxSDK $SEEXPR_CMAKE_ARGS
+      - name: Restore the compiler cache (ccache)
+        # (see "ccache" above)
+        if: env.FRESH_CACHES != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: .ccache
+          key: ccache-linux-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-linux-${{ runner.os }}-${{ runner.arch }}-
       - name: Build (release, C++17, CMake)
+        id: build
         run: |
+          ccache -z
           # IO_HOSTDEMO_TESTS: ctest renders every plug-in of the installed bundle with openfx's Python host, with
           # hostDemo's command line (io-hostdemo), with Ubuntu's Python
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME=$PWD/SeExprBuild \
             -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PKG_CONFIG_PATH" -DCMAKE_INSTALL_PREFIX=$PWD -DPLUGIN_INSTALLDIR=Bundle -DIO_HOSTDEMO_TESTS=ON \
             -DPython_EXECUTABLE=/usr/bin/python3 \
-            -DIO_TESTS_ACES_1_2_DOWNLOAD=${{ env.EXTRA_VARIANTS == 'true' && 'ON' || 'OFF' }} -DIO_TESTS_ASSETS_DIR="$RUNNER_TEMP/test-assets"
+            -DIO_TESTS_ACES_1_2_DOWNLOAD=${{ env.EXTRA_VARIANTS == 'true' && 'ON' || 'OFF' }} -DIO_TESTS_ASSETS_DIR="$RUNNER_TEMP/test-assets" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build -j"$(nproc)"
+          ccache -s
           # installs Bundle/IO.ofx.bundle
           cmake --install build
           # the V1 overlay draws with an OpenGL context (#575): both -glctx tests must be registered (CMake drops them,
@@ -292,10 +322,19 @@ jobs:
         run: |
           cmake -S . -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOFX_CXX_STANDARD=20 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME=$PWD/SeExprBuild \
             -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PKG_CONFIG_PATH" -DCMAKE_INSTALL_PREFIX=$PWD/build-debug-install -DPLUGIN_INSTALLDIR=Bundle \
-            -DIO_TESTS_ACES_1_2_DOWNLOAD=ON -DIO_TESTS_ASSETS_DIR="$RUNNER_TEMP/test-assets"
+            -DIO_TESTS_ACES_1_2_DOWNLOAD=ON -DIO_TESTS_ASSETS_DIR="$RUNNER_TEMP/test-assets" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-debug -j"$(nproc)"
+          ccache -s
           # installs build-debug-install/Bundle/IO.ofx.bundle, for io-load-installed (#309)
           cmake --install build-debug
+      - name: Save the compiler cache (ccache)
+        # (see "ccache" above; also after a failed build, whose objects the fix reuses)
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.build.outcome != 'skipped' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .ccache
+          key: ccache-linux-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Restore the field-coded H.264 test files
         id: cache-paff
         # (not by the weekly and manual runs, which make them again, with this week's toolchain: FRESH_CACHES)
@@ -405,6 +444,10 @@ jobs:
     env:
       # OIIOText's default font (see the "linux" job)
       OPENIMAGEIO_FONTS: /usr/share/fonts/truetype/freefont
+      # the compiler cache (see "ccache" above): larger than linux's, since the test programs are built once per
+      # sanitizer
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
     defaults:
       run:
         shell: bash -eo pipefail {0}
@@ -422,13 +465,31 @@ jobs:
           # fonts-freefont-ttf: OIIOText's default font (test-ofx14-scan-asan renders it), as in the "linux" job
           sudo apt-get install -y cmake ninja-build libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
             libgl-dev libegl-dev liblcms2-dev libraw-dev libpng-dev libavcodec-dev libavformat-dev libavutil-dev \
-            libswscale-dev libexpat1-dev ffmpeg fonts-freefont-ttf
+            libswscale-dev libexpat1-dev ffmpeg fonts-freefont-ttf ccache
+      - name: Restore the compiler cache (ccache)
+        # (see "ccache" above)
+        if: env.FRESH_CACHES != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: .ccache
+          key: ccache-linux-sanitizers-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-linux-sanitizers-${{ runner.os }}-${{ runner.arch }}-
       - name: Build (C++17, CMake, IO_TESTS_SANITIZERS)
+        id: build
         run: |
+          ccache -z
           # OFX_IO_REQUIRE_ALL: a missing library fails here, instead of silently dropping its sanitizer tests
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DOFX_IO_WITH_SEEXPR=OFF \
-            -DIO_TESTS_SANITIZERS=ON
+            -DIO_TESTS_SANITIZERS=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build -j"$(nproc)"
+          ccache -s
+      - name: Save the compiler cache (ccache)
+        # (see "ccache" above; also after a failed build, whose objects the fix reuses)
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.build.outcome != 'skipped' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .ccache
+          key: ccache-linux-sanitizers-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Sanitizer tests
         run: |
           # ThreadSanitizer's shadow memory needs at most 28 bits of mmap randomization: the runners' kernels may use
@@ -876,6 +937,10 @@ jobs:
       # has no hap encoder (no libsnappy)
       FFMPEG_READ_TEST_STRICT: 1
       FFMPEG_READ_TEST_EXPECTED_SKIPS: '^no hap encoder'
+      # the compiler cache (see "ccache" above; MSYS2's native ccache reads this Windows path): the Release build, and
+      # the Debug one in the weekly and manual runs
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
     defaults:
       run:
         shell: msys2 {0}
@@ -912,17 +977,29 @@ jobs:
           pacboy: >-
             cc:p pkgconf:p python:p python-numpy:p nanobind:p cmake:p ninja:p
             openimageio:p opencolorio:p openexr:p libraw:p ffmpeg:p seexpr:p libpng:p lcms2:p fmt:p expat:p
-            gdb:p
+            gdb:p ccache:p
+      - name: Restore the compiler cache (ccache)
+        # (see "ccache" above)
+        if: env.FRESH_CACHES != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: .ccache
+          key: ccache-windows-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-windows-${{ runner.os }}-${{ runner.arch }}-
       - name: Build (release, C++17, CMake)
+        id: build
         run: |
+          ccache -z
           # cmake.exe is a native program: pass Windows paths
           ffpc=; [ -z "$FFMPEG_PKG_CONFIG_PATH" ] || ffpc="$(cygpath -m "$FFMPEG_PKG_CONFIG_PATH")"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON \
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$ffpc" \
             -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD")" -DPLUGIN_INSTALLDIR=Bundle -DIO_HOSTDEMO_TESTS=ON \
             -DPython_EXECUTABLE="$(cygpath -m "$MINGW_PREFIX/bin/python.exe")" \
-            -DIO_TESTS_ACES_1_2_DOWNLOAD=${{ env.EXTRA_VARIANTS == 'true' && 'ON' || 'OFF' }} -DIO_TESTS_ASSETS_DIR="$(cygpath -m "$RUNNER_TEMP/test-assets")"
+            -DIO_TESTS_ACES_1_2_DOWNLOAD=${{ env.EXTRA_VARIANTS == 'true' && 'ON' || 'OFF' }} -DIO_TESTS_ASSETS_DIR="$(cygpath -m "$RUNNER_TEMP/test-assets")" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build -j"$(nproc)"
+          ccache -s
           # installs Bundle/IO.ofx.bundle
           cmake --install build
       - name: Build (debug, C++20, CMake)
@@ -931,8 +1008,17 @@ jobs:
           ffpc=; [ -z "$FFMPEG_PKG_CONFIG_PATH" ] || ffpc="$(cygpath -m "$FFMPEG_PKG_CONFIG_PATH")"
           cmake -S . -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOFX_CXX_STANDARD=20 -DOFX_IO_REQUIRE_ALL=ON \
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$ffpc" \
-            -DIO_TESTS_ACES_1_2_DOWNLOAD=ON -DIO_TESTS_ASSETS_DIR="$(cygpath -m "$RUNNER_TEMP/test-assets")"
+            -DIO_TESTS_ACES_1_2_DOWNLOAD=ON -DIO_TESTS_ASSETS_DIR="$(cygpath -m "$RUNNER_TEMP/test-assets")" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-debug -j"$(nproc)"
+          ccache -s
+      - name: Save the compiler cache (ccache)
+        # (see "ccache" above; also after a failed build, whose objects the fix reuses)
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.build.outcome != 'skipped' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .ccache
+          key: ccache-windows-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Restore the field-coded H.264 test files
         id: cache-paff
         # (not by the weekly and manual runs, which make them again, with this week's toolchain: FRESH_CACHES)
