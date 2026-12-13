@@ -188,10 +188,12 @@ jobs:
       OPENIMAGEIO_FONTS: /usr/share/fonts/truetype/freefont
       # seexpr211_build.sh's extra CMake arguments (part of the SeExpr cache key): none
       SEEXPR_CMAKE_ARGS: ""
-      # test-ffmpeg-read-* (tests/run_ffmpeg_read_test.sh) fails on a skipped section (#198), except this one: the FFV1 encoder
-      # of Ubuntu's FFmpeg 8.0.1 writes bgr0 instead of Bayer
+      # test-ffmpeg-read-* (tests/run_ffmpeg_read_test.sh) fails on a skipped section (#198), except these: the FFV1
+      # encoder of Ubuntu's FFmpeg 8.0.1 writes bgr0 instead of Bayer, and Ubuntu's x265 has no alpha (ENABLE_ALPHA), so
+      # test-ffmpeg-read-hevc-alpha has no encoder (#642): only with libx265's own refusal in its list of tried
+      # encoders, so that a libx265 with alpha that fails is not a skip
       FFMPEG_READ_TEST_STRICT: 1
-      FFMPEG_READ_TEST_EXPECTED_SKIPS: '^ffv1 wrote .*, not bayer_rggb16le$'
+      FFMPEG_READ_TEST_EXPECTED_SKIPS: '^(ffv1 wrote .*, not bayer_rggb16le$|no HEVC encoder of the ffmpeg CLI writes an alpha layer .*: tried (.*; )?libx265 \([^)]*\): [^;]*does not support alpha layer encoding)'
       # linuxCheckBundle.sh's symbol version limits: this build uses Ubuntu's libraries, so none (99). A Rocky Linux 9
       # build would use the defaults (EL9's limits).
       OFX_ABI_GLIBC: 99
@@ -669,9 +671,10 @@ jobs:
       # the options and version of MacPorts' ffmpeg8 (hap: libsnappy; FFV1 Bayer: bgr0, as Ubuntu's FFmpeg 8.0.1) or
       # on the runner (VideoToolbox's HEVC encoder, which a virtual machine may not have). Seen in run 47161292282:
       # the hap and FFV1 Bayer skips (and libx265's 8-bit one, fixed by x265 +highdepth, #587); the
-      # VideoToolbox ones depend on the runner.
+      # VideoToolbox ones depend on the runner, as test-ffmpeg-read-hevc-alpha's (#642; only with libx265's own refusal,
+      # as in the linux job: ffmpeg8's x265 has no alpha).
       FFMPEG_READ_TEST_STRICT: 1
-      FFMPEG_READ_TEST_EXPECTED_SKIPS: '^(no hap encoder|ffv1 wrote .*, not bayer_rggb16le$|no hevc_videotoolbox encoder|the ffmpeg CLI could not encode .* with hevc_videotoolbox:|hevc_videotoolbox wrote )'
+      FFMPEG_READ_TEST_EXPECTED_SKIPS: '^(no hap encoder|ffv1 wrote .*, not bayer_rggb16le$|no hevc_videotoolbox encoder|the ffmpeg CLI could not encode .* with hevc_videotoolbox:|hevc_videotoolbox wrote |no HEVC encoder of the ffmpeg CLI writes an alpha layer .*: tried (.*; )?libx265 \([^)]*\): [^;]*does not support alpha layer encoding)'
       # test-ffmpeg-read-dnxhr-10bit (#266): ffmpeg8's C 10-bit IDCT, which arm64 runs, decodes 10-bit DNxHR white to
       # 0 (Natron's FFmpeg is patched): an expected failure, which must happen (an unexpected pass fails the run)
       FFMPEG_READ_TEST_EXPECTED_XFAILS: dnxhr-10bit-white
@@ -1000,9 +1003,10 @@ jobs:
       # pkg-config directory of the FFmpeg to build against (an MSYS2 path); empty: MSYS2's (ffmpeg:p)
       FFMPEG_PKG_CONFIG_PATH: ""
       # test-ffmpeg-read-* (tests/run_ffmpeg_read_test.sh) fails on a skipped section (#198), except this one: MSYS2's FFmpeg
-      # has no hap encoder (no libsnappy)
+      # has no hap encoder (no libsnappy), and its x265 has no alpha (ENABLE_ALPHA), so test-ffmpeg-read-hevc-alpha has
+      # no encoder (#642; only with libx265's own refusal, as in the linux job)
       FFMPEG_READ_TEST_STRICT: 1
-      FFMPEG_READ_TEST_EXPECTED_SKIPS: '^no hap encoder'
+      FFMPEG_READ_TEST_EXPECTED_SKIPS: '^(no hap encoder|no HEVC encoder of the ffmpeg CLI writes an alpha layer .*: tried (.*; )?libx265 \([^)]*\): [^;]*does not support alpha layer encoding)'
       # the compiler cache (see "ccache" above; MSYS2's native ccache reads this Windows path): the Release build, and
       # the Debug one in the weekly and manual runs
       CCACHE_DIR: ${{ github.workspace }}/.ccache

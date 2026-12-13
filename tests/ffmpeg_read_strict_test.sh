@@ -10,9 +10,12 @@
 #     pattern that matches only one reason (the harness's) fails the others;
 #   - an invalid FFMPEG_READ_TEST_EXPECTED_SKIPS is an error (exit status 2), reported once;
 #   - each part (run_ffmpeg_read_test.sh PART, the ctest tests test-ffmpeg-read-PART, names [a-z0-9-]+ as CMake reads
-#     them) passes, and together they skip as many sections as the whole run: every section that skips here (all but
-#     the checks that need no clip) is in one part, and only one (outside the parts, it would run in each of them,
-#     and a part whose name CMake would not read would not run); an unknown part is an error (exit status 2).
+#     them) passes (hevc-alpha, whose only check skips, exits with status 77, a ctest skip), and together they skip
+#     as many sections as the whole run: every section that skips here (all but the checks that need no clip) is in
+#     one part, and only one (outside the parts, it would run in each of them, and a part whose name CMake would not
+#     read would not run); an unknown part is an error (exit status 2);
+#   - hevc-alpha with FFMPEG_READ_TEST_STRICT=1 fails (exit status 1, not 77) unless FFMPEG_READ_TEST_EXPECTED_SKIPS
+#     matches its reason, and then exits with status 77 (#642).
 # FFMPEG_READ_TEST_BIN is a stub: it exits with status 77 on the AV1 clip, and passes the checks that need no clip
 # (FFmpegFile::isImageFile()).
 # The expected failures (XFAIL): the stubs also have a dnxhd encoder, which makes only the clip of the 10-bit DNxHR
@@ -30,9 +33,9 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 # the sections of run_ffmpeg_read_test.sh today (the VideoToolbox one only runs on macOS); raise it with new sections
-MIN_SKIPS=269
+MIN_SKIPS=270
 if [ "$(uname -s)" = Darwin ]; then
-    MIN_SKIPS=270
+    MIN_SKIPS=271
 fi
 
 mkdir "$work/bin"
@@ -150,7 +153,11 @@ fi
 parts=$(sed -n 's/^if part \([a-z0-9-][a-z0-9-]*\); then$/\1/p' "$here/run_ffmpeg_read_test.sh")
 total=0
 for p in $parts; do
-    if run "part-$p" 0 -- "$p"; then
+    # a part whose check can not run at all exits with status 77, a ctest skip: hevc-alpha, without an HEVC encoder
+    # that writes an alpha layer (#642)
+    expected=0
+    [ "$p" != hevc-alpha ] || expected=77
+    if run "part-$p" "$expected" -- "$p"; then
         total=$((total + $(count '^SKIPPED: ' "part-$p")))
     fi
 done
@@ -159,6 +166,14 @@ if [ -z "$parts" ] || [ "$total" -ne "$(count '^SKIPPED: ' default)" ]; then
     rc=1
 else
     echo "PASS: parts: $(echo "$parts" | wc -l | tr -d ' ') parts, $total sections not run, as in the whole run"
+fi
+# hevc-alpha in strict mode (#642): its skip fails the part unless it is expected, and an expected one is a ctest skip
+if run part-hevc-alpha-strict 1 FFMPEG_READ_TEST_STRICT=1 -- hevc-alpha; then
+    echo "PASS: part-hevc-alpha-strict: an unexpected skip fails the part (exit status 1)"
+fi
+if run part-hevc-alpha-expected 77 FFMPEG_READ_TEST_STRICT=1 \
+    'FFMPEG_READ_TEST_EXPECTED_SKIPS=^no HEVC encoder of the ffmpeg CLI writes an alpha layer' -- hevc-alpha; then
+    echo "PASS: part-hevc-alpha-expected: an expected skip exits with status 77 (a ctest skip)"
 fi
 # the expected failures: run_xfail NAME EXPECTED_STATUS LINE [VAR=VALUE...]: the part dnxhr-10bit must exit with
 # EXPECTED_STATUS, with LINE (an extended regular expression, empty: no XFAIL, XPASS or unexpected-XFAIL line)

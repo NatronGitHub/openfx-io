@@ -3538,6 +3538,7 @@ decodesWithoutAlpha(const AVCodecParameters* written,
     bool noAlpha = false;
     if (ctx) {
         ctx->thread_count = 1;
+        ctx->get_format = FFmpeg::firstSoftwarePixelFormat; // (as ReadFFmpeg's decoders: the format with alpha, #642)
         AVFrame* frame = av_frame_alloc();
         if (frame && (avcodec_parameters_to_context(ctx, written) >= 0) && (avcodec_open2(ctx, decoder, nullptr) >= 0)
             && (avcodec_send_packet(ctx, pkt) >= 0)) {

@@ -1921,12 +1921,11 @@ It also passes when built with `-O3 -ffast-math` and with `-fsanitize=undefined,
 
 `run_ffmpeg_read_test.sh` groups its sections into parts (its `if part NAME; then` blocks), each a ctest test,
 `test-ffmpeg-read-NAME` (`containers`, `intra-refresh`, `damaged`, `damaged-runs-mkv`, `damaged-runs-other`, `misc`,
-`paff`, `dnxhr-10bit`, `formats`; tests/CMakeLists.txt reads the names, `[a-z0-9-]+`, from the script), from about
-10 s (`formats`)
-to 3.5 minutes (`intra-refresh`) on a recent Mac. Each part makes its own clips in its own temporary directory, so
-they run in parallel under `ctest -j` (CI runs ctest with one job per core); the other tests share a `RESOURCE_LOCK`
-and still run one at a time, since several of them write the same files. `run_ffmpeg_read_test.sh PART` runs one
-part, and without an argument every part.
+`paff`, `dnxhr-10bit`, `formats`, `hevc-alpha`; tests/CMakeLists.txt reads the names, `[a-z0-9-]+`, from the script),
+from a few seconds (`hevc-alpha`) to 3.5 minutes (`intra-refresh`) on a recent Mac. Each part makes its own clips
+in its own temporary directory, so they run in parallel under `ctest -j` (CI runs ctest with one job per core); the
+other tests share a `RESOURCE_LOCK` and still run one at a time, since several of them write the same files.
+`run_ffmpeg_read_test.sh PART` runs one part, and without an argument every part.
 
 `ffmpeg_read_test.cpp` links `FFmpeg/FFmpegFile.cpp` directly (plus `ofx_stubs.cpp`
 for the one Support symbol it references, `OFX::MultiThread::getNumCPUs`). It
@@ -1977,8 +1976,15 @@ and otherwise RGB with the warning that the alpha is read as opaque, and a `SKIP
 checked); an opaque VP9 clip with the `alpha_mode` tag must give RGB and that warning. `--warning TEXT` checks that
 the warning of the file (`FFmpegFile::getWarning()`, ReadFFmpeg's persistent warning) contains TEXT, and
 `--no-warning` that there is none.
-HEVC with an alpha layer is only checked on macOS (`test-writeffmpeg-videotoolbox`): libx265 encodes alpha only when
-x265 is built with `ENABLE_ALPHA`, which none of the CI platforms' x265 is (Ubuntu, MSYS2 and MacPorts).
+HEVC with an alpha layer (issue #642) is `test-ffmpeg-read-hevc-alpha`: the half-transparent clip in MOV, made by the
+first HEVC encoder of the ffmpeg CLI that writes an alpha layer, must give RGBA with its alpha, also in an out-of-order
+decode, and no warning. libx265 writes one only when x265 is built with `ENABLE_ALPHA`, and hevc_videotoolbox only on
+a Mac's hardware. The test runs on real Macs and wherever x265 has `ENABLE_ALPHA`, and is skipped elsewhere (exit
+status 77, a ctest skip, with the reason in its `SKIPPED:` line): today, in every CI job, since the x265 of Ubuntu,
+MSYS2 and MacPorts has no alpha, the macOS runners are virtual machines, and the jobs on Natron's SDKs don't run it.
+Their strict mode expects the skip only with libx265's own refusal in the list of tried encoders. A strict step in
+`linux-natron` and `macos-natron`, once the SDKs' x265 has alpha, is tracked in
+[Natron#2933](https://github.com/NatronGitHub/Natron/issues/2933).
 `--min-sample V` checks that no color sample of the first frame is below V (0-255 scale); if some are, the harness
 decodes that frame again with libavcodec alone, and exits with status 3 instead of 1 if the decoder itself gives
 samples below V, and at least as many as the reader (a bug of the linked libavcodec, to which the reader adds

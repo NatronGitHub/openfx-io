@@ -67,6 +67,30 @@ namespace FFmpeg {
         return (av_opt_get_array_size(obj, kLayers, AV_OPT_SEARCH_CHILDREN, &layers) >= 0) ? layers : 0u;
     }
 
+    // A decoder offers the pixel formats that it can output to its get_format callback (FFmpeg n9.1
+    // libavcodec/avcodec.h:750-774), in its own order. The HEVC decoder lists its hardware formats first, then the
+    // format with alpha of a stream with an alpha layer before the format of its base layer (n8.0.1
+    // libavcodec/hevc/hevcdec.c:714-716, n9.1 :737-739), and decodes the alpha layer only if that format is chosen
+    // (setup_multilayer(), n8.0.1 hevcdec.c:479-489). The ffmpeg CLI takes the first software format (n9.1
+    // fftools/ffmpeg_dec.c:1313-1376), and so does the default callback from FFmpeg 9.0 (n9.1
+    // libavcodec/decode.c:1054-1060), but FFmpeg 8's default takes the last one when it is a software format (n8.0.1
+    // libavcodec/decode.c:1007-1012, n8.1 :1015-1020): the base layer's, so the alpha was dropped (#642). Without a
+    // software format (the reader sets no hardware device), the default callback chooses. No codec is named: the
+    // choice follows the decoder's order.
+    AVPixelFormat
+    firstSoftwarePixelFormat(AVCodecContext* decoder,
+                             const AVPixelFormat* formats)
+    {
+        for (const AVPixelFormat* f = formats; f && (*f != AV_PIX_FMT_NONE); ++f) {
+            const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(*f);
+            if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+                return *f;
+            }
+        }
+
+        return avcodec_default_get_format(decoder, formats);
+    }
+
     int
     pixelFormatBPP(const AVPixelFormat pixelFormat)
     {

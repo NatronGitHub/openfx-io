@@ -129,6 +129,8 @@
 #     PNG gray and rgb24 give RGB. Opaque pal8 (PNG in MOV, raw in MOV and AVI) must give its colors with an
 #     alpha of 255, also after seeks (AVI and MOV give the palette only with the first packet). VP8 and VP9 with
 #     alpha in WebM (#642) give RGBA with their alpha where the libvpx decoders are, else RGB and a warning.
+#   * HEVC with an alpha layer (part hevc-alpha, #642): a half-transparent clip, made by the first HEVC encoder of the
+#     ffmpeg CLI that writes an alpha layer, must give RGBA with its alpha; without such an encoder, it is skipped.
 # Clips whose encoder is not available in the ffmpeg CLI are skipped (a "SKIPPED: " line; the last line gives their
 # number).
 #
@@ -153,7 +155,8 @@
 #   FFMPEG_READ_TEST_BIN=path  the harness (required): ctest -R '^test-ffmpeg-read-' sets it to the CMake build's
 #                              ffmpeg_read_test; by hand, e.g. FFMPEG_READ_TEST_BIN=build/tests/ffmpeg_read_test
 #
-# Exit status: 0 = all passed, 2 = usage error, other = a failure was detected.
+# Exit status: 0 = all passed, 2 = usage error, 77 = the only check of a part run alone (hevc-alpha) was skipped (a
+# ctest skip), other = a failure was detected.
 set -euo pipefail
 
 only_part="${1:-}"
@@ -199,6 +202,8 @@ fi
 # test: in CI, tests/ctest_skips.sh lists these lines (#309), and FFMPEG_READ_TEST_STRICT=1 fails on the unexpected
 # ones (count_skip).
 nskipped=0
+# set by a part whose only check is skipped: a run of that part alone then exits with status 77 (see the end)
+partSkipped=0
 skip() {
     echo "SKIPPED: $*"
     count_skip "$*"
@@ -2947,7 +2952,9 @@ check_colorspace() {
 check_info() {
     local name="$1" key="$2" expected="$3" got
     # shellcheck disable=SC2086
-    got="$("$bin" "$tmp/$name" --open-only ${FFMPEG_READ_TEST_ARGS:-} 2>/dev/null | tr -d '\r' | sed -n "s/.* $key=\([^ ]*\).*/\1/p")"
+    # (|| true: under set -e, a harness that fails, e.g. with status 77, would end the script; got is then checked)
+    got="$("$bin" "$tmp/$name" --open-only ${FFMPEG_READ_TEST_ARGS:-} 2>/dev/null | tr -d '\r' |
+        sed -n "s/.* $key=\([^ ]*\).*/\1/p")" || true
     if [ "$got" = "$expected" ]; then
         echo "PASS"
     else
@@ -3202,6 +3209,80 @@ check_alpha palette_raw.mov "Palette: raw pal8 in MOV (palette in the first pack
     --alpha 255 --rgb 48,128,192,0.1 --order 6,1,4,2,5,3,1
 check_alpha palette_raw.avi "Palette: raw pal8 (DIB) in AVI (palette in the first packet only, #375), out of order" opaque pal8 rawvideo pal8 \
     --alpha 255 --rgb 48,128,192,0.1 --order 6,1,4,2,5,3,1
+fi
+
+if part hevc-alpha; then
+# HEVC with an alpha layer (#642), in MOV: the half-transparent clip of check_alpha (red, the left half transparent),
+# 6 frames, encoded by the first HEVC encoder of the ffmpeg CLI that writes an alpha layer. The alpha is an auxiliary
+# layer of the stream, whose parameters (ffprobe) are those of its base layer (yuv420p); the decoder outputs a format
+# with alpha only when it is chosen (FFmpeg 8's default get_format() does not). The reader must give RGBA with that
+# alpha (mean 127.5; hevc_videotoolbox's decodes to 0 and 254, 127.0), also after seeks (--order), and no warning.
+# The encoders are those that FFmpeg lists for HEVC (the "encoders:" of its hevc codec), each tried with the first
+# pixel format with alpha that it supports (2 or 4 components: about AV_PIX_FMT_FLAG_ALPHA, which the CLI doesn't
+# print; a format without alpha would fail the alpha check below).
+# libx265 opens with one only if x265 was built with ENABLE_ALPHA, which Ubuntu's and MSYS2's packages are not; a
+# virtual machine's hevc_videotoolbox (the macOS runners) writes no alpha layer and gives no error, so the clip's
+# alpha is checked with the ffmpeg CLI before the reader reads it. Without such an encoder, the part is skipped
+# (exit status 77, a ctest skip).
+echo "== Alpha: HEVC with an alpha layer in MOV =="
+hevcAlphaSource="color=c=red:s=64x48:r=24:d=0.25,format=rgba,geq=r=255:g=0:b=0:a='if(lt(X,32),0,255)'"
+hevcAlphaTried=""
+hevcAlphaClip=""
+hevcEncoders="$(ffmpeg -hide_banner -codecs 2>/dev/null |
+    sed -n 's/^ [D.]EV[^ ]* hevc .*(encoders: \([^)]*\)).*/\1/p')" || true
+alphaFormats=" $(ffmpeg -hide_banner -pix_fmts 2>/dev/null | awk '$3 == 2 || $3 == 4 { printf "%s ", $2 }')" || true
+for enc in $hevcEncoders; do
+    encHelp="$(ffmpeg -hide_banner -h "encoder=$enc" 2>/dev/null)" || continue
+    fmt=""
+    for f in $(sed -n 's/^ *Supported pixel formats: //p' <<<"$encHelp"); do
+        if [[ "$alphaFormats" == *" $f "* ]]; then
+            fmt="$f"
+            break
+        fi
+    done
+    [ -n "$fmt" ] || continue
+    encArgs=()
+    # hevc_videotoolbox writes the alpha layer only with alpha_quality > 0 (default 0; libavcodec/videotoolboxenc.c:595
+    # in n9.1): no generic option or capability says so, so an encoder that has this option gets it
+    if grep -q '^ *-alpha_quality ' <<<"$encHelp"; then
+        encArgs=(-alpha_quality 1)
+    fi
+    clip="$tmp/alpha_hevc_$enc.mov"
+    if ! ffmpeg -y -loglevel error -f lavfi -i "$hevcAlphaSource" \
+        -c:v "$enc" ${encArgs[@]+"${encArgs[@]}"} -pix_fmt "$fmt" -tag:v hvc1 -an "$clip" 2>"$clip.log"; then
+        hevcAlphaTried="$hevcAlphaTried; $enc ($fmt): $(head -1 "$clip.log")"
+        continue
+    fi
+    # the alpha of its first frame, decoded by the ffmpeg CLI (which chooses the format with alpha): transparent pixels
+    if ! ffmpeg -y -loglevel error -i "$clip" -frames:v 1 -vf alphaextract -pix_fmt gray -f rawvideo "$clip.alpha" \
+        2>"$clip.log"; then
+        hevcAlphaTried="$hevcAlphaTried; $enc ($fmt): the ffmpeg CLI could not decode its alpha: $(head -1 "$clip.log")"
+        continue
+    fi
+    if od -An -tu1 -v "$clip.alpha" | awk '{ for (i = 1; i <= NF; ++i) if ($i < 128) n++ } END { exit !(n > 0) }'; then
+        hevcAlphaClip="$clip"
+        echo "encoder: $enc, pixel format $fmt"
+        break
+    fi
+    hevcAlphaTried="$hevcAlphaTried; $enc ($fmt): wrote no alpha layer"
+done
+if [ -z "$hevcAlphaClip" ]; then
+    # (CI's FFMPEG_READ_TEST_EXPECTED_SKIPS match this reason with libx265's own refusal in the tried list)
+    reason="no HEVC encoder of the ffmpeg CLI writes an alpha layer (libx265 needs an x265 built with ENABLE_ALPHA)"
+    skip "$reason${hevcAlphaTried:+: tried${hevcAlphaTried#;}}"
+    partSkipped=1
+else
+    # shellcheck disable=SC2086
+    "$bin" "$hevcAlphaClip" --alpha 127.5,1 --no-warning --order 6,1,4,2,5,3,1 ${FFMPEG_READ_TEST_ARGS:-} || rc=1
+fi
+fi
+
+# A run of one part whose check was skipped (partSkipped) exits with status 77, which ctest reports as a skip
+# (SKIP_RETURN_CODE in tests/CMakeLists.txt), unless something failed (with FFMPEG_READ_TEST_STRICT=1, an
+# unexpected skip fails)
+if [ "$rc" -eq 0 ] && [ -n "$only_part" ] && [ "$partSkipped" = 1 ]; then
+    echo "PART $only_part SKIPPED ($nskipped sections not run)"
+    exit 77
 fi
 
 if [ "$rc" -eq 0 ]; then
