@@ -84,6 +84,7 @@
 #include "dng_writer.h"
 #include "ofx_test_host.h"
 #include "ofxsCoords.h"
+#include "ofxsMacros.h"
 
 #include <OpenImageIO/imageio.h>
 #ifdef HAVE_OPENEXR
@@ -139,6 +140,15 @@ selected(const std::string& title)
     const char* only = std::getenv("READER_WINDOW_ONLY");
 
     return !only || title.find(only) != std::string::npos;
+}
+
+// Whether the environment variable name is "1".
+bool
+envIsOne(const char* name)
+{
+    const char* value = std::getenv(name);
+
+    return value && !std::strcmp(value, "1");
 }
 
 std::string
@@ -2448,20 +2458,39 @@ writeDDS(const std::string& path,
 
 } // namespace
 
+// ReadOIIO's OpenImageIO open config with its default params: keep in sync with ReadOIIOPlugin::getConfig()'s
+// defaults
+void
+setReadOIIODefaultConfig(OIIO::ImageSpec* s,
+                         int autoBright)
+{
+    s->attribute("oiio:UnassociatedAlpha", 1);
+    s->attribute("raw:adjust_maximum_thr", 0.f);
+    s->attribute("raw:ColorSpace", "sRGB");
+    s->attribute("raw:use_camera_matrix", 1);
+    s->attribute("raw:Demosaic", "AHD");
+    if (autoBright) {
+        s->attribute("raw:auto_bright", 1);
+    }
+}
+
 // ReadOIIO, the reduced resolutions that the JPEG, JPEG 2000, HTJ2K and RAW decoders make, and the MIP levels of an
 // untiled DDS file (#73). ReadOIIO opens files with the oiio:ReducedResolutions hint, with which an OpenImageIO with
 // Natron's patches (NatronGitHub/Natron#2622, #632) reports the decoded resolutions as MIP levels of an untiled file;
 // others ignore it (a NOTE line says so; $READER_WINDOW_REQUIRE_REDUCED=1 makes it a failure, for the jobs that build
-// against Natron's SDKs). At the render scale 1/2^L, the output is the level m that OpenImageIO gives (the largest
-// m <= L whose size is exactly level 0's divided by 2^m: none for an odd size, the largest exact one for 60x44), read
-// with OpenImageIO with the hint and ReadOIIO's open config, and halved L - m times; m = 0 without the patch (except
-// for DDS, whose levels are stored). Where m > 0, the output differs from level 0 halved L times (the decoders'
-// filters are not a 2x2 box, and the samples of a JPEG 2000 level are on the full-resolution pixels 2^m k, not in the
-// middle of the boxes; those of RAW's half-size level are Bayer quads, R and B half a full-resolution pixel off), but
-// stays close to it: the tolerance is that shift times the image's gradient, plus 2/255. The mean brightness at scale
-// 1/2 is that of scale 1 (within the same shift), also for flat DNG files, without and with Auto Bright (which LibRaw
-// computes on the image it processes). At scale 1, the output is the file read without the hint. The files are RGB
-// (8-bit, a 16-bit CFA DNG), read Opaque, with an identity OCIO conversion (x1 to x1 of swap.ocio).
+// against Natron's SDKs). At the render scale 1/2^L, the output is the level m that OpenImageIO gives (the largest m <=
+// L whose size is exactly level 0's divided by 2^m: none for an odd size, the largest exact one for 60x44), read with
+// OpenImageIO with the hint and ReadOIIO's open config, and halved L - m times; m = 0 without the patch (except for
+// DDS, whose levels are stored). The samples of a JPEG 2000 level are on the full-resolution pixels 2^m k, the top-left
+// pixel of each box (#647): the output is the level interpolated bilinearly at the middle of the boxes (the nearest
+// sample at the edges), then halved. RAW's half-size level is read too: with a stock LibRaw, its R and B are half a
+// full-resolution pixel off (Bayer quads) before the colour matrix mixes them, which the tolerance allows for on these
+// gradients (test-reader-window-raw-fringes checks the edges). Where m > 0, the output differs from level 0 halved L
+// times (the decoders' filters are not a 2x2 box), but on these linear gradients it is within 2/255 of it, except on
+// the edge pixels of the output (the decoders' extension at the edges, and the nearest sample): there, within 2/255
+// plus the shift of the level's samples times the image's gradient. The mean brightness at scale 1/2 is that of scale
+// 1, also for flat DNG files, without and with Auto Bright. At scale 1, the output is the file read without the hint.
+// The files are RGB (8-bit, a 16-bit CFA DNG), read Opaque, with an identity OCIO conversion (x1 to x1 of swap.ocio).
 void
 testReducedResolutions(OfxPlugin* p,
                        const std::string& dir)
@@ -2471,7 +2500,7 @@ testReducedResolutions(OfxPlugin* p,
         return;
     }
     std::printf("==== %s (#73) ====\n", title.c_str());
-    const bool requireReduced = std::getenv("READER_WINDOW_REQUIRE_REDUCED") && (std::string(std::getenv("READER_WINDOW_REQUIRE_REDUCED")) == "1");
+    const bool requireReduced = envIsOne("READER_WINDOW_REQUIRE_REDUCED");
     enum class Siting {
         eBox,
         eEven,
@@ -2490,8 +2519,9 @@ testReducedResolutions(OfxPlugin* p,
         const char* compression = nullptr; // the Compression attribute
         // where the samples of level m are, in full-resolution pixels from the middle of their 2^m boxes:
         // eBox, there (JPEG, and our box-mean DDS levels); eEven, on the pixels 2^m k, (2^m - 1) / 2 towards the
-        // box's first pixel (JPEG 2000's low-pass); eCFA, half a pixel off it on either side for R and B (each pixel
-        // of RAW's half-size level is a 2x2 Bayer quad, R at its top left, B at its bottom right)
+        // box's first pixel (JPEG 2000's low-pass, which ReadOIIO interpolates at the middle); eCFA, half a pixel off
+        // it on either side for R and B (each pixel of RAW's half-size level is a 2x2 Bayer quad, R at its top left, B
+        // at its bottom right, with a stock LibRaw; in the middle with the half-size centring patch)
         Siting siting = Siting::eBox;
         bool decoded = true; // the levels are decoded with the hint (not stored)
         int autoBright = 0; // ReadOIIO's Auto Bright param (RAW)
@@ -2555,18 +2585,11 @@ testReducedResolutions(OfxPlugin* p,
 
             continue;
         }
-        // ReadOIIO's open config with its default params: keep in sync with ReadOIIOPlugin::getConfig()'s defaults
-        // (the RAW params change the image, so a drift fails compareMip); config has the hint, plain hasn't
+        // ReadOIIO's open config with its default params (the RAW params change the image, so a drift fails
+        // compareMip); config has the hint, plain hasn't
         OIIO::ImageSpec config, plain;
         for (OIIO::ImageSpec* s : { &config, &plain }) {
-            s->attribute("oiio:UnassociatedAlpha", 1);
-            s->attribute("raw:adjust_maximum_thr", 0.f);
-            s->attribute("raw:ColorSpace", "sRGB");
-            s->attribute("raw:use_camera_matrix", 1);
-            s->attribute("raw:Demosaic", "AHD");
-            if (c.autoBright) {
-                s->attribute("raw:auto_bright", 1);
-            }
+            setReadOIIODefaultConfig(s, c.autoBright);
         }
         config.attribute("oiio:ReducedResolutions", 1);
         // the pixels of each level that OpenImageIO gives with the hint (levels[0]: the file read without it), and
@@ -2634,11 +2657,21 @@ testReducedResolutions(OfxPlugin* p,
             const auto pixelOf = [&](int level, int i, int j, int k) {
                 return (double)levels[level][((size_t)j * sizes[level].first + i) * 3 + k];
             };
-            // the expected image: level m, halved L - m times; and level 0 halved L times
+            // a pixel of level m at the middle of its box: for JPEG 2000, interpolated bilinearly between the samples
+            // of the level at (i + o, j + o) from the top left, o = (1 - 2^-m) / 2, the nearest sample at the edges
+            const double o = ((m > 0) && (c.siting == Siting::eEven)) ? (1. - std::ldexp(1., -m)) / 2. : 0.;
+            const auto resited = [&](int i, int j, int k) {
+                const int w = sizes[m].first, h = sizes[m].second;
+                const auto at = [&](int ii, int jj) { return pixelOf(m, (std::min)(ii, w - 1), (std::min)(jj, h - 1), k); };
+                const double top = (1. - o) * at(i, j) + o * at(i + 1, j);
+                const double bottom = (1. - o) * at(i, j + 1) + o * at(i + 1, j + 1);
+                return (1. - o) * top + o * bottom;
+            };
+            // the expected image: level m at the middle of its boxes, halved L - m times; and level 0 halved L times
             const OfxRectI dataM = OFX::Coords::downscalePowerOfTwoSmallestEnclosing(frame, (unsigned int)m);
             OfxRectI b, b0;
             std::vector<double> v, v0;
-            mipReference(dataM, dataM, L - m, 3, [&](int i, int j, int k) { return pixelOf(m, i, j, k); }, &b, &v);
+            mipReference(dataM, dataM, L - m, 3, resited, &b, &v);
             mipReference(frame, frame, L, 3, [&](int i, int j, int k) { return pixelOf(0, i, j, k); }, &b0, &v0);
             Reader r;
             r.ocioConfig = swapOCIO;
@@ -2667,13 +2700,15 @@ testReducedResolutions(OfxPlugin* p,
             }
             const int bad = compareMip(r, r.rod, b, v);
             check(bad == 0, "%s, scale 1/%d: the pixels of level %d%s (%d wrong)", c.name, pot, m, (m < L) ? ", halved" : "", bad);
-            // the difference to level 0 halved L times, and the mean (the colour channels)
-            double maxDiff = 0., mean[3] = { 0., 0., 0. };
+            // the difference to level 0 halved L times, inside and on the edge pixels, and the mean (the colour
+            // channels)
+            double maxDiff = 0., maxEdgeDiff = 0., mean[3] = { 0., 0., 0. };
             for (int y = b0.y1; y < b0.y2; ++y) {
                 for (int x = b0.x1; x < b0.x2; ++x) {
+                    const bool edge = (x == b0.x1) || (x == b0.x2 - 1) || (y == b0.y1) || (y == b0.y2 - 1);
                     for (int k = 0; k < 3; ++k) {
                         const double d = std::fabs(r.pixel(x, y)[k] - v0[((size_t)(y - b0.y1) * (b0.x2 - b0.x1) + (x - b0.x1)) * 4 + k]);
-                        maxDiff = (std::max)(maxDiff, d);
+                        (edge ? maxEdgeDiff : maxDiff) = (std::max)(edge ? maxEdgeDiff : maxDiff, d);
                         mean[k] += r.pixel(x, y)[k] / ((double)(b0.x2 - b0.x1) * (b0.y2 - b0.y1));
                     }
                 }
@@ -2683,32 +2718,344 @@ testReducedResolutions(OfxPlugin* p,
 
                 continue;
             }
-            // The tolerance: the shift of the samples of level m (c.siting, in full-resolution pixels in x and y) times
-            // the gradient of the image; plus 2/255 for the rounding and the filters. (A level of a flat image is level
-            // 0 halved.) RAW on a gradient: R and B are sited in the camera's colours, before the camera-to-sRGB
-            // matrix, which mixes them into each output channel with coefficients up to 3.24 (R row 3.24, -1.54,
-            // -0.50), so the shift counts 3.2 times (measured: 0.026 for "dng", 3.2 x 0.5 x its gradient 0.0164). A
-            // level misregistered by one level pixel (a Bayer quad parity or flip error) gives about twice that, and
-            // fails.
-            const double shift = (m == 0) ? 0. : ((c.siting == Siting::eEven) ? ((1 << m) - 1) / 2. : ((c.siting == Siting::eCFA) ? 0.5 : 0.));
-            const double shiftGain = (c.siting == Siting::eCFA) ? 3.2 : 1.;
-            const double tolerance = 2. / 255. + shiftGain * shift * gradient + 1e-6;
-            std::printf("  %s, scale 1/%d: level %d, difference to level 0 halved: max %.4f (tolerance %.4f: a shift of %g pixels, a gradient of %.4f)\n",
-                        c.name, pot, m, maxDiff, tolerance, shift, gradient);
-            check((m == 0) ? (maxDiff <= 1e-4) : (((maxDiff > 1e-4) || c.flat) && (maxDiff <= tolerance)),
-                  "%s, scale 1/%d: level %d is %s level 0 halved (max difference %g, tolerance %g)", c.name, pot, m,
-                  (m == 0) ? "exactly" : (c.flat ? "close to" : "close to, and not exactly,"), maxDiff, tolerance);
+            // The tolerance: 2/255 inside, for the rounding of the 8-bit levels and the decoders' filters (measured:
+            // 1.3/255 for JPEG 2000 level 3, whose samples, not interpolated, would be 10.5/255 off); on the edge
+            // pixels, plus the shift of the samples of a JPEG 2000 level times the image's gradient (the decoder's
+            // extension at the edges, and the nearest sample there). (A level of a flat image is level 0 halved.)
+            // RAW (a stock LibRaw) on a gradient: R and B are half a full-resolution pixel off, in the camera's colours,
+            // before the camera-to-sRGB matrix mixes them into each output channel with coefficients up to 3.24 (R row
+            // 3.24, -1.54, -0.50): 3.2 x 0.5 times the gradient, inside and on the edges (a LibRaw that centres them is
+            // closer). A level misregistered by one level pixel (a Bayer quad parity or flip error) is about twice that.
+            const double shift = ((m > 0) && (c.siting == Siting::eEven)) ? ((1 << m) - 1) / 2. : 0.;
+            const double cfaShift = ((m > 0) && (c.siting == Siting::eCFA)) ? 3.2 * 0.5 * gradient : 0.;
+            const double tolerance = 2. / 255. + cfaShift + 1e-6;
+            const double edgeTolerance = 2. / 255. + shift * gradient + cfaShift + 1e-6;
+            std::printf("  %s, scale 1/%d: level %d, difference to level 0 halved: max %.4f inside (tolerance %.4f), %.4f on the edges (tolerance %.4f)\n",
+                        c.name, pot, m, maxDiff, tolerance, maxEdgeDiff, edgeTolerance);
+            const bool exact = (std::max)(maxDiff, maxEdgeDiff) <= 1e-4;
+            const bool close = (maxDiff <= tolerance) && (maxEdgeDiff <= edgeTolerance);
+            check((m == 0) ? exact : ((!exact || c.flat) && close),
+                  "%s, scale 1/%d: level %d is %s level 0 halved (max difference %g inside, %g on the edges)", c.name, pot, m,
+                  (m == 0) ? "exactly" : (c.flat ? "close to" : "close to, and not exactly,"), maxDiff, maxEdgeDiff);
             if (L == 1) {
                 // the mean brightness doesn't depend on the level (LibRaw's Auto Bright computes it on the image it
-                // processes), but for the shift of the samples on the gradient
+                // processes)
                 for (int k = 0; k < 3; ++k) {
-                    check(std::fabs(mean[k] - mean1[k]) <= 2. / 255. + shift * gradient + 1e-3 * mean1[k],
+                    check(std::fabs(mean[k] - mean1[k]) <= 2. / 255. + cfaShift + 1e-3 * mean1[k],
                           "%s, scale 1/2: mean of channel %d %.5f, at scale 1 %.5f", c.name, k, mean[k], mean1[k]);
                 }
             }
         }
     }
 }
+
+#ifdef OFX_IO_USING_LIBRAW
+// The colour fringes at a near-vertical neutral edge, dark on the left, bright on the right, of an RGB image (at(x, y,
+// k), on rows y1 to y2 - 1): each channel k is normalised, n_k, from 0 on the dark flat (the left eighth) to 1 on the
+// bright flat (the right eighth), so that an edge without fringes has the same n_k in every channel.
+struct EdgeFringe {
+    double fringe = 0.; // the largest max_k n_k - min_k n_k: the colour of the fringes, relative to the edge contrast
+    double shiftR = 0., shiftB = 0.; // the mean edge position of R, and of B, minus that of G, in pixels
+};
+
+EdgeFringe
+measureEdgeFringe(int w,
+                  int y1,
+                  int y2,
+                  const std::function<double(int x, int y, int k)>& at)
+{
+    double lo[3] = { 0., 0., 0. }, hi[3] = { 0., 0., 0. };
+    int n = 0;
+    for (int y = y1; y < y2; ++y) {
+        for (int x = 2; x < w / 8; ++x, ++n) {
+            for (int k = 0; k < 3; ++k) {
+                lo[k] += at(x, y, k);
+                hi[k] += at(w - 1 - x, y, k);
+            }
+        }
+    }
+    EdgeFringe e;
+    double pos[3] = { 0., 0., 0. };
+    for (int y = y1; y < y2; ++y) {
+        for (int x = 2; x < w - 2; ++x) {
+            double nk[3];
+            for (int k = 0; k < 3; ++k) {
+                nk[k] = (at(x, y, k) - lo[k] / n) / ((hi[k] - lo[k]) / n);
+                pos[k] += 1. - nk[k];
+            }
+            e.fringe = (std::max)(e.fringe, (std::max)({ nk[0], nk[1], nk[2] }) - (std::min)({ nk[0], nk[1], nk[2] }));
+        }
+    }
+    e.shiftR = (pos[0] - pos[1]) / (y2 - y1);
+    e.shiftB = (pos[2] - pos[1]) / (y2 - y1);
+
+    return e;
+}
+
+// Renders file with ReadOIIO at the render scale 1/2 (an identity OCIO conversion) into r. False if it fails.
+bool
+renderHalf(OfxPlugin* p,
+           const std::string& path,
+           int w,
+           int h,
+           Reader* r)
+{
+    const std::string ocio = std::getenv("OCIO") ? std::getenv("OCIO") : "";
+    const size_t slash = ocio.find_last_of("/\\");
+    r->ocioConfig = ((slash == std::string::npos) ? std::string() : ocio.substr(0, slash + 1)) + "swap.ocio";
+    r->ocioInput = "x1";
+    r->ocioOutput = "x1";
+    if (!r->create(p, path, 0)) { // (Opaque)
+        check(false, "%s: create", path.c_str());
+
+        return false;
+    }
+    const OfxStatus st = r->getRoD(0.5);
+    check(ok(st) && (r->rod.x1 == 0) && (r->rod.y1 == 0) && (r->rod.x2 == w) && (r->rod.y2 == h), "%s, scale 1/2: RoD (%d,%d)-(%d,%d)", path.c_str(),
+          r->rod.x1, r->rod.y1, r->rod.x2, r->rod.y2);
+    if (!ok(st)) {
+        return false;
+    }
+    r->setImage(r->rod, 0.5, false);
+    const OfxStatus rst = r->render(r->rod, 0.5, false);
+    check(ok(rst), "%s, scale 1/2: render = %d %s", path.c_str(), rst, gPersistentError.c_str());
+
+    return ok(rst);
+}
+
+// The pixels of file (RGB float, top-down) read with OpenImageIO and ReadOIIO's default config, at MIP level `level`
+// with the oiio:ReducedResolutions hint (level > 0), or with raw:half_size (halfSize), or level 0. Empty if there is no
+// such level.
+std::vector<float>
+readRaw(const std::string& path,
+        int level,
+        bool halfSize,
+        int* w,
+        int* h)
+{
+    OIIO::ImageSpec config;
+    setReadOIIODefaultConfig(&config, 0);
+    if (halfSize) {
+        config.attribute("raw:half_size", 1);
+    }
+    if (level > 0) {
+        config.attribute("oiio:ReducedResolutions", 1);
+    }
+    std::vector<float> pixels;
+    std::unique_ptr<OIIO::ImageInput> in(OIIO::ImageInput::open(path, &config));
+    if (in && in->seek_subimage(0, level) && (in->spec().nchannels >= 3)) {
+        *w = in->spec().width;
+        *h = in->spec().height;
+        pixels.resize((size_t)*w * *h * 3);
+        if (!in->read_image(0, level, 0, 3, OIIO::TypeDesc::FLOAT, pixels.data())) {
+            pixels.clear();
+        }
+    }
+    if (in) {
+        (void)in->geterror();
+    }
+    (void)OIIO::geterror();
+
+    return pixels;
+}
+
+// RAW files at scale 1/2 (#647, #704). ReadOIIO reads the half-size image that LibRaw makes (MIP level 1 of Natron's
+// OpenImageIO, with the oiio:ReducedResolutions hint) of Bayer and X-Trans CFA files, and level 0 of the others.
+// - A CFA DNG of a neutral edge (dark to bright, 5 degrees from the vertical, so that it crosses the CFA cells at every
+//   phase), blurred as by a lens (a Gaussian of 1 sensor pixel), with a 2x2 Bayer CFA (128x128), and with the 6x6
+//   X-Trans CFA of the X-Pro1 (dng_writer.h; 512x512, the smallest that LibRaw demosaics at full resolution). LibRaw's
+//   half-size image (raw:half_size) is either:
+//   - a stock LibRaw's (0.22.3 src/preprocessing/raw2image.cpp:49-56 and copy_bayer(), src/demosaic/misc_demosaic.cpp
+//     pre_interpolate()): each pixel is a 2x2 block with the block's own sensor pixels of each colour (in an X-Trans
+//     block, the last one of its colour in row order, or either row's with OpenMP, a data race: the test runs with
+//     OMP_NUM_THREADS=1; or the mean of the neighbour blocks), off the middle of the block, which the
+//     colour matrix mixes into every channel: for Bayer, R and B at least 0.25 pixel apart at the edge (1.21
+//     measured, fringes 1.02); for X-Trans, fringes of at least 1 of the edge contrast (1.88 measured); colour fringes
+//     at scales below 1 (accepted: final renders are at scale 1). A NOTE says so;
+//   - or one with the half-size centring patch of Natron's SDKs (#702), which interpolates the colours at the middle
+//     of each block: R and B within 0.2 pixel of G (Bayer 0.102, X-Trans 0.046 measured), and fringes of at most 0.3
+//     of the edge contrast for Bayer (0.23 measured), 0.5 for X-Trans (0.34 measured).
+//   Anything between fails, and a stock LibRaw fails with $READER_WINDOW_REQUIRE_CENTRED=1 (linux-natron). The
+//   raw:FilterPattern that OpenImageIO 3.2 or later reports must be the file's ("RGGB", or the 6 rows of the X-Trans
+//   CFA), as ReadOIIO's check reads it. ReadOIIO at scale 1/2 is level 1 with the hint (Natron's OpenImageIO), else
+//   level 0 halved, with fringes of at most 0.1 and R and B within 0.05 pixel of G (Bayer 0.016 and 0.009, X-Trans
+//   0.002 and 0.001 measured; the log has them for level 0 halved in every case).
+// - A LinearRaw DNG (no CFA), which LibRaw doesn't halve, so that OpenImageIO 3.2.3's half-size image of it is garbled
+//   (#703): ReadOIIO at scale 1/2 is level 0 halved.
+void
+testRawHalfSizeFringes(OfxPlugin* p,
+                       const std::string& dir)
+{
+    const std::string title = "ReadOIIO RAW half-size fringes";
+    if (!selected(title)) {
+        return;
+    }
+    std::printf("==== %s (#647, #704) ====\n", title.c_str());
+    const double slope = std::tan(5. * OFXS_PI / 180.);
+    struct CfaCase {
+        const char* name;
+        const char* file;
+        dng_writer::Layout layout;
+        int size; // the width and height (LibRaw 0.22.3 demosaics X-Trans files of at least 512x512 only,
+        // xtrans_demosaic.cpp:39)
+        const char* filterPattern; // the raw:FilterPattern that OpenImageIO reports for the file
+        double centredMaxFringe; // a centred LibRaw: fringes of at most that (and R and B within 0.2 pixel of G)
+        bool stockByApart; // a stock LibRaw: R and B at least stockMin pixel apart (else fringes of at least stockMin)
+        double stockMin;
+    };
+    const CfaCase cfaCases[] = {
+        { "Bayer", "raw-edge.dng", dng_writer::Layout::eBayer, 128, "RGGB", 0.3, true, 0.25 },
+        { "X-Trans", "raw-edge-xtrans.dng", dng_writer::Layout::eXTrans, 512, "GGRGGB GGBGGR BRGRBG GGBGGR GGRGGB RBGBRG", 0.5,
+          false, 1. },
+    };
+    // $READER_WINDOW_REQUIRE_CENTRED=1 (linux-natron, whose SDK's LibRaw has the half-size centring patch): a stock
+    // LibRaw fails
+    const bool requireCentred = envIsOne("READER_WINDOW_REQUIRE_CENTRED");
+    for (const CfaCase& c : cfaCases) {
+        std::printf("  %s CFA\n", c.name);
+        const int W = c.size, H = c.size, w = W / 2, h = H / 2;
+        const std::string path = dir + "/" + c.file;
+        // each sensor pixel: the mean over 8x8 points of the edge blurred by a Gaussian of 1 pixel, from 4000 to 24000
+        const bool written = dng_writer::writeDNGImage(path, W, H, c.layout, [&](int x, int y, int) {
+            double bright = 0.;
+            for (int sy = 0; sy < 8; ++sy) {
+                for (int sx = 0; sx < 8; ++sx) {
+                    const double px = x + (sx + 0.5) / 8., py = y + (sy + 0.5) / 8.;
+                    const double d = (px - (W / 2. + 0.3 + (py - H / 2.) * slope)) * std::cos(5. * OFXS_PI / 180.);
+                    bright += 0.5 * (1. + std::erf(d / std::sqrt(2.)));
+                }
+            }
+            return (unsigned)std::lround(4000. + 20000. * bright / 64.);
+        });
+        if (!written) {
+            check(false, "write %s", path.c_str());
+
+            continue;
+        }
+        {
+            // the CFA that LibRaw and OpenImageIO read, as ReadOIIO's check (rawFileHasBayerOrXTransCfa()) reads it,
+            // with an OpenImageIO 3.2 or later, whose raw:FilterPattern that check parses (3.2.3 rawinput.cpp:272-292
+            // and :796-813; Natron's patch, which makes the RAW levels, is on 3.2.3). Older ones report something else
+            // (OpenImageIO 2.5.19 of Ubuntu 26.04: "GMCY" for the Bayer file, "unknown" for the X-Trans one), but they
+            // make no RAW level either, so the check is not reached there: a NOTE gives the pattern.
+            OIIO::ImageSpec config;
+            config.attribute("raw:Demosaic", "none");
+            std::unique_ptr<OIIO::ImageInput> in(OIIO::ImageInput::open(path, &config));
+            const std::string pattern = in ? std::string(in->spec().get_string_attribute("raw:FilterPattern")) : std::string();
+#if OIIO_VERSION >= OIIO_MAKE_VERSION(3, 2, 0)
+            check(pattern == c.filterPattern, "%s: raw:FilterPattern \"%s\" (expected \"%s\")", c.name, pattern.c_str(), c.filterPattern);
+#else
+            std::printf("  NOTE: %s: raw:FilterPattern \"%s\" (OpenImageIO %s, before 3.2: not checked)\n", c.name, pattern.c_str(),
+                        OIIO_VERSION_STRING);
+#endif
+            (void)OIIO::geterror();
+        }
+        int hw = 0, hh = 0;
+        const std::vector<float> half = readRaw(path, 0, true, &hw, &hh);
+        check(!half.empty() && (hw == w) && (hh == h), "%s: read the half-size image (raw:half_size), %dx%d", c.name, hw, hh);
+        if (half.empty() || (hw != w) || (hh != h)) {
+            continue;
+        }
+        const EdgeFringe e = measureEdgeFringe(w, h / 4, 3 * h / 4, [&](int x, int y, int k) { return (double)half[((size_t)y * w + x) * 3 + k]; });
+        const double apart = std::fabs(e.shiftR - e.shiftB);
+        const bool centred = (std::fabs(e.shiftR) < 0.2) && (std::fabs(e.shiftB) < 0.2) && (e.fringe <= c.centredMaxFringe);
+        std::printf("  LibRaw's half-size image: fringe %.3f, R %+.3f and B %+.3f pixel from G\n", e.fringe, e.shiftR, e.shiftB);
+        {
+            // (for the log: level 0, halved)
+            int fw = 0, fh = 0;
+            const std::vector<float> full = readRaw(path, 0, false, &fw, &fh);
+            if (!full.empty() && (fw == W) && (fh == H)) {
+                const EdgeFringe f = measureEdgeFringe(w, h / 4, 3 * h / 4, [&](int x, int y, int k) {
+                    const auto at = [&](int xx, int yy) { return (double)full[((size_t)yy * W + xx) * 3 + k]; };
+
+                    return (at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1)) / 4.;
+                });
+                std::printf("  full resolution, halved: fringe %.3f, R %+.3f and B %+.3f pixel from G\n", f.fringe, f.shiftR, f.shiftB);
+            }
+        }
+        const double stockValue = c.stockByApart ? apart : e.fringe;
+        const char* const stockWhat = c.stockByApart ? "R and B apart by" : "fringes of";
+        if (centred) {
+            std::printf("  NOTE: LibRaw centres the colours of its %s half-size image (the half-size centring patch)\n", c.name);
+        } else if (stockValue >= c.stockMin) {
+            std::printf("  NOTE: stock LibRaw: the colours of its %s half-size image are off the middle of the 2x2 blocks (a "
+                        "known defect, %s %.3f, at least %.2f): colour fringes at scales below 1\n",
+                        c.name, stockWhat, stockValue, c.stockMin);
+            if (requireCentred) {
+                check(false, "%s: LibRaw's half-size image is centred ($READER_WINDOW_REQUIRE_CENTRED=1)", c.name);
+            }
+        } else {
+            check(false,
+                  "%s: LibRaw's half-size image is neither stock (%s %.3f, at least %.2f) nor centred (R and B less than 0.2 "
+                  "pixel from G, fringes of at most %.2f)",
+                  c.name, stockWhat, stockValue, c.stockMin, c.centredMaxFringe);
+        }
+        // ReadOIIO at scale 1/2: level 1 with the hint (Natron's OpenImageIO), else level 0 halved
+        int lw = 0, lh = 0;
+        const std::vector<float> level1 = readRaw(path, 1, false, &lw, &lh);
+        if (level1.empty()) {
+            std::printf("  NOTE: this OpenImageIO decodes no reduced resolution of RAW files\n");
+            if (envIsOne("READER_WINDOW_REQUIRE_REDUCED")) {
+                check(false, "%s: the RAW half-size level decoded ($READER_WINDOW_REQUIRE_REDUCED=1)", c.name);
+            }
+        } else {
+            double maxDiff = 0.;
+            for (size_t i = 0; i < level1.size(); ++i) {
+                maxDiff = (std::max)(maxDiff, (double)std::fabs(level1[i] - half[i]));
+            }
+            check((lw == w) && (lh == h) && (maxDiff == 0.), "%s: level 1 with the oiio:ReducedResolutions hint is LibRaw's half-size image (max difference %g)",
+                  c.name, maxDiff);
+        }
+        Reader r;
+        if (!renderHalf(p, path, w, h, &r)) {
+            continue;
+        }
+        if (!level1.empty()) {
+            double maxDiff = 0.;
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    for (int k = 0; k < 3; ++k) {
+                        // (OFX's y is bottom-up)
+                        maxDiff = (std::max)(maxDiff, std::fabs((double)r.pixel(x, h - 1 - y)[k] - level1[((size_t)y * w + x) * 3 + k]));
+                    }
+                }
+            }
+            check(maxDiff <= 1e-6, "%s: ReadOIIO at scale 1/2 is level 1 (max difference %g)", c.name, maxDiff);
+        } else {
+            const EdgeFringe f = measureEdgeFringe(w, h / 4, 3 * h / 4, [&](int x, int y, int k) { return (double)r.pixel(x, y)[k]; });
+            check((f.fringe <= 0.1) && (std::fabs(f.shiftR) <= 0.05) && (std::fabs(f.shiftB) <= 0.05),
+                  "%s: ReadOIIO at scale 1/2 (level 0, halved): fringe %.3f (at most 0.1), R %+.3f and B %+.3f pixel from G (at most 0.05)",
+                  c.name, f.fringe, f.shiftR, f.shiftB);
+        }
+    }
+    // a LinearRaw DNG: level 0 halved (#703)
+    const int W = 128, H = 128, w = W / 2, h = H / 2;
+    const std::string linearPath = dir + "/raw-linear.dng";
+    if (!dng_writer::writeDNGImage(linearPath, W, H, dng_writer::Layout::eLinearRaw, [](int x, int y, int c) { return (unsigned)(2000 + 150 * x + 100 * y + 3000 * c); })) {
+        check(false, "write %s", linearPath.c_str());
+
+        return;
+    }
+    int fw = 0, fh = 0;
+    const std::vector<float> full = readRaw(linearPath, 0, false, &fw, &fh);
+    check(!full.empty() && (fw == W) && (fh == H), "LinearRaw DNG: read level 0, %dx%d", fw, fh);
+    Reader r;
+    if (full.empty() || !renderHalf(p, linearPath, w, h, &r)) {
+        return;
+    }
+    double maxDiff = 0.;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            for (int k = 0; k < 3; ++k) {
+                const auto at = [&](int xx, int yy) { return (double)full[((size_t)yy * W + xx) * 3 + k]; };
+                const double box = (at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1)) / 4.;
+                maxDiff = (std::max)(maxDiff, std::fabs((double)r.pixel(x, h - 1 - y)[k] - box));
+            }
+        }
+    }
+    check(maxDiff <= 1e-5, "LinearRaw DNG (no CFA), scale 1/2: level 0 halved, not its half-size image (#703; max difference %g)", maxDiff);
+}
+#endif // OFX_IO_USING_LIBRAW
 
 #ifdef HAVE_OPENEXR
 // ReadOIIO, a 2-part tiled OpenEXR file (#73), in a Natron-like host: a level is read only if every part that ReadOIIO
@@ -2818,10 +3165,12 @@ main(int argc,
     std::setvbuf(stdout, nullptr, _IOLBF, 0); // (the output before a crash)
     initHost();
     // $READER_WINDOW_MULTIPLANE=1: a Natron-like host (dynamic choices, multiple planes), for the 2-part EXR test only
-    const bool multiPlane = std::getenv("READER_WINDOW_MULTIPLANE") && !std::strcmp(std::getenv("READER_WINDOW_MULTIPLANE"), "1");
+    const bool multiPlane = envIsOne("READER_WINDOW_MULTIPLANE");
     if (multiPlane) {
         setMultiPlanarHost();
     }
+    // $READER_WINDOW_RAW_FRINGES=1: the RAW half-size fringe test only (test-reader-window-raw-fringes)
+    const bool rawFringes = envIsOne("READER_WINDOW_RAW_FRINGES");
     std::vector<const char*> ids = { "fr.inria.openfx.ReadOIIO", "fr.inria.openfx.ReadPFM" };
 #ifdef HAVE_PNG
     ids.push_back("fr.inria.openfx.ReadPNG");
@@ -2843,6 +3192,19 @@ main(int argc,
     }
     OfxPlugin* oiio = findPlugin("fr.inria.openfx.ReadOIIO");
     OfxPlugin* pfm = findPlugin("fr.inria.openfx.ReadPFM");
+    if (rawFringes) {
+#ifdef OFX_IO_USING_LIBRAW
+        testRawHalfSizeFringes(oiio, dir);
+#else
+        std::printf("SKIP: the RAW half-size fringe test (#647): ReadOIIO is built without LibRaw\n");
+#endif
+        for (size_t i = 0; i < ids.size(); ++i) {
+            findPlugin(ids[i])->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        }
+        std::printf("%s (%d failure%s)\n", gFailures ? "FAIL" : "PASS", gFailures, gFailures == 1 ? "" : "s");
+
+        return gFailures ? 1 : 0;
+    }
     if (multiPlane) {
         testMultiPart(oiio, dir);
 #ifdef HAVE_OPENEXR

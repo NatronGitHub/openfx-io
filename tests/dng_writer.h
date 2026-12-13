@@ -17,9 +17,10 @@
  * along with openfx-io.  If not, see <http://www.gnu.org/licenses/gpl-2.0.html>
  * ***** END LICENSE BLOCK ***** */
 /*
- * dng_writer.h: writes a minimal uncompressed little-endian DNG file, one 16-bit Bayer (RGGB) CFA image, which LibRaw
- * reads. For the tests that need a RAW file (raw_unload, reader_window_test): no RAW file can be committed or
- * downloaded reliably.
+ * dng_writer.h: writes a minimal uncompressed little-endian DNG file, one 16-bit Bayer (RGGB) or Fuji X-Trans CFA
+ * image, or a 16-bit RGB LinearRaw image (no CFA), which LibRaw reads. For the tests that need a RAW file
+ * (test-raw-unload, test-reader-window, test-reader-window-raw-fringes): no RAW file can be committed or downloaded
+ * reliably.
  */
 #ifndef IO_TESTS_DNG_WRITER_H
 #define IO_TESTS_DNG_WRITER_H
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -46,14 +48,35 @@ put32(std::vector<unsigned char>& b, unsigned v)
     put16(b, v >> 16);
 }
 
-// Writes the DNG file path: width x height 16-bit CFA samples (R G / G B), sample(x, y) at (x, y) from the top left
-// (0 to 65535, the white level). Returns false if it can't be written.
+enum class Layout {
+    eBayer, // a 2x2 CFA, R G / G B
+    eXTrans, // the 6x6 CFA of xTransCfa (Fuji's X-Trans), with a Make of "FUJIFILM": OpenImageIO 3.2.3 reports an
+    // X-Trans "raw:FilterPattern" only for that make (rawinput.cpp:797-799)
+    eLinearRaw, // RGB, no CFA
+};
+
+// The X-Trans CFA of the X-Pro1 (0 R, 1 G, 2 B), 6 rows of 6 from the top: 8 R, 20 G and 8 B, an all-green 2x2
+// block at the top left.
+constexpr unsigned char xTransCfa[36] = {
+    1, 1, 0, 1, 1, 2, //
+    1, 1, 2, 1, 1, 0, //
+    2, 0, 1, 0, 2, 1, //
+    1, 1, 2, 1, 1, 0, //
+    1, 1, 0, 1, 1, 2, //
+    0, 2, 1, 2, 0, 1, //
+};
+
+// Writes the DNG file path: width x height 16-bit samples, sample(x, y, c) at (x, y) from the top left (0 to 65535,
+// the white level), c = 0 for a CFA, or 0 to 2 (R, G, B) for a LinearRaw image. Returns false if it can't be written.
 inline bool
-writeDNG(const std::string& path,
-         int width,
-         int height,
-         const std::function<unsigned(int x, int y)>& sample)
+writeDNGImage(const std::string& path,
+              int width,
+              int height,
+              Layout layout,
+              const std::function<unsigned(int x, int y, int c)>& sample)
 {
+    const bool linearRaw = (layout == Layout::eLinearRaw);
+    const unsigned spp = linearRaw ? 3u : 1u;
     struct Entry {
         unsigned tag, type, count, value; // value: the value (<= 4 bytes) or the offset of the data
         std::vector<unsigned char> data; // more than 4 bytes
@@ -68,23 +91,40 @@ writeDNG(const std::string& path,
         return d;
     };
     const unsigned SHORT = 3, LONG = 4, ASCII = 2, BYTE = 1, SRATIONAL = 10;
-    const unsigned imageBytes = (unsigned)width * (unsigned)height * 2;
+    const unsigned imageBytes = (unsigned)width * (unsigned)height * 2 * spp;
     add(254, LONG, 1, 0); // NewSubFileType: main image
     add(256, LONG, 1, (unsigned)width);
     add(257, LONG, 1, (unsigned)height);
-    add(258, SHORT, 1, 16); // BitsPerSample
+    if (linearRaw) {
+        std::vector<unsigned char> bps;
+        for (unsigned c = 0; c < spp; ++c) {
+            put16(bps, 16);
+        }
+        addData(258, SHORT, spp, bps); // BitsPerSample
+    } else {
+        add(258, SHORT, 1, 16); // BitsPerSample
+    }
     add(259, SHORT, 1, 1); // Compression: none
-    add(262, SHORT, 1, 32803); // PhotometricInterpretation: CFA
-    addData(271, ASCII, 10, ascii("openfx-io")); // Make
+    add(262, SHORT, 1, linearRaw ? 34892u : 32803u); // PhotometricInterpretation: LinearRaw or CFA
+    if (layout == Layout::eXTrans) {
+        addData(271, ASCII, 9, ascii("FUJIFILM")); // Make
+    } else {
+        addData(271, ASCII, 10, ascii("openfx-io")); // Make
+    }
     addData(272, ASCII, 5, ascii("test")); // Model
     add(273, LONG, 1, 0); // StripOffsets (set below)
     add(274, SHORT, 1, 1); // Orientation
-    add(277, SHORT, 1, 1); // SamplesPerPixel
+    add(277, SHORT, 1, spp); // SamplesPerPixel
     add(278, LONG, 1, (unsigned)height); // RowsPerStrip
     add(279, LONG, 1, imageBytes); // StripByteCounts
     add(284, SHORT, 1, 1); // PlanarConfiguration
-    add(33421, SHORT, 2, 2 | (2u << 16)); // CFARepeatPatternDim: 2x2
-    add(33422, BYTE, 4, 0 | (1u << 8) | (1u << 16) | (2u << 24)); // CFAPattern: R G / G B
+    if (layout == Layout::eBayer) {
+        add(33421, SHORT, 2, 2 | (2u << 16)); // CFARepeatPatternDim: 2x2
+        add(33422, BYTE, 4, 0 | (1u << 8) | (1u << 16) | (2u << 24)); // CFAPattern: R G / G B
+    } else if (layout == Layout::eXTrans) {
+        add(33421, SHORT, 2, 6 | (6u << 16)); // CFARepeatPatternDim: 6x6
+        addData(33422, BYTE, 36, std::vector<unsigned char>(std::begin(xTransCfa), std::end(xTransCfa))); // CFAPattern
+    }
     add(50706, BYTE, 4, 1 | (4u << 8)); // DNGVersion 1.4.0.0
     add(50707, BYTE, 4, 1 | (1u << 8)); // DNGBackwardVersion 1.1.0.0
     addData(50708, ASCII, 15, ascii("openfx-io test")); // UniqueCameraModel
@@ -141,13 +181,26 @@ writeDNG(const std::string& path,
     }
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
-            put16(b, sample(x, y));
+            for (unsigned c = 0; c < spp; ++c) {
+                put16(b, sample(x, y, (int)c));
+            }
         }
     }
     std::ofstream f(path, std::ios::binary);
     f.write((const char*)b.data(), (std::streamsize)b.size());
 
     return f.good();
+}
+
+// Writes the DNG file path: width x height 16-bit CFA samples (R G / G B), sample(x, y) at (x, y) from the top left
+// (0 to 65535, the white level). Returns false if it can't be written.
+inline bool
+writeDNG(const std::string& path,
+         int width,
+         int height,
+         const std::function<unsigned(int x, int y)>& sample)
+{
+    return writeDNGImage(path, width, height, Layout::eBayer, [&](int x, int y, int) { return sample(x, y); });
 }
 
 } // namespace dng_writer

@@ -17,7 +17,8 @@
  *    Before the fix, level 2 or more dereferenced a null temporary buffer.
  *  - getFrameBoundsAndMipmapLevel() (#73): a reader whose file (tiled or not) has MIP levels 1 and 2 gets the render
  *    scale of the level and windows in its coordinates; the output is the level, halved beyond the last level; the
- *    hook is called once per render, asked for a level only at scales below 1.
+ *    hook is called once per render, asked for a level only at scales below 1. A level whose samples the reader
+ *    reports off the middle of their boxes (#647, as JPEG 2000's) is interpolated at the middle of each box.
  *  - refreshFrameBounds() (#163) is only called when the part of the render window in the host's RoD is out of the
  *    frame bounds, not for a render window larger than an up-to-date RoD (e.g. a display window); also for a RoD one
  *    pixel larger than frame bounds at 1920 pixels, and near INT_MAX and INT_MIN (#532).
@@ -157,6 +158,9 @@ struct MipmapContent {
     // (bounds must be on multiples of 2^fileLevels); levelValue gives their pixels, at (i, j) from the top left
     unsigned int fileLevels = 0;
     std::function<float(unsigned int level, int i, int j, int c)> levelValue;
+    // where the samples of each level are, relative to the middle of their boxes, in pixels of the level (#647): the
+    // offset that getFrameBoundsAndMipmapLevel() reports (null: 0)
+    std::function<OfxPointD(unsigned int level)> levelOffset;
 };
 MipmapContent gMipmapContent; // read by the mipmap test reader instances
 
@@ -376,11 +380,12 @@ private:
     // the data window of the MIP level `level` (see MipmapContent::fileLevels)
     OfxRectI levelBounds(unsigned int level) const { return Coords::downscalePowerOfTwoSmallestEnclosing(_content->bounds, level); }
 
-    virtual bool getFrameBoundsAndMipmapLevel(const std::string& filename, OfxTime time, int view, unsigned int level, OfxRectI* bounds, OfxRectI* format, double* par, std::string* error, int* tile_width, int* tile_height, unsigned int* fileLevel) OVERRIDE FINAL
+    virtual bool getFrameBoundsAndMipmapLevel(const std::string& filename, OfxTime time, int view, unsigned int level, OfxRectI* bounds, OfxRectI* format, double* par, std::string* error, int* tile_width, int* tile_height, unsigned int* fileLevel, OfxPointD* fileLevelOffset) OVERRIDE FINAL
     {
         ++frameBoundsAndLevelCalls;
         mipmapLevelCalls += (level > 0) ? 1 : 0;
         *fileLevel = (_content && (_content->fileLevels > 0)) ? (std::min)(level, _content->fileLevels) : 0;
+        *fileLevelOffset = ((*fileLevel > 0) && _content->levelOffset) ? _content->levelOffset(*fileLevel) : OfxPointD { 0., 0. };
 
         return getFrameBounds(filename, time, view, bounds, format, par, error, tile_width, tile_height);
     }
@@ -2603,6 +2608,79 @@ testMipmapLevels(OfxPlugin* pMipmap, const std::string& still, const std::string
         }
     }
 
+    // Levels whose samples are off the middle of their boxes (#647): the reader reports where they are, as JPEG 2000's
+    // (the box's top-left full-resolution pixel: (1 - 2^-m) / 2 level pixels left and up), and GenericReader
+    // interpolates each level bilinearly at the middle of its boxes, the nearest sample at the edges of the frame
+    // bounds. The levels are linear, so the expected pixels are the level's function at the middle of each box (in
+    // the frame bounds), halved at scale 1/8. A one-pixel render window in a corner, and one inside (whose
+    // interpolation reads level pixels out of the window), give the pixels of the whole image.
+    for (const bool tiled : { true, false }) {
+        const OfxRectI frame = { 4, 4, 20, 12 };
+        gMipmapContent.bounds = frame;
+        gMipmapContent.value = [](int x, int y, int c) -> float { return (c == 3) ? 1.f : (float)(x + 2 * y + c); };
+        gMipmapContent.fileLevels = 2;
+        // (from the top left of the level, as levelValue)
+        const auto linear = [](unsigned int level, double i, double j, int c) { return (c == 3) ? 1. : 100. * level + i + 10. * j + 0.5 * c; };
+        gMipmapContent.levelValue = [linear](unsigned int level, int i, int j, int c) -> float { return (float)linear(level, i, j, c); };
+        gMipmapContent.levelOffset = [](unsigned int level) -> OfxPointD {
+            const double o = (1. - std::ldexp(1., -(int)level)) / 2.;
+            return { -o, o };
+        };
+        gMipmapContent.tileWidth = gMipmapContent.tileHeight = tiled ? 4 : 0;
+        for (unsigned int level = 1; level <= 3; ++level) {
+            const unsigned int m = (std::min)(level, 2u);
+            const OfxRectI lb = Coords::downscalePowerOfTwoSmallestEnclosing(frame, m);
+            const OfxPointD o = gMipmapContent.levelOffset(m);
+            MipmapContent levelContent;
+            levelContent.bounds = lb;
+            levelContent.value = [linear, m, lb, o](int x, int y, int c) -> float {
+                // the middle of the box at x - o.x, y - o.y (y up), i.e. at j + o.y from the top, in the level
+                const double i = (std::min)((std::max)(x - lb.x1 - o.x, 0.), lb.x2 - lb.x1 - 1.);
+                const double j = (std::min)((std::max)(lb.y2 - 1 - y + o.y, 0.), lb.y2 - lb.y1 - 1.);
+                return (float)linear(m, i, j, c);
+            };
+            const RefImage ref = referencePyramid(levelContent, level - m)[level - m];
+            const OfxRectI ob = Coords::downscalePowerOfTwoSmallestEnclosing(frame, level);
+            const int cx = (ob.x1 + ob.x2) / 2, cy = (ob.y1 + ob.y2) / 2;
+            for (const OfxRectI& rw : { ob, OfxRectI { ob.x2 - 1, ob.y1, ob.x2, ob.y1 + 1 }, OfxRectI { cx, cy, cx + 1, cy + 1 } }) {
+                char what[256];
+                std::snprintf(what, sizeof(what), "levels off the middle of their boxes, %s, scale 1/%d, render window (%d,%d)-(%d,%d)",
+                              tiled ? "tiled" : "not tiled", 1 << level, rw.x1, rw.y1, rw.x2, rw.y2);
+                Reader r;
+                if (!r.create(pMipmap, still)) {
+                    ++gFailures;
+                    continue;
+                }
+                OfxRectD rod = { 0., 0., 0., 0. };
+                OfxRectI bounds = { 0, 0, 0, 0 };
+                std::fflush(stdout); // in case it crashes
+                const OfxStatus st = r.renderAtScale(1., level, rw, kFill, &rod, &bounds);
+                check(ok(st), "%s: render = %d", what, st);
+                if (!ok(st)) {
+                    continue;
+                }
+                const double s = 1. / (1 << m);
+                check((r.plugin->records.size() == 1) && (r.plugin->records[0].renderScale.x == s), "%s: decode() called once, at the scale of level %u", what, m);
+                int bad = 0;
+                for (int y = bounds.y1; y < bounds.y2; ++y) {
+                    for (int x = bounds.x1; x < bounds.x2; ++x) {
+                        const bool inside = rw.x1 <= x && x < rw.x2 && rw.y1 <= y && y < rw.y2;
+                        for (int c = 0; c < 4; ++c) {
+                            const float v = r.outputPixel(bounds, x, y, c);
+                            const double expected = inside ? ref.v[ref.index(x, y, c)] : kFill;
+                            if (!closeEnough(v, expected) && (++bad <= 3)) {
+                                std::printf("    (%d,%d) channel %d: %g, expected %g\n", x, y, c, v, expected);
+                            }
+                        }
+                    }
+                }
+                check(bad == 0, "%s: level %u at the middle of its boxes%s, the window only (%d mismatches)", what, m, (m < level) ? ", halved" : "", bad);
+            }
+        }
+    }
+    gMipmapContent.levelOffset = nullptr;
+    gMipmapContent.tileWidth = gMipmapContent.tileHeight = 0;
+
     // The level is not read when render() doesn't read the frame bounds that the reader found it for: bounds on
     // kOfxFlagInfiniteMax, which clampProxyFrameBounds() moves one pixel inside (the hook is asked for level 1, and
     // decode() gets scale 1), and a proxy file (proxyThreshold and originalProxyScale 1/2, rendered at 1/4: the proxy
@@ -2652,6 +2730,7 @@ testMipmapLevels(OfxPlugin* pMipmap, const std::string& still, const std::string
     }
     gMipmapContent.fileLevels = 0;
     gMipmapContent.levelValue = nullptr;
+    gMipmapContent.levelOffset = nullptr;
     gMipmapContent.tileWidth = gMipmapContent.tileHeight = 0;
 }
 

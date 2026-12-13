@@ -684,6 +684,15 @@ if(TARGET io_tests_ofx)
   # the 2-part EXR tests (also MIP-mapped parts, #73), in a Natron-like host (the second run of reader_window_test)
   io_test(test-reader-window-multiplane DIR "${B}/.reader_window_multiplane" ENV "${_io_ocio_env}" "${_io_asan_env}"
           READER_WINDOW_MULTIPLANE=1 COMMAND $<TARGET_FILE:reader_window_test> "${B}/.reader_window_multiplane")
+  # test-reader-window-raw-fringes (#647, #704, with LibRaw): the colour fringes of LibRaw's half-size image of Bayer
+  # and X-Trans files at an edge (a stock LibRaw, or one centred by the half-size centring patch: a NOTE says which),
+  # ReadOIIO at scale 1/2 from that level (or level 0 halved without Natron's OpenImageIO), and a LinearRaw DNG read at
+  # full resolution (#703). OMP_NUM_THREADS=1: a stock LibRaw built with OpenMP races on the X-Trans half size (both
+  # rows of a block write its pixel), which would make its decodes differ
+  if(_io_t_libraw)
+    io_test(test-reader-window-raw-fringes DIR "${B}/.reader_window_raw_fringes" ENV "${_io_ocio_env}" "${_io_asan_env}"
+            READER_WINDOW_RAW_FRINGES=1 OMP_NUM_THREADS=1 COMMAND $<TARGET_FILE:reader_window_test> "${B}/.reader_window_raw_fringes")
+  endif()
 
   # test-oiio-layer-menu: ReadOIIO's output-layer menu rebuilt on the main thread while render threads render the
   # same instance and call isIdentity (#298), in a Natron-like host, with assert() (the menu's size in decodePlane)
