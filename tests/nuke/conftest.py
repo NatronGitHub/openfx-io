@@ -69,11 +69,13 @@ class Renderer:
         return result
 
 
-@pytest.fixture(scope="session")
-def renderer(request, tmp_path_factory):
-    """The session's Renderer; skips every test if it cannot run."""
-    import harness  # pylint: disable=import-outside-toplevel
-    config = request.config
+def _host_and_work(config, tmp_path_factory, keep_prefix, tmp_prefix):
+    """The bundle's directory, hostDemo and the work directory of a session.
+
+    The work directory is <keep_prefix><worker> in the --keep directory, else
+    a new <tmp_prefix><worker> temporary directory. Skips every test without
+    the bundle or hostDemo.
+    """
     plugin_path = config.getoption("--io-plugin-path")
     if not plugin_path or not os.path.isdir(
             os.path.join(plugin_path, "IO.ofx.bundle")):
@@ -86,13 +88,37 @@ def renderer(request, tmp_path_factory):
     keep = config.getoption("--keep")
     worker = getattr(config, "workerinput", {}).get("workerid", "main")
     if keep:
-        work = os.path.join(os.path.abspath(keep), worker)
+        work = os.path.join(os.path.abspath(keep), keep_prefix + worker)
         os.makedirs(work, exist_ok=True)
     else:
-        work = str(tmp_path_factory.mktemp("parity-" + worker))
-    reference = config.getoption("--reference")
+        work = str(tmp_path_factory.mktemp(tmp_prefix + worker))
+    return plugin_path, hostdemo, work
+
+
+@pytest.fixture(scope="session")
+def renderer(request, tmp_path_factory):
+    """The session's Renderer; skips every test if it cannot run."""
+    import harness  # pylint: disable=import-outside-toplevel
+    plugin_path, hostdemo, work = _host_and_work(
+        request.config, tmp_path_factory, "", "parity-")
+    reference = request.config.getoption("--reference")
     try:
         harness.check_reference(reference, work)
     except harness.ReferenceUnavailable as ex:
         pytest.skip(str(ex))
     return Renderer(reference, hostdemo, plugin_path, work)
+
+
+@pytest.fixture(scope="session")
+def grain_renderer(request, tmp_path_factory):
+    """The session's GrainRenderer (test_grain_parity.py).
+
+    Skips every test if it cannot run.
+    """
+    if not os.environ.get("REFHOST_RUN"):
+        pytest.skip("no reference host: set $REFHOST_RUN (SupportExt's "
+                    "parity/refhost.py)")
+    import grain  # pylint: disable=import-outside-toplevel
+    plugin_path, hostdemo, work = _host_and_work(
+        request.config, tmp_path_factory, "grain-", "grain-")
+    return grain.GrainRenderer(hostdemo, plugin_path, work)

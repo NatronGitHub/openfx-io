@@ -269,6 +269,52 @@ def run_reference(reference, path, case_dir, raw=True):
     return result
 
 
+def run_hostdemo(hostdemo, plugin_path, args, name, case_dir, env=None):
+    """Renders one frame with hostDemo, as 32-bit float PFM files.
+
+    Args:
+        hostdemo: openfx's hostDemo.
+        plugin_path: the directory of IO.ofx.bundle ($OFX_PLUGIN_PATH).
+        args: hostDemo's other arguments (the plug-in, its context, inputs,
+            params...).
+        name: the prefix of the files it writes in case_dir (its report,
+            log and images); its old files are removed first.
+        case_dir: the directory of the case, where hostDemo runs.
+        env: more environment variables, or None.
+
+    Returns:
+        The "output" of the first render in hostDemo's report (its
+        "bounds", "comps" and "files", in case_dir), or None if it rendered
+        nothing.
+
+    Raises:
+        CaseError: hostDemo failed.
+    """
+    for old in os.listdir(case_dir):
+        if old.startswith(name + "."):
+            os.remove(os.path.join(case_dir, old))
+    command = wrapped([
+        hostdemo, "--no-std-paths", "--no-cache", "--quiet",
+        "-d", "float", "--format", "pfm", "--frames", "0",
+        "--report", name + ".json", "-o", name] + list(args))
+    environment = dict(os.environ, OFX_PLUGIN_PATH=plugin_path)
+    environment.update(env or {})
+    log = os.path.join(case_dir, name + ".log")
+    status = run_command(command, log, HOSTDEMO_TIMEOUT, cwd=case_dir,
+                         env=environment)
+    report_path = os.path.join(case_dir, name + ".json")
+    if status != 0 or not os.path.exists(report_path):
+        raise CaseError("hostDemo failed (exit status %d), see %s"
+                        % (status, log))
+    with open(report_path) as f:
+        report = json.load(f)
+    renders = report.get("renders") or []
+    output = renders[0].get("output") if renders else None
+    if not output or not output.get("files"):
+        return None
+    return output
+
+
 def run_reader(hostdemo, plugin_path, path, scale, case_dir,
                all_components=False):
     """Reads path with ReadOIIO in hostDemo at a render scale.
@@ -279,30 +325,13 @@ def run_reader(hostdemo, plugin_path, path, scale, case_dir,
     Returns:
         Its Image, or None if it rendered nothing.
     """
-    name = "ofx_s%g" % scale
-    for old in os.listdir(case_dir):
-        if old.startswith(name + "."):
-            os.remove(os.path.join(case_dir, old))
-    command = wrapped([
-        hostdemo, "--no-std-paths", "--no-cache", "--quiet",
-        "-p", READER, "-c", "general", "-d", "float", "--format", "pfm",
-        "--frames", "0", "--scale", "%g" % scale,
-        "--report", name + ".json", "-o", name,
-        "-s", "filename=%s" % path]
-        + (["--components", "rgba,rgb,alpha"] if all_components else []))
-    env = dict(os.environ, OFX_PLUGIN_PATH=plugin_path, OCIO=TEST_OCIO)
-    log = os.path.join(case_dir, name + ".log")
-    status = run_command(command, log, HOSTDEMO_TIMEOUT, cwd=case_dir,
-                         env=env)
-    report_path = os.path.join(case_dir, name + ".json")
-    if status != 0 or not os.path.exists(report_path):
-        raise CaseError("hostDemo failed (exit status %d), see %s"
-                        % (status, log))
-    with open(report_path) as f:
-        report = json.load(f)
-    renders = report.get("renders") or []
-    output = renders[0].get("output") if renders else None
-    if not output or not output.get("files"):
+    output = run_hostdemo(
+        hostdemo, plugin_path,
+        ["-p", READER, "-c", "general", "--scale", "%g" % scale,
+         "-s", "filename=%s" % path]
+        + (["--components", "rgba,rgb,alpha"] if all_components else []),
+        "ofx_s%g" % scale, case_dir, {"OCIO": TEST_OCIO})
+    if output is None:
         return None
     x1, y1, x2, y2 = output["bounds"]
     color = read_pfm(os.path.join(case_dir, output["files"][0]))

@@ -98,7 +98,7 @@ apart from the skips (a notice per test in CI), and they don't fail `FFMPEG_READ
 run on a platform is not registered there.
 
 `bench-exr` is not a ctest test: `cmake --build build --target bench-exr`. Nor is `tests/nuke`, a local pytest
-(section 4b). The tests (ctest names, or the prefixes of the groups above):
+(sections 4b and 4c). The tests (ctest names, or the prefixes of the groups above):
 
 ```sh
 test-ffmpeg-read # FFmpeg reader-core: frame-accuracy + seek validation (test-ffmpeg-read-PART: one test per part of run_ffmpeg_read_test.sh)
@@ -2571,6 +2571,46 @@ IO_TEST_WRAPPER=/tmp/ff9/natron-lldb.sh timeout -s TERM 1800 /tmp/ff9/natron-lld
 - `--keep DIR` keeps the scripts, logs and images of each case; the samples are written again at each run.
 - Tested on macOS 27 (arm64), with OpenImageIO 3.1.17 and the reference host's current release.
 
+### 4c. `tests/nuke` — SeGrain and the reference host's Grain, by the statistics of the grain (local only)
+
+Grain is random, so this local pytest ([`nuke/test_grain_parity.py`](nuke/test_grain_parity.py)) compares the
+statistics of the grain, never its pixels. Each case ([`nuke/grain_cases.py`](nuke/grain_cases.py)) renders flat grey
+720x576 images of a few brightness levels through SeGrain in openfx's hostDemo and through the reference host's Grain
+node, with the same params, at four seeds on each side. [`nuke/grain.py`](nuke/grain.py) takes the grain (the output
+minus the input) of each channel and level and compares two statistics:
+
+- the histogram (the `histogram` tests): the mean, the standard deviation (the intensity) and the shape, the
+  quantiles divided by the standard deviation;
+- the power spectrum (the `spectrum` tests): its radial average, normalised to a sum of 1, whose centroid gives the
+  grain size and whose L1 distance between the two sides gives the difference of their shapes; its integral is the
+  variance, already compared by the histogram.
+
+Both sides scale one grain pattern by the level, so the levels check that scaling. Each case's standard tolerances
+are twice its sampling spread, the largest difference between two seeds of one side. A known difference is a strict
+expected failure, and its twin, `<case>/<check>, bound`, must pass at a tolerance set just above the measured
+difference, so that a difference that grows still fails (a change that brings SeGrain closer passes it). Measured
+with the reference host's current release ([`nuke/grain_cases.py`](nuke/grain_cases.py) has the numbers): SeGrain's
+grain is weaker (its standard deviation 0.70 to 0.93 times the reference's, at every level and in every channel),
+symmetric where the reference's is skewed (a longer tail above the mean), and smaller (its spectrum centroid up to
+5.6 % higher; the large grain's 4.4 %, in the same direction, is within its larger spread). The reference's
+irregularity changes its intensity and grain size; SeGrain's changes its statistics only near 0, so the tests notice
+a change of SeGrain's irregularity only there. SeGrain's Correlation has no knob in the reference, so no case changes
+it.
+
+Requirements: as section 4b, but the reference host runs through SupportExt's
+[`parity/refhost.py`](../SupportExt/parity/refhost.py): `$REFHOST_RUN` names a program called as
+`$REFHOST_RUN SCRIPT.py LOG`, which runs the script headless in the reference host's Python (all the cases in one
+process; with a wrapper that runs only the scripts under some directories, give `--keep` one of them). Without
+`$REFHOST_RUN`, the bundle or hostDemo, every test is skipped; with `$REFHOST_RUN` set, a reference host that fails
+makes every test fail, and a render with a NaN or an infinite value fails its case.
+
+```sh
+REFHOST_RUN=... /opt/local/bin/python3.11 -m pytest tests/nuke/test_grain_parity.py --io-plugin-path build/Plugins \
+  --hostdemo build/openfx/HostSupport/examples/hostDemo [--keep DIR]
+```
+
+`--keep DIR` keeps the reference's script, its log, the images and each case's `statistics.json`.
+
 ### 5. FFmpeg version compile check
 
 The FFmpeg plug-ins support [FFmpeg](https://ffmpeg.org) 8.0.1 and later (libavcodec 62.11.100, libavformat 62.3.100,
@@ -2613,7 +2653,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `oiio_one_channel_test.cpp` | ReadOIIO's output components, pixels (as guessed, as RGBA and as Alpha) and Output Layer menu for files of one channel and of a channel and alpha: OpenEXR Y, R, G, B, A, alpha, Z and mask, grey TIFF, 8- and 16-bit PNG, JPEG, PGM and PBM, grey and alpha PNG and OpenEXR, R and A OpenEXR; a one-channel layer next to another layer (OpenEXR Y and Z, R and Z); grey and grey-and-alpha TIFF files whose PhotometricInterpretation is MinIsWhite, in 8, 16 and 32 bits and float; in a Natron-like host, a layer picked in the Output Layer menu (depth.Z: RGB) and Reads restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change) (`test-oiio-one-channel`, `test-oiio-one-channel-multiplane`). |
 | `oiio_colorspace_test.cpp` | ReadOIIO's Input Colorspace, warning and pixels for files whose oiio:ColorSpace is a Color Interop ID, in OCIO's built-in config (names and aliases), a copy of it without aliases (Color Interop IDs), the built-in studio config for OCIO 2.1 and the ACES 1.2 config (`IO_TESTS_ACES_1_2_CONFIG` or `IO_TESTS_ACES_1_2_DOWNLOAD`, else a `SKIP:` line) (IdentifyBuiltinColorSpace()), and tests/test.ocio (no equivalent: the warning; no pixel check, its colorspaces are identities); OpenEXR files written with OpenEXR (colorInteropID and oiio:ColorSpace, read by OpenImageIO 3 and 2.5), and Ultra HDR JPEG files when OpenImageIO writes them and reads their colorspace back, else a `SKIP:` line (`test-oiio-colorspace`, #644). |
 | `png_corrupt_test.cpp`      | ReadPNG and WritePNG on libpng errors (`test-png-corrupt`): corrupt and truncated PNG files, an image too wide for libpng, an oFFs offset out of range, text chunk labels, an 8 TB image, with ASan, UBSan (signed overflow) and a leak check. |
-| `nuke/*.py`, `nuke/pytest.ini` | ReadOIIO and the reference host on multi-resolution and one-channel files: samples, cases, harness and tests (a local pytest, section 4b). |
+| `nuke/*.py`, `nuke/pytest.ini` | ReadOIIO and the reference host on multi-resolution and one-channel files: samples, cases, harness and tests (a local pytest, section 4b); SeGrain and the reference host's Grain by the statistics of the grain: `grain.py`, `grain_cases.py`, `test_grain_parity.py` (section 4c). |
 | `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (ctest `io-reader-window`, or `test-reader-window-host` without `IO_HOSTDEMO_TESTS`). |
 | `oiio_edge_test.cpp`        | OIIOResize and OIIOText with degenerate inputs and images they can't render, OIIOResize's size set before the Source is connected (`test-oiio-edge`). |
 | `oiio_threadpool_test.cpp`  | OpenImageIO's thread pool, started and stopped by the OIIO plug-ins' instances, loads and unloads, also from several threads (`test-oiio-threads`, `test-oiio-threads-tsan`, #118, #250, #256). |
