@@ -2,8 +2,9 @@
 # previous release (tests/released-versions.txt, whose first line names the release), and a plug-in whose identifier
 # the release did not ship is major 1. An incompatible change gets one new major per release cycle, and a major that no
 # release shipped changes in place. After each release (the post-release step in the Maintainer Guide's Releases
-# checklist), .github/tools/released-versions.py > tests/released-versions.txt updates the file; until then, a warning
-# (not a failure) says that the git tags of SOURCE_DIR have a newer Natron-X.Y.Z release than the file's.
+# checklist), SupportExt/tools/released_versions.py tests/released-versions.json > tests/released-versions.txt updates
+# the file; until then, a warning (not a failure) says that the git tags of SOURCE_DIR have a newer Natron-X.Y.Z
+# release than the file's.
 #
 #   cmake -DVERIFY=<io_verify_plugin_loads> -DBINARY=<.../IO.ofx> -DBUNDLE=<.../IO.ofx.bundle> \
 #         -DRELEASED=<tests/released-versions.txt> -DSOURCE_DIR=<repository> -P check_majors.cmake
