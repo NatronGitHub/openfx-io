@@ -9256,7 +9256,13 @@ int testWriteFFmpegVideoToolbox(const std::string& outFile)
     };
     for (const char* encoder : { "h264_videotoolbox", "hevc_videotoolbox", "prores_videotoolbox" }) {
         if (std::find(menu.begin(), menu.end(), std::string(encoder)) == menu.end()) {
-            std::printf("  SKIP: %s is not in the Codec menu (this FFmpeg build has no such encoder)\n", encoder);
+            // (an encoder of this FFmpeg build that is not in the menu is not offered, see isHardwareEncoderOffered())
+            const AVCodec* c = avcodec_find_encoder_by_name(encoder);
+            std::printf("  SKIP: %s is not in the Codec menu (%s)\n", encoder,
+                        !c                                             ? "this FFmpeg build has no such encoder"
+                        : (c->capabilities & AV_CODEC_CAP_EXPERIMENTAL) ? "this FFmpeg's encoder is experimental"
+                        : !takesSystemMemoryFrames(c)                   ? "this FFmpeg's encoder takes no frame in system memory"
+                                                                        : "this FFmpeg's encoder is not offered for another reason");
             continue;
         }
         const std::optional<std::string> base = videoToolboxOpenOptions(avcodec_find_encoder_by_name(encoder));
@@ -9598,14 +9604,16 @@ int testWriteFFmpegHardwareFallback(const std::string& outFile)
     for (const Case& c : cases) {
         const AVCodec* hw = hardwareOf(c.id);
         const char* codecName = avcodec_get_name(c.id);
+        const std::string settings = (*c.codecOptions ? std::string("Codec Options ") + c.codecOptions + ", " : std::string())
+            + (c.prefBitDepth ? "10" : "8") + " bits, Pref. " + (c.prefPixelCoding ? "4:2:2" : "4:2:0");
         if (!hw) {
-            std::printf("  SKIP: no hardware %s encoder of the Codec menu %s\n", codecName, kCanFailEncoderOpen ? "" : "fails to open here");
+            std::printf("  SKIP: %s, %s: no hardware %s encoder %s\n", codecName, settings.c_str(), codecName,
+                        kCanFailEncoderOpen ? "in the Codec menu" : "of the Codec menu fails to open here");
             continue;
         }
         available[hw->name] = false;
         const AVCodec* expected = fallbackOf(c.id);
-        const std::string label = std::string(hw->name) + (*c.codecOptions ? std::string(", Codec Options ") + c.codecOptions : std::string()) + ", "
-            + (c.prefBitDepth ? "10" : "8") + " bits, Pref. " + (c.prefPixelCoding ? "4:2:2" : "4:2:0");
+        const std::string label = std::string(hw->name) + ", " + settings;
         std::remove(file.c_str());
         // the coding that the hardware encoder would write: of its system-memory Y'CbCr formats without alpha, the one
         // of the Pref. chroma subsampling and bit depth, or else the coding that all of those of the Pref. bit depth have
@@ -9687,9 +9695,9 @@ int testWriteFFmpegHardwareFallback(const std::string& outFile)
             // (#637: the prores_ks entry of the hardware encoder's profile, whose pixel format the profile sets)
             expect(profile == c.proresProfile, label + ": the movie has ProRes profile " + std::to_string(c.proresProfile) + ": " + signature);
         } else if (!hd) {
-            std::printf("  SKIP: the coding that %s writes here is not known: the pixel format is not checked\n", hw->name);
+            std::printf("  SKIP: %s: the coding that %s writes here is not known: the pixel format is not checked\n", label.c_str(), hw->name);
         } else if (!fallbackHasIt) {
-            std::printf("  SKIP: %s has no format of the coding of %s's %s: the pixel format is not checked\n", expected->name, hw->name, hd->name);
+            std::printf("  SKIP: %s: %s has no format of the coding of %s's %s: the pixel format is not checked\n", label.c_str(), expected->name, hw->name, hd->name);
         } else {
             expect(sameCoding(hd, fd), label + ": the movie has the coding of " + hw->name + "'s " + hd->name + ": " + signature);
             if ((hd->log2_chroma_w == 1) && (hd->log2_chroma_h == 1) && !(hd->flags & AV_PIX_FMT_FLAG_ALPHA)) {
