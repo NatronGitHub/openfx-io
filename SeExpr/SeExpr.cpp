@@ -483,7 +483,9 @@ enum RegionOfDefinitionEnum {
 #define kParamOutputComponents "outputComponents"
 #define kParamOutputComponentsLabel "Output components"
 #define kParamOutputComponentsHint "Specify what components to output. In RGB only, the alpha script will not be executed. Similarly, in alpha only, the RGB script " \
-                                   "will not be executed."
+                                   "will not be executed. In the filter and generator contexts, the host chooses the output components: if it gives the " \
+                                   "output channels that are not selected here, they are copied from the first input, as for an empty script; in RGB, the " \
+                                   "alpha is the first input's, or 1 if it has no alpha or is not connected."
 #define kParamOutputComponentsOptionRGBA "RGBA"
 #define kParamOutputComponentsOptionRGB "RGB"
 #define kParamOutputComponentsOptionAlpha "Alpha"
@@ -577,6 +579,20 @@ static bool gHostSupportsRGBA = false;
 static bool gHostSupportsRGB = false;
 static bool gHostSupportsAlpha = false;
 static PixelComponentEnum gOutputComponentsMap[4];
+
+// Do components comps have the colour channels (RGB, RGBA)?
+static bool
+hasColour(PixelComponentEnum comps)
+{
+    return (comps == ePixelComponentRGB) || (comps == ePixelComponentRGBA);
+}
+
+// Do components comps have the alpha channel (RGBA, Alpha)?
+static bool
+hasAlpha(PixelComponentEnum comps)
+{
+    return (comps == ePixelComponentRGBA) || (comps == ePixelComponentAlpha);
+}
 static string
 unsignedToString(unsigned i)
 {
@@ -648,6 +664,13 @@ private:
     }
 
     PixelComponentEnum getOutputComponents(double time) const;
+
+    // Is the alpha of the output 1 (Opaque) for Output Components outputComponents? With RGB, it is the first input's
+    // if that input is connected with alpha (when the host gives the output an alpha), else 1.
+    bool rgbIsOpaque(PixelComponentEnum outputComponents) const
+    {
+        return (outputComponents == ePixelComponentRGB) && !(_srcClip[0]->isConnected() && hasAlpha(_srcClip[0]->getPixelComponents()));
+    }
 
 private:
     // the components of the Output Components option index, or of its default (the first option) for a value out of
@@ -736,6 +759,7 @@ protected:
     bool _doMasking;
     double _mix;
     MaskClampEnum _maskClamp;
+    bool _opaqueAlpha; // the alpha of the output is 1 (Output Components is RGB, and the first input has no alpha)
 
     // <clipIndex, <time, image> >
     typedef map<OfxTime, const Image*> FetchedImagesForClipMap;
@@ -767,6 +791,8 @@ public:
     }
 
     void doMasking(bool v) { _doMasking = v; }
+
+    void setOpaqueAlpha(bool v) { _opaqueAlpha = v; }
 
     void setValues(OfxTime time,
                    int view,
@@ -3293,6 +3319,7 @@ SeExprProcessorBase::SeExprProcessorBase(SeExprPlugin* instance)
     , _doMasking(false)
     , _mix(0.)
     , _maskClamp(MaskClampEnum::eMaskClampNone)
+    , _opaqueAlpha(false)
     , _images()
 {
     for (int i = 0; i < kSourceClipCount; ++i) {
@@ -3531,13 +3558,13 @@ private:
                         for (int k = 0; k < 3; ++k) {
                             srcPixels[i][k] = src_pixels ? src_pixels[k] : 0;
                         }
-                        srcPixels[i][3] = src_pixels ? 1 : 0;
+                        srcPixels[i][3] = src_pixels ? (PIX)maxValue : 0;
                     } else if (_nSrcComponents[i] == 2) {
                         for (int k = 0; k < 2; ++k) {
                             srcPixels[i][k] = src_pixels ? src_pixels[k] : 0;
                         }
                         srcPixels[i][2] = 0;
-                        srcPixels[i][3] = src_pixels ? 1 : 0;
+                        srcPixels[i][3] = src_pixels ? (PIX)maxValue : 0;
                     } else {
                         for (int k = 0; k < 3; ++k) {
                             srcPixels[i][k] = 0;
@@ -3565,9 +3592,12 @@ private:
                     }
                 }
 
-                // initialize with values from first input (some expressions may be empty)
+                // initialize with values from first input (some expressions may be empty); with Output Components RGB
+                // and a first input without alpha (or none), the alpha that the host asks for anyway is 1 everywhere
+                // (Opaque, as getClipPreferences declares it), also out of the first input's bounds
+                const float alpha = _opaqueAlpha ? (float)maxValue : srcPixels[0][3];
                 if (nComponents == 1) {
-                    tmpPix[0] = srcPixels[0][3];
+                    tmpPix[0] = alpha;
                 }
                 if (nComponents >= 3) {
                     tmpPix[0] = srcPixels[0][0];
@@ -3575,7 +3605,7 @@ private:
                     tmpPix[2] = srcPixels[0][2];
                 }
                 if (nComponents == 4) {
-                    tmpPix[3] = srcPixels[0][3];
+                    tmpPix[3] = alpha;
                 }
 
                 // execute the valid expressions
@@ -3765,9 +3795,18 @@ SeExprPlugin::setupAndProcess(SeExprProcessorBase& processor,
         OFX::IO::persistentErrorAndThrow(*this, "SeExpr: the render window is not in the output image.");
     }
 
+    // Output Components selects the expressions, as in isIdentity(), getFramesNeeded() and getRegionsOfInterest().
+    // The host may give the output other components (it chooses them in the filter and generator contexts,
+    // ofxImageEffectContexts.rst): an expression is used only if the output has its channels, and the channels of the
+    // output that Output Components does not select are those of the first input, as for an empty expression. With
+    // Output Components RGB, the alpha of the output is the first input's, or 1 (Opaque) if it has no alpha or is
+    // not connected (rgbIsOpaque()).
+    const PixelComponentEnum outputComponents = getOutputComponents(time);
+    const bool useRGB = hasColour(dstComponents) && hasColour(outputComponents);
+    const bool useAlpha = hasAlpha(dstComponents) && hasAlpha(outputComponents);
     string rExpr, gExpr, bExpr, aExpr;
     string rgbScript, alphaScript;
-    if ((dstComponents == ePixelComponentRGB) || (dstComponents == ePixelComponentRGBA)) {
+    if (useRGB) {
         if (_simple) {
             _rExpr->getValueAtTime(time, rExpr);
             _gExpr->getValueAtTime(time, gExpr);
@@ -3780,7 +3819,7 @@ SeExprPlugin::setupAndProcess(SeExprProcessorBase& processor,
             _rgbScript->getValueAtTime(time, rgbScript);
         }
     }
-    if ((dstComponents == ePixelComponentRGBA) || (dstComponents == ePixelComponentAlpha)) {
+    if (useAlpha) {
         if (_simple) {
             _aExpr->getValueAtTime(time, aExpr);
             unused(alphaScript);
@@ -3794,6 +3833,7 @@ SeExprPlugin::setupAndProcess(SeExprProcessorBase& processor,
     _mix->getValueAtTime(time, mix);
 
     processor.setDstImg(dst.get());
+    processor.setOpaqueAlpha(rgbIsOpaque(outputComponents));
 
     // auto ptr for the mask.
     bool doMasking = ((!_maskApply || _maskApply->getValueAtTime(time)) && _maskClip && _maskClip->isConnected());
@@ -3879,7 +3919,12 @@ SeExprPlugin::render(const RenderArguments& args)
     BitDepthEnum dstBitDepth = _dstClip->getPixelDepth();
     PixelComponentEnum dstComponents = _dstClip->getPixelComponents();
 
-    assert(dstComponents == ePixelComponentRGB || dstComponents == ePixelComponentRGBA || dstComponents == ePixelComponentAlpha);
+    // (the Output supports only these: a host that gives other components, e.g. XY, breaks the spec)
+    if (!hasColour(dstComponents) && !hasAlpha(dstComponents)) {
+        // (the render failures post a message and return kOfxStatFailed: the OFX spec lists no other code for them,
+        // #494)
+        OFX::IO::persistentErrorAndThrow(*this, "SeExpr: the OFX Host gave unsupported output components (only RGBA, RGB and Alpha are supported)");
+    }
 
     // the Choice params that select what is rendered (the Region of Definition is the host's RoD): a value out of
     // range fails rather than render another option
@@ -3891,12 +3936,8 @@ SeExprPlugin::render(const RenderArguments& args)
     if (boundingBox_i == eRegionOfDefinitionOptionFormat) {
         OFX::IO::checkChoiceValue(*this, *_format, _format->getValueAtTime(args.time));
     }
-    PixelComponentEnum outputComponents = getOutputComponents(args.time);
-    if (dstComponents != outputComponents) {
-        // (the render failures post a message and return kOfxStatFailed: the OFX spec lists no other code for them,
-        // #494)
-        OFX::IO::persistentErrorAndThrow(*this, "SeExpr: OFX Host did not take into account output components");
-    }
+    // (the output may have other components than Output Components: setupAndProcess() renders into those the host
+    // gives)
 
     if (dstComponents == ePixelComponentRGBA) {
         switch (dstBitDepth) {
@@ -4040,19 +4081,19 @@ SeExprPlugin::changedParam(const InstanceChangedArgs& args,
         _interactive->setIsSecretAndDisabled(!hasSize);
     } else if ((paramName == kParamOutputComponents) && (args.reason == eChangeUserEdit)) {
         PixelComponentEnum outputComponents = getOutputComponents(args.time);
-        const bool hasRGB = (outputComponents == ePixelComponentRGB || outputComponents == ePixelComponentRGBA); // RGB || RGBA
+        const bool colour = hasColour(outputComponents);
         if (_simple) {
-            _rExpr->setIsSecretAndDisabled(!hasRGB);
-            _gExpr->setIsSecretAndDisabled(!hasRGB);
-            _bExpr->setIsSecretAndDisabled(!hasRGB);
+            _rExpr->setIsSecretAndDisabled(!colour);
+            _gExpr->setIsSecretAndDisabled(!colour);
+            _bExpr->setIsSecretAndDisabled(!colour);
         } else {
-            _rgbScript->setIsSecretAndDisabled(!hasRGB);
+            _rgbScript->setIsSecretAndDisabled(!colour);
         }
-        const bool hasAlpha = (outputComponents == ePixelComponentRGBA || outputComponents == ePixelComponentAlpha); // RGBA || alpha
+        const bool alpha = hasAlpha(outputComponents);
         if (_simple) {
-            _aExpr->setIsSecretAndDisabled(!hasAlpha);
+            _aExpr->setIsSecretAndDisabled(!alpha);
         } else {
-            _alphaScript->setIsSecretAndDisabled(!hasAlpha);
+            _alphaScript->setIsSecretAndDisabled(!alpha);
         }
     } else if ((paramName == kParamShowExprs) && (args.reason == eChangeUserEdit)) {
         string rExpr, gExpr, bExpr, aExpr;
@@ -4113,8 +4154,12 @@ SeExprPlugin::isIdentity(const IsIdentityArguments& args,
 
     // check if all expressions are empty
     PixelComponentEnum outputComponents = getOutputComponents(args.time);
+    if ((outputComponents == ePixelComponentRGB) && !_srcClip[0]->isConnected()) {
+        // the render gives alpha 1 (rgbIsOpaque()), the unconnected first input transparent black
+        return false;
+    }
     string script;
-    if ((outputComponents == ePixelComponentRGB) || (outputComponents == ePixelComponentRGBA)) { // RGB || RGBA
+    if (hasColour(outputComponents)) {
         if (_simple) {
             assert(_rExpr && _gExpr && _bExpr);
             _rExpr->getValueAtTime(time, script);
@@ -4137,7 +4182,7 @@ SeExprPlugin::isIdentity(const IsIdentityArguments& args,
             }
         }
     }
-    if ((outputComponents == ePixelComponentRGBA) || (outputComponents == ePixelComponentAlpha)) { // RGBA || alpha
+    if (hasAlpha(outputComponents)) {
         if (_simple) {
             assert(_aExpr);
             _aExpr->getValueAtTime(time, script);
@@ -4197,7 +4242,13 @@ SeExprPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
     // this action has no time: the current value (timeLineGetTime() would be 0 in a host without the timeline suite)
     PixelComponentEnum outputComponents = outputComponentsOption( _outputComponents->getValue() );
     if (outputComponents == ePixelComponentRGB) {
-        clipPreferences.setOutputPremultiplication(eImageOpaque);
+        // Opaque, unless the host may give the output an alpha (it chooses the components in the filter and generator
+        // contexts, ofxImageEffectContexts.rst; in the general context it gives RGB, without alpha) that is the first
+        // input's (see setupAndProcess()): then the first input's premultiplication. Without a first input, or
+        // without alpha in it, that alpha is 1.
+        const bool hostChoosesComponents = (getContext() == eContextFilter) || (getContext() == eContextGenerator);
+        const PixelComponentEnum srcComponents = (hostChoosesComponents && _srcClip[0]->isConnected()) ? _srcClip[0]->getPixelComponents() : ePixelComponentNone;
+        clipPreferences.setOutputPremultiplication(hasAlpha(srcComponents) ? _srcClip[0]->getPreMultiplication() : eImageOpaque);
     }
     clipPreferences.setClipComponents(*_dstClip, outputComponents);
 } // SeExprPlugin::getClipPreferences
@@ -4241,7 +4292,7 @@ SeExprPlugin::getFramesNeeded(const FramesNeededArguments& args,
     FramesNeeded framesNeeded;
     std::set<int> unknownFrames; // the inputs whose frames depend on unknown values (e.g. pixel values)
     PixelComponentEnum outputComponents = getOutputComponents(time);
-    if ((outputComponents == ePixelComponentRGB) || (outputComponents == ePixelComponentRGBA)) { // RGB || RGBA
+    if (hasColour(outputComponents)) {
         for (int e = 0; e < (_simple ? 3 : 1); ++e) {
             StringParam* param = !_simple ? _rgbScript : (e == 0 ? _rExpr : (e == 1 ? _gExpr : _bExpr));
             string script;
@@ -4265,7 +4316,7 @@ SeExprPlugin::getFramesNeeded(const FramesNeededArguments& args,
             }
         }
     }
-    if ((outputComponents == ePixelComponentRGBA) || (outputComponents == ePixelComponentAlpha)) { // RGBA || alpha
+    if (hasAlpha(outputComponents)) {
         StringParam* param = !_simple ? _alphaScript : _aExpr;
         string script;
         if (param) {
@@ -4399,38 +4450,38 @@ SeExprPlugin::getRegionsOfInterest(const RegionsOfInterestArguments& args,
             bool wantVec = false;
             switch (e) {
             case 0: // rExpr
-                if (_rExpr && _simple && ((outputComponents == ePixelComponentRGB) || (outputComponents == ePixelComponentRGBA))) {
+                if (_rExpr && _simple && hasColour(outputComponents)) {
                     _rExpr->getValueAtTime(time, script);
                 }
                 break;
 
             case 1: // gExpr
-                if (_gExpr && _simple && ((outputComponents == ePixelComponentRGB) || (outputComponents == ePixelComponentRGBA))) {
+                if (_gExpr && _simple && hasColour(outputComponents)) {
                     _gExpr->getValueAtTime(time, script);
                 }
                 break;
 
             case 2: // bExpr
-                if (_bExpr && _simple && ((outputComponents == ePixelComponentRGB) || (outputComponents == ePixelComponentRGBA))) {
+                if (_bExpr && _simple && hasColour(outputComponents)) {
                     _bExpr->getValueAtTime(time, script);
                 }
                 break;
 
             case 3: // aExpr
-                if (_aExpr && _simple && ((outputComponents == ePixelComponentRGBA) || (outputComponents == ePixelComponentAlpha))) {
+                if (_aExpr && _simple && hasAlpha(outputComponents)) {
                     _aExpr->getValueAtTime(time, script);
                 }
                 break;
 
             case 4: // rgbScript
-                if (_rgbScript && !_simple && ((outputComponents == ePixelComponentRGB) || (outputComponents == ePixelComponentRGBA))) {
+                if (_rgbScript && !_simple && hasColour(outputComponents)) {
                     _rgbScript->getValueAtTime(time, script);
                     wantVec = true;
                 }
                 break;
 
             case 5: // alphaScript
-                if (_alphaScript && !_simple && ((outputComponents == ePixelComponentRGBA) || (outputComponents == ePixelComponentAlpha))) {
+                if (_alphaScript && !_simple && hasAlpha(outputComponents)) {
                     _alphaScript->getValueAtTime(time, script);
                 }
                 break;

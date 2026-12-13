@@ -47,7 +47,11 @@
  *    (UnPreMultiplied). At scale 1, the whole image is the file's pixels, and alpha is checked (1 for Opaque files,
  *    also in the black border that ReadOIIO adds around a data window).
  *  - files without alpha (RGB and grey PFM and TIFF, RGB PNG), read as RGBA with each filePremult, without and with
- *    an OCIO conversion (x2 to x1 of swap.ocio, next to $OCIO): the file's colours (times 2) and alpha 1 (#234)
+ *    an OCIO conversion (x2 to x1 of swap.ocio, next to $OCIO): the file's colours (times 2) and alpha 1 (#234); the
+ *    same in the generator context, where the host chooses the output components (RGBA) whatever Output Components
+ *    (guessed from the file: RGB or Alpha) asks (#692: the render failed); an RGBA TIFF and PNG with Output Components
+ *    RGB into an RGBA output (Opaque, as declared: the file's colours, not premultiplied, and alpha 1), and Output
+ *    Components RGBA into an RGB output
  *  - ReadPNG files with an offset (oFFs) near the limits of an int, at scales 1/2 and 1/4: the render of the file
  *    without an offset, translated (#371)
  *  - ReadOIIO, tiled data windows that end near INT_MAX, in a synthetic OpenImageIO format: the windows are the ones
@@ -258,12 +262,19 @@ struct Reader {
     // ocioConfig, ocioInput, ocioOutput: if not empty, the OCIO config file (instead of $OCIO), and the input and
     // output colorspaces (set after the reader guessed them from the file)
     std::string ocioConfig, ocioInput, ocioOutput;
+    // the context of the instance, Output Components (its index in the menu: 0 RGBA, 1 RGB for these readers; -1:
+    // the value guessed from the file), and the components of the output image (in the generator context, the host
+    // chooses them whatever getClipPreferences asks)
+    const char* context = kOfxImageEffectContextReader;
+    int outputComponents = 0;
+    const char* outComps = kOfxImageComponentRGBA;
+    std::string preferredComponents; // the Output components that getClipPreferences asks for
 
     bool create(OfxPlugin* plugin, const std::string& filename, int filePremult, const std::string& outputLayer = std::string())
     {
         p = plugin;
         PropSet inArgs;
-        pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextReader);
+        pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, context);
         if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
             std::printf("  describeInContext failed\n");
 
@@ -277,7 +288,7 @@ struct Reader {
             setOverrideString(&ctx, "outputLayerChoice", outputLayer);
         }
         inst.delegate = &ctx;
-        setInstanceProps(inst, 100, 100, 1, kOfxImageEffectContextReader);
+        setInstanceProps(inst, 100, 100, 1, context);
         if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
             std::printf("  createInstance failed\n");
 
@@ -304,14 +315,20 @@ struct Reader {
             setOverrideString(&ctx, "ocioInputSpace", ocioInput);
             setOverrideString(&ctx, "ocioOutputSpace", ocioOutput);
         }
-        setOverrideInt(&ctx, "outputComponents", 0); // RGBA
+        if (outputComponents >= 0) {
+            setOverrideInt(&ctx, "outputComponents", outputComponents);
+        }
         out->connected = true;
-        setupClipImage(out, 1, 1, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        setupClipImage(out, 1, 1, outComps, kOfxBitDepthFloat, false);
         PropSet o;
         if (!ok(p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&o)))) {
             std::printf("  getClipPreferences failed\n");
 
             return false;
+        }
+        const char* prefsComponents = nullptr;
+        if (ok(pGetString(PH(&o), "OfxImageClipPropComponents_" kOfxImageEffectOutputClipName, 0, &prefsComponents)) && prefsComponents) {
+            preferredComponents = prefsComponents;
         }
         // (as the host does with the clip preferences)
         double prefsPar = 0.;
@@ -355,7 +372,7 @@ struct Reader {
         double rs[2] = { scale.x, scale.y };
         const int w = img.x2 - img.x1;
         const int h = img.y2 - img.y1;
-        rowBytes = w * 4 * (int)sizeof(float);
+        rowBytes = w * componentCount(outComps) * (int)sizeof(float);
         const size_t n = (size_t)rowBytes * h;
         data = (float*)buffer.alloc(n, atEnd);
         fillUnwritten(data, n / sizeof(float), kUnwrittenBits);
@@ -387,7 +404,7 @@ struct Reader {
 
     const float* pixel(int x, int y) const
     {
-        return reinterpret_cast<const float*>(reinterpret_cast<const char*>(data) + (size_t)(y - img.y1) * rowBytes) + (size_t)(x - img.x1) * 4;
+        return reinterpret_cast<const float*>(reinterpret_cast<const char*>(data) + (size_t)(y - img.y1) * rowBytes) + (size_t)(x - img.x1) * componentCount(outComps);
     }
 
     ~Reader()
@@ -1570,52 +1587,153 @@ testRGBAlpha(OfxPlugin* p,
     const std::string swapOCIO = ((slash == std::string::npos) ? std::string() : ocio.substr(0, slash + 1)) + "swap.ocio";
     for (int filePremult : { 0, 1, 2 }) {
         for (bool withOCIO : { false, true }) {
-            const std::string title = strprintf("%s %s alpha, filePremult %d%s", f.plugin + 16, name, filePremult, withOCIO ? ", OCIO x2 to x1" : "");
-            if (!selected(title)) {
-                continue;
-            }
-            std::printf("==== %s ====\n", title.c_str());
-            Reader r;
-            if (withOCIO) {
-                r.ocioConfig = swapOCIO;
-                r.ocioInput = "x2";
-                r.ocioOutput = "x1";
-            }
-            if (!r.create(p, path, filePremult)) {
-                check(false, "create");
+            for (bool generator : { false, true }) {
+                const std::string title = strprintf("%s %s alpha, filePremult %d%s%s", f.plugin + 16, name, filePremult, withOCIO ? ", OCIO x2 to x1" : "",
+                                                    generator ? ", generator context, Output Components from the file" : "");
+                if (!selected(title)) {
+                    continue;
+                }
+                std::printf("==== %s ====\n", title.c_str());
+                Reader r;
+                if (generator) {
+                    r.context = kOfxImageEffectContextGenerator;
+                    r.outputComponents = -1;
+                }
+                if (withOCIO) {
+                    r.ocioConfig = swapOCIO;
+                    r.ocioInput = "x2";
+                    r.ocioOutput = "x1";
+                }
+                if (!r.create(p, path, filePremult)) {
+                    check(false, "create");
 
-                continue;
-            }
-            OfxStatus st = r.getRoD(1.);
-            if (!ok(st)) {
-                check(false, "getRegionOfDefinition = %d", st);
+                    continue;
+                }
+                if (generator) {
+                    // (else the test checks nothing that the reader context does not)
+                    check(r.preferredComponents != kOfxImageComponentRGBA, "getClipPreferences asks for %s, not RGBA",
+                          r.preferredComponents.c_str());
+                }
+                OfxStatus st = r.getRoD(1.);
+                if (!ok(st)) {
+                    check(false, "getRegionOfDefinition = %d", st);
 
-                continue;
-            }
-            r.setImage(r.rod, 1., true);
-            gPersistentError.clear();
-            st = r.render(r.rod, 1., false);
-            check(ok(st) && gPersistentError.empty(), "render = %d%s%s", st, gPersistentError.empty() ? "" : ", error: ",
-                  gPersistentError.c_str());
-            const float k = withOCIO ? 2.f : 1.f;
-            int bad = 0;
-            for (int y = r.rod.y1; y < r.rod.y2; ++y) {
-                for (int x = r.rod.x1; x < r.rod.x2; ++x) {
-                    // PFM is stored bottom-up, the others top-down
-                    const int fy = (f.kind == ePFM) ? y : f.height - 1 - y;
-                    for (int c = 0; c < 4; ++c) {
-                        const float v = (c == 3) ? 1.f : k * f.fileValue(x, fy, (f.nchannels == 1) ? 0 : c);
-                        const float px = r.pixel(x, y)[c];
-                        if (!(std::fabs(px - v) <= 1e-6f * (1.f + std::fabs(v)))) {
-                            if (bad < 3) {
-                                std::printf("  pixel (%d,%d) channel %d: %.9g, expected %.9g\n", x, y, c, px, v);
+                    continue;
+                }
+                r.setImage(r.rod, 1., true);
+                gPersistentError.clear();
+                st = r.render(r.rod, 1., false);
+                check(ok(st) && gPersistentError.empty(), "render = %d%s%s", st, gPersistentError.empty() ? "" : ", error: ",
+                      gPersistentError.c_str());
+                const float k = withOCIO ? 2.f : 1.f;
+                int bad = 0;
+                for (int y = r.rod.y1; y < r.rod.y2; ++y) {
+                    for (int x = r.rod.x1; x < r.rod.x2; ++x) {
+                        // PFM is stored bottom-up, the others top-down
+                        const int fy = (f.kind == ePFM) ? y : f.height - 1 - y;
+                        for (int c = 0; c < 4; ++c) {
+                            const float v = (c == 3) ? 1.f : k * f.fileValue(x, fy, (f.nchannels == 1) ? 0 : c);
+                            const float px = r.pixel(x, y)[c];
+                            if (!(std::fabs(px - v) <= 1e-6f * (1.f + std::fabs(v)))) {
+                                if (bad < 3) {
+                                    std::printf("  pixel (%d,%d) channel %d: %.9g, expected %.9g\n", x, y, c, px, v);
+                                }
+                                ++bad;
                             }
-                            ++bad;
                         }
                     }
                 }
+                check(bad == 0, "the file's colours%s, and alpha 1 (%d wrong)", withOCIO ? " times 2" : "", bad);
             }
-            check(bad == 0, "the file's colours%s, and alpha 1 (%d wrong)", withOCIO ? " times 2" : "", bad);
+        }
+    }
+}
+
+// An RGBA file (with alpha) in the generator context, where the host chooses the output components whatever Output
+// Components asks (#692): Output Components RGB into an RGBA output is Opaque, as getClipPreferences declares it (the
+// file's colours, not premultiplied, and alpha 1, as into an RGB output), and Output Components RGBA into an RGB
+// output gives the file's colours (an RGB output is Opaque); with File Premult PreMultiplied and UnPreMultiplied,
+// without and with an OCIO conversion (x2 to x1 of swap.ocio)
+void
+testGivenComponents(OfxPlugin* p,
+                    const std::string& dir,
+                    const char* name,
+                    const File& f)
+{
+    const std::string path = dir + "/" + name + "-given" + extension(f.kind);
+    if (!writeFile(path, f)) {
+        check(false, "%s: write the file", name);
+
+        return;
+    }
+    const std::string ocio = std::getenv("OCIO") ? std::getenv("OCIO") : "";
+    const size_t slash = ocio.find_last_of("/\\");
+    const std::string swapOCIO = ((slash == std::string::npos) ? std::string() : ocio.substr(0, slash + 1)) + "swap.ocio";
+    const struct {
+        int outputComponents; // 0 RGBA, 1 RGB
+        const char* outComps;
+        const char* what;
+    } cases[] = {
+        { 1, kOfxImageComponentRGBA, "Output Components RGB, the host gives RGBA" },
+        { 0, kOfxImageComponentRGB, "Output Components RGBA, the host gives RGB" },
+    };
+    for (const auto& c : cases) {
+        for (int filePremult : { 1, 2 }) {
+            for (bool withOCIO : { false, true }) {
+                const std::string title = strprintf("%s %s, generator context, %s, filePremult %d%s", f.plugin + 16, name, c.what, filePremult,
+                                                    withOCIO ? ", OCIO x2 to x1" : "");
+                if (!selected(title)) {
+                    continue;
+                }
+                std::printf("==== %s ====\n", title.c_str());
+                Reader r;
+                r.context = kOfxImageEffectContextGenerator;
+                r.outputComponents = c.outputComponents;
+                r.outComps = c.outComps;
+                if (withOCIO) {
+                    r.ocioConfig = swapOCIO;
+                    r.ocioInput = "x2";
+                    r.ocioOutput = "x1";
+                }
+                if (!r.create(p, path, filePremult)) {
+                    check(false, "create");
+
+                    continue;
+                }
+                // (else the test checks nothing that the reader context does not)
+                check(r.preferredComponents != c.outComps, "getClipPreferences asks for %s, not %s", r.preferredComponents.c_str(), c.outComps);
+                OfxStatus st = r.getRoD(1.);
+                if (!ok(st)) {
+                    check(false, "getRegionOfDefinition = %d", st);
+
+                    continue;
+                }
+                r.setImage(r.rod, 1., true);
+                gPersistentError.clear();
+                st = r.render(r.rod, 1., false);
+                check(ok(st) && gPersistentError.empty(), "render = %d%s%s", st, gPersistentError.empty() ? "" : ", error: ",
+                      gPersistentError.c_str());
+                const float k = withOCIO ? 2.f : 1.f;
+                const int n = componentCount(c.outComps);
+                int bad = 0;
+                for (int y = r.rod.y1; y < r.rod.y2; ++y) {
+                    for (int x = r.rod.x1; x < r.rod.x2; ++x) {
+                        // (PNG and TIFF are stored top-down)
+                        const int fy = f.height - 1 - y;
+                        for (int ch = 0; ch < n; ++ch) {
+                            const float v = (ch == 3) ? 1.f : k * f.fileValue(x, fy, ch);
+                            const float px = r.pixel(x, y)[ch];
+                            if (!(std::fabs(px - v) <= 1e-6f * (1.f + std::fabs(v)))) {
+                                if (bad < 3) {
+                                    std::printf("  pixel (%d,%d) channel %d: %.9g, expected %.9g\n", x, y, ch, px, v);
+                                }
+                                ++bad;
+                            }
+                        }
+                    }
+                }
+                check(bad == 0, "the file's colours%s, not premultiplied%s (%d wrong)", withOCIO ? " times 2" : "", (n == 4) ? ", and alpha 1" : "", bad);
+            }
         }
     }
 }
@@ -2772,12 +2890,14 @@ main(int argc,
     testRGBAlpha(pfm, dir, "grey", pfmGrey);
     testRGBAlpha(oiio, dir, "rgb", tiffRGB);
     testRGBAlpha(oiio, dir, "grey", tiffGrey);
+    testGivenComponents(oiio, dir, "rgba", tiffRGBA);
 #ifdef HAVE_PNG
     OfxPlugin* png = findPlugin("fr.inria.openfx.ReadPNG");
     const File pngRGB = { "fr.inria.openfx.ReadPNG", ePNG, 61, 47, 3, 0, 0, 0, 0 };
     const File pngRGBA = { "fr.inria.openfx.ReadPNG", ePNG, 61, 47, 4, 0, 0, 0, 0 };
     testFile(png, dir, "rgb", pngRGB);
     testRGBAlpha(png, dir, "rgb", pngRGB);
+    testGivenComponents(png, dir, "rgba", pngRGBA);
     testFileAndScales(png, dir, "rgba", pngRGBA);
     // read row by row, only down to the window, unless interlaced (read whole)
     const File pngGrey16 = { "fr.inria.openfx.ReadPNG", ePNG, 61, 47, 1, 0, 0, 0, 0, 16 };
