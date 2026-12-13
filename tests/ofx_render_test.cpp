@@ -8076,14 +8076,27 @@ int testWriteOddSize(const std::string& outFile, const OddSizeCase& c)
     return bad ? 1 : 0;
 }
 
-// #76: whether an encoder uses hardware (AV_CODEC_CAP_HARDWARE) or may use it (AV_CODEC_CAP_HYBRID). WriteFFmpeg
-// offers those that take frames in system memory at the end of the Codec menu. They fail to open on a computer without
-// a device that they support, e.g. NVENC, QSV and AMF on the CI runners, whose FFmpeg builds have them, and VideoToolbox
-// in a VM: the tests over the whole menu leave them out, by this flag (they are tested by
-// test-writeffmpeg-hardware-encoders and test-writeffmpeg-videotoolbox).
+// #76: whether an encoder uses hardware (AV_CODEC_CAP_HARDWARE) or may use it (AV_CODEC_CAP_HYBRID), or, with neither
+// flag, takes a hardware device or frames context (a hw config with AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX or
+// HW_FRAMES_CTX: FFmpeg 8's h264_videotoolbox), as WriteFFmpeg's isHardwareEncoder(). WriteFFmpeg offers those that
+// take frames in system memory at the end of the Codec menu. They fail to open on a computer without a device that they
+// support, e.g. NVENC, QSV and AMF on the CI runners, whose FFmpeg builds have them, and VideoToolbox in a VM: the tests
+// over the whole menu leave them out, by this rule (they are tested by test-writeffmpeg-hardware-encoders and
+// test-writeffmpeg-videotoolbox).
+bool hasHardwareContextConfig(const AVCodec* c)
+{
+    for (int i = 0; const AVCodecHWConfig* config = avcodec_get_hw_config(c, i); ++i) {
+        const int contextMethods = AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX | AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX;
+        if (config->methods & contextMethods) return true;
+    }
+    return false;
+}
+
 bool isHardwareEncoder(const AVCodec* c)
 {
-    return c && (c->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID));
+    if (!c) return false;
+    if (c->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID)) return true;
+    return av_codec_is_encoder(c) && hasHardwareContextConfig(c);
 }
 
 // The codecShortName of each entry of WriteFFmpeg's Codec menu, in menu order (empty if there is none, or on error),
@@ -8670,9 +8683,13 @@ bool takesSystemMemoryFrames(const AVCodec* c)
 
 // #76: the hardware encoders of the Codec menu, without opening them (no device is needed: this runs on CI, whose
 // FFmpeg builds list NVENC, QSV or AMF encoders without the hardware).
-// - They are selected by their capabilities: each encoder with AV_CODEC_CAP_HARDWARE or AV_CODEC_CAP_HYBRID that takes
-//   frames in system memory, is not experimental, and whose codec mov or Matroska can store, is in the menu; the
+// - They are selected by their capabilities: each encoder with AV_CODEC_CAP_HARDWARE or AV_CODEC_CAP_HYBRID, or with
+//   neither flag but a hw config that takes a hardware device or frames context (FFmpeg 8's h264_videotoolbox), that
+//   takes frames in system memory, is not experimental, and whose codec mov or Matroska can store, is in the menu; the
 //   others (e.g. VAAPI, Vulkan, D3D12, which only take hardware frames) are not.
+// - A smoke check that the rule does not take common software encoders for hardware ones: FFmpeg's own mpeg4, mjpeg
+//   and ffv1 encoders are software entries of the menu, before the hardware ones. Each encoder that is a hardware
+//   encoder only by its hw configs is listed in a NOTE line.
 // - They come after every other entry, so that the index of every other entry is the same as without them.
 // - A project saved with a hardware encoder that this FFmpeg does not have fails the render with an error that names it
 //   (as #388), with any saved index, and a project whose codecShortName is another encoder gets that encoder, even if
@@ -8698,10 +8715,25 @@ int testWriteFFmpegHardwareEncoders(const std::string& outFile)
                menu[i] + " takes frames in system memory and is not experimental");
     }
     std::printf("  %zu entries, %zu of them hardware encoders\n", menu.size(), menu.size() - firstHardware);
+    for (const char* name : { "mpeg4", "mjpeg", "ffv1" }) {
+        const AVCodec* c = avcodec_find_encoder_by_name(name);
+        if (!c) {
+            std::printf("  SKIP: this FFmpeg has no %s encoder\n", name);
+            continue;
+        }
+        const auto entry = std::find(menu.begin(), menu.end(), std::string(name));
+        expect(!isHardwareEncoder(c) && (entry != menu.end()) && ((size_t)(entry - menu.begin()) < firstHardware),
+               std::string(name) + " is a software entry of the Codec menu, before the hardware encoders"
+                                   " (smoke check of the rule)");
+    }
     const AVOutputFormat* const containers[] = { av_guess_format("mov", nullptr, nullptr), av_guess_format("matroska", nullptr, nullptr) };
     void* it = nullptr;
     while (const AVCodec* c = av_codec_iterate(&it)) {
         if (!av_codec_is_encoder(c) || (c->type != AVMEDIA_TYPE_VIDEO) || !isHardwareEncoder(c)) continue;
+        if (!(c->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID))) {
+            std::printf("  NOTE: %s has neither AV_CODEC_CAP_HARDWARE nor AV_CODEC_CAP_HYBRID:"
+                        " a hardware encoder by its hw configs\n", c->name);
+        }
         const bool inMenu = std::find(menu.begin(), menu.end(), std::string(c->name)) != menu.end();
         bool stored = false;
         for (const AVOutputFormat* f : containers) stored = stored || (f && (avformat_query_codec(f, c->id, FF_COMPLIANCE_NORMAL) == 1));

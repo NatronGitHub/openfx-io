@@ -808,13 +808,18 @@ menu that is not hidden must render.
 
 `test-writeffmpeg-hardware-encoders` (issue [#76](https://github.com/NatronGitHub/openfx-io/issues/76)) runs
 `ofx_render_test OUT --hardware-encoders`. It opens no encoder, so it needs no device: the CI FFmpeg builds list NVENC,
-QSV or AMF encoders without the hardware. Every encoder with `AV_CODEC_CAP_HARDWARE` or `AV_CODEC_CAP_HYBRID` that takes
-frames in system memory (a pixel format without `AV_PIX_FMT_FLAG_HWACCEL`), is not experimental, and whose codec mov or
-Matroska stores, must be in the Codec menu, and the ones that only take hardware frames (VAAPI, Vulkan, D3D12) must
-not. The hardware entries must come after every other entry, so that the other indices do not change. A project saved
-with a hardware encoder that this FFmpeg does not have (at an index past the end of the menu) must fail with an error
-that names it, and a project saved with mpeg4 at the index of the last entry must be encoded with mpeg4. The tests
-over the whole Codec menu (`codecMenuShortNames()`) leave the hardware encoders out, by the same capability flags.
+QSV or AMF encoders without the hardware. A hardware encoder is one with `AV_CODEC_CAP_HARDWARE` or
+`AV_CODEC_CAP_HYBRID`, or with neither flag but a hw config (`avcodec_get_hw_config()`) that takes a hardware device
+or frames context (`AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX` or `HW_FRAMES_CTX`), such as `h264_videotoolbox` in
+FFmpeg 8, which sets neither flag; a NOTE line lists the encoders that are hardware only by their hw configs. Every
+hardware encoder that takes frames in system memory (a pixel format without `AV_PIX_FMT_FLAG_HWACCEL`), is not
+experimental, and whose codec mov or Matroska stores, must be in the Codec menu, and the ones that only take hardware
+frames (VAAPI, Vulkan, D3D12) must not. The hardware entries must come after every other entry, so that the other
+indices do not change. As a smoke check that the rule does not take common software encoders for hardware ones,
+FFmpeg's `mpeg4`, `mjpeg` and `ffv1` encoders must be software entries of the menu, before the hardware ones. A project
+saved with a hardware encoder that this FFmpeg does not have (at an index past the end of the menu) must fail with an
+error that names it, and a project saved with mpeg4 at the index of the last entry must be encoded with mpeg4. The
+tests over the whole Codec menu (`codecMenuShortNames()`) leave the hardware encoders out, by the same rule.
 
 `test-writeffmpeg-encoder-platform-hints` (issue [#660](https://github.com/NatronGitHub/openfx-io/issues/660)) runs
 `ofx_render_test OUT --encoder-platform-hints`. It only describes WriteFFmpeg. The hint of each hardware encoder's
