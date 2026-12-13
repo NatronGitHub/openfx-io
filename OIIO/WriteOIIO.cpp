@@ -1683,7 +1683,8 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename,
         if (isEXR || isTIFF) {
             // (the default, for a value out of range)
             const EParamCompression compression = ofxsChoiceToEnum(_compression->getValue(), eParamCompressionLJ2K).value_or(eParamCompressionAuto);
-            hasQuality = (compression == eParamCompressionJPEG);
+            // (JPEG compression is a TIFF option: OpenEXR has none, and no quality)
+            hasQuality = isTIFF && (compression == eParamCompressionJPEG);
             hasZIP = (compression == eParamCompressionZip);
             if (isEXR) {
                 hasDWA = (compression == eParamCompressionDWAa) || (compression == eParamCompressionDWAb);
@@ -1704,6 +1705,7 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename,
             _zipCompressionLevel->setIsSecretAndDisabled(true);
             _zstdCompressionLevel->setIsSecretAndDisabled(true);
             _lj2kQuality->setIsSecretAndDisabled(true);
+            _quality->setIsSecretAndDisabled(true);
         }
         if (_views && fileChanged) {
             _views->setIsSecretAndDisabled(!isEXR);

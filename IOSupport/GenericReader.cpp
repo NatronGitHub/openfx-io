@@ -2332,6 +2332,18 @@ GenericReaderPlugin::setOrClearPersistentWarning(const string& filename,
     }
 }
 
+void
+GenericReaderPlugin::refreshPersistentMessage(double time)
+{
+    string filename;
+    if (getFilenameAtTime(time, &filename) == kOfxStatOK) {
+        setOrClearPersistentWarning(filename, time);
+    } else {
+        // (no file at that time: render() reports the error again, if any)
+        clearPersistentMessage();
+    }
+}
+
 /**
  * @brief Called from changedParam() when kParamFilename is changed for any reason other than eChangeTime.
  * Calls restoreStateFromParams() to update any non-persistent params that may depend on the filename.
@@ -2544,6 +2556,10 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
             refreshSubLabel(args.time);
         }
     } else if (paramName == kParamProxy) {
+        if (args.reason == eChangeUserEdit) {
+            // (first: detectProxyScale() below may set its own error, which the refresh at the end would clear)
+            refreshPersistentMessage(time);
+        }
         /// Detect the scale of the proxy.
         string proxyFile, originalFileName;
         double sequenceTime;
@@ -2716,6 +2732,11 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
         _inputSpaceSet->setValue(true);
     }
 #endif
+    if ((args.reason == eChangeUserEdit) && (paramName != kParamFilename) && (paramName != kParamProxy)) {
+        // (after the Input Colorspace Set param, which getPersistentWarning() may read; changedFilename() did it for
+        // the file param, and the kParamProxy branch before detectProxyScale(), which may set an error)
+        refreshPersistentMessage(time);
+    }
 } // GenericReaderPlugin::changedParam
 
 void

@@ -717,6 +717,8 @@ ReadOIIOPlugin::changedParam(const InstanceChangedArgs& args,
                     break;
                 }
             }
+            // (e.g. the error of a render that did not find the layer)
+            refreshPersistentMessage(args.time);
         }
     } else if ((paramName == kParamRawAutoBright) || (paramName == kParamRawUseCameraWB) || (paramName == kParamRawAdjustMaximumThr) ||
                (paramName == kParamRawUserSat) ||
@@ -725,6 +727,9 @@ ReadOIIOPlugin::changedParam(const InstanceChangedArgs& args,
                (paramName == kParamRawAber) ||
                (paramName == kParamRawDemosaic)) {
         // advanced (RAW) parameters: nothing to do here, they are read when the file is opened (getConfig())
+        if (args.reason == eChangeUserEdit) {
+            refreshPersistentMessage(args.time);
+        }
     } else {
         GenericReaderPlugin::changedParam(args, paramName);
     }
