@@ -144,6 +144,22 @@ premultOption(int value)
     return premult;
 }
 
+// The premultiplication of an output of components comps, as getClipPreferences() declares it: Alpha is always
+// PreMultiplied, RGB and XY always Opaque, and RGBA has the Output Premultiplication param's value, outputPremult
+static PreMultiplicationEnum
+declaredPremultiplication(PixelComponentEnum comps,
+                          PreMultiplicationEnum outputPremult)
+{
+    switch (comps) {
+    case ePixelComponentAlpha:
+        return eImagePreMultiplied;
+    case ePixelComponentRGBA:
+        return outputPremult;
+    default:
+        return eImageOpaque;
+    }
+}
+
 #define kParamFrameModeOptionStartingTime "Starting Time", "Set at what output frame the first sequence frame is output. The sequence frame designated by the firstFrame parameter is output at frame timeOffset.", "startingTime"
 #define kParamFrameModeOptionTimeOffset "Time Offset", "Set an offset to be applied as a number of frames. The sequence frame designated by the firstFrame parameter is output at frame firstFrame+timeOffset.", "timeOffset"
 
@@ -1731,10 +1747,9 @@ GenericReaderPlugin::render(const RenderArguments& args)
 #else
         assert(plane.rawComps == kOfxImageComponentAlpha || plane.rawComps == kOfxImageComponentRGB || plane.rawComps == kOfxImageComponentRGBA);
 #endif
-            PixelComponentEnum outputComponents = getOutputComponents();
-            if (plane.comps != outputComponents) {
-                persistentErrorAndThrow(*this, "OFX Host did not take into account output components");
-            }
+            // (the components may not be those of Output Components: the host chooses them in the generator context,
+            // ofxImageEffectContexts.rst, and the plane is decoded into those it gives, with the premultiplication
+            // of Output Components, see below)
 #ifdef OFX_EXTENSIONS_NUKE
         }
 #endif
@@ -2020,15 +2035,23 @@ GenericReaderPlugin::render(const RenderArguments& args)
             }
 #endif
 
+            // The colour plane (not custom) has the premultiplication that getClipPreferences() declares for Output
+            // Components, also when the host gives it other components (it chooses them in the generator context,
+            // ofxImageEffectContexts.rst): Output Components RGB (or XY) on an RGBA plane is Opaque (the colours are
+            // the file's, not premultiplied, and alpha is 1, as on an RGB plane). Output Components Alpha on an RGBA
+            // plane is PreMultiplied, and the plane is read as RGBA: a grey file (guessed as Alpha) gives grey RGB
+            // and alpha 1, not its value in alpha.
+            const PixelComponentEnum declaredComponents = isCustom ? remappedComponents : getOutputComponents();
             PreMultiplicationEnum filePremult = eImageUnPreMultiplied;
             PreMultiplicationEnum outputPremult = eImageUnPreMultiplied;
-            if ((remappedComponents == ePixelComponentRGB) || (remappedComponents == ePixelComponentXY)) {
+            if ((remappedComponents == ePixelComponentRGB) || (remappedComponents == ePixelComponentXY)
+                || (declaredComponents == ePixelComponentRGB) || (declaredComponents == ePixelComponentXY)) {
                 filePremult = outputPremult = eImageOpaque;
             } else if (remappedComponents == ePixelComponentAlpha) {
                 filePremult = outputPremult = eImagePreMultiplied;
             } else if ((it->comps == ePixelComponentRGBA) || (isCustom && isColor && (remappedComponents == ePixelComponentRGBA))) {
                 filePremult = premultOption( _filePremult->getValue() );
-                outputPremult = premultOption( _outputPremult->getValue() );
+                outputPremult = declaredPremultiplication(declaredComponents, premultOption( _outputPremult->getValue() ));
             }
 
             // we have to do the final premultiplication if:
@@ -2824,8 +2847,6 @@ GenericReaderPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
 
             return;
         }
-        // alpha is always premultiplied
-        premult = eImagePreMultiplied;
         break;
 
     case ePixelComponentRGBA:
@@ -2836,11 +2857,10 @@ GenericReaderPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
 
             return;
         }
-        // RGB is always Opaque
-        premult = eImageOpaque;
         break;
     }
-    clipPreferences.setOutputPremultiplication(premult);
+    // (alpha is always premultiplied, RGB always Opaque)
+    clipPreferences.setOutputPremultiplication(declaredPremultiplication(outputComponents, premult));
 
     // get the pixel aspect ratio from the first frame
     if (gotSequenceTimeDomain) {

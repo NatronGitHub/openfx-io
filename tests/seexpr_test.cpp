@@ -37,6 +37,14 @@
  *    (a mask of 4 with Mix 0.5 extrapolates the effect, with a weight of 2).
  *  - isIdentity: SeGrain and SeNoise decide on Mix as the render, which clamps it to [0, 1]: a Mix below 0 is the
  *    Source, as a Mix of 0 (#639).
+ *  - render: in the filter and generator contexts, where the host chooses the Output components, SeExpr and SeExprSimple
+ *    render into the components the host gives, the channels that Output Components does not select being the
+ *    Source's, alpha 1 for Output Components RGB without a Source (#692: the render failed when they were not those
+ *    of Output Components); components that the Output does not support (XY) fail the render with a message.
+ *    With Output Components RGB, getClipPreferences declares Opaque, or, in the filter and generator contexts, the
+ *    first input's premultiplication if it is connected with alpha (the alpha that the render passes through).
+ *    Alpha 1 is maxValue for an RGB input in 8 bits (it was 1/255), and with Output Components RGB and a first input
+ *    without alpha it is 1 also out of the input's bounds; isIdentity is not the unconnected first input then.
  *
  * Exit status: 0 = all checks passed.
  */
@@ -812,6 +820,376 @@ testMixIdentity()
     }
 }
 
+// The output of a render of p (described) in context, with the string params strings, Output Components
+// outputComponents (0 RGBA, 1 RGB, 2 Alpha, the order of the menu in this host) and, if srcComps is not null, a
+// Source of srcW x kMaskH pixels of maskTestSource() with components srcComps, into an Output image of kMaskW x kMaskH
+// pixels with components outComps (as the host gives it, whatever Output Components), into *pixels (the values of the
+// components, in the range of depth: 255 for 1 in bytes). The images have the depth depth. Returns the render status.
+OfxStatus
+renderComponents(OfxPlugin* p,
+                 const char* context,
+                 const std::vector<std::pair<const char*, std::string>>& strings,
+                 int outputComponents,
+                 const char* srcComps,
+                 const char* outComps,
+                 std::vector<float>* pixels,
+                 const char* depth = kOfxBitDepthFloat,
+                 int srcW = kMaskW)
+{
+    Effect ctx;
+    PropSet inArgs;
+    pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, context);
+    if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
+        return kOfxStatFailed;
+    }
+    for (const auto& sv : strings) {
+        setOverrideString(&ctx, sv.first, sv.second);
+    }
+    setOverrideInt(&ctx, "validate", 1);
+    setOverrideInt(&ctx, "outputComponents", outputComponents);
+    // (the first input is "1" outside the filter context)
+    Clip* src = ctx.clips[std::strcmp(context, kOfxImageEffectContextFilter) ? "1" : kOfxImageEffectSimpleSourceClipName];
+    Clip* out = ctx.clips[kOfxImageEffectOutputClipName];
+    if (!src || !out) {
+        std::printf("  no first input or Output clip\n");
+
+        return kOfxStatFailed;
+    }
+    src->connected = (srcComps != nullptr);
+    out->connected = true;
+    const bool bytes = !std::strcmp(depth, kOfxBitDepthByte);
+    setupClipImage(src, srcW, kMaskH, srcComps ? srcComps : kOfxImageComponentRGBA, depth, false);
+    setupClipImage(out, kMaskW, kMaskH, outComps, depth, false);
+    if (srcComps) {
+        const int n = componentCount(srcComps);
+        for (int i = 0; i < srcW * kMaskH; ++i) {
+            for (int c = 0; c < n; ++c) {
+                const float v = maskTestSource(i, (n == 1) ? 3 : c);
+                if (bytes) {
+                    src->buffer[n * i + c] = (uint8_t)std::lround(v * 255.f);
+                } else {
+                    reinterpret_cast<float*>(src->buffer.data())[n * i + c] = v;
+                }
+            }
+        }
+    }
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, kMaskW, kMaskH, 100, context);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+        return kOfxStatFailed;
+    }
+    PropSet a = makeRenderInArgs(1., kMaskW, kMaskH);
+    gPersistentError.clear();
+    OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+    const size_t count = (size_t)kMaskW * kMaskH * componentCount(outComps);
+    if (bytes) {
+        pixels->assign(out->buffer.begin(), out->buffer.begin() + count);
+    } else {
+        const float* px = reinterpret_cast<const float*>(out->buffer.data());
+        pixels->assign(px, px + count);
+    }
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+
+    return st;
+}
+
+// The host chooses the Output components in the filter context (the Source's) and in the generator context (one that
+// the Output supports), whatever getClipPreferences asks (ofxImageEffectContexts.rst): SeExpr and SeExprSimple render
+// into the components the host gives (#692: the render failed, "OFX Host did not take into account output
+// components"). Output Components selects the expressions: those of the channels that the output has are used, and
+// the other channels of the output are the Source's (black without a Source), as for an empty expression, except the
+// alpha of Output Components RGB without a Source, which is 1 (Opaque, as getClipPreferences declares it).
+void
+testHostComponents()
+{
+    const float kR = 0.9f, kG = 0.1f, kB = 0.3f, kA = 0.6f; // the values of the expressions
+    const struct {
+        const char* id;
+        std::vector<std::pair<const char*, std::string>> strings;
+    } plugins[] = {
+        { kPluginIdentifier, { { "script", "[0.9, 0.1, 0.3]" }, { "alphaScript", "0.6" } } },
+        { "fr.inria.openfx.SeExprSimple", { { "rExpr", "0.9" }, { "gExpr", "0.1" }, { "bExpr", "0.3" }, { "aExpr", "0.6" } } },
+    };
+    const char* const kCompNames[] = { "RGBA", "RGB", "Alpha" };
+    const struct {
+        const char* context;
+        int outputComponents; // 0 RGBA, 1 RGB, 2 Alpha
+        const char* srcComps; // null: no Source
+        const char* outComps;
+    } cases[] = {
+        { kOfxImageEffectContextFilter, 1, kOfxImageComponentRGBA, kOfxImageComponentRGBA },
+        { kOfxImageEffectContextFilter, 2, kOfxImageComponentRGBA, kOfxImageComponentRGBA },
+        { kOfxImageEffectContextFilter, 0, kOfxImageComponentRGB, kOfxImageComponentRGB },
+        { kOfxImageEffectContextFilter, 0, kOfxImageComponentAlpha, kOfxImageComponentAlpha },
+        { kOfxImageEffectContextFilter, 2, kOfxImageComponentRGB, kOfxImageComponentRGB },
+        { kOfxImageEffectContextFilter, 0, kOfxImageComponentRGBA, kOfxImageComponentRGBA }, // (as asked)
+        { kOfxImageEffectContextGenerator, 1, nullptr, kOfxImageComponentRGBA },
+        { kOfxImageEffectContextGenerator, 2, nullptr, kOfxImageComponentRGBA },
+        { kOfxImageEffectContextGenerator, 1, nullptr, kOfxImageComponentRGB }, // (as asked)
+    };
+    for (const auto& pl : plugins) {
+        OfxPlugin* p = findPlugin(pl.id);
+        if (!p) {
+            check(false, "%s not found", pl.id);
+            continue;
+        }
+        Effect describeEffect;
+        p->setHost(&gOfxHost);
+        if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(describeEffect), nullptr, nullptr))) {
+            check(false, "load/describe");
+            continue;
+        }
+        for (const auto& c : cases) {
+            std::printf("==== %s, %s context, Output Components %s, the host gives %s ====\n", pl.id, c.context,
+                        kCompNames[c.outputComponents], c.outComps);
+            std::vector<float> px;
+            const OfxStatus st = renderComponents(p, c.context, pl.strings, c.outputComponents, c.srcComps, c.outComps, &px);
+            check(ok(st), "render = %d, error \"%s\"", st, gPersistentError.c_str());
+            if (!ok(st)) {
+                continue;
+            }
+            const int n = componentCount(c.outComps);
+            const bool rgbSelected = (c.outputComponents != 2);
+            const bool alphaSelected = (c.outputComponents != 1);
+            int bad = 0;
+            for (int i = 0; i < kMaskW * kMaskH; ++i) {
+                for (int k = 0; k < n; ++k) {
+                    const int channel = (n == 1) ? 3 : k; // 0..2 RGB, 3 alpha
+                    const bool selected = (channel == 3) ? alphaSelected : rgbSelected;
+                    const float exprValue = (channel == 0) ? kR : ((channel == 1) ? kG : ((channel == 2) ? kB : kA));
+                    // the Source's channel, as SeExpr reads it (an RGB Source has an alpha of 1)
+                    const int srcN = c.srcComps ? componentCount(c.srcComps) : 0;
+                    // (with Output Components RGB and no Source, alpha is 1: Opaque, as getClipPreferences declares it)
+                    float srcValue = ((channel == 3) && (c.outputComponents == 1)) ? 1.f : 0.f;
+                    if (srcN == 4) {
+                        srcValue = maskTestSource(i, channel);
+                    } else if (srcN == 3) {
+                        srcValue = (channel == 3) ? 1.f : maskTestSource(i, channel);
+                    } else if (srcN == 1) {
+                        srcValue = (channel == 3) ? maskTestSource(i, 3) : 0.f;
+                    }
+                    const float expected = selected ? exprValue : srcValue;
+                    if (!(std::fabs(px[n * i + k] - expected) <= 1e-6f)) {
+                        if (bad < 3) {
+                            std::printf("  pixel %d, channel %d: %g, expected %g\n", i, k, px[n * i + k], expected);
+                        }
+                        ++bad;
+                    }
+                }
+            }
+            check(bad == 0, "the selected expressions, the other channels from the first input (%d wrong)", bad);
+        }
+        // a host that gives components that the Output does not support (XY, a Natron extension) breaks the spec: the
+        // render fails with a message (it rendered them as Alpha in a build without assertions)
+        std::printf("==== %s, filter context, the host gives XY ====\n", pl.id);
+        std::vector<float> px;
+        const OfxStatus st = renderComponents(p, kOfxImageEffectContextFilter, pl.strings, 0, kOfxImageComponentRGBA, kNatronOfxImageComponentXY, &px);
+        check((st == kOfxStatFailed) && !gPersistentError.empty(), "render = %d (expected kOfxStatFailed = %d), error \"%s\"", st, kOfxStatFailed,
+              gPersistentError.c_str());
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    }
+}
+
+// getClipPreferences with Output Components RGB: the output's premultiplication is Opaque, unless, in the filter and
+// generator contexts (where the host chooses the components), the first input is connected with alpha, whose alpha
+// the render passes through when the host gives the output an alpha (#692): then the first input's premultiplication.
+// In the general context the host gives RGB: Opaque.
+void
+testClipPreferencesPremult()
+{
+    const struct {
+        const char* context;
+        const char* srcComps; // null: no first input
+        const char* srcPremult;
+        const char* expected;
+    } cases[] = {
+        { kOfxImageEffectContextFilter, kOfxImageComponentRGBA, kOfxImagePreMultiplied, kOfxImagePreMultiplied },
+        { kOfxImageEffectContextFilter, kOfxImageComponentRGBA, kOfxImageUnPreMultiplied, kOfxImageUnPreMultiplied },
+        { kOfxImageEffectContextFilter, kOfxImageComponentAlpha, kOfxImagePreMultiplied, kOfxImagePreMultiplied },
+        { kOfxImageEffectContextFilter, kOfxImageComponentRGB, kOfxImageOpaque, kOfxImageOpaque },
+        { kOfxImageEffectContextGenerator, kOfxImageComponentRGBA, kOfxImageUnPreMultiplied, kOfxImageUnPreMultiplied },
+        { kOfxImageEffectContextGenerator, nullptr, kOfxImageOpaque, kOfxImageOpaque },
+        // (the host gives the RGB that is asked for: no alpha)
+        { kOfxImageEffectContextGeneral, kOfxImageComponentRGBA, kOfxImagePreMultiplied, kOfxImageOpaque },
+    };
+    OfxPlugin* p = findPlugin(kPluginIdentifier);
+    if (!p) {
+        check(false, "%s not found", kPluginIdentifier);
+
+        return;
+    }
+    Effect describeEffect;
+    p->setHost(&gOfxHost);
+    if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(describeEffect), nullptr, nullptr))) {
+        check(false, "load/describe");
+
+        return;
+    }
+    for (const auto& c : cases) {
+        std::printf("==== %s, %s context, Output Components RGB, first input %s %s: getClipPreferences declares %s ====\n", kPluginIdentifier,
+                    c.context, c.srcComps ? c.srcComps : "not connected", c.srcComps ? c.srcPremult : "", c.expected);
+        Effect ctx;
+        PropSet inArgs;
+        pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, c.context);
+        if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
+            check(false, "describeInContext");
+            continue;
+        }
+        setOverrideInt(&ctx, "outputComponents", 1); // RGB
+        Clip* src = ctx.clips[std::strcmp(c.context, kOfxImageEffectContextFilter) ? "1" : kOfxImageEffectSimpleSourceClipName];
+        Clip* out = ctx.clips[kOfxImageEffectOutputClipName];
+        if (!src || !out) {
+            check(false, "no first input or Output clip");
+            continue;
+        }
+        src->connected = (c.srcComps != nullptr);
+        out->connected = true;
+        setupClipImage(src, kMaskW, kMaskH, c.srcComps ? c.srcComps : kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        pSetString(PH(&src->props), kOfxImageEffectPropPreMultiplication, 0, c.srcPremult);
+        setupClipImage(out, kMaskW, kMaskH, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        Effect inst;
+        inst.delegate = &ctx;
+        setInstanceProps(inst, kMaskW, kMaskH, 100, c.context);
+        if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+            check(false, "createInstance");
+            continue;
+        }
+        PropSet o;
+        const OfxStatus st = p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&o));
+        const char* premult = nullptr;
+        pGetString(PH(&o), kOfxImageEffectPropPreMultiplication, 0, &premult);
+        check(ok(st) && premult && !std::strcmp(premult, c.expected), "getClipPreferences = %d, premultiplication %s (expected %s)", st,
+              premult ? premult : "not set", c.expected);
+        p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    }
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+}
+
+// The alpha that SeExpr writes without an alpha expression where it must be 1 (#692):
+//  - an RGB first input has alpha 1 in the range of the depth (255 in bytes; it was the integer 1, 1/255), e.g. with
+//    Output Components RGBA and an empty alpha script in the general context;
+//  - with Output Components RGB, a first input without alpha (RGB) gives alpha 1 also out of its bounds (getClipPreferences
+//    declares Opaque), when the host gives an RGBA output (generator context);
+//  - with Output Components RGB, no first input and empty RGB expressions, isIdentity does not return the first input
+//    (unconnected: transparent black), since the render gives alpha 1; with a first input connected, it does.
+void
+testOpaqueAlpha()
+{
+    OfxPlugin* p = findPlugin(kPluginIdentifier);
+    if (!p) {
+        check(false, "%s not found", kPluginIdentifier);
+
+        return;
+    }
+    Effect describeEffect;
+    p->setHost(&gOfxHost);
+    if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(describeEffect), nullptr, nullptr))) {
+        check(false, "load/describe");
+
+        return;
+    }
+    const std::vector<std::pair<const char*, std::string>> rgbOnly = { { "script", "[0.9, 0.1, 0.3]" }, { "alphaScript", "" } };
+    const struct {
+        const char* what;
+        const char* context;
+        int outputComponents; // 0 RGBA, 1 RGB
+        const char* depth;
+        int srcW; // the width of the RGB first input (the output is kMaskW wide)
+        float one; // alpha 1 in the range of depth
+    } cases[] = {
+        { "general context, 8-bit RGB first input, Output Components RGBA, empty alpha script", kOfxImageEffectContextGeneral, 0, kOfxBitDepthByte,
+          kMaskW, 255.f },
+        { "generator context, RGB first input narrower than the output, Output Components RGB, RGBA output", kOfxImageEffectContextGenerator, 1,
+          kOfxBitDepthFloat, kMaskW - 2, 1.f },
+    };
+    for (const auto& c : cases) {
+        std::printf("==== %s, %s: alpha %g everywhere ====\n", kPluginIdentifier, c.what, c.one);
+        std::vector<float> px;
+        const OfxStatus st = renderComponents(p, c.context, rgbOnly, c.outputComponents, kOfxImageComponentRGB, kOfxImageComponentRGBA, &px, c.depth, c.srcW);
+        check(ok(st), "render = %d, error \"%s\"", st, gPersistentError.c_str());
+        if (!ok(st)) {
+            continue;
+        }
+        int bad = 0;
+        for (int i = 0; i < kMaskW * kMaskH; ++i) {
+            if (px[4 * i + 3] != c.one) {
+                if (bad < 3) {
+                    std::printf("  pixel %d: alpha %g\n", i, px[4 * i + 3]);
+                }
+                ++bad;
+            }
+        }
+        check(bad == 0, "alpha %g (%d wrong)", c.one, bad);
+    }
+
+    for (const char* id : { kPluginIdentifier, "fr.inria.openfx.SeExprSimple" }) {
+        OfxPlugin* q = (id == kPluginIdentifier) ? p : findPlugin(id);
+        if (!q) {
+            check(false, "%s not found", id);
+            continue;
+        }
+        if (q != p) {
+            Effect d;
+            q->setHost(&gOfxHost);
+            if (!ok(q->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(q->mainEntry(kOfxActionDescribe, EH(d), nullptr, nullptr))) {
+                check(false, "load/describe");
+                continue;
+            }
+        }
+        for (bool connected : { false, true }) {
+            std::printf("==== %s, generator context, Output Components RGB, empty RGB expressions, first input %s: %s ====\n", id,
+                        connected ? "connected" : "not connected", connected ? "identity" : "not an identity");
+            Effect ctx;
+            PropSet inArgs;
+            pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextGenerator);
+            if (!ok(q->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
+                check(false, "describeInContext");
+                continue;
+            }
+            setOverrideInt(&ctx, "validate", 1);
+            setOverrideInt(&ctx, "outputComponents", 1); // RGB
+            for (const char* name : { "script", "rExpr", "gExpr", "bExpr" }) {
+                if (ctx.params.count(name)) {
+                    setOverrideString(&ctx, name, "");
+                }
+            }
+            Clip* src = ctx.clips["1"];
+            Clip* out = ctx.clips[kOfxImageEffectOutputClipName];
+            if (!src || !out) {
+                check(false, "no first input or Output clip");
+                continue;
+            }
+            src->connected = connected;
+            out->connected = true;
+            setupClipImage(src, kMaskW, kMaskH, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+            setupClipImage(out, kMaskW, kMaskH, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+            Effect inst;
+            inst.delegate = &ctx;
+            setInstanceProps(inst, kMaskW, kMaskH, 100, kOfxImageEffectContextGenerator);
+            if (!ok(q->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+                check(false, "createInstance");
+                continue;
+            }
+            PropSet a;
+            pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
+            pSetString(PH(&a), kOfxImageEffectPropFieldToRender, 0, kOfxImageFieldNone);
+            int win[4] = { 0, 0, kMaskW, kMaskH };
+            pSetIntN(PH(&a), kOfxImageEffectPropRenderWindow, 4, win);
+            double rs[2] = { 1., 1. };
+            pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
+            PropSet o;
+            const OfxStatus st = q->mainEntry(kOfxImageEffectActionIsIdentity, EH(inst), PH(&a), PH(&o));
+            check(st == (connected ? kOfxStatOK : kOfxStatReplyDefault), "isIdentity = %d", st);
+            q->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+        }
+        if (q != p) {
+            q->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        }
+    }
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+}
+
 int
 main(int /*argc*/,
      char** /*argv*/)
@@ -1437,6 +1815,9 @@ main(int /*argc*/,
     testSeNoise();
     testMaskClamp();
     testMixIdentity();
+    testHostComponents();
+    testClipPreferencesPremult();
+    testOpaqueAlpha();
 
     std::printf("Result: failures=%d\n", gFailures);
     std::printf(gFailures == 0 ? "PASS\n" : "FAIL\n");
