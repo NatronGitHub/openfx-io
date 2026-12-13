@@ -420,6 +420,27 @@ CHECK=$BLACK run SeExpr-generator       $P.SeExpr       generator -- -s validate
 CHECK=$BLACK run SeExprSimple-generator $P.SeExprSimple generator -- -s validate=1 $NOINPUTS -i Mask=none
 # shellcheck disable=SC2086
 CHECK=$BLACK run RunScript-generator    $P.RunScript    generator -- -s validate=1 $NOINPUTS
+# Output Components other than the host's (NatronGitHub/openfx#576, #692): in the filter context the Output has the
+# Source's components (RGBA), and in the generator context the host's default (RGBA), whatever getClipPreferences
+# asks. The render succeeds, into RGBA: in the filter context, Alpha computes the alpha (0) and copies the Source's
+# RGB; in the generator context, RGB computes the RGB (red 1 for SeExprSimple, the unconnected first input's black
+# for SeExpr's empty script) and gives an alpha of 1. The host supports RGBA, RGB and Alpha (hostDemo's default is
+# RGBA and Alpha), so that Output Components, a Choice param, has the options RGBA (0), RGB (1) and Alpha (2).
+COMPS="--components rgba,rgb,alpha"
+# (SeExpr and SeExprSimple, above, are identities: their output is the Source)
+# shellcheck disable=SC2086
+CHECK="comps=RGBA alpha=0 rgb=SeExpr.json" \
+    run SeExpr-alpha $P.SeExpr filter -- $COMPS -s outputComponents=2 -s alphaScript=0 -s validate=1
+# shellcheck disable=SC2086
+CHECK="comps=RGBA alpha=0 rgb=SeExprSimple.json" \
+    run SeExprSimple-alpha $P.SeExprSimple filter -- $COMPS -s outputComponents=2 -s aExpr=0 -s validate=1
+# shellcheck disable=SC2086
+CHECK="comps=RGBA mean@0=0,0,0,255 mean@1=0,0,0,255" \
+    run SeExpr-rgb-generator $P.SeExpr generator -- $COMPS -s outputComponents=1 -s validate=1 $NOINPUTS -i Mask=none
+# shellcheck disable=SC2086
+CHECK="comps=RGBA mean@0=255,0,0,255 mean@1=255,0,0,255" \
+    run SeExprSimple-rgb-generator $P.SeExprSimple generator -- $COMPS -s outputComponents=1 -s rExpr=1 -s validate=1 \
+    $NOINPUTS -i Mask=none
 
 # --- every plug-in of the bundle is tested or skipped ------------------------------------------------------------
 for id in $PLUGINS; do

@@ -8,6 +8,10 @@
 #   keys:<param>=<keys>     the param's keys after the run, [[time, value], ...] ([] if none)
 #   mean@<t>=<r,g,b,a>      the per-component mean of the output image of every render (each view) at time t,
 #                           within 1e-4
+#   comps=<comps>           the components of the output image of every render, e.g. RGBA
+#   alpha=<a>               the alpha of the output image of every render is <a> everywhere (its minimum and maximum)
+#   rgb=<other.json>        the RGB mean of every render is the other report's at the same time and view, within 1e-4,
+#                           and both have the same renders
 #   crc=<other.json>        every render has the same image (CRC-32) as the other report's render at the same time
 #                           and view, and both have the same renders
 #   crc!=<other.json>       the images are not all the same as the other report's
@@ -24,6 +28,11 @@ TOLERANCE = 1e-4
 def crcs(renders):
     """Returns the CRC-32 of the output image of each render, keyed by (time, view)."""
     return {(r.get("time"), r.get("view")): (r.get("output") or {}).get("crc32") for r in renders}
+
+
+def means(renders):
+    """Returns the per-component mean of the output image of each render, keyed by (time, view)."""
+    return {(r.get("time"), r.get("view")): (r.get("output") or {}).get("mean") for r in renders}
 
 
 def main():
@@ -70,6 +79,43 @@ def main():
             got = params[name].get(field)
             if got != value:
                 print("check_report: %s: %s %s, expected %s" % (name, field, json.dumps(got), json.dumps(value)))
+                ok = False
+        elif what == "comps":
+            if not renders:
+                print("check_report: no render")
+                ok = False
+            for r in renders:
+                got = (r.get("output") or {}).get("comps")
+                if got != expected:
+                    print("check_report: t=%s view %s: components %s, expected %s" % (r.get("time"), r.get("view"), got,
+                                                                                      expected))
+                    ok = False
+        elif what == "alpha":
+            a = float(expected)
+            if not renders:
+                print("check_report: no render")
+                ok = False
+            for r in renders:
+                out = r.get("output") or {}
+                got = [v[3] for v in (out.get("min"), out.get("max")) if v and len(v) == 4]
+                if len(got) != 2 or max(abs(v - a) for v in got) > TOLERANCE:
+                    print("check_report: t=%s view %s: alpha min, max %s, expected %s" % (r.get("time"), r.get("view"),
+                                                                                         got, a))
+                    ok = False
+        elif what == "rgb":
+            try:
+                with open(os.path.join(os.path.dirname(sys.argv[1]), expected), encoding="utf-8") as f:
+                    other = json.load(f).get("renders") or []
+            except (OSError, ValueError) as e:
+                print("check_report: no report %s to compare with: %s" % (expected, e))
+                ok = False
+                continue
+            got, want = means(renders), means(other)
+            if not got or got.keys() != want.keys() or None in got.values() or None in want.values():
+                print("check_report: no RGB means to compare with %s: %s, %s" % (expected, got, want))
+                ok = False
+            elif any(max(abs(got[k][c] - want[k][c]) for c in range(3)) > TOLERANCE for k in got):
+                print("check_report: RGB means differ from those of %s: %s, %s" % (expected, got, want))
                 ok = False
         elif what.startswith("mean@"):
             t = float(what[len("mean@"):])
