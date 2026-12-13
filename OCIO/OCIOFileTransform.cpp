@@ -194,6 +194,10 @@ OCIOFileTransformPlugin::getProcessor(OfxTime time)
     string file;
 
     _file->getValueAtTime(time, file);
+    if (file.empty()) {
+        // the identity (see isIdentity()): a host may render anyway, or render on the GPU
+        return OCIO::ConstProcessorRcPtr();
+    }
     string cccid;
     _cccid->getValueAtTime(time, cccid);
     const int version = _version->getValueAtTime(time);
@@ -257,7 +261,7 @@ OCIOFileTransformPlugin::isIdentity(const IsIdentityArguments& args,
                                     int& /*view*/, std::string& /*plane*/)
 {
     string file;
-    _file->getValue(file);
+    _file->getValueAtTime(args.time, file);
     if (file.empty()) {
         identityClip = _srcClip;
 

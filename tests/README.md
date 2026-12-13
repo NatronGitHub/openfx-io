@@ -125,6 +125,7 @@ test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and dis
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
 test-writeoiio-views-hidden # WriteOIIO: Views, hidden by the host for a %V view pattern, stays hidden after getClipPreferences, a change of the project's views and a compression change, and each view asks for its own input view; an EXR file name shows it, a TIFF one hides it
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
+test-writer-umask # with umask 000 (DaVinci Resolve), WriteOIIO, WritePFM, WritePNG and WriteFFmpeg write files of mode 0644, not writable by everyone, also over an existing 0666 file; with umask 002, 0664; a file that a render keeps (Overwrite unchecked) keeps its mode (#458; not on MS Windows)
 test-writer-remove-partial-file # a failed or aborted render of an image file leaves no partial file (#251; the WritePNG part: not on MS Windows, needs libpng)
 test-swscale-exact # ReadFFmpeg/WriteFFmpeg Y'CbCr <-> RGB conversions give exact values (#207, #220, #316)
 test-writeffmpeg-param-change # WriteFFmpeg: param and clip changes, sync private data, during a render (#304)
@@ -160,6 +161,7 @@ test-readffmpeg-views-concurrent-tsan # the same with ThreadSanitizer
 test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs); a multiView attribute that is not an array of strings is ignored (#557); which subimages are layers, and their indexes in the file (#563)
 test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getFrameBoundsAndMipmapLevel() hooks (#96, #163, #232, #73); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568)
 test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457); the mask weight clamped in version 2, not in version 1
+test-ocio-cdl-gl # the same in a host with OpenGL render: the OpenGL render support follows Mix and the Mask
 test-ocio-filetransform # OCIOFileTransform's CCC Id param, with AddressSanitizer
 test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402); the mask clamp of each masked OCIO plug-in, in both versions
 test-ocio-processor-cache-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)

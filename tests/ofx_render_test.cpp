@@ -4073,6 +4073,10 @@ int testWriteOIIOParamVisibility(const std::string& outFile)
         expect(ok(s.instanceChanged(kOfxTypeParameter, "compression", kOfxChangePluginEdited)) && !shown(s, "lj2kQuality")
                    && shown(s, "zstdCompressionLevel"),
                "EXR, the compression set to zstd: LJ2K Quality is hidden, ZSTD Compression Level is shown");
+        // (JPEG is a TIFF compression: OpenEXR has none, and the render appends no quality to the compression)
+        if (!s.setChoice("compression", "jpeg")) return failures + 1;
+        expect(ok(s.instanceChanged(kOfxTypeParameter, "compression", kOfxChangePluginEdited)) && !shown(s, "quality"),
+               "EXR, the compression set to jpeg: Quality is hidden");
     }
     if (!failures) std::printf("  PASS\n");
     return failures;
@@ -4421,8 +4425,8 @@ int testWriteOIIOEXRFeatures(const std::string& outFile)
                        && s.setChoice("tileSize", "64")) {
                 s.setInt("acesCompliant", 1);
                 s.instanceChanged(kOfxTypeParameter, "acesCompliant");
-                check(paramIsSecret(s, "compression") && paramIsSecret(s, "bitDepth") && paramIsSecret(s, "tileSize"),
-                      "ACES Compliant hides Compression, Bit Depth and Tile Size");
+                check(paramIsSecret(s, "compression") && paramIsSecret(s, "bitDepth") && paramIsSecret(s, "tileSize") && paramIsSecret(s, "quality"),
+                      "ACES Compliant hides Compression, Bit Depth, Tile Size and Quality");
                 std::string error = render(s);
                 // (in the scope of the if: closed before the render below, since Windows refuses to remove an open file)
                 if (auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr; !in) {
@@ -5409,11 +5413,14 @@ int testWriteOIIOPixelAspectRatio(const std::string& outFile)
     const int SW = 48, SH = 32; // the source
     int failures = 0;
     for (const char* ext : { "exr", "tif", "dpx" }) {
-        if (!std::unique_ptr<OIIO::ImageOutput>(OIIO::ImageOutput::create(ext))) {
+        const std::unique_ptr<OIIO::ImageOutput> output(OIIO::ImageOutput::create(ext));
+        if (!output) {
             (void)OIIO::geterror();
             std::printf("  SKIP: %s: OpenImageIO has no writer for it\n", ext);
             continue;
         }
+        // Clip To RoD is hidden for a format without a display window (tif), and only then
+        const bool hasDisplayWindow = output->supports("displaywindow");
         for (const Case& c : cases) {
             char label[80];
             std::snprintf(label, sizeof(label), "%s, %s, source PAR %g", ext, c.label, c.sourcePar);
@@ -5422,8 +5429,14 @@ int testWriteOIIOPixelAspectRatio(const std::string& outFile)
             WriterSession s;
             // (the render window, W x H, is the output RoD in pixels, which is checked below)
             if (s.create(file, c.W, c.H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
-            if (c.clipToRoD && paramIsSecret(s, "clipToRoD")) {
-                std::printf("  SKIP: %s: Clip To RoD is hidden (no display window)\n", label);
+            if (paramIsSecret(s, "clipToRoD") == hasDisplayWindow) {
+                std::printf("  FAIL: %s: Clip To RoD is %s, the format has %s display window\n", label, hasDisplayWindow ? "hidden" : "shown",
+                            hasDisplayWindow ? "a" : "no");
+                ++failures;
+                continue;
+            }
+            if (c.clipToRoD && !hasDisplayWindow) {
+                std::printf("  ok: %s: Clip To RoD is hidden (no display window)\n", label);
                 continue;
             }
             s.setInt("clipToRoD", c.clipToRoD ? 1 : 0);

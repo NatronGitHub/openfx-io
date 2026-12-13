@@ -120,7 +120,8 @@ OCIOColorSpacePlugin::getProcessor(OfxTime time)
     if (_ocio->isIdentity(time)) {
         return OCIO::ConstProcessorRcPtr();
     }
-    OCIO::ConstProcessorRcPtr proc = _ocio->getOrCreateProcessor(time);
+    // (an OCIO exception, e.g. from a config replaced since isIdentity(), fails the render with its message)
+    OCIO::ConstProcessorRcPtr proc = processorOrFail([&] { return _ocio->getOrCreateProcessor(time); });
     if (!proc) {
         persistentErrorAndThrow(*this, "Cannot create OCIO processor");
     }

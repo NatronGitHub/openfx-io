@@ -54,6 +54,9 @@
  * And that a frame that exists but can not be read is not a missing frame (issue #414, POSIX only), and that the
  * pixels of a proxy file whose aspect ratio is not the original's are not written out of the RoD (issue #439).
  *
+ * And that a user edit of a param clears the persistent error of the last render, or sets getPersistentWarning(), so
+ * that a host that doesn't render a failed node again (Nuke) renders it after the user fixed the param.
+ *
  * Minimal test readers are defined below (a GenericReaderPlugin subclass with the
  * default isOutputFrameVarying(), and a subclass returning true), and are driven
  * through the OFX actions by the in-process host of ofx_test_host.h. decode() records
@@ -85,6 +88,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility> // std::make_pair
 #include <vector>
 
 #ifndef _WIN32
@@ -203,6 +207,8 @@ public:
     bool throwInDecode = false;
     // the alpha that decode() writes
     float alpha = 1.f;
+    // what getPersistentWarning() returns
+    std::string persistentWarning;
 
     // getRenderTime() is protected
     static double renderTime() { return getRenderTime(); }
@@ -214,8 +220,12 @@ public:
     static bool isBig(const std::string& filename) { return endsWith(filename, ".big.tst"); }
     static bool isBig3(const std::string& filename) { return endsWith(filename, ".big3.tst"); }
     static bool isWide(const std::string& filename) { return endsWith(filename, ".wide.tst"); }
+    // a file whose frame bounds can't be read
+    static bool isBad(const std::string& filename) { return endsWith(filename, ".bad.tst"); }
 
 private:
+    virtual std::string getPersistentWarning(const std::string& /*filename*/, double /*time*/) const OVERRIDE FINAL { return persistentWarning; }
+
     virtual bool isVideoStream(const std::string& filename) OVERRIDE FINAL
     {
         return filename.find("video") != std::string::npos;
@@ -321,6 +331,9 @@ private:
     virtual bool getFrameBounds(const std::string& filename, OfxTime time, int /*view*/, OfxRectI* bounds, OfxRectI* format, double* par, std::string* /*error*/, int* tile_width, int* tile_height) OVERRIDE FINAL
     {
         frameBoundsCalls.push_back({ filename, time });
+        if (isBad(filename)) {
+            return false;
+        }
         if (_content) {
             *bounds = _content->bounds;
         } else if (isBig(filename)) {
@@ -1199,6 +1212,61 @@ testUnreadableFrame(OfxPlugin* pDefault, const std::string& prefix)
 #endif
 }
 
+// 1h. A user edit of a param clears the error of the last render: Nuke doesn't render again a node whose persistent
+// message is an error, and GenericReader cleared it only when the file changed, so the node stayed failed after the
+// user fixed the param (here On Missing Frame, from Error to Black, for a missing frame). The warning of
+// getPersistentWarning() is set instead, if there is one; a plug-in edit leaves the message as it is.
+void
+testUserEditClearsError(OfxPlugin* pDefault, const std::string& prefix)
+{
+    std::printf("==== a user edit of a param clears the error of the last render ====\n");
+    const auto fileAt = sequenceFileAt(prefix, "useredit");
+    const std::vector<std::string> files = { fileAt(1), fileAt(3) }; // (frame 2 is missing)
+    for (const std::string& f : files) {
+        if (!touch(f)) {
+            return;
+        }
+    }
+    const auto messages = []() {
+        std::lock_guard<std::mutex> lock(gMessagesMutex);
+
+        return std::make_pair(gPersistentError, gPersistentWarning);
+    };
+    // renders frame 2 with On Missing Frame "Error": the render fails with an error message
+    const auto failRender = [&](Reader& r) {
+        setParamInt(r.ctx, "onMissingFrame", GenericReaderPlugin::eMissingError);
+        const OfxStatus st = r.render(2.);
+        const std::string error = messages().first;
+        check(!ok(st) && !error.empty(), "On Missing Frame \"Error\", frame 2 missing: render = %d, error \"%s\"", st, error.c_str());
+    };
+    {
+        Reader r;
+        if (r.create(pDefault, fileAt(1), fileAt)) {
+            failRender(r);
+            setParamInt(r.ctx, "onMissingFrame", GenericReaderPlugin::eMissingBlack);
+            check(r.changed("onMissingFrame", kOfxChangePluginEdited, 2.), "instanceChanged(onMissingFrame, plug-in edit)");
+            check(!messages().first.empty(), "a plug-in edit keeps the error");
+            check(r.changed("onMissingFrame", kOfxChangeUserEdited, 2.), "instanceChanged(onMissingFrame, user edit)");
+            const auto m = messages();
+            check(m.first.empty() && m.second.empty(), "a user edit clears the error (error \"%s\", warning \"%s\")", m.first.c_str(), m.second.c_str());
+
+            // at time 1, whose file exists: getPersistentWarning()
+            failRender(r);
+            r.plugin->persistentWarning = "a warning";
+            setParamInt(r.ctx, "onMissingFrame", GenericReaderPlugin::eMissingBlack);
+            check(r.changed("onMissingFrame", kOfxChangeUserEdited, 1.), "instanceChanged(onMissingFrame, user edit)");
+            const auto w = messages();
+            check(w.first.empty() && (w.second == r.plugin->persistentWarning), "a user edit sets getPersistentWarning() (error \"%s\", warning \"%s\")",
+                  w.first.c_str(), w.second.c_str());
+        } else {
+            ++gFailures;
+        }
+    }
+    for (const std::string& f : files) {
+        std::remove(f.c_str());
+    }
+}
+
 // 2. getRenderTime() in decode() is the render time; it is restored after render()
 void
 testRenderTime(OfxPlugin* pFrameVarying, const std::string& still, const std::string& video)
@@ -1590,6 +1658,17 @@ testProxyFile(OfxPlugin* pDefault, const std::string& still, const std::string& 
         check(ok(st) && wrong == 0 && r.plugin->frameBoundsCalls.back().first == (proxy ? still : big),
               "scale 1/%d: render = %d, %d wrong values, read %s (the %s file)", 1 << level, st, wrong,
               r.plugin->frameBoundsCalls.back().first.c_str(), proxy ? "proxy" : "full-resolution");
+    }
+
+    // a user edit to a proxy file that can't be read: detectProxyScale()'s error stays (the refresh of the persistent
+    // message on a user edit comes before it)
+    const std::string bad = still + ".bad.tst";
+    if (touch(bad)) {
+        setOverrideString(&r.ctx, kOfxImageEffectProxyParamName, bad);
+        check(r.changed(kOfxImageEffectProxyParamName, kOfxChangeUserEdited), "instanceChanged(proxy, unreadable)");
+        const std::string error = persistentError();
+        check(error == "Cannot read the proxy file.", "a user edit to an unreadable proxy file: error \"%s\"", error.c_str());
+        std::remove(bad.c_str());
     }
 }
 
@@ -2620,6 +2699,7 @@ main(int argc, char** argv)
     testStartingTime(pDefault, prefix);
     testTimeOffsetMode(pDefault, prefix);
     testUnreadableFrame(pDefault, prefix);
+    testUserEditClearsError(pDefault, prefix);
     testRenderTime(pFrameVarying, still, video);
     testThreads(pFrameVarying, still);
     testFileSwitch(pDefault, still, big);

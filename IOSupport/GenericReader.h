@@ -363,6 +363,16 @@ protected:
      **/
     static double getRenderTime();
 
+    /**
+     * @brief Called on a user edit of a param that changes what render() reads or outputs: clears the persistent
+     * message (an error of the last render), or sets getPersistentWarning() for the file at the host time `time`.
+     * Nuke doesn't render again a node whose persistent message is an error, so the node would stay failed after the
+     * user fixed the param. changedParam() calls it for the params of GenericReader; a derived reader calls it for
+     * its own params that it doesn't pass to GenericReaderPlugin::changedParam(). getPersistentWarning() then runs on
+     * the main thread at each user edit, and may open the file (e.g. ReadFFmpeg's, a movie that is not open yet).
+     **/
+    void refreshPersistentMessage(double time);
+
 private:
     // sets the persistent message to getPersistentWarning(filename, time), or clears it if there is none
     void setOrClearPersistentWarning(const std::string& filename, double time);

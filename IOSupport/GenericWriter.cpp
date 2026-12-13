@@ -1958,28 +1958,11 @@ GenericWriterPlugin::endSequenceRender(const EndSequenceRenderArguments& args)
         movieFile.swap(_movieFile);
         movieStamp = _movieStamp;
     }
-    class FixMovieMode {
-    public:
-        FixMovieMode(const string& file,
-                     const FileStamp& before)
-            : _file(file)
-            , _before(before)
-        {
+    const ScopeExit fixMovieMode([&movieFile, &movieStamp] {
+        if (!movieFile.empty()) {
+            removeWritePermissionOfAll(movieFile, movieStamp);
         }
-        FixMovieMode(const FixMovieMode&) = delete;
-        FixMovieMode& operator=(const FixMovieMode&) = delete;
-        ~FixMovieMode()
-        {
-            if (!_file.empty()) {
-                removeWritePermissionOfAll(_file, _before);
-            }
-        }
-
-    private:
-        const string& _file;
-        const FileStamp& _before;
-    };
-    const FixMovieMode fixMovieMode(movieFile, movieStamp);
+    });
 
     // Any render scale: this action fetches no image (as isIdentity, #194), and endEncode() frees the resources of the
     // sequence render (e.g. WriteFFmpeg's open movie, or those of a begin that failed in beginEncode()), which a

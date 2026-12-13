@@ -834,6 +834,17 @@ testMaskMix(OfxPlugin* p,
         mix.numberAtTime = nullptr;
         instanceChanged(p, inst, "mix");
         check(glSupported() == "true", "Mix not keyed again: OpenGL render supported (got \"%s\")", glSupported().c_str());
+        // (Un)premult keyed off at frame 1 and on at frame 10, edited at frame 1: renderGPU() doesn't (un)premultiply,
+        // so the OpenGL render is off too
+        ParamRec& premult = ctx.params["premult"];
+        premult.numKeys = 2;
+        premult.numberAtTime = [](double t) { return (t < 10.) ? 0. : 1.; };
+        instanceChanged(p, inst, "premult");
+        check(glSupported() == "false", "(Un)premult keyed (off at the edit, on later): OpenGL render not supported (got \"%s\")", glSupported().c_str());
+        premult.numKeys = 0;
+        premult.numberAtTime = nullptr;
+        instanceChanged(p, inst, "premult");
+        check(glSupported() == "true", "(Un)premult not keyed again: OpenGL render supported (got \"%s\")", glSupported().c_str());
     }
     // isIdentity decides on Mix as the render, which clamps it to [0, 1]: a Mix below 0 is the Source, as Mix 0 (#639)
     for (const double mixValue : { -0.5, 0., kMix }) {

@@ -267,13 +267,14 @@ OCIOPluginBase::paramEffectsOpenGLAndTileSupport(const std::string& paramName)
 void
 OCIOPluginBase::setSupportsOpenGLAndTileInfo()
 {
-    setSupportsOpenGLAndTileInfo_internal(_premult->getValue(), _enableGPU->getValue(), maskMixActive(std::nullopt, /*keyed=*/true));
+    // (an animated (Un)premult may be checked at another time: the CPU renders then, as for Mix and Apply Mask)
+    setSupportsOpenGLAndTileInfo_internal(_premult->getValue() || (_premult->getNumKeys() > 0), _enableGPU->getValue(), maskMixActive(std::nullopt, /*keyed=*/true));
 }
 
 void
 OCIOPluginBase::setSupportsOpenGLAndTileInfoAtTime(double time)
 {
-    setSupportsOpenGLAndTileInfo_internal(_premult->getValueAtTime(time), _enableGPU->getValueAtTime(time), maskMixActive(time, /*keyed=*/true));
+    setSupportsOpenGLAndTileInfo_internal(_premult->getValueAtTime(time) || (_premult->getNumKeys() > 0), _enableGPU->getValueAtTime(time), maskMixActive(time, /*keyed=*/true));
 }
 
 void
@@ -622,6 +623,9 @@ OCIOPluginBase::renderGPU(const RenderArguments& args)
     // this is the backstop for what the plug-in can't see, e.g. a Natron expression on Mix)
     if (maskMixActive(args.time, /*keyed=*/false)) {
         persistentErrorAndThrow(*this, "The GPU render applies neither the mix nor the mask: uncheck \"Enable GPU Render\", or set Mix to 1 and apply no mask.");
+    }
+    if (_premult->getValueAtTime(args.time)) {
+        persistentErrorAndThrow(*this, "The GPU render does not (un)premultiply: uncheck \"Enable GPU Render\" or \"(Un)premult\".");
     }
 
     OCIO::ConstProcessorRcPtr proc = getProcessor(args.time);
