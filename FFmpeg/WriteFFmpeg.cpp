@@ -148,10 +148,32 @@ supportedPixelFormats(const AVCodec* codec)
 // libavcodec/nvenc_h264.c:229, amfenc_h264.c:662) or may use it (AV_CODEC_CAP_HYBRID, e.g. VideoToolbox, QSV and
 // MediaFoundation, videotoolboxenc.c:2857, qsvenc_h264.c:201, mfenc.c:1444); codec.h:127-134 (#76). Such an encoder
 // may fail to open on a computer that has no device it supports, or whose device has no free encoding session.
+// An encoder that has neither flag but takes a hardware device or frames context (a hw config, avcodec_get_hw_config(),
+// with AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX or AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX, n9.1 codec.h:282-295) is a
+// hardware encoder too: FFmpeg 8 does not flag h264_videotoolbox (n8.1 videotoolboxenc.c:2854, n8.0.1 :2993), which
+// has the hw configs of the other VideoToolbox encoders (n8.1 :2794-2797, :2863); n9.0 flags it (:2856-2857). No
+// software encoder has a hw config (checked in the n8.0.1, n8.1, n9.0 and n9.1 sources, not an API guarantee): there,
+// h264_videotoolbox of FFmpeg 8 is the only encoder with hw configs (FFCodec::hw_configs) and neither flag. The
+// decoders' hw configs are those of their hwaccels (e.g. h264dec.c), so a decoder is never taken for hardware by them.
 static bool
 isHardwareEncoder(const AVCodec* codec)
 {
-    return codec && (codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID));
+    if (!codec) {
+        return false;
+    }
+    if (codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID)) {
+        return true;
+    }
+    if (!av_codec_is_encoder(codec)) {
+        return false;
+    }
+    for (int i = 0; const AVCodecHWConfig* config = avcodec_get_hw_config(codec, i); ++i) {
+        if (config->methods & (AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX | AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX)) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 // The pixel formats of an encoder that are in system memory, terminated by AV_PIX_FMT_NONE, or nullptr if unknown or
@@ -215,9 +237,10 @@ codecPixelFormats(const AVCodec* codec)
 // WriteFFmpeg does not create (e.g. VAAPI, libavcodec/vaapi_encode_h264.c:1182, Vulkan and D3D12), and the encoders
 // that list no pixel format, whose input WriteFFmpeg can not choose (the V4L2 mem2mem encoders, the device tells
 // which formats it takes at run time: libavcodec/v4l2_m2m_enc.c:422-440 has no pixel format list). The encoders' hw
-// configs (avcodec_get_hw_config()) do not tell more: an encoder's config never has AV_CODEC_HW_CONFIG_METHOD_INTERNAL
-// (libavcodec/hwconfig.h:83-99), and a device config of a system-memory format is optional, e.g. QSV, which creates its
-// own session without one (qsvenc.c:2764, :1626), and NVENC (nvenc.c:87).
+// configs (avcodec_get_hw_config()) do not tell whether an encoder takes frames in system memory: an encoder's config
+// never has AV_CODEC_HW_CONFIG_METHOD_INTERNAL (libavcodec/hwconfig.h:83-99), and a device config of a system-memory
+// format is optional, e.g. QSV, which creates its own session without one (qsvenc.c:2764, :1626), and NVENC
+// (nvenc.c:87).
 static bool
 isHardwareEncoderOffered(const AVCodec* codec)
 {
