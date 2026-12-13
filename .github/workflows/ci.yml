@@ -332,6 +332,7 @@ jobs:
           done < <(find build Bundle -path '*/Contents/Linux-x86-64/IO.ofx' -type f)
           [ "$n" -ge 2 ] || { echo "found $n IO.ofx, expected the build-tree and installed ones"; exit 1; }
       - name: Build (debug, C++20, CMake)
+        id: build-debug
         if: env.EXTRA_VARIANTS == 'true'
         run: |
           cmake -S . -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOFX_CXX_STANDARD=20 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME=$PWD/SeExprBuild \
@@ -398,7 +399,8 @@ jobs:
       - name: Tests (debug, C++20)
         # the same, built with C++20 (the bundle of the Debug build: io-load, io-icons, io-load-installed; no
         # io-hostdemo)
-        if: env.EXTRA_VARIANTS == 'true'
+        # (also after a failure of the Release tests, so that the weekly run shows the Debug results too)
+        if: ${{ !cancelled() && env.EXTRA_VARIANTS == 'true' && steps.build-debug.outcome == 'success' }}
         run: ctest --test-dir build-debug --output-on-failure -j "$(nproc)"
       - name: Skips inside the tests
         # ctest --output-on-failure hides the output of the passing tests: list what they skipped (#309)
@@ -794,6 +796,7 @@ jobs:
           cmake --install build
           otool -L Bundle/IO.ofx.bundle/Contents/MacOS/IO.ofx | grep -v /System/Library
       - name: Build (debug, C++20, CMake)
+        id: build-debug
         if: env.EXTRA_VARIANTS == 'true'
         run: |
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -857,7 +860,8 @@ jobs:
           if-no-files-found: ignore
       - name: Tests (debug, C++20)
         # the same, built with C++20 (the bundle of the Debug build: io-load, io-icons; no io-hostdemo)
-        if: env.EXTRA_VARIANTS == 'true'
+        # (also after a failure of the Release tests, so that the weekly run shows the Debug results too)
+        if: ${{ !cancelled() && env.EXTRA_VARIANTS == 'true' && steps.build-debug.outcome == 'success' }}
         run: |
           export PATH="$RUNNER_TEMP/ffbin":/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
           ctest --test-dir build-debug --output-on-failure -j "$(sysctl -n hw.ncpu)"
@@ -1065,6 +1069,7 @@ jobs:
           # installs Bundle/IO.ofx.bundle
           cmake --install build
       - name: Build (debug, C++20, CMake)
+        id: build-debug
         if: env.EXTRA_VARIANTS == 'true'
         run: |
           ffpc=; [ -z "$FFMPEG_PKG_CONFIG_PATH" ] || ffpc="$(cygpath -m "$FFMPEG_PKG_CONFIG_PATH")"
@@ -1131,7 +1136,8 @@ jobs:
           if-no-files-found: ignore
       - name: Tests (debug, C++20)
         # the same, built with C++20 (the bundle of the Debug build: io-load, io-icons; no io-hostdemo)
-        if: env.EXTRA_VARIANTS == 'true'
+        # (also after a failure of the Release tests, so that the weekly run shows the Debug results too)
+        if: ${{ !cancelled() && env.EXTRA_VARIANTS == 'true' && steps.build-debug.outcome == 'success' }}
         run: |
           ctest --test-dir build-debug --output-on-failure -j "$(nproc)"
       - name: Skips inside the tests
