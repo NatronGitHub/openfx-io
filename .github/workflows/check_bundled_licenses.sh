@@ -21,8 +21,10 @@ set -euo pipefail
 # list: MSYS2 (UCRT64) packages, without their mingw-w64-ucrt-x86_64- prefix (checked against MSYS2's ucrt64.files
 # database; the windows job's bundle of run 47166183814, with Natron cbeb267c's script), or MacPorts ports
 # (none today). A new one fails the check: add it here only after checking that its licence is in its info file, or
-# better, have its library added to Natron's bundled-libraries.txt and bump NATRON_CI_COMMIT.
-NO_LICENCE_FILE_PACKAGES="gmp gnutls libssh lz4 nettle p11-kit ptex rtmpdump"
+# better, have its library added to Natron's bundled-libraries.txt and bump NATRON_CI_COMMIT. One that installs
+# licence files again gets a warning annotation, and is removed from the list (lz4 since its 1.11.1-3 package, weekly
+# run 49009912248).
+NO_LICENCE_FILE_PACKAGES="gmp gnutls libssh nettle p11-kit ptex rtmpdump"
 
 if [ $# -ne 2 ]; then
   echo "usage: $0 <binary directory of the bundle> <licence directory>" >&2
@@ -62,7 +64,10 @@ for f in "$bindir"/*; do
   if [ -n "$(find "$licdir/$pkg" -type f ! -name PACKAGE-INFO.txt ! -name PORT-INFO.txt 2> /dev/null | head -1)" ]; then
     echo "  $lib: $pkg"
     if [[ "$known" == *" $base "* ]]; then
-      echo "warning: $pkg has licence files now: remove $base from NO_LICENCE_FILE_PACKAGES in $0"
+      msg="$pkg has licence files now: remove $base from NO_LICENCE_FILE_PACKAGES in $0"
+      echo "warning: $msg"
+      # (an annotation in GitHub Actions, where a plain line in the log goes unseen)
+      if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::warning::$msg"; fi
     fi
   elif [[ "$known" == *" $base "* ]] && [ -n "$info" ]; then
     texts=$(sed -n 's/^Licence texts (SPDX)://p' "$info")
