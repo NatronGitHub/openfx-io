@@ -1577,10 +1577,10 @@ FFmpegFile::indexUntimedPackets(Stream& stream)
 // index (e.g. a Matroska file without cues), so this is only done for a stream that has more layers than one: the
 // alpha layer is a layer. The decoder exports them, from the extradata or the parameters read by
 // avformat_find_stream_info() (FFmpeg::decoderLayers(): informational after the open, which is enough to decide
-// whether to probe); a decoder that exports none has one layer. A VPS that
-// is only in-band (no extradata in the container, e.g. MPEG-TS) is in the extradata that avformat_find_stream_info()
-// extracts from the first packets (extract_extradata, libavformat/demux.c:1472-1480), which the decoder is opened
-// with. Returns the opened decoder's format otherwise, or if this fails.
+// whether to probe); a decoder that exports none has one layer. A VPS that is only in-band (no extradata in the
+// container, e.g. MPEG-TS) is in the extradata that avformat_find_stream_info() extracts from the first packets
+// (extract_extradata, libavformat/demux.c:1472-1480), which the decoder is opened with. Returns the opened decoder's
+// format otherwise, or if this fails.
 AVPixelFormat
 FFmpegFile::decoderPixelFormat(const Stream& stream)
 {
@@ -3245,11 +3245,20 @@ SetDecoderBuffers(AVCodecContext* ctx)
     }
 }
 
+// The number of threads of a newly opened video decoder (see OpenVideoDecoder())
+static int
+DecoderThreadCount()
+{
+    return (std::min)((int)MultiThread::getNumCPUs(), OFX_FFMPEG_MAX_THREADS);
+}
+
 // Opens codec, a video decoder, in ctx (which has the stream parameters), as every stream's decoder is opened: with
-// multithreaded decoding and the buffer callback of SetDecoderBuffers(). Returns avcodec_open2()'s result.
+// threadCount threads (by default multithreaded decoding, DecoderThreadCount()) and the buffer callback of
+// SetDecoderBuffers(). Returns avcodec_open2()'s result.
 static int
 OpenVideoDecoder(AVCodecContext* ctx,
-                 const AVCodec* codec)
+                 const AVCodec* codec,
+                 int threadCount = DecoderThreadCount())
 {
     // source: http://git.savannah.gnu.org/cgit/bino.git/tree/src/media_object.cpp
 
@@ -3259,13 +3268,34 @@ OpenVideoDecoder(AVCodecContext* ctx,
 
     // Activate multithreaded decoding. This must be done before opening the codec; see
     // http://lists.gnu.org/archive/html/bino-list/2011-08/msg00019.html
-    ctx->thread_count = (std::min)((int)MultiThread::getNumCPUs(), OFX_FFMPEG_MAX_THREADS); // ask for the number of available cores for multithreading
+    ctx->thread_count = threadCount;
     // The thread type is FFmpeg's default (frame and slice threads, as the codec supports them).
     // Slice threads only were asked here for codecs that support them, but the test was always
     // false (codecCtx->codec is set by avcodec_open2()), and frame threads have been used.
     SetDecoderBuffers(ctx);
 
     return avcodec_open2(ctx, codec, nullptr);
+}
+
+// A new decoder of a stream, opened as by OpenVideoDecoder() from the stream parameters par, with the packet time base
+// of the decoder that it replaces (see FFmpegFile::openAlphaDecoder() and FFmpegFile::flushDecoder()), or nullptr if
+// it does not open. The caller frees it (avcodec_free_context()).
+static AVCodecContext*
+NewVideoDecoder(const AVCodecParameters* par,
+                AVRational pktTimebase,
+                const AVCodec* codec,
+                int threadCount = DecoderThreadCount())
+{
+    AVCodecContext* ctx = avcodec_alloc_context3(nullptr);
+    if (ctx && (avcodec_parameters_to_context(ctx, par) >= 0)) {
+        ctx->pkt_timebase = pktTimebase;
+        if (OpenVideoDecoder(ctx, codec, threadCount) >= 0) {
+            return ctx;
+        }
+    }
+    avcodec_free_context(&ctx);
+
+    return nullptr;
 }
 
 // The stream signals an alpha channel that its parameters may not show (#642): the alpha_mode tag of the stream, set
@@ -3309,21 +3339,16 @@ FFmpegFile::openAlphaDecoder(Stream& stream)
             !FFmpeg::pixelFormatAlpha(probeDecoderPixelFormat(stream, codec))) {
             continue;
         }
-        AVCodecContext* ctx = avcodec_alloc_context3(nullptr);
-        if (ctx && (avcodec_parameters_to_context(ctx, stream._avstream->codecpar) >= 0)) {
-            ctx->pkt_timebase = stream._codecContext->pkt_timebase;
-            if (OpenVideoDecoder(ctx, codec) >= 0) {
+        if (AVCodecContext* ctx = NewVideoDecoder(stream._avstream->codecpar, stream._codecContext->pkt_timebase, codec)) {
 #if TRACE_FILE_OPEN
-                std::cout << "      Decoder \"" << codec->name << "\" outputs the alpha channel that the stream signals, instead of \"" << first->name << "\"" << std::endl;
+            std::cout << "      Decoder \"" << codec->name << "\" outputs the alpha channel that the stream signals, instead of \"" << first->name << "\"" << std::endl;
 #endif
-                avcodec_free_context(&stream._codecContext);
-                stream._codecContext = ctx;
-                stream._videoCodec = codec;
+            avcodec_free_context(&stream._codecContext);
+            stream._codecContext = ctx;
+            stream._videoCodec = codec;
 
-                return true;
-            }
+            return true;
         }
-        avcodec_free_context(&ctx);
     }
 
     return false;
@@ -4751,6 +4776,13 @@ ConcealsDamage(const AVFrame* f)
     return (f->flags & AV_FRAME_FLAG_CORRUPT) || f->decode_error_flags;
 }
 
+// The timestamp of a decoded frame: libavcodec's best-effort guess, else its PTS (AV_NOPTS_VALUE if neither)
+static int64_t
+BestEffortTs(const AVFrame* f)
+{
+    return (f->best_effort_timestamp != int64_t(AV_NOPTS_VALUE)) ? f->best_effort_timestamp : f->pts;
+}
+
 // A frame decoded as a keyframe, without an error: e.g. an H.264 IDR frame (AV_FRAME_FLAG_KEY, libavcodec/h264_slice.c:
 // 1664 in FFmpeg 9.0.2), that does not conceal damage (ConcealsDamage())
 static bool
@@ -5062,7 +5094,7 @@ FFmpegFile::Stream::checkSeekFrame(const AVFrame* f, int frame, bool decodeAsInt
     if (_acceptFromFrame >= 0) {
         // after a seek to a recovery point two before the last one at or before the requested frame (see
         // recoveryRestartTs()): the frames from that last one on are right, whatever their type
-        const int64_t ts = (f->best_effort_timestamp != int64_t(AV_NOPTS_VALUE)) ? f->best_effort_timestamp : f->pts;
+        const int64_t ts = BestEffortTs(f);
         if ((ts == int64_t(AV_NOPTS_VALUE)) || (ptsToFrame(ts) < _acceptFromFrame)) {
             return SeekFrameVerdict::eSkip;
         }
@@ -5148,20 +5180,14 @@ FFmpegFile::flushDecoder(Stream* stream)
                                         !stream->_singleThreaded;
     if ((stream->_damagedSinceOpen || stream->_restartSingleThread || fieldsWithFrameThreads) && stream->_videoCodec) {
         stream->_restartSingleThread = false;
-        AVCodecContext* ctx = avcodec_alloc_context3(nullptr);
-        if (ctx && (avcodec_parameters_to_context(ctx, stream->_avstream->codecpar) >= 0)) {
-            ctx->thread_count = stream->_singleThreaded ? 1 : stream->_codecContext->thread_count;
-            ctx->pkt_timebase = stream->_codecContext->pkt_timebase;
-            SetDecoderBuffers(ctx);
-            if (avcodec_open2(ctx, stream->_videoCodec, nullptr) >= 0) {
-                avcodec_free_context(&stream->_codecContext);
-                stream->_codecContext = ctx;
-                stream->_damagedSinceOpen = false;
-                stream->_paletteNeeded = true;
-                return;
-            }
+        if (AVCodecContext* ctx = NewVideoDecoder(stream->_avstream->codecpar, stream->_codecContext->pkt_timebase, stream->_videoCodec,
+                                                  stream->_singleThreaded ? 1 : stream->_codecContext->thread_count)) {
+            avcodec_free_context(&stream->_codecContext);
+            stream->_codecContext = ctx;
+            stream->_damagedSinceOpen = false;
+            stream->_paletteNeeded = true;
+            return;
         }
-        avcodec_free_context(&ctx);
     }
     stream->flushCodec();
 }
@@ -5491,7 +5517,7 @@ FFmpegFile::demuxAndDecode(Stream* stream, AVFrame* avFrameOut, int64_t frame, b
     // used, as before): the result then does not depend on the read order.
     // Returns true if decoding stops (without a picture).
     auto concealedIntraFrame = [&](const AVFrame* f) -> bool {
-        const int64_t ts = (f->best_effort_timestamp != int64_t(AV_NOPTS_VALUE)) ? f->best_effort_timestamp : f->pts;
+        const int64_t ts = BestEffortTs(f);
         return noteDamage(AVERROR_INVALIDDATA, ts, DamageSource::eConcealedFrame) != DamageAction::eSkip;
     };
     auto processDecodedFrame = [&](AVFrame* decodedFrame) -> bool {
