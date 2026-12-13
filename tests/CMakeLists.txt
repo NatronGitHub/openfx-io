@@ -1127,9 +1127,9 @@ endif()
 # ---- io-majors: no plug-in of the build tree's bundle has a major more than 1 above its identifier's highest major in
 # the previous release, tests/released-versions.txt, and a plug-in that the release did not ship is major 1
 # (check_majors.cmake), with io-load's program (io_verify_plugin_loads) and environment. After each release (the
-# post-release step in the Maintainer Guide's Releases checklist), .github/tools/released-versions.py >
-# tests/released-versions.txt updates the file; until then, a warning says so. PARALLEL: it only lists the plug-ins
-# of the bundle.
+# post-release step in the Maintainer Guide's Releases checklist), SupportExt/tools/released_versions.py
+# tests/released-versions.json > tests/released-versions.txt updates the file; until then, a warning says so.
+# PARALLEL: it only lists the plug-ins of the bundle.
 set(_io_majors_env "")
 if(APPLE)
   set(_io_majors_env "DYLD_FALLBACK_LIBRARY_PATH=${_io_dirs}")
