@@ -1064,6 +1064,8 @@ jobs:
             -DPython_EXECUTABLE="$(cygpath -m "$MINGW_PREFIX/bin/python.exe")" \
             -DIO_TESTS_ACES_1_2_DOWNLOAD=${{ env.EXTRA_VARIANTS == 'true' && 'ON' || 'OFF' }} -DIO_TESTS_ASSETS_DIR="$(cygpath -m "$RUNNER_TEMP/test-assets")" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          # x86-64 builds require SSE4.2 (CMakeLists.txt adds -march=x86-64-v2 on MinGW x86-64)
+          grep -q -- '-march=x86-64-v2' build/build.ninja || { echo "::error::no -march=x86-64-v2 in build/build.ninja"; exit 1; }
           cmake --build build -j"$(nproc)"
           ccache -s
           # installs Bundle/IO.ofx.bundle
@@ -1938,6 +1940,8 @@ jobs:
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$(cygpath -m "$ffmpeg/lib/pkgconfig")" \
             -DCMAKE_PREFIX_PATH="$(cygpath -m "$libraw");$(cygpath -m "$ffmpeg");$(cygpath -m "$MINGW_PREFIX")" \
             -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD")" -DPLUGIN_INSTALLDIR=Bundle
+          # x86-64 builds require SSE4.2 (CMakeLists.txt adds -march=x86-64-v2 on MinGW x86-64)
+          grep -q -- '-march=x86-64-v2' build/build.ninja || { echo "::error::no -march=x86-64-v2 in build/build.ninja"; exit 1; }
           cmake --build build -j"$(nproc)"
           # installs Bundle/IO.ofx.bundle
           cmake --install build
