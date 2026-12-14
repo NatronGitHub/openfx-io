@@ -1232,7 +1232,9 @@ jobs:
           # loudly here first, so that an empty result below means a missing archive
           gh release view linux-sdk -R NatronGitHub/Natron --json tagName > /dev/null
           find_newest() { natron-ci/.github/workflows/sdk_release.sh -R NatronGitHub/Natron find "$@" | awk 'NR == 1 {print $2}'; }
-          # ("<upload date> <ID>" lines, newest first)
+          # ("<upload date> <ID>" lines, newest first: by the upload date of the archive's files, not by name, so the
+          # Linux SDKs named by their id, natron-sdk-linux-x86_64-<key>-<YYYYMMDD>-<run>, and the older ones,
+          # natron-sdk-linux-x86_64-<hash>, are compared by their dates)
           linux=$(find_newest linux-sdk natron-sdk-linux-x86_64-)
           macos=$(find_newest macos-sdk natron-sdk-macos-arm64-)
           { echo "linux=$linux"; echo "macos=$macos"; } | tee -a "$GITHUB_OUTPUT"
@@ -1317,7 +1319,14 @@ jobs:
           rm -rf "$RUNNER_TEMP/sdk"
           df -h / "$RUNNER_TEMP"
           cat "$SDK_HOME/natron-sdk.txt"
-          test "$(sed -n 's/^hash //p' "$SDK_HOME/natron-sdk.txt")" = "${SDK#natron-sdk-linux-x86_64-}"
+          # The archive is the SDK of its name: its natron-sdk.txt has the line "id <the archive's name>", or, in the
+          # SDKs made before Natron's tools/sdk-pins.txt pinned them (natron-sdk-linux-x86_64-<hash>), "hash <hash>"
+          id=$(sed -n 's/^id //p' "$SDK_HOME/natron-sdk.txt")
+          if [ -n "$id" ]; then
+            test "$id" = "$SDK"
+          else
+            test "$(sed -n 's/^hash //p' "$SDK_HOME/natron-sdk.txt")" = "${SDK#natron-sdk-linux-x86_64-}"
+          fi
           # The SDK's GPL LibRaw, the one that its OpenImageIO is built with and its environment (natron-sdk-env.sh)
           # has: libraw-gpl2 in the older SDKs, libraw-gpl3 (with the GPL 3.0 AMaZE demosaic pack) in those made
           # after https://github.com/NatronGitHub/Natron/pull/2553. Not the first that exists: the older SDKs may have a
