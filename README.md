@@ -203,6 +203,7 @@ libraries are not found, unless `OFX_IO_REQUIRE_ALL` is ON. Options:
 | `PLUGIN_INSTALLDIR` | `OFX/Plugins` | Where the bundle is installed (relative to `CMAKE_INSTALL_PREFIX`). |
 | `OFX_PLUGIN_RPATH` | empty | Extra install rpath directories of the plug-in (`;`-separated; ignored on Windows). |
 | `OFX_IO_SDK_RPATH` | OFF | Builds against an SDK outside the system, e.g. Natron's Linux SDK: put the library directories of FFmpeg and LibRaw and of their dependencies into the rpath of the build-tree and installed `IO.ofx` (Linux and FreeBSD: DT_RPATH; ignored elsewhere), so that they load without the SDK's `LD_LIBRARY_PATH`. See [Builds against an SDK](#builds-against-an-sdk). |
+| `OFX_X86_64_V2` | ON | x86-64 builds (Linux, MS Windows, macOS x86_64): compile the plug-ins and the OFX Support library with `-march=x86-64-v2`, so the bundle requires a processor with SSE4.2, as Natron 2.6 does. An `-march` (or `/arch:`) that the builder already chose is kept: in the C or C++ flags (`CMAKE_CXX_FLAGS`, which starts from `CXXFLAGS`), in those of the configuration built, or in an `add_compile_options()` made before openfx is added. Other architectures and universal macOS builds are unchanged. It needs GCC 11 or Clang 12 or later: configuring fails with an older or unknown compiler, which needs `-DOFX_X86_64_V2=OFF` (the compiler's default). |
 | `OFX_USE_OPENMP` | ON | Link [OpenMP](https://www.openmp.org) when LibRaw's pkg-config file asks for it. |
 | `BUILD_TESTING` | ON | Build the test programs of [`tests/`](tests) ([`tests/CMakeLists.txt`](tests/CMakeLists.txt)), with this build's compiler, C++ standard and FFmpeg, and run them with `ctest` (`test-*`, besides `io-load`, `io-icons`, `io-majors` (no plug-in's major is more than 1 above its highest major in the previous release, [`tests/released-versions.txt`](tests/released-versions.txt), and a plug-in that the release did not ship is major 1), `io-plugin-unload` (not on Windows: IO.ofx is really unloaded by `dlclose()`, and has no thread-local variables; openfx's `plugin-unload-test`), `io-load-installed`, and `io-cmake-unknown-arch`: configuring for a system without an OFX bundle folder, `ARCHDIR`, must fail). See [tests/README.md](tests/README.md). |
 | `IO_TESTS_*` | see [tests/README.md](tests/README.md) | The options of the tests (`IO_TESTS_WITH_LIBRAW`, `IO_TESTS_TIMEOUT`, `IO_TESTS_SANITIZERS`, `IO_TESTS_TSAN_SUPPRESSIONS`): see [tests/README.md](tests/README.md). |
@@ -253,9 +254,6 @@ See the [CI workflow](.github/workflows/ci.yml) for the complete package lists a
   libraries above. MSYS2 packages SeExpr 2.11 ([`mingw-w64-ucrt-x86_64-seexpr`](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-seexpr)), so `SEEXPR_HOME` is
   `$MINGW_PREFIX`, as a Windows path for CMake (with the `mingw-w64-ucrt-x86_64-ninja` package):
   `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")"`.
-  The x86-64 build requires a processor with SSE4.2: its C++ code is compiled with `-march=x86-64-v2` unless
-  `CMAKE_CXX_FLAGS` (or the `CXXFLAGS` environment variable) gives a `-march`, and with `-mtune=generic` unless it gives a
-  `-mtune`.
 
 ## Known limitations
 

@@ -103,35 +103,10 @@ if(IO_HOSTDEMO_TESTS)
   set(BUILD_EXAMPLE_HOSTS ON CACHE BOOL "Build the example hosts" FORCE)
 endif()
 
-# MinGW x86-64 (MSYS2 UCRT64): Natron 2.6 and its plug-ins require a processor with SSE4.2, x86-64-v2, on Windows as
-# on Linux, where Rocky Linux 9's GCC already defaults to it (https://github.com/NatronGitHub/Natron/issues/2949).
-# MSYS2's GCC defaults to -march=nocona. Set before add_subdirectory(openfx), so that openfx::Support gets it too. C++
-# only: openfx-io has no C sources, and C is only enabled later, by openfx. -march=x86-64-v2 only when CMAKE_CXX_FLAGS
-# (or the CXXFLAGS it starts from) has no -march, and -mtune=generic only when it has no -mtune: a packager's own
-# flags win (the per-configuration CMAKE_CXX_FLAGS_<CONFIG> are not checked). The target is the compiler's
-# (CMAKE_SYSTEM_PROCESSOR is the build machine's for MinGW), found as in openfx/cmake/OpenFX.cmake: CLANGARM64 and
-# Arm64EC builds are left alone.
-if(MINGW AND NOT CMAKE_CXX_FLAGS MATCHES "(^| )-march=")
-  set(_io_target "${CMAKE_CXX_COMPILER_TARGET}")
-  if(NOT _io_target)
-    # CMAKE_CXX_COMPILER_ARG1 is one string (e.g. " --target=aarch64-w64-mingw32"): split it
-    separate_arguments(_io_cxx_args UNIX_COMMAND "${CMAKE_CXX_COMPILER_ARG1}")
-    execute_process(COMMAND ${CMAKE_CXX_COMPILER} ${_io_cxx_args} -dumpmachine OUTPUT_VARIABLE _io_target
-                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-  endif()
-  if(_io_target MATCHES "^x86_64-")
-    set(_io_mflags -march=x86-64-v2)
-    if(NOT CMAKE_CXX_FLAGS MATCHES "(^| )-mtune=")
-      list(APPEND _io_mflags -mtune=generic)
-    endif()
-    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:${_io_mflags}>")
-    list(JOIN _io_mflags " " _io_mflags)
-    message(STATUS "MinGW x86-64: building with ${_io_mflags} (SSE4.2)")
-  endif()
-  unset(_io_target)
-  unset(_io_cxx_args)
-  unset(_io_mflags)
-endif()
+# x86-64-v2 (SSE4.2), Natron 2.6's baseline (https://github.com/NatronGitHub/Natron/issues/2949): openfx's OFX_X86_64_V2
+# (openfx/cmake/OpenFX.cmake), ON here; OFF for the compiler's default. It applies to the plug-ins and openfx's targets
+# only: unlike #698's add_compile_options() on MinGW, the test programs (not shipped) keep their own flags.
+option(OFX_X86_64_V2 "x86-64: compile the plug-ins and openfx's targets for x86-64-v2 (SSE4.2): -march=x86-64-v2" ON)
 
 set(OPENFX_PATH "${PROJECT_SOURCE_DIR}/openfx")
 set(OFXS_EXT_PATH "${PROJECT_SOURCE_DIR}/SupportExt")
