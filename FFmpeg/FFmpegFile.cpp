@@ -3257,11 +3257,16 @@ DecoderThreadCount()
 }
 
 // Opens codec, a video decoder, in ctx (which has the stream parameters), as every stream's decoder is opened: with
-// threadCount threads (by default multithreaded decoding, DecoderThreadCount()) and the callbacks of
-// SetDecoderCallbacks(). Returns avcodec_open2()'s result.
+// threadCount threads (by default multithreaded decoding, DecoderThreadCount()), the callbacks of
+// SetDecoderCallbacks(), and exportSideData (AV_CODEC_EXPORT_DATA_* flags) in AVCodecContext::export_side_data: with
+// AV_CODEC_EXPORT_DATA_FILM_GRAIN (the Apply Film Grain switch off, see FFmpegFile::FFmpegFile()), the decoders don't
+// synthesize the film grain that the stream carries, and attach its parameters to the frames
+// (AV_FRAME_DATA_FILM_GRAIN_PARAMS) instead (FFmpeg n8.1.4 libavcodec/h264_slice.c:526-530, hevc/hevcdec.c:3363-3366,
+// vvc/dec.c:771-774, libdav1d.c:228-231 and 569-571). Returns avcodec_open2()'s result.
 static int
 OpenVideoDecoder(AVCodecContext* ctx,
                  const AVCodec* codec,
+                 int exportSideData,
                  int threadCount = DecoderThreadCount())
 {
     // source: http://git.savannah.gnu.org/cgit/bino.git/tree/src/media_object.cpp
@@ -3277,23 +3282,24 @@ OpenVideoDecoder(AVCodecContext* ctx,
     // Slice threads only were asked here for codecs that support them, but the test was always
     // false (codecCtx->codec is set by avcodec_open2()), and frame threads have been used.
     SetDecoderCallbacks(ctx);
+    ctx->export_side_data = exportSideData;
 
     return avcodec_open2(ctx, codec, nullptr);
 }
 
 // A new decoder of a stream, opened as by OpenVideoDecoder() from the stream parameters par, with the packet time base
-// of the decoder that it replaces (see FFmpegFile::openAlphaDecoder() and FFmpegFile::flushDecoder()), or nullptr if
-// it does not open. The caller frees it (avcodec_free_context()).
+// and the exported side data of the decoder that it replaces, old (see FFmpegFile::openAlphaDecoder() and
+// FFmpegFile::flushDecoder()), or nullptr if it does not open. The caller frees it (avcodec_free_context()).
 static AVCodecContext*
 NewVideoDecoder(const AVCodecParameters* par,
-                AVRational pktTimebase,
+                const AVCodecContext* old,
                 const AVCodec* codec,
                 int threadCount = DecoderThreadCount())
 {
     AVCodecContext* ctx = avcodec_alloc_context3(nullptr);
     if (ctx && (avcodec_parameters_to_context(ctx, par) >= 0)) {
-        ctx->pkt_timebase = pktTimebase;
-        if (OpenVideoDecoder(ctx, codec, threadCount) >= 0) {
+        ctx->pkt_timebase = old->pkt_timebase;
+        if (OpenVideoDecoder(ctx, codec, old->export_side_data, threadCount) >= 0) {
             return ctx;
         }
     }
@@ -3301,6 +3307,192 @@ NewVideoDecoder(const AVCodecParameters* par,
 
     return nullptr;
 }
+
+// The film grain of the AV_FRAME_DATA_FILM_GRAIN_PARAMS side data of a frame (a frame may carry several sets, e.g. HEVC
+// with H.274 and AV1 film grain, FFmpeg n8.1.4 libavcodec/h2645_sei.c:857-866 and 923-924). The decoders attach them
+// only when they export the film grain (AV_CODEC_EXPORT_DATA_FILM_GRAIN, see OpenVideoDecoder()): otherwise they apply
+// it and remove the side data from the frames that they output (n8.1.4 libavcodec/h264dec.c:895, hevc/hevcdec.c:3908,
+// vvc/refs.c:317; libdav1d.c:569-570).
+struct FrameFilmGrain {
+    unsigned models = 0; // a bit (1 << AVFilmGrainParamsType) per model (0: no film grain)
+    // the frame has film grain that FFmpeg synthesizes when it does not export it. FFmpeg has no API that says so, so
+    // this follows its HEVC and VVC decoders (n8.1.4 libavcodec/hevc/hevcdec.c:3373-3380 and :3508,
+    // vvc/dec.c:777-785): they apply the set that av_film_grain_params_select() matches to the frame (bit depth, colour
+    // properties, size, and AV1 chroma subsampling, libavutil/film_grain_params.c:53), and none if the frame also has
+    // an H.274 set that FFmpeg cannot synthesize: it synthesizes H.274 only for model 0 on 8-bit 4:2:0
+    // (ff_h274_film_grain_params_supported(), libavcodec/h274.h:39-42, and h274.c:250-255). H.264 applies its single
+    // H.274 set without matching it to the frame (h264_picture.c:218-226), so a rare H.264 film grain SEI with a colour
+    // description of its own may be reported as not applied, though it is.
+    bool synthesized = false;
+};
+
+static FrameFilmGrain
+GetFrameFilmGrain(const AVFrame* frame)
+{
+    FrameFilmGrain grain;
+    bool unsupportedH274 = false;
+    for (int i = 0; i < frame->nb_side_data; ++i) {
+        const AVFrameSideData* sd = frame->side_data[i];
+        if ((sd->type != AV_FRAME_DATA_FILM_GRAIN_PARAMS) || (sd->size < sizeof(AVFilmGrainParams))) {
+            continue;
+        }
+        const AVFilmGrainParams* params = reinterpret_cast<const AVFilmGrainParams*>(sd->data);
+        const unsigned type = unsigned(params->type);
+        if ((params->type == AV_FILM_GRAIN_PARAMS_NONE) || (type >= 32)) { // (an AV1 set with apply_grain off, n8.1.4 aom_film_grain.c:161)
+            continue;
+        }
+        grain.models |= 1u << type;
+        unsupportedH274 = unsupportedH274 || ((params->type == AV_FILM_GRAIN_PARAMS_H274) && ((params->codec.h274.model_id != 0) || (frame->format != AV_PIX_FMT_YUV420P)));
+    }
+    grain.synthesized = (grain.models != 0) && !unsupportedH274 && (av_film_grain_params_select(frame) != nullptr);
+
+    return grain;
+}
+
+// The probesize of avformat_find_stream_info() (see the constructor)
+static const int64_t kStreamInfoProbeSize = 100000000;
+
+// Owners of a demuxer, a decoder and a frame (R.1)
+struct FormatContextClose {
+    void operator()(AVFormatContext* fmt) const { avformat_close_input(&fmt); }
+};
+struct CodecContextFree {
+    void operator()(AVCodecContext* ctx) const { avcodec_free_context(&ctx); }
+};
+struct FrameFree {
+    void operator()(AVFrame* frame) const { av_frame_free(&frame); }
+};
+
+// (see FFmpegFile.h) On a demuxer of its own (avformat_open_input() with the options of the constructor), so that the
+// demuxer and the decoders of decode() are not used, and _lock is held only to read the stream parameters: renders go
+// on during the scan. Seeking decode()'s demuxer back to the start may read much of a file (e.g. a Matroska file
+// without cues), which the open of the file must not do. A demuxer that creates its streams while it reads
+// (AVFMTCTX_NOHEADER, e.g. MPEG-PS and FLV, n8.1.4 libavformat/mpeg.c:141 and flvdec.c:934) has its streams found as
+// the constructor does (avformat_find_stream_info(), with its probesize). The stream is the one of the same index, with the same codec
+// (else it is not found). Every frame is decoded, since the film grain may change on any frame (an AV1 frame header
+// signals apply_grain and update_grain, n8.1.4 libavcodec/cbs_av1_syntax_template.c:1222-1234; an H.274 SEI may be on
+// any picture), and no generic property of a codec says that it does not: by a decoder opened as decode()'s
+// (OpenVideoDecoder(), with its threads, or one for maxFrames 1: the first frame then comes without the delay of frame
+// threads), with AV_CODEC_EXPORT_DATA_FILM_GRAIN, so that the grain is not synthesized. A decoder that ignores the flag
+// (e.g. libaom-av1, n8.1.4 libavcodec/libaomdec.c) exports nothing: its film grain is not seen. The deprecated
+// FF_CODEC_PROPERTY_FILM_GRAIN of AVCodecContext::properties is not used (FF_API_CODEC_PROPS, n8.1.4
+// libavcodec/version_major.h:43; removed in FFmpeg 9). The frames are numbered as decode() numbers them
+// (Stream::ptsToFrame() of their best_effort_timestamp; by their count without one). The scan of the first frame
+// (maxFrames 1) reads at most kMaxOpenScanPackets packets, as the probes of the constructor.
+bool
+FFmpegFile::scanFilmGrain(int streamIndex,
+                          const std::function<bool(double)>& progress,
+                          FilmGrainScan* scan,
+                          string* error,
+                          int maxFrames) const
+{
+    *scan = FilmGrainScan();
+    scan->firstFrameOnly = (maxFrames == 1);
+    const Stream* stream = getStream(streamIndex);
+    if (!stream || !_context) {
+        *error = "no video stream";
+        return false;
+    }
+    scan->streamFrames = int(stream->_frames);
+    AVFormatContext* opened = nullptr;
+    AVDictionary* demuxerOptions = nullptr;
+    av_dict_set(&demuxerOptions, "enable_drefs", "1", 0);
+    av_dict_set(&demuxerOptions, "scan_all_pmts", "1", 0);
+    const int openError = avformat_open_input(&opened, _filename.c_str(), nullptr, &demuxerOptions);
+    av_dict_free(&demuxerOptions);
+    char err[AV_ERROR_MAX_STRING_SIZE] = { 0 };
+    if (openError < 0) {
+        *error = string("cannot open the file again (") + av_make_error_string(err, sizeof(err), openError) + ")";
+        return false;
+    }
+    const std::unique_ptr<AVFormatContext, FormatContextClose> fmt(opened);
+    fmt->probesize = kStreamInfoProbeSize;
+    if ((fmt->ctx_flags & AVFMTCTX_NOHEADER) && (avformat_find_stream_info(fmt.get(), nullptr) < 0)) {
+        *error = "cannot find the streams of the file again";
+        return false;
+    }
+    const int idx = stream->_idx;
+    const std::unique_ptr<AVCodecContext, CodecContextFree> ctx(avcodec_alloc_context3(stream->_videoCodec));
+    const std::unique_ptr<AVFrame, FrameFree> avFrame(av_frame_alloc());
+    if (!ctx || !avFrame) {
+        *error = "out of memory";
+        return false;
+    }
+    {
+#ifdef OFX_IO_MT_FFMPEG
+        AutoMutex guard(_lock); // (the parameters of the stream, which decode() reads)
+#endif
+        if ((unsigned(idx) >= fmt->nb_streams) || (fmt->streams[idx]->codecpar->codec_id != stream->_avstream->codecpar->codec_id)) {
+            *error = "the stream is not found again";
+            return false;
+        }
+        if (avcodec_parameters_to_context(ctx.get(), stream->_avstream->codecpar) < 0) {
+            *error = "cannot read the stream parameters";
+            return false;
+        }
+    }
+    ctx->pkt_timebase = fmt->streams[idx]->time_base;
+    const int res = OpenVideoDecoder(ctx.get(), stream->_videoCodec, AV_CODEC_EXPORT_DATA_FILM_GRAIN, (maxFrames == 1) ? 1 : DecoderThreadCount());
+    if (res < 0) {
+        *error = string("cannot open the decoder (") + av_make_error_string(err, sizeof(err), res) + ")";
+        return false;
+    }
+    for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+        fmt->streams[i]->discard = (int(i) == idx) ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+    }
+    const auto enough = [&]() { return (maxFrames > 0) && (scan->frames >= maxFrames); };
+    const auto receive = [&]() {
+        while (!enough() && (avcodec_receive_frame(ctx.get(), avFrame.get()) >= 0)) {
+            ++scan->frames;
+            const int64_t ts = avFrame->best_effort_timestamp;
+            const int frame = (ts != int64_t(AV_NOPTS_VALUE)) ? stream->ptsToFrame(ts) + 1 : scan->frames;
+            scan->lastFrame = frame;
+            const FrameFilmGrain grain = GetFrameFilmGrain(avFrame.get());
+            if (grain.models) {
+                ++scan->withGrain;
+                scan->first = (scan->withGrain == 1) ? frame : (std::min)(scan->first, frame);
+                scan->last = (scan->withGrain == 1) ? frame : (std::max)(scan->last, frame);
+                scan->models |= grain.models;
+                (grain.synthesized ? scan->synthesized : scan->notSynthesized) = true;
+            }
+        }
+    };
+    // the fraction of the file read, from the position of the packets (avio_size() of a seekable input)
+    const int64_t size = fmt->pb ? avio_size(fmt->pb) : -1;
+    double done = 0.;
+    MyAVPacket avPacket;
+    for (int packets = 0; !enough(); ++packets) {
+        if ((maxFrames == 1) && (packets >= kMaxOpenScanPackets)) {
+            break;
+        }
+        const int read = av_read_frame(fmt.get(), avPacket.pkt());
+        if (read < 0) {
+            scan->failed = (read != AVERROR_EOF);
+            break;
+        }
+        if ((size > 0) && (avPacket->pos >= 0)) {
+            done = (std::min)(1., double(avPacket->pos) / double(size));
+        }
+        if (avPacket->stream_index == idx) {
+            (void)avcodec_send_packet(ctx.get(), avPacket.pkt()); // (a damaged frame is not counted)
+            receive();
+        }
+        av_packet_unref(avPacket.pkt());
+        if (((packets % 16) == 0) && !progress(done)) {
+            scan->cancelled = true;
+            break;
+        }
+    }
+    if (!scan->cancelled && !enough()) {
+        (void)avcodec_send_packet(ctx.get(), nullptr);
+        receive();
+    }
+    if (!scan->cancelled) {
+        (void)progress(1.);
+    }
+
+    return true;
+} // FFmpegFile::scanFilmGrain
 
 // The stream signals an alpha channel that its parameters may not show (#642): the alpha_mode tag of the stream, set
 // by the Matroska and WebM demuxer from the AlphaMode of the track (FFmpeg n9.1 libavformat/matroskadec.c:3079-3081;
@@ -3343,7 +3535,7 @@ FFmpegFile::openAlphaDecoder(Stream& stream)
             !FFmpeg::pixelFormatAlpha(probeDecoderPixelFormat(stream, codec))) {
             continue;
         }
-        if (AVCodecContext* ctx = NewVideoDecoder(stream._avstream->codecpar, stream._codecContext->pkt_timebase, codec)) {
+        if (AVCodecContext* ctx = NewVideoDecoder(stream._avstream->codecpar, stream._codecContext, codec)) {
 #if TRACE_FILE_OPEN
             std::cout << "      Decoder \"" << codec->name << "\" outputs the alpha channel that the stream signals, instead of \"" << first->name << "\"" << std::endl;
 #endif
@@ -3359,13 +3551,16 @@ FFmpegFile::openAlphaDecoder(Stream& stream)
 }
 
 // constructor
-FFmpegFile::FFmpegFile(const string& filename)
+FFmpegFile::FFmpegFile(const string& filename,
+                       bool applyFilmGrain)
     : _filename(filename)
+    , _applyFilmGrain(applyFilmGrain)
     , _context(nullptr)
     , _streams()
     , _demuxedStream(nullptr)
     , _errorMsg()
     , _warning()
+    , _decodedGrain(0)
     , _invalidState(false)
     , _seekCount(0)
     , _startSeekCount(0)
@@ -3412,7 +3607,7 @@ FFmpegFile::FFmpegFile(const string& filename)
     // Otherwise the streams could be reported as having different properties, when really they're
     // the same but due to an insufficient probesize the second stream didn't have all the relevant data
     // loaded. This defaults to 5meg. 100meg should be enough for large stereo quicktimes.
-    _context->probesize = 100000000;
+    _context->probesize = kStreamInfoProbeSize;
 
     CHECK(avformat_find_stream_info(_context, nullptr));
     const std::vector<std::vector<uint8_t>> firstPalettes = readFirstPalettes();
@@ -3495,7 +3690,7 @@ FFmpegFile::FFmpegFile(const string& filename)
         }
 
         // skip if the codec can't be open
-        if ((ret = OpenVideoDecoder(codecCtx, videoCodec)) < 0) {
+        if ((ret = OpenVideoDecoder(codecCtx, videoCodec, _applyFilmGrain ? 0 : AV_CODEC_EXPORT_DATA_FILM_GRAIN)) < 0) {
 #if TRACE_FILE_OPEN
             std::cout << "Decoder \"" << videoCodec->name << "\" failed to open, skipping..." << std::endl;
 #endif
@@ -3844,6 +4039,21 @@ FieldOrderName(AVFieldOrder order)
     return "unknown";
 }
 
+// The film grain models of FrameFilmGrain::models, e.g. "AV1", "AV1 and H.274" (AVFilmGrainParamsType,
+// libavutil/film_grain_params.h: there is no libavutil function for their names)
+static string
+FilmGrainNames(unsigned models)
+{
+    string names;
+    for (const auto& m : { std::make_pair(AV_FILM_GRAIN_PARAMS_AV1, "AV1"), std::make_pair(AV_FILM_GRAIN_PARAMS_H274, "H.274") }) {
+        if (models & (1u << unsigned(m.first))) {
+            names += (names.empty() ? "" : " and ") + string(m.second);
+        }
+    }
+
+    return names.empty() ? string("unknown") : names;
+}
+
 // The entries of a metadata dictionary, one per line, after the indentation (nothing if none)
 static void
 AppendMetadata(std::ostringstream& os,
@@ -3857,7 +4067,7 @@ AppendMetadata(std::ostringstream& os,
 }
 
 std::string
-FFmpegFile::getFileInfo() const
+FFmpegFile::getFileInfo(const FilmGrainScan* scan) const
 {
 #ifdef OFX_IO_MT_FFMPEG
     AutoMutex guard(_lock); // (see getColorspaceMetadata())
@@ -3934,6 +4144,71 @@ FFmpegFile::getFileInfo() const
     }
     const string timecode = timecodeLocked();
     os << "Start Timecode: " << (timecode.empty() ? string("none") : timecode) << '\n';
+    // From the scan of the frames (ReadFFmpeg's Probe Film Grain button), or of the first frame, and from the frames
+    // decoded without applying the film grain (frames as decode() numbers them, see scanFilmGrain())
+    os << "Film grain" << ((_streams.size() > 1) ? " (first view)" : "") << ": ";
+    bool grain = false;
+    if (!scan || scan->firstFrameOnly) {
+        os << "first frame: ";
+        if (!scan || (scan->frames == 0)) {
+            os << "unknown";
+        } else if (scan->withGrain) {
+            os << FilmGrainNames(scan->models) << " grain";
+            grain = true;
+        } else {
+            os << "none";
+        }
+        if (_decodedGrain) {
+            os << ", decoded frames: " << FilmGrainNames(_decodedGrain) << " grain";
+            grain = true;
+        }
+        if (!grain) {
+            os << " (press Probe Film Grain to scan the stream)";
+        }
+    } else {
+        const bool partial = scan->cancelled || scan->failed;
+        grain = (scan->withGrain > 0);
+        if (!grain) {
+            os << "none";
+            if (!partial) {
+                os << " in " << scan->streamFrames << " frames";
+            }
+        } else {
+            os << FilmGrainNames(scan->models) << " on ";
+            if (scan->first == scan->last) {
+                os << "frame " << scan->first;
+            } else if (scan->withGrain == scan->last - scan->first + 1) {
+                os << "frames " << scan->first << '-' << scan->last;
+            } else { // (also when frames of a variable frame rate fall on the same frame number)
+                os << scan->withGrain << " decoded frames from " << scan->first << " to " << scan->last;
+            }
+            if (!partial) {
+                os << " of " << scan->streamFrames;
+            }
+        }
+        if (partial) {
+            os << (scan->cancelled ? " (probe cancelled " : " (probe stopped by a read error ");
+            if (scan->frames == 0) {
+                os << "before the first frame";
+            } else {
+                os << "at frame " << scan->lastFrame << " of " << scan->streamFrames;
+            }
+            os << ')';
+        }
+    }
+    if (grain) {
+        // (with the switch on, the grain comes from scan: _decodedGrain is set only with the switch off)
+        if (!_applyFilmGrain || !scan) {
+            os << " (not applied)";
+        } else if (scan->synthesized && !scan->notSynthesized) {
+            os << " (applied)";
+        } else if (scan->synthesized) {
+            os << " (applied where FFmpeg synthesizes it)";
+        } else {
+            os << " (not applied: FFmpeg does not synthesize this film grain model or pixel format)";
+        }
+    }
+    os << '\n';
     if (_context->metadata) {
         os << "Metadata:\n";
         AppendMetadata(os, _context->metadata, "    ");
@@ -5184,7 +5459,7 @@ FFmpegFile::flushDecoder(Stream* stream)
                                         !stream->_singleThreaded;
     if ((stream->_damagedSinceOpen || stream->_restartSingleThread || fieldsWithFrameThreads) && stream->_videoCodec) {
         stream->_restartSingleThread = false;
-        if (AVCodecContext* ctx = NewVideoDecoder(stream->_avstream->codecpar, stream->_codecContext->pkt_timebase, stream->_videoCodec,
+        if (AVCodecContext* ctx = NewVideoDecoder(stream->_avstream->codecpar, stream->_codecContext, stream->_videoCodec,
                                                   stream->_singleThreaded ? 1 : stream->_codecContext->thread_count)) {
             avcodec_free_context(&stream->_codecContext);
             stream->_codecContext = ctx;
@@ -5525,6 +5800,10 @@ FFmpegFile::demuxAndDecode(Stream* stream, AVFrame* avFrameOut, int64_t frame, b
         return noteDamage(AVERROR_INVALIDDATA, ts, DamageSource::eConcealedFrame) != DamageAction::eSkip;
     };
     auto processDecodedFrame = [&](AVFrame* decodedFrame) -> bool {
+        if (!_applyFilmGrain) {
+            // (the decoders export the film grain instead of applying it: File Info shows it, see getFileInfo())
+            _decodedGrain |= GetFrameFilmGrain(decodedFrame).models;
+        }
         // Fallback to using the DTS from the AVPacket that triggered returning this frame if no PTS is found
         // Original code, which doesn't work (AVI/m1v):
         // if (decodedFrame->pts == AV_NOPTS_VALUE) {
@@ -6152,13 +6431,16 @@ FFmpegFileManager::clear(void const* plugin)
 std::shared_ptr<FFmpegFile>
 FFmpegFileManager::find(void const* plugin,
                         const string& filename,
+                        bool applyFilmGrain,
                         std::shared_ptr<FFmpegFile>& evicted) const
 {
     FilesMap::iterator found = _files.find(plugin);
     if (found != _files.end()) {
         for (std::list<std::shared_ptr<FFmpegFile>>::iterator it = found->second.begin(); it != found->second.end(); ++it) {
             if ((*it)->getFilename() == filename) {
-                if ((*it)->isInvalid()) {
+                // (a file opened with the other Apply Film Grain setting is closed: its decoders synthesize the grain
+                // or not, see OpenVideoDecoder())
+                if ((*it)->isInvalid() || ((*it)->getApplyFilmGrain() != applyFilmGrain)) {
                     evicted = std::move(*it);
                     found->second.erase(it);
                     break;
@@ -6174,7 +6456,8 @@ FFmpegFileManager::find(void const* plugin,
 
 std::shared_ptr<FFmpegFile>
 FFmpegFileManager::get(void const* plugin,
-                       const string& filename) const
+                       const string& filename,
+                       bool applyFilmGrain) const
 {
     if (filename.empty() || !plugin) {
         return nullptr;
@@ -6183,12 +6466,13 @@ FFmpegFileManager::get(void const* plugin,
     assert(_lock);
     FFmpegFile::AutoMutex guard(*_lock);
 
-    return find(plugin, filename, evicted);
+    return find(plugin, filename, applyFilmGrain, evicted);
 }
 
 std::shared_ptr<FFmpegFile>
 FFmpegFileManager::getOrCreate(void const* plugin,
-                               const string& filename) const
+                               const string& filename,
+                               bool applyFilmGrain) const
 {
     if (filename.empty() || !plugin) {
         return nullptr;
@@ -6196,11 +6480,11 @@ FFmpegFileManager::getOrCreate(void const* plugin,
     std::shared_ptr<FFmpegFile> evicted; // destroyed after the lock is released (declared before guard)
     assert(_lock);
     FFmpegFile::AutoMutex guard(*_lock);
-    if (std::shared_ptr<FFmpegFile> file = find(plugin, filename, evicted)) {
+    if (std::shared_ptr<FFmpegFile> file = find(plugin, filename, applyFilmGrain, evicted)) {
         return file;
     }
 
-    std::shared_ptr<FFmpegFile> file = std::make_shared<FFmpegFile>(filename);
+    std::shared_ptr<FFmpegFile> file = std::make_shared<FFmpegFile>(filename, applyFilmGrain);
     _files[plugin].push_back(file);
 
     return file;
