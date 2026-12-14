@@ -1566,12 +1566,14 @@ FFmpegFile::indexUntimedPackets(Stream& stream)
 // do not have: the parameters of an HEVC stream with an alpha layer (an auxiliary layer) are those of its base layer
 // (e.g. yuv420p, from the SPS of the extradata, FFmpeg n9.1 libavcodec/hevc/hevcdec.c:4070-4098), and
 // avformat_find_stream_info() decodes nothing once they are known (libavformat/demux.c:2222-2225), but the decoder
-// selects the alpha format (e.g. yuva420p) from the first slice (hevcdec.c:3900-3933; get_format() lists it first,
-// hevcdec.c:592-596 and 737-739, and the default get_format() takes it, libavcodec/decode.c:1025-1060), and the
-// decoded frames have alpha, as ffmpeg and ffplay show. As avformat_find_stream_info() does (demux.c:2193-2219), the
-// first packet of the stream is sent to a single-threaded decoder with skip_frame = AVDISCARD_ALL, which the decoders
-// that can (FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM, libavcodec/codec_internal.h:51-55) use to set their parameters
-// without decoding the picture. This does not depend on the codec: the pixel format is the decoder's. The demuxer is
+// selects the alpha format (e.g. yuva420p) from the first slice (get_format() offers it first, hevcdec.c:592-596 and
+// 737-739, and the decoders' callback, FFmpeg::firstSoftwarePixelFormat(), takes it, #642), and the decoded frames
+// have alpha, as ffmpeg and ffplay show. As avformat_find_stream_info() does (demux.c:2193-2219), the first packet of
+// the stream is sent to a single-threaded decoder, but without skip_frame = AVDISCARD_ALL: with it, FFmpeg 9.1's
+// decoder sets its parameters from the slice header without decoding the picture (FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM,
+// export_stream_params_from_slice(), hevcdec.c:3900-3933), but FFmpeg 8 and 9.0 skip every NAL unit (n8.0.1
+// hevcdec.c:3769-3770, n9.0 :3766-3767) and select no format (#642). So the first picture is decoded, once per
+// open of a stream with layers. This does not depend on the codec: the pixel format is the decoder's. The demuxer is
 // read (_readAtOpen), so this is done after the other probes of the stream, which read the packets that
 // avformat_find_stream_info() kept (see probeStreamStart()). The seek to the start may read much of a file without an
 // index (e.g. a Matroska file without cues), so this is only done for a stream that has more layers than one: the
@@ -1605,7 +1607,7 @@ FFmpegFile::probeDecoderPixelFormat(const Stream& stream,
     }
     AVPixelFormat pixFmt = AV_PIX_FMT_NONE;
     ctx->thread_count = 1;
-    ctx->skip_frame = AVDISCARD_ALL;
+    ctx->get_format = FFmpeg::firstSoftwarePixelFormat;
     if ((avcodec_parameters_to_context(ctx, stream._avstream->codecpar) >= 0) && (avcodec_open2(ctx, codec, nullptr) >= 0) &&
         (seekToStreamStart(stream) >= 0)) {
         MyAVPacket avPacket;
@@ -1618,7 +1620,7 @@ FFmpegFile::probeDecoderPixelFormat(const Stream& stream,
                 continue;
             }
             if ((sent >= 0) && (avcodec_receive_frame(ctx, avFrame) >= 0)) {
-                pixFmt = AVPixelFormat(avFrame->format); // (a decoder that does not skip the picture)
+                pixFmt = AVPixelFormat(avFrame->format);
             } else if (ctx->pix_fmt != AV_PIX_FMT_NONE) {
                 pixFmt = ctx->pix_fmt;
             }
@@ -3236,10 +3238,12 @@ OutputPixelFormat(int bitDepth,
     return alpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24; // 8-bit
 }
 
-// Before avcodec_open2(): the buffer callback of the decoder (see BlackFilledBuffer())
+// Before avcodec_open2(): the callbacks of the decoder, its pixel format (FFmpeg::firstSoftwarePixelFormat()) and its
+// buffers (see BlackFilledBuffer())
 static void
-SetDecoderBuffers(AVCodecContext* ctx)
+SetDecoderCallbacks(AVCodecContext* ctx)
 {
+    ctx->get_format = FFmpeg::firstSoftwarePixelFormat;
     if (IsIntraOnly(ctx)) {
         ctx->get_buffer2 = BlackFilledBuffer;
     }
@@ -3253,8 +3257,8 @@ DecoderThreadCount()
 }
 
 // Opens codec, a video decoder, in ctx (which has the stream parameters), as every stream's decoder is opened: with
-// threadCount threads (by default multithreaded decoding, DecoderThreadCount()) and the buffer callback of
-// SetDecoderBuffers(). Returns avcodec_open2()'s result.
+// threadCount threads (by default multithreaded decoding, DecoderThreadCount()) and the callbacks of
+// SetDecoderCallbacks(). Returns avcodec_open2()'s result.
 static int
 OpenVideoDecoder(AVCodecContext* ctx,
                  const AVCodec* codec,
@@ -3272,7 +3276,7 @@ OpenVideoDecoder(AVCodecContext* ctx,
     // The thread type is FFmpeg's default (frame and slice threads, as the codec supports them).
     // Slice threads only were asked here for codecs that support them, but the test was always
     // false (codecCtx->codec is set by avcodec_open2()), and frame threads have been used.
-    SetDecoderBuffers(ctx);
+    SetDecoderCallbacks(ctx);
 
     return avcodec_open2(ctx, codec, nullptr);
 }

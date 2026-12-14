@@ -217,7 +217,9 @@ if(_io_t_ffmpeg)
     set(IO_TEST_PAFF_DIR "${B}/paff-assets" CACHE PATH
         "Directory of the field-coded H.264 test files of test-ffmpeg-read-* (bash tests/make_paff_ramp.sh DIR makes them)")
     # one test per part of run_ffmpeg_read_test.sh (its "if part NAME; then" lines), PARALLEL: each part makes its clips
-    # in its own temporary directory. COST: under ctest -j, the longest tests start first.
+    # in its own temporary directory. COST: under ctest -j, the longest tests start first. SKIP_RETURN_CODE: hevc-alpha,
+    # which can not run without an HEVC encoder that writes alpha (#642), exits with status 77 (only that part: in the
+    # others, a status 77 that escapes, e.g. through set -e, must stay a failure).
     set(_io_s "${T}/run_ffmpeg_read_test.sh")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_io_s}")
     file(STRINGS "${_io_s}" _io_parts REGEX "^if part [a-z0-9-]+; then$")
@@ -230,6 +232,9 @@ if(_io_t_ffmpeg)
               "IO_TEST_PAFF_DIR=${IO_TEST_PAFF_DIR}"
               COMMAND "${IO_BASH}" "${_io_s}" ${_p})
       set_tests_properties(test-ffmpeg-read-${_p} PROPERTIES COST 1000)
+      if(_p STREQUAL "hevc-alpha")
+        set_tests_properties(test-ffmpeg-read-${_p} PROPERTIES SKIP_RETURN_CODE 77)
+      endif()
     endforeach()
     # test-ffmpeg-strict: its strict mode (FFMPEG_READ_TEST_STRICT, #198), with ffmpeg stubs (no clip, a few seconds)
     io_test(test-ffmpeg-strict PARALLEL COMMAND "${IO_BASH}" "${T}/ffmpeg_read_strict_test.sh")

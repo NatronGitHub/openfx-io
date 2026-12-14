@@ -7170,14 +7170,19 @@ int writeLosslessVideo(const std::string& file, AVCodecID codecId, AVPixelFormat
     return 0;
 }
 
-// Decodes the video stream of file with libavcodec (no swscale), and calls check(frame, index) for each frame.
+// Decodes the video stream of file with libavcodec (no swscale), with ReadFFmpeg's choice of pixel format
+// (FFmpeg::firstSoftwarePixelFormat(): FFmpeg 8's default choice drops the alpha layer of HEVC, #642), and calls
+// check(frame, index) for each frame.
 int decodeFrames(const std::string& file, const std::function<void(const AVFrame*, int)>& check)
 {
     AvSession s;
     if (avformat_open_input(&s.fmt, file.c_str(), nullptr, nullptr) < 0) { std::printf("  FAIL: cannot open %s\n", file.c_str()); return 1; }
     const AVCodec* codec = nullptr;
     const int si = (avformat_find_stream_info(s.fmt, nullptr) >= 0) ? av_find_best_stream(s.fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0) : -1;
-    if ((si < 0) || !codec || !(s.codec = avcodec_alloc_context3(codec)) || (avcodec_parameters_to_context(s.codec, s.fmt->streams[si]->codecpar) < 0)
+    if ((si >= 0) && codec && (s.codec = avcodec_alloc_context3(codec))) {
+        s.codec->get_format = OFX::FFmpeg::firstSoftwarePixelFormat;
+    }
+    if ((si < 0) || !codec || !s.codec || (avcodec_parameters_to_context(s.codec, s.fmt->streams[si]->codecpar) < 0)
         || (avcodec_open2(s.codec, codec, nullptr) < 0) || !s.frame || !s.pkt) {
         std::printf("  FAIL: cannot decode the video stream of %s\n", file.c_str());
         return 1;
@@ -9022,12 +9027,14 @@ struct AlphaProbe {
 // alpha_quality=0.5, writes an alpha layer: one frame of the first of its Y'CbCr system-memory pixel formats with alpha
 // that it opens with (as WriteFFmpeg, which gives the hardware encoders Y'CbCr only: hevc_videotoolbox's ayuv, not its
 // bgra), encoded after a bare avcodec_open2() at 320x240 with a global header (as for the mov muxer), then decoded by
-// FFmpeg's decoder, whose frames have an alpha plane if the stream has an alpha layer. This does not go through
-// WriteFFmpeg, so that a WriteFFmpeg regression fails the test instead of skipping it. The paravirtualized HEVC encoder
-// of the macOS CI runners (virtual machines) writes no alpha layer, and gives no error; $OFX_IO_TEST_VT_NO_ALPHA makes
-// hevc_videotoolbox do so everywhere (see avcodec_open2() above). The detail has the layers that the decoder finds in
-// the extradata, which do not tell whether the alpha is written: the runners' encoder lists 2 layers there, and writes
-// frames without alpha (#668), so WriteFFmpeg's warning depends on the decoded first packet, as this probe does.
+// FFmpeg's decoder with ReadFFmpeg's choice of pixel format (FFmpeg::firstSoftwarePixelFormat(): FFmpeg 8's default
+// choice drops the alpha layer), whose frames have an alpha plane if the stream has an alpha layer. This does not go
+// through WriteFFmpeg, so that a WriteFFmpeg regression fails the test instead of skipping it. The paravirtualized
+// HEVC encoder of the macOS CI runners (virtual machines) writes no alpha layer, and gives no error;
+// $OFX_IO_TEST_VT_NO_ALPHA makes hevc_videotoolbox do so everywhere (see avcodec_open2() above). The detail has the
+// layers that the decoder finds in the extradata, which do not tell whether the alpha is written: the runners' encoder
+// lists 2 layers there, and writes frames without alpha (#668), so WriteFFmpeg's warning depends on the decoded first
+// packet, as this probe does.
 AlphaProbe videoToolboxAlphaProbe(const AVCodec* c, const std::string& options)
 {
     AlphaProbe probe;
@@ -9059,6 +9066,9 @@ AlphaProbe videoToolboxAlphaProbe(const AVCodec* c, const std::string& options)
         probe.error = encodeOneFrame(enc, &packets);
         AVCodecContext* dec = avcodec_alloc_context3(decoder);
         AVCodecParameters* par = avcodec_parameters_alloc();
+        if (dec) {
+            dec->get_format = OFX::FFmpeg::firstSoftwarePixelFormat; // (as ReadFFmpeg: the format with alpha, #642)
+        }
         int ret = 0;
         if (probe.error.empty()
             && (!dec || !par || ((ret = avcodec_parameters_from_context(par, enc)) < 0) || ((ret = avcodec_parameters_to_context(dec, par)) < 0)

@@ -73,6 +73,10 @@ namespace FFmpeg {
     // The number of layers of the stream that an opened decoder exports (an alpha layer is one), or nullopt if the
     // decoder exports none (its codec has no layers). See PixelFormat.cpp.
     std::optional<unsigned> decoderLayers(const AVCodecContext* decoder);
+    // The get_format callback (AVCodecContext::get_format) of every decoder that the reader opens, and of the writer's
+    // check of what it wrote: the first software pixel format that the decoder offers, as the ffmpeg CLI chooses
+    // (a format with alpha before the one without, e.g. for HEVC with an alpha layer). See PixelFormat.cpp.
+    AVPixelFormat firstSoftwarePixelFormat(AVCodecContext* decoder, const AVPixelFormat* formats);
 
     int pixelFormatBPPFromSpec(PixelCodingEnum coding, int bitdepth, bool alpha);
 
