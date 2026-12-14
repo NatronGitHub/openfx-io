@@ -310,8 +310,10 @@ of [`ci.yml`](.github/workflows/ci.yml), and, except `ubuntu_24`, like Natron's 
 SDK of the platform:
 - Linux: [Rocky Linux](https://rockylinux.org) 9 with
   [GCC Toolset](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/developing_c_and_cpp_applications_in_rhel_9/assembly_additional-toolsets-for-development-rhel-9_developing-applications)
-  14 and Natron's Linux SDK (the newest `natron-sdk-linux-x86_64-<hash>.tar.zst` on Natron's
-  [`linux-sdk`](https://github.com/NatronGitHub/Natron/releases/tag/linux-sdk) release, found and downloaded by Natron's
+  14 and Natron's Linux SDK (the newest archive, by upload date, on Natron's
+  [`linux-sdk`](https://github.com/NatronGitHub/Natron/releases/tag/linux-sdk) release:
+  `natron-sdk-linux-x86_64-<key>-<YYYYMMDD>-<run>.tar.zst`, named by its SDK id, as Natron's `tools/sdk-pins.txt` pins
+  it, or the older `natron-sdk-linux-x86_64-<hash>.tar.zst`; found and downloaded by Natron's
   [`sdk_release.sh`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/.github/workflows/sdk_release.sh) in the
   `natron-sdks` job, unpacked into `/opt/Natron-sdk`, whose `natron-sdk-setup.sh` installs the image's packages):
   FFmpeg 9, OpenImageIO, OpenColorIO, LibRaw (the SDK's GPL build that its OpenImageIO uses: `libraw-gpl2`, or
@@ -380,8 +382,8 @@ gives them), which are not every library's own notice (e.g. FFmpeg's, LibRaw's, 
 - Rocky Linux's libraries (none today: the `rocky9` bundle's all come from Natron's SDK): the licence files of each
   package (`rpm -qL`);
 - the libraries of Natron's Linux SDK, which has no licence file per library: in `natron-sdk`, Natron's licence texts
-  of their components, and the SDK's `natron-sdk.txt`, which says which SDK (hash, image, Natron commit) they come
-  from;
+  of their components, and the SDK's `natron-sdk.txt`, which says which SDK (id, or hash in the older SDKs; image,
+  Natron commit) they come from;
 - Windows: the licence files (`share/licenses`) and the [`pacman -Qi`](https://man.archlinux.org/man/pacman.8)
   information (`PACKAGE-INFO.txt`) of each [MSYS2](https://www.msys2.org/) or Natron package. Some packages install
   no licence file: MSYS2's ffmpeg and giflib, Natron's FFmpeg, LibRaw and SeExpr, for instance, get Natron's texts of
