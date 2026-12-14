@@ -253,6 +253,9 @@ See the [CI workflow](.github/workflows/ci.yml) for the complete package lists a
   libraries above. MSYS2 packages SeExpr 2.11 ([`mingw-w64-ucrt-x86_64-seexpr`](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-seexpr)), so `SEEXPR_HOME` is
   `$MINGW_PREFIX`, as a Windows path for CMake (with the `mingw-w64-ucrt-x86_64-ninja` package):
   `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")"`.
+  The x86-64 build requires a processor with SSE4.2: its C++ code is compiled with `-march=x86-64-v2` unless
+  `CMAKE_CXX_FLAGS` (or the `CXXFLAGS` environment variable) gives a `-march`, and with `-mtune=generic` unless it gives a
+  `-mtune`.
 
 ## Known limitations
 
