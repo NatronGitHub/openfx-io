@@ -346,6 +346,12 @@ if(TARGET io_tests_ofx)
   # test-readffmpeg-info (#520): the File Info and Frame Info buttons show the properties of the file and of the frame
   # at the time (an interlaced MPEG-2 MOV with a drop-frame timecode, written by the ffmpeg CLI)
   io_render_test(test-readffmpeg-info --readffmpeg-info OUT "${B}/.render_out.i520")
+  # test-readffmpeg-film-grain: the Apply Film Grain switch, the Probe Film Grain button (with and without a progress
+  # suite) and the film grain line of File Info, on AV1 clips with film grain (also in FLV, and damaged), without, and
+  # from frame 5 on, written by the ffmpeg CLI; skipped (exit status 77) without the libaom-av1 encoder, or if the AV1
+  # decoder does not export film grain
+  io_render_test(test-readffmpeg-film-grain --readffmpeg-film-grain OUT "${B}/.render_out.grain")
+  set_tests_properties(test-readffmpeg-film-grain PROPERTIES SKIP_RETURN_CODE 77)
   # test-readffmpeg-destroy-closes-file (#290): DestroyInstance closes the movie file, before Unload
   io_render_test(test-readffmpeg-destroy-closes-file --destroy-closes-file OUT "${B}/.render_out.mov.i290.mov")
   # test-readffmpeg-views-concurrent (#291): concurrent renders of the views of a movie with one video stream per view

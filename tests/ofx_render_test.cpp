@@ -348,6 +348,14 @@
  *   must send a message with the properties of the file (codec, pixel format, field order, frame count, Start
  *   Timecode), or of the frame at the time (its file frame, its timecode computed in drop-frame, the GOP timecode side
  *   data, the picture type, the interlaced flags and the decode flags).
+ *   ReadFFmpeg, the Apply Film Grain switch and Probe Film Grain, with the option --readffmpeg-film-grain (only this
+ *   test; skipped, exit status 77, if the ffmpeg CLI has no libaom-av1 encoder, or if the AV1 decoder does not export
+ *   the film grain that the clip's bitstream signals; a failed encode, or clips without the expected grain, fail):
+ *   File Info says whether the first frame has film grain and whether it is applied; Probe Film Grain finds the frames
+ *   that carry it (also from frame 5 on, and in FLV), and can be cancelled through the progress suite (V2 and V1);
+ *   with the switch on, the frame has more high-frequency energy than with it off, and the frame with it off is closer
+ *   to the clean clip; two instances on one file keep their own setting; a decoder opened again after a damaged packet
+ *   keeps the setting.
  *   ReadFFmpeg, DestroyInstance closes the movie (issue #290), with the option --destroy-closes-file (only this test):
  *     - render a frame, destroy the instance: the movie is no longer open, before Unload; twice, with the movie
  *       rewritten at another size in between: the second instance (maybe at the address of the first one) reads it
@@ -9937,6 +9945,331 @@ int testReadFFmpegInfo(const std::string& outFile)
     return failures;
 }
 
+// Whether the decoder that FFmpeg picks for the video stream of file exports its film grain
+// (AV_CODEC_EXPORT_DATA_FILM_GRAIN: the AV_FRAME_DATA_FILM_GRAIN_PARAMS side data on its first frame); *decoder is its
+// name. A decoder that ignores the flag (e.g. libaom-av1, n8.1.4 libavcodec/libaomdec.c) applies the grain whatever
+// ReadFFmpeg asks. Error (with *error) when the file or the decoder can't be opened, or no frame comes out. Also
+// *damagePos and *damageSize: the position and size of the sixth packet of the stream (a non-key frame of the test's
+// clips), which the test damages.
+enum class GrainExport { Error, None, Exported };
+static GrainExport decoderExportsFilmGrain(const std::string& file, std::string* decoder, int64_t* damagePos, int* damageSize, std::string* error)
+{
+    AvSession s;
+    if (avformat_open_input(&s.fmt, file.c_str(), nullptr, nullptr) < 0) { *error = "cannot open " + file; return GrainExport::Error; }
+    const AVCodec* codec = nullptr;
+    const int si = (avformat_find_stream_info(s.fmt, nullptr) >= 0) ? av_find_best_stream(s.fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0) : -1;
+    if ((si < 0) || !codec || !(s.codec = avcodec_alloc_context3(codec)) || !s.frame || !s.pkt) { *error = "no video stream or decoder in " + file; return GrainExport::Error; }
+    *decoder = codec->name;
+    s.codec->export_side_data |= AV_CODEC_EXPORT_DATA_FILM_GRAIN;
+    if ((avcodec_parameters_to_context(s.codec, s.fmt->streams[si]->codecpar) < 0) || (avcodec_open2(s.codec, codec, nullptr) < 0)) { *error = "cannot open the decoder " + *decoder; return GrainExport::Error; }
+    bool decoded = false, exported = false;
+    const auto receive = [&]() {
+        if (!decoded && (avcodec_receive_frame(s.codec, s.frame) >= 0)) {
+            decoded = true;
+            exported = av_frame_get_side_data(s.frame, AV_FRAME_DATA_FILM_GRAIN_PARAMS) != nullptr;
+        }
+    };
+    for (int packets = 0; av_read_frame(s.fmt, s.pkt) >= 0; av_packet_unref(s.pkt)) {
+        if (s.pkt->stream_index != si) continue;
+        if (++packets == 6) { *damagePos = s.pkt->pos; *damageSize = s.pkt->size; }
+        if (!decoded && (avcodec_send_packet(s.codec, s.pkt) >= 0)) receive();
+    }
+    if (!decoded && (avcodec_send_packet(s.codec, nullptr) >= 0)) receive(); // (the frames that the decoder holds back)
+    if (!decoded) { *error = "the decoder " + *decoder + " outputs no frame of " + file; return GrainExport::Error; }
+    return exported ? GrainExport::Exported : GrainExport::None;
+}
+
+// The standard output of a shell command (std::system()'s shell; empty if it cannot be run)
+static std::string commandOutput(const std::string& command)
+{
+    std::string out;
+#ifdef _WIN32
+    FILE* pipe = _popen(command.c_str(), "r");
+#else
+    FILE* pipe = popen(command.c_str(), "r");
+#endif
+    if (!pipe) return out;
+    char buf[4096];
+    for (size_t n; (n = std::fread(buf, 1, sizeof(buf), pipe)) > 0;) out.append(buf, n);
+#ifdef _WIN32
+    _pclose(pipe);
+#else
+    pclose(pipe);
+#endif
+    return out;
+}
+
+// Whether an AV1 file signals film grain in its bitstream, whatever a decoder does with it: a frame header with
+// apply_grain 1, as the trace_headers bitstream filter prints it (n8.1.4 libavcodec/cbs_av1_syntax_template.c:1222)
+static bool av1SignalsFilmGrain(const std::string& file)
+{
+    const std::string trace = commandOutput("ffmpeg -hide_banner -loglevel info -i \"" + file + "\" -c copy -bsf:v trace_headers -f null - 2>&1");
+    for (size_t pos = 0; (pos = trace.find(" apply_grain ", pos)) != std::string::npos; ++pos) {
+        const size_t eol = trace.find('\n', pos);
+        const std::string line = trace.substr(pos, (eol == std::string::npos) ? std::string::npos : eol - pos);
+        if (line.find("= 1") != std::string::npos) return true;
+    }
+    return false;
+}
+
+// ReadFFmpeg's Apply Film Grain switch, its Probe Film Grain button, and the film grain line of File Info. The ffmpeg CLI
+// writes short AV1 clips with libaom-av1 (keyframes every 4 frames): with film grain (-denoise-noise-level, which
+// denoises a noisy gray source and signals its grain), without (the gray source without noise and without the grain
+// option), and with film grain from frame 5 on (the noise starts there: a clean head, as a title before the picture);
+// the grain clip is also remuxed to FLV, whose demuxer creates its streams while it reads (AVFMTCTX_NOHEADER), and
+// damaged in its sixth packet. The film grain of AV1 is synthesized by the decoder (libdav1d.c:228-231 in FFmpeg
+// n8.1.4), unless AV_CODEC_EXPORT_DATA_FILM_GRAIN is set. Checks:
+// - File Info, from the first frame: "first frame: AV1 grain (applied)", "(not applied)" with the switch off, then also
+//   the grain of the frames decoded with it off; "first frame: none (press Probe Film Grain ...)" for the clean clip and
+//   the clip with a clean head;
+// - Probe Film Grain, which decodes every frame: "AV1 on frames 1-12 of 12", "none in 12 frames", "AV1 on frames 5-12 of
+//   12", also on the FLV copy; with a progress suite (V2, as Natron gives, then V1), the same, then a cancelled probe
+//   keeps the previous complete result, and a cancelled first probe says where it stopped; without a progress suite
+//   (as an OFX 1.4 host), no progress is started and the probe runs to the end;
+// - with the switch on, frame 1 has more high-frequency energy than with it off, and is farther from the clean clip;
+//   switching it on again gives the first output exactly; two instances on the same file, one with the switch on and
+//   one off, each give their own output; with the switch off, a frame decoded after the damaged packet and a seek back
+//   (which opens the decoder again, FFmpegFile::flushDecoder()) has no grain either.
+// No encoder that writes H.274 film grain SEI is known to the ffmpeg CLI (x264 and x265 write none), so H.274 is not
+// tested. Skipped (exit status 77) when the ffmpeg CLI has no libaom-av1 encoder, or when the clip signals film grain
+// (apply_grain in its frame headers) but the AV1 decoder of this FFmpeg does not export it (e.g. libaom-av1 without
+// libdav1d). A failed encode, or clips without the expected grain in their bitstream, fail; so does an FFmpeg without
+// the trace_headers bitstream filter (every CI FFmpeg has it).
+int testReadFFmpegFilmGrain(const std::string& outFile)
+{
+    std::printf("==== ReadFFmpeg, the Apply Film Grain switch, Probe Film Grain and the film grain in File Info ====\n");
+    const int W = 256, H = 192, N = 12;
+    const std::string grain = outFile + ".grain.mkv";
+    const std::string clean = outFile + ".clean.mkv";
+    const std::string late = outFile + ".late.mkv";
+    const std::string flv = outFile + ".grain.flv";
+    const std::string damaged = outFile + ".damaged.mkv";
+    const ScopedRemove removeFiles({ grain, clean, late, flv, damaged });
+    // (double quotes: also for cmd.exe, which std::system() uses on MS Windows; libaom prints its noise model messages
+    // on stderr whatever -loglevel says)
+#ifdef _WIN32
+    const char* quietStderr = " 2>NUL";
+#else
+    const char* quietStderr = " 2>/dev/null";
+#endif
+    // (a flat gray source: the encoder estimates the noise in flat blocks, and the clip without grain is then flat)
+    const std::string gen = "ffmpeg -y -loglevel quiet -f lavfi -i \"color=c=gray:s=" + std::to_string(W) + "x" + std::to_string(H) + ":r=24";
+    const std::string enc = " -frames:v " + std::to_string(N) + " -pix_fmt yuv420p -g 4 -keyint_min 4 -c:v libaom-av1 -cpu-used 8 -crf 30 ";
+    // (the encoder is looked for by name, then every encode must succeed: an option it rejects is a failure, not a skip)
+    if (commandOutput("ffmpeg -hide_banner -encoders" + std::string(quietStderr)).find(" libaom-av1 ") == std::string::npos) {
+        std::printf("SKIP: the ffmpeg CLI has no libaom-av1 encoder\n");
+        std::exit(77);
+    }
+    if ((std::system((gen + ",noise=alls=10:allf=t\"" + enc + "-denoise-noise-level 50 \"" + grain + "\"" + quietStderr).c_str()) != 0) ||
+        (std::system((gen + ",noise=alls=10:allf=t:enable='gte(n,4)'\"" + enc + "-denoise-noise-level 50 \"" + late + "\"" + quietStderr).c_str()) != 0) ||
+        (std::system((gen + "\"" + enc + "\"" + clean + "\"" + quietStderr).c_str()) != 0)) {
+        std::printf("  FAIL: the ffmpeg CLI has libaom-av1 but cannot write the test clips with it\n");
+        return 1;
+    }
+    // (the clips must carry the grain that the test expects, in their bitstream: else the test can't tell anything)
+    if (!av1SignalsFilmGrain(grain) || !av1SignalsFilmGrain(late) || av1SignalsFilmGrain(clean)) {
+        std::printf("  FAIL: libaom-av1 did not signal film grain as expected (apply_grain: grain %d, late %d, clean %d, 1 expected, 1, 0)\n",
+                    int(av1SignalsFilmGrain(grain)), int(av1SignalsFilmGrain(late)), int(av1SignalsFilmGrain(clean)));
+        return 1;
+    }
+    std::string decoder;
+    int64_t damagePos = -1;
+    int damageSize = 0;
+    std::string exportError;
+    const GrainExport exported = decoderExportsFilmGrain(grain, &decoder, &damagePos, &damageSize, &exportError);
+    if (exported == GrainExport::Error) {
+        std::printf("  FAIL: %s\n", exportError.c_str());
+        return 1;
+    }
+    if (exported == GrainExport::None) {
+        // (a frame was decoded and the bitstream has grain: the decoder applies it whatever it is asked, as libaom-av1 does)
+        std::printf("SKIP: the AV1 decoder of this FFmpeg (%s) does not export the film grain that the clip signals\n", decoder.c_str());
+        std::exit(77);
+    }
+    std::printf("  AV1 decoder: %s\n", decoder.c_str());
+    int failures = 0;
+    if (std::system(("ffmpeg -y -loglevel error -i \"" + grain + "\" -c copy \"" + flv + "\"").c_str()) != 0) {
+        std::printf("  FAIL: the ffmpeg CLI cannot remux AV1 to FLV\n");
+        ++failures;
+    }
+    {
+        // the grain clip with its sixth packet overwritten (a damaged non-key frame)
+        std::ifstream in(grain, std::ios::binary);
+        std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if ((damagePos < 0) || (damagePos + damageSize > (int64_t)bytes.size()) || (damageSize < 16)) {
+            std::printf("  FAIL: no packet to damage in %s\n", grain.c_str());
+            return failures + 1;
+        }
+        std::fill(bytes.begin() + (ptrdiff_t)damagePos + 4, bytes.begin() + (ptrdiff_t)(damagePos + damageSize), char(0xA5));
+        std::ofstream(damaged, std::ios::binary).write(bytes.data(), (std::streamsize)bytes.size());
+    }
+    std::vector<float> on, off, onAgain, cleanFrame, twoOn, twoOff, afterDamage;
+    // three runs: with a progress suite V2 and V1 (which cancel the second probe), then without one
+    for (const int progressSuite : { 2, 1, 0 }) {
+        std::printf("  -- %s\n", (progressSuite == 2) ? "with progress suites V1 and V2" : (progressSuite == 1) ? "with the progress suite V1" : "without a progress suite");
+        gProgressSuite = progressSuite;
+        gProgressCancelAt = -1;
+        gProgressStarts = gProgressUpdates = gProgressEnds = 0;
+        OfxPlugin* p = findPlugin("fr.inria.openfx.ReadFFmpeg"); // (after the Unload of the previous run)
+        if (!p) { std::printf("  FAIL: ReadFFmpeg not found\n"); return 1; }
+        Effect ctx;
+        if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextReader) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+        if (!ctx.params.count("applyFilmGrain") || !ctx.params.count("probeFilmGrain")) { std::printf("  FAIL: no applyFilmGrain or probeFilmGrain param\n"); return 1; }
+        // a second instance, with params of its own (for the two-instance check)
+        Effect ctx2;
+        {
+            PropSet inArgs;
+            pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextReader);
+            if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx2), PH(&inArgs), nullptr))) { std::printf("  FAIL: describe in context\n"); return 1; }
+        }
+        Effect inst, inst2;
+        inst.delegate = &ctx;
+        inst2.delegate = &ctx2;
+        setInstanceProps(inst, W, H, N, kOfxImageEffectContextReader);
+        setInstanceProps(inst2, W, H, N, kOfxImageEffectContextReader);
+        if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionCreateInstance, EH(inst2), nullptr, nullptr))) {
+            std::printf("  FAIL: CreateInstance\n");
+            return 1;
+        }
+        for (Effect* c : { &ctx, &ctx2 }) {
+            Clip* out = c->clips.count(kOfxImageEffectOutputClipName) ? c->clips[kOfxImageEffectOutputClipName] : nullptr;
+            if (!out) { std::printf("  FAIL: no Output clip\n"); return 1; }
+            out->connected = true;
+            setupClipImage(out, W, H, kOfxImageComponentRGB, kOfxBitDepthFloat, true);
+        }
+        auto setFile = [&](Effect& in, Effect& c, const std::string& file) {
+            setOverrideString(&c, kOfxImageEffectFileParamName, file);
+            if (!ok(instanceChanged(p, in, kOfxImageEffectFileParamName))) { std::printf("  FAIL: InstanceChanged (file)\n"); ++failures; }
+            std::printf("  %s\n", file.c_str());
+        };
+        auto setGrain = [&](Effect& in, Effect& c, bool apply) {
+            setOverrideInt(&c, "applyFilmGrain", apply ? 1 : 0);
+            if (!ok(instanceChanged(p, in, "applyFilmGrain"))) { std::printf("  FAIL: InstanceChanged (applyFilmGrain)\n"); ++failures; }
+        };
+        // Presses a button of the first instance: its message must contain expected
+        auto press = [&](const char* button, const char* expected) {
+            {
+                std::lock_guard<std::mutex> lock(gMessagesMutex);
+                gMessages.clear();
+            }
+            const OfxStatus st = instanceChanged(p, inst, button);
+            std::string got;
+            {
+                std::lock_guard<std::mutex> lock(gMessagesMutex);
+                got = gMessages;
+            }
+            if (!ok(st) || (got.find(expected) == std::string::npos)) {
+                std::printf("  FAIL: %s: InstanceChanged = %d, expected \"%s\" in:\n%s\n", button, st, expected, got.c_str());
+                ++failures;
+            } else {
+                std::printf("  %s: \"%s\"\n", button, expected);
+            }
+        };
+        // frame t (getClipPreferences first, as a host does after a change); check: the render must succeed
+        auto render = [&](Effect& in, Effect& c, std::vector<float>* f, int t = 1, bool check = true) {
+            PropSet outArgs;
+            if (!ok(p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(in), nullptr, PH(&outArgs)))) { std::printf("  FAIL: getClipPreferences\n"); ++failures; }
+            Clip* out = c.clips[kOfxImageEffectOutputClipName];
+            float* fp = reinterpret_cast<float*>(out->buffer.data());
+            const size_t n = (size_t)W * H * 3;
+            fillUnwritten(fp, n);
+            PropSet a = makeRenderInArgs((double)t, W, H);
+            const OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(in), PH(&a), nullptr);
+            if (check && !ok(st)) { std::printf("  FAIL: render of frame %d = %d\n", t, st); ++failures; }
+            if (f) f->assign(fp, fp + n);
+        };
+        if (progressSuite) {
+            setFile(inst, ctx, late);
+            gProgressCancelAt = 1; // (the first update)
+            press("probeFilmGrain", "Film grain: none (probe cancelled "); // (at frame N of 12, or before the first frame)
+            gProgressCancelAt = -1;
+            setFile(inst, ctx, grain);
+            press("probeFilmGrain", "Film grain: AV1 on frames 1-12 of 12 (applied)");
+            gProgressCancelAt = gProgressUpdates + 1; // (the next update)
+            press("probeFilmGrain", "keeps the result of the previous complete probe");
+            press("fileInfo", "Film grain: AV1 on frames 1-12 of 12 (applied)");
+            if ((gProgressStarts != 3) || (gProgressEnds != 3) || (gProgressUpdates < 3)) {
+                std::printf("  FAIL: progress: %d starts, %d updates, %d ends (expected 3 starts and ends)\n", gProgressStarts, gProgressUpdates, gProgressEnds);
+                ++failures;
+            }
+        } else {
+            setFile(inst, ctx, grain);
+            press("fileInfo", "Film grain: first frame: AV1 grain (applied)");
+            render(inst, ctx, &on);
+            setGrain(inst, ctx, false);
+            press("fileInfo", "Film grain: first frame: AV1 grain (not applied)");
+            render(inst, ctx, &off);
+            press("fileInfo", "Film grain: first frame: AV1 grain, decoded frames: AV1 grain (not applied)");
+            // two instances on the same file, the second one with the switch on, rendered in turn
+            setFile(inst2, ctx2, grain);
+            render(inst2, ctx2, &twoOn);
+            render(inst, ctx, &twoOff);
+            press("probeFilmGrain", "Film grain: AV1 on frames 1-12 of 12 (not applied)");
+            press("fileInfo", "Film grain: AV1 on frames 1-12 of 12 (not applied)"); // (kept for the file)
+            setGrain(inst, ctx, true);
+            render(inst, ctx, &onAgain);
+            press("fileInfo", "Film grain: AV1 on frames 1-12 of 12 (applied)");
+            setFile(inst, ctx, clean);
+            press("fileInfo", "Film grain: first frame: none (press Probe Film Grain to scan the stream)");
+            press("probeFilmGrain", "Film grain: none in 12 frames\n");
+            render(inst, ctx, &cleanFrame);
+            setFile(inst, ctx, late);
+            press("fileInfo", "Film grain: first frame: none (press Probe Film Grain to scan the stream)");
+            press("probeFilmGrain", "Film grain: AV1 on frames 5-12 of 12 (applied)");
+            setFile(inst, ctx, flv);
+            press("fileInfo", "Film grain: first frame: AV1 grain (applied)");
+            press("probeFilmGrain", "Film grain: AV1 on frames 1-12 of 12 (applied)");
+            // with the switch off: every frame of the damaged clip, then frame 2 (a seek back, after the damage)
+            setGrain(inst, ctx, false);
+            setFile(inst, ctx, damaged);
+            for (int t = 1; t <= N; ++t) render(inst, ctx, nullptr, t, false);
+            render(inst, ctx, &afterDamage, 2);
+            if (gProgressStarts != 0) { std::printf("  FAIL: progress started %d times without a progress suite\n", gProgressStarts); ++failures; }
+        }
+        p->mainEntry(kOfxActionDestroyInstance, EH(inst2), nullptr, nullptr);
+        p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        gProgressSuite = 0;
+    }
+    if (failures) {
+        std::printf("  FAIL\n");
+        return failures;
+    }
+    // the mean squared difference of horizontally adjacent pixels (x 255): the high-frequency energy
+    auto highFrequency = [&](const std::vector<float>& f) {
+        double sum = 0.;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x + 1 < W; ++x) {
+                for (int k = 0; k < 3; ++k) {
+                    const double d = (f[((size_t)y * W + x + 1) * 3 + k] - f[((size_t)y * W + x) * 3 + k]) * 255.;
+                    sum += d * d;
+                }
+            }
+        }
+        return sum / ((double)H * (W - 1) * 3);
+    };
+    auto rms = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        double sum = 0.;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = (a[i] - b[i]) * 255.;
+            sum += d * d;
+        }
+        return std::sqrt(sum / (double)a.size());
+    };
+    const double hfOn = highFrequency(on), hfOff = highFrequency(off), hfClean = highFrequency(cleanFrame), hfDamage = highFrequency(afterDamage);
+    const double onToClean = rms(on, cleanFrame), offToClean = rms(off, cleanFrame), onToOff = rms(on, off);
+    std::printf("  high-frequency energy (x 255^2): on %.2f, off %.2f, clean clip %.2f, off after the damage %.2f; RMS (x 255): on-off %.3f, "
+                "on-clean %.3f, off-clean %.3f, on-on again %.3f\n", hfOn, hfOff, hfClean, hfDamage, onToOff, onToClean, offToClean, rms(on, onAgain));
+    if (!(onToOff > 1.)) { std::printf("  FAIL: the output with the switch on is that with it off: no grain applied, or not removed\n"); ++failures; }
+    if (!(hfOn > 1.2 * hfOff)) { std::printf("  FAIL: the output with the switch on has no more high-frequency energy than with it off\n"); ++failures; }
+    if (!(offToClean < onToClean)) { std::printf("  FAIL: the output with the switch off is not closer to the clean clip\n"); ++failures; }
+    if (on != onAgain) { std::printf("  FAIL: switching the grain on again does not give the first output\n"); ++failures; }
+    if ((twoOn != on) || (twoOff != off)) { std::printf("  FAIL: two instances on the same file, with the switch on and off, do not each give their own output\n"); ++failures; }
+    if (!(hfDamage <= 1.2 * hfOff + 1.)) { std::printf("  FAIL: with the switch off, a frame decoded after a damaged packet and a seek back has grain\n"); ++failures; }
+    std::printf(failures ? "  FAIL\n" : "  PASS\n");
+    return failures;
+}
+
 // Issue #291: the renders of the views of a stereo movie (one video stream per view) share the FFmpegFile of the
 // instance, and ReadFFmpeg is kOfxImageEffectRenderFullySafe. ReadFFmpeg selected the stream of the view, then decoded
 // it in a separate call: a concurrent render of the other view could select its own stream in between, and the render
@@ -12464,6 +12797,8 @@ main(int argc, char** argv)
             failures = testReadFFmpegTimecode(outFile);
         } else if (mode == "--readffmpeg-info") {
             failures = testReadFFmpegInfo(outFile);
+        } else if (mode == "--readffmpeg-film-grain") {
+            failures = testReadFFmpegFilmGrain(outFile);
         } else if (mode == "--views-concurrent") {
             failures = testReadFFmpegViewsConcurrent(outFile) + testReadFFmpegViewsPixelFormat(outFile + ".pixfmt.mkv");
         } else {

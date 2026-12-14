@@ -113,6 +113,23 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kParamColorRangeOptionVideo "Video", "Video (legal, limited) range: 16-235 in 8 bits (64-940 in 10 bits) for Y'.", "video"
 #define kParamColorRangeOptionFull "Full", "Full range: 0-255 in 8 bits (0-1023 in 10 bits).", "full"
 
+#define kParamApplyFilmGrain "applyFilmGrain"
+#define kParamApplyFilmGrainLabel "Apply Film Grain"
+#define kParamApplyFilmGrainHint                                                                                          \
+    "Adds the film grain that the stream carries (AV1 film grain, or H.274 film grain characteristics in H.264, HEVC or " \
+    "VVC), as the decoder synthesizes it (FFmpeg synthesizes H.274 film grain only for model 0 on 8-bit 4:2:0 video). "   \
+    "When unchecked, the frames are decoded without the grain, if the decoder can export it instead (one that can't, "    \
+    "e.g. libaom-av1, still adds it), e.g. to add it back after compositing. File Info says whether the first frame has " \
+    "film grain; Probe Film Grain scans the whole stream."
+
+#define kParamProbeFilmGrain "probeFilmGrain"
+#define kParamProbeFilmGrainLabel "Probe Film Grain"
+#define kParamProbeFilmGrainHint                                                                                          \
+    "Decodes every frame of the stream (without synthesizing the grain, with a decoder of its own: renders are not "      \
+    "affected) and shows in File Info which frames carry film grain, and its model (AV1 or H.274). The film grain may "   \
+    "start after the first frame, e.g. after a title. This may take as long as decoding the whole file, and can only be " \
+    "cancelled from the host's progress window: a host without one can't cancel it."
+
 #define kParamTimecode "timecode"
 #define kParamTimecodeLabel "Start Timecode"
 #define kParamTimecodeHint                                                                                                  \
@@ -125,7 +142,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kParamFileInfoLabel "File Info..."
 #define kParamFileInfoHint                                                                                                \
     "Shows the properties of the file: its container and duration; the codec, profile, pixel format, colour tags, field " \
-    "order and frame rate of each stream; the frame count and the Start Timecode; and the metadata of the file."
+    "order and frame rate of each stream; the frame count and the Start Timecode; the film grain (of the first frame, "   \
+    "or of every frame after Probe Film Grain); and the metadata of the file."
 
 #define kParamFrameInfo "frameInfo"
 #define kParamFrameInfoLabel "Frame Info..."
@@ -150,6 +168,10 @@ class ReadFFmpegPlugin
     BooleanParam* _firstTrackOnly;
     ChoiceParam* _colorMatrix;
     ChoiceParam* _colorRange;
+    BooleanParam* _applyFilmGrain;
+    // The last Probe Film Grain result (instanceChanged only), and its file
+    string _filmGrainScanFile;
+    FFmpegFile::FilmGrainScan _filmGrainScan;
     StringParam* _timecode;
 
 public:
@@ -180,12 +202,20 @@ public:
 private:
     // Sets the Start Timecode param from the file (see ReadFFmpeg.cpp)
     void refreshTimecode();
+    // The Probe Film Grain button (see ReadFFmpeg.cpp)
+    void probeFilmGrain(double time);
 
     // The File Info and Frame Info texts of the file at the time (see ReadFFmpeg.cpp)
     string fileInfo(double time);
     string frameInfo(double time);
     // The open file at the time, or nullptr with *error set (what names the text, e.g. "file info")
     std::shared_ptr<FFmpegFile> fileAtTime(double time, const char* what, string* filename, string* error);
+
+    // The open file of this instance with that name, opened with the Apply Film Grain setting (which does not animate)
+    std::shared_ptr<FFmpegFile> openFile(const string& filename) const
+    {
+        return _manager.getOrCreate(this, filename, _applyFilmGrain->getValue());
+    }
 
     // The stream of a view: the view, or the first stream if kParamFirstTrackOnly (which does not animate)
     int streamIndexForView(int view) const
@@ -230,6 +260,9 @@ ReadFFmpegPlugin::ReadFFmpegPlugin(FFmpegFileManager& manager,
     , _firstTrackOnly(NULL)
     , _colorMatrix(NULL)
     , _colorRange(NULL)
+    , _applyFilmGrain(NULL)
+    , _filmGrainScanFile()
+    , _filmGrainScan()
     , _timecode(NULL)
 {
     // also on the instance: Resolve and Nuke ignore it on the descriptor (see describe)
@@ -239,6 +272,8 @@ ReadFFmpegPlugin::ReadFFmpegPlugin(FFmpegFileManager& manager,
     _colorMatrix = fetchChoiceParam(kParamColorMatrix);
     _colorRange = fetchChoiceParam(kParamColorRange);
     assert(_colorMatrix && _colorRange);
+    _applyFilmGrain = fetchBooleanParam(kParamApplyFilmGrain);
+    assert(_applyFilmGrain);
     _timecode = fetchStringParam(kParamTimecode);
     assert(_timecode);
     int originalFrameRangeMin, originalFrameRangeMax;
@@ -360,12 +395,17 @@ ReadFFmpegPlugin::changedParam(const InstanceChangedArgs& args,
         sendMessage(Message::eMessageMessage, "", ffmpeg_versions());
     } else if (paramName == kParamFileInfo) {
         sendMessage(Message::eMessageMessage, "", fileInfo(args.time));
+    } else if (paramName == kParamProbeFilmGrain) {
+        probeFilmGrain(args.time);
     } else if (paramName == kParamFrameInfo) {
         sendMessage(Message::eMessageMessage, "", frameInfo(args.time));
     } else {
         GenericReaderPlugin::changedParam(args, paramName);
         if ((paramName == kOfxImageEffectFileParamName) && (args.reason != eChangeTime)) {
             refreshTimecode();
+            // (the file may have been rewritten at the same path)
+            _filmGrainScanFile.clear();
+            _filmGrainScan = FFmpegFile::FilmGrainScan();
         }
     }
 }
@@ -381,7 +421,7 @@ ReadFFmpegPlugin::refreshTimecode()
     _fileParam->getValue(filename);
     string timecode;
     if (!filename.empty()) {
-        auto file = _manager.getOrCreate(this, filename);
+        auto file = openFile(filename);
         if (file && !file->isInvalid()) {
             timecode = file->getTimecode();
         }
@@ -391,6 +431,47 @@ ReadFFmpegPlugin::refreshTimecode()
     if (timecode != current) {
         _timecode->setValue(timecode);
     }
+}
+
+// The Probe Film Grain button: scans the frames of the file at the time for film grain (FFmpegFile::scanFilmGrain()),
+// with the host's progress window if it has one (ImageEffect::progressStart() does nothing without the progress suite,
+// which an OFX 1.4 host may lack, and progressUpdate() then returns true), and shows File Info with the result, which
+// File Info keeps for that file until the file name changes.
+void
+ReadFFmpegPlugin::probeFilmGrain(double time)
+{
+    string filename;
+    string error;
+    auto file = fileAtTime(time, "film grain", &filename, &error);
+    if (!file) {
+        sendMessage(Message::eMessageError, "", error);
+        return;
+    }
+    FFmpegFile::FilmGrainScan scan;
+    bool scanned = false;
+    {
+        // (progressEnd() also if the scan throws)
+        struct ProgressGuard {
+            ImageEffect& effect;
+            ~ProgressGuard() { effect.progressEnd(); }
+        };
+        progressStart("Probing the film grain of " + filename, kParamProbeFilmGrain);
+        const ProgressGuard guard { *this };
+        scanned = file->scanFilmGrain(streamIndexForView(0), [this](double done) { return progressUpdate(done); }, &scan, &error);
+    }
+    if (!scanned) {
+        sendMessage(Message::eMessageError, "", "Cannot probe the film grain of " + filename + ": " + error + '.');
+        return;
+    }
+    // A cancelled or stopped probe does not replace the complete result of an earlier probe of the file
+    const bool keep = (scan.cancelled || scan.failed) && (_filmGrainScanFile == filename) && !_filmGrainScan.cancelled && !_filmGrainScan.failed;
+    if (keep) {
+        sendMessage(Message::eMessageMessage, "", "The probe was " + string(scan.cancelled ? "cancelled" : "stopped by a read error") + ": File Info keeps the result of the previous complete probe.\n\n" + file->getFileInfo(&_filmGrainScan));
+        return;
+    }
+    _filmGrainScanFile = filename;
+    _filmGrainScan = scan;
+    sendMessage(Message::eMessageMessage, "", file->getFileInfo(&_filmGrainScan));
 }
 
 // The File Info and Frame Info buttons (issue #520), as ReadOIIO's Image Info: the file at the time, and for Frame
@@ -408,7 +489,7 @@ ReadFFmpegPlugin::fileAtTime(double time,
         *error = ss.str();
         return nullptr;
     }
-    auto file = _manager.getOrCreate(this, *filename);
+    auto file = openFile(*filename);
     if (!file) {
         *error = string("Cannot read the ") + what + ": cannot open " + *filename + '.';
         return nullptr;
@@ -428,7 +509,17 @@ ReadFFmpegPlugin::fileInfo(double time)
     string error;
     auto file = fileAtTime(time, "file info", &filename, &error);
 
-    return file ? file->getFileInfo() : error;
+    if (!file) {
+        return error;
+    }
+    if (filename == _filmGrainScanFile) {
+        return file->getFileInfo(&_filmGrainScan);
+    }
+    // the film grain of the first frame (read on a demuxer of its own, see FFmpegFile::scanFilmGrain())
+    FFmpegFile::FilmGrainScan first;
+    const bool scanned = file->scanFilmGrain(streamIndexForView(0), [](double) { return true; }, &first, &error, 1);
+
+    return file->getFileInfo(scanned ? &first : nullptr);
 }
 
 string
@@ -485,11 +576,11 @@ ReadFFmpegPlugin::guessParamsFromFilename(const string& filename,
                                           int* componentCount)
 {
     assert(colorspace && filePremult && components && componentCount);
-    auto file = _manager.get(this, filename);
+    auto file = _manager.get(this, filename, _applyFilmGrain->getValue());
     if (!file) {
         // Clear all opened files by this plug-in since the user changed the selected file/sequence
         _manager.clear(this);
-        file = _manager.getOrCreate(this, filename);
+        file = openFile(filename);
     }
 
     if (!file || file->isInvalid()) {
@@ -561,7 +652,7 @@ ReadFFmpegPlugin::decode(const string& filename,
                          int pixelComponentCount,
                          int rowBytes)
 {
-    auto file = _manager.getOrCreate(this, filename);
+    auto file = openFile(filename);
 
     if (file && file->isInvalid()) {
         setPersistentMessage(Message::eMessageError, "", file->getError());
@@ -688,7 +779,7 @@ ReadFFmpegPlugin::getSequenceTimeDomain(const string& filename,
 
     int width, height, frames;
     double ap;
-    auto file = _manager.getOrCreate(this, filename);
+    auto file = openFile(filename);
     if (!file || file->isInvalid()) {
         range.min = range.max = 0.;
 
@@ -709,7 +800,7 @@ ReadFFmpegPlugin::getFrameRate(const string& filename,
 {
     assert(fps);
 
-    auto file = _manager.getOrCreate(this, filename);
+    auto file = openFile(filename);
     if (!file || file->isInvalid()) {
         return false;
     }
@@ -724,7 +815,7 @@ string
 ReadFFmpegPlugin::getPersistentWarning(const string& filename,
                                        double /*time*/) const
 {
-    auto file = _manager.getOrCreate(this, filename);
+    auto file = openFile(filename);
 
     return (file && !file->isInvalid()) ? file->getWarning() : string();
 }
@@ -741,7 +832,7 @@ ReadFFmpegPlugin::getFrameBounds(const string& filename,
                                  int* tile_height)
 {
     assert(bounds && par);
-    auto file = _manager.getOrCreate(this, filename);
+    auto file = openFile(filename);
     if (!file || file->isInvalid()) {
         if (error && file) {
             *error = file->getError();
@@ -1219,6 +1310,23 @@ ReadFFmpegPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         param->appendOption(kParamColorRangeOptionFull);
         param->setDefault((int)FFmpegFile::eColorRangeAuto);
         param->setAnimates(false);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        BooleanParamDescriptor* param = desc.defineBooleanParam(kParamApplyFilmGrain);
+        param->setLabelAndHint(kParamApplyFilmGrainLabel, kParamApplyFilmGrainHint);
+        param->setDefault(true);
+        param->setAnimates(false);
+        param->setLayoutHint(eLayoutHintNoNewLine, 1);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        PushButtonParamDescriptor* param = desc.definePushButtonParam(kParamProbeFilmGrain);
+        param->setLabelAndHint(kParamProbeFilmGrainLabel, kParamProbeFilmGrainHint);
         param->setLayoutHint(eLayoutHintDivider);
         if (page) {
             page->addChild(*param);

@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <list>
 #include <locale>
@@ -54,6 +55,7 @@ extern "C" {
 #include <libavutil/avutil.h>
 #include <libavutil/error.h>
 #include <libavutil/ffversion.h>
+#include <libavutil/film_grain_params.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/opt.h>
@@ -1276,6 +1278,7 @@ private:
     };
 
     std::string _filename;
+    const bool _applyFilmGrain; // the decoders synthesize the film grain of the stream (see OpenVideoDecoder())
 
     // AV structure
     AVFormatContext* _context;
@@ -1291,6 +1294,7 @@ private:
     // reader error state
     std::string _errorMsg; // internal decoding error string
     std::string _warning; // set by the constructor only (see getWarning())
+    unsigned _decodedGrain; // the film grain models of the frames decoded without applying it, guarded by _lock
     bool _invalidState; // true if the reader is in an invalid state
     unsigned long _seekCount; // number of seeks by decode(), for tests
     unsigned long _startSeekCount; // number of those seeks to the start of the file, for tests
@@ -1389,8 +1393,8 @@ private:
     int64_t getStreamFrames(Stream& stream);
 
 public:
-    // constructor
-    FFmpegFile(const std::string& filename);
+    // constructor: applyFilmGrain is the Apply Film Grain switch of ReadFFmpeg (see OpenVideoDecoder())
+    FFmpegFile(const std::string& filename, bool applyFilmGrain = true);
 
     // destructor
     ~FFmpegFile();
@@ -1399,6 +1403,34 @@ public:
     {
         return _filename;
     }
+
+    bool getApplyFilmGrain() const
+    {
+        return _applyFilmGrain;
+    }
+
+    // What scanFilmGrain() found in the frames of a stream (numbered as decode() numbers them, from 1)
+    struct FilmGrainScan {
+        int frames = 0; // the frames decoded
+        int streamFrames = 0; // the frames of the stream (getInfo())
+        int lastFrame = 0; // the last frame decoded (0 if none)
+        int withGrain = 0; // the frames that carry film grain parameters
+        int first = 0; // the first and last of them (when withGrain > 0)
+        int last = 0;
+        unsigned models = 0; // their models: a bit (1 << AVFilmGrainParamsType) per model
+        bool synthesized = false; // some of them have film grain that FFmpeg synthesizes when it applies it
+        bool notSynthesized = false; // some of them have only film grain that FFmpeg does not synthesize
+        bool cancelled = false; // the scan was cancelled (progress returned false)
+        bool failed = false; // the scan stopped at a read error
+        bool firstFrameOnly = false; // the scan of the first frame only (maxFrames 1)
+    };
+
+    // Decodes every frame of the stream of a view with a decoder of its own, on a demuxer of its own (the decoders of
+    // decode() and the file's state are not used), and records their film grain (see FFmpegFile.cpp): at most
+    // maxFrames frames if it is positive. progress is called with the fraction of the file read so far; when it returns
+    // false, the scan stops. Returns false (with *error set) if the file or the decoder cannot be opened.
+    bool scanFilmGrain(int streamIndex, const std::function<bool(double)>& progress, FilmGrainScan* scan, std::string* error,
+                       int maxFrames = 0) const;
 
     // The frame of the largest timestamp in the index of the first stream (-1 if none), for tests
     int getLastIndexedFrame() const;
@@ -1523,7 +1555,9 @@ public:
     // The properties of the file and of its streams, as text (ReadFFmpeg's File Info): the container and the duration;
     // each stream's codec, profile, pixel format, colour tags, field order and frame rate; the frame count and the
     // Start Timecode (getTimecode()); and the metadata of the file. Thread safe.
-    std::string getFileInfo() const;
+    // (with the result of scanFilmGrain(), of the first frame or of the stream, in its film grain line; "unknown" for
+    // the first frame without one)
+    std::string getFileInfo(const FilmGrainScan* scan = nullptr) const;
 
     // The properties of the frame that decode() gives for the 1-based frame of the stream streamIndex, as text
     // (ReadFFmpeg's Frame Info), which it decodes: its timecode, computed from the Start Timecode, and its per-frame
@@ -1613,9 +1647,10 @@ class FFmpegFileManager {
     mutable FilesMap _files;
     std::unique_ptr<FFmpegFile::Mutex> _lock; // guards _files (created by init())
 
-    // The valid file of the plug-in instance with that name, or nullptr. An invalid one is removed from _files and
-    // moved to evicted, for the caller to destroy after it releases _lock, which it holds.
-    std::shared_ptr<FFmpegFile> find(void const* plugin, const std::string& filename, std::shared_ptr<FFmpegFile>& evicted) const;
+    // The valid file of the plug-in instance with that name, opened with that Apply Film Grain setting, or nullptr. An
+    // invalid one, or one opened with the other setting, is removed from _files and moved to evicted, for the caller to
+    // destroy after it releases _lock, which it holds.
+    std::shared_ptr<FFmpegFile> find(void const* plugin, const std::string& filename, bool applyFilmGrain, std::shared_ptr<FFmpegFile>& evicted) const;
 
 public:
     FFmpegFileManager();
@@ -1626,8 +1661,8 @@ public:
 
     void clear(void const* plugin);
 
-    std::shared_ptr<FFmpegFile> get(void const* plugin, const std::string& filename) const;
-    std::shared_ptr<FFmpegFile> getOrCreate(void const* plugin, const std::string& filename) const;
+    std::shared_ptr<FFmpegFile> get(void const* plugin, const std::string& filename, bool applyFilmGrain) const;
+    std::shared_ptr<FFmpegFile> getOrCreate(void const* plugin, const std::string& filename, bool applyFilmGrain) const;
 };
 
 #endif /* defined(__Io__FFmpegHandler__) */

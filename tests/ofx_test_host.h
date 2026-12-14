@@ -38,6 +38,7 @@
 #include "ofxMessage.h"
 #include "ofxMultiThread.h"
 #include "ofxParam.h"
+#include "ofxProgress.h" // OfxProgressSuiteV1 (gProgressSuite)
 #include "ofxProperty.h"
 #include "ofxGPURender.h" // OfxImageEffectOpenGLRenderSuiteV1 (OFX14_GL)
 #include "nuke/fnOfxExtensions.h" // kOfxImageEffectPropRenderPlanes, kFnOfxImagePlaneColour, kFnOfxImageEffectPropView
@@ -638,6 +639,26 @@ OfxStatus itRedraw(OfxInteractHandle) { return kOfxStatOK; }
 OfxStatus itGetPropSet(OfxInteractHandle h, OfxPropertySetHandle* ps) { if (!h || !ps) return kOfxStatErrBadHandle; *ps = reinterpret_cast<OfxPropertySetHandle>(h); return kOfxStatOK; }
 OfxInteractSuiteV1 gInteractSuite = { itSwap, itRedraw, itGetPropSet };
 
+// ------------------------------------------------------------------ progress suite (opt-in)
+// OfxProgressSuiteV1, and with gProgressSuite 2 also OfxProgressSuiteV2 (which Natron gives, and the Support library
+// prefers), given only when gProgressSuite is set before kOfxActionLoad (the Support library fetches the suites then):
+// they count the starts, updates and ends, and progressUpdate() returns kOfxStatReplyNo (abort) from the
+// gProgressCancelAt-th update on (never if negative). Not given otherwise, as by an OFX 1.4 host that has none.
+int gProgressSuite = 0; // 0: none, 1: V1, 2: V1 and V2
+int gProgressCancelAt = -1;
+int gProgressStarts = 0, gProgressUpdates = 0, gProgressEnds = 0;
+OfxStatus progStart(void* instance, const char*) { if (!instance) return kOfxStatErrBadHandle; ++gProgressStarts; return kOfxStatOK; }
+OfxStatus progStartV2(void* instance, const char* label, const char*) { return progStart(instance, label); }
+OfxStatus progUpdate(void* instance, double)
+{
+    if (!instance) return kOfxStatErrBadHandle;
+    ++gProgressUpdates;
+    return ((gProgressCancelAt >= 0) && (gProgressUpdates >= gProgressCancelAt)) ? kOfxStatReplyNo : kOfxStatOK;
+}
+OfxStatus progEnd(void* instance) { if (!instance) return kOfxStatErrBadHandle; ++gProgressEnds; return kOfxStatOK; }
+OfxProgressSuiteV1 gProgressSuiteV1 = { progStart, progUpdate, progEnd };
+OfxProgressSuiteV2 gProgressSuiteV2 = { progStartV2, progUpdate, progEnd };
+
 // ------------------------------------------------------------------ draw suite (OFX 1.5, OFX14_DRAWSUITE)
 // A stub of OfxDrawSuiteV1 for the overlay tests (#201): it draws nothing, and counts the calls with the draw context
 // of the draw action in progress (gDrawContext, which the test sets during the draws it passes it to), and the other
@@ -739,6 +760,7 @@ const void* fetchSuite(OfxPropertySetHandle, const char* name, int v)
     if (!std::strcmp(name, kOfxMultiThreadSuite)) return v == 1 ? &gMTSuite : nullptr;
     if (!std::strcmp(name, kOfxMessageSuite)) return v == 2 ? (const void*)&gMsgSuiteV2 : (v == 1 ? (const void*)&gMsgSuite : nullptr);
     if (!std::strcmp(name, kOfxInteractSuite)) return v == 1 ? &gInteractSuite : nullptr;
+    if (gProgressSuite && !std::strcmp(name, kOfxProgressSuite)) return (v == 1) ? (const void*)&gProgressSuiteV1 : ((v == 2) && (gProgressSuite == 2)) ? (const void*)&gProgressSuiteV2 : nullptr;
     if (gOpenGLRender && !std::strcmp(name, kOfxOpenGLRenderSuite)) return v == 1 ? &gOpenGLSuite : nullptr;
     if (gOfx14Only) return nullptr; // no extension suite
     if (gDrawSuite && !std::strcmp(name, kOfxDrawSuite)) return v == 1 ? &gDrawSuiteV1 : nullptr;
