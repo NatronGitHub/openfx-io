@@ -191,7 +191,7 @@ test-ofx14-scan # the same after a plug-in scan (Load, Describe, then Unload of 
 test-ofx14-scan-asan # the same, built with AddressSanitizer
 test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow and enum checks (#456)
 test-ofx14-choices # every Choice param of every plug-in out of its range (-1, its number of options, INT_MAX), with ASan and UBSan's enum check: no crash; the render fails with an error where the option selects what is rendered or written (WritePNG's Bit Depth crashed, #299)
-test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones
+test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, SeGrain 1's output unchanged (#653)
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
 
@@ -1914,6 +1914,18 @@ with the SeExpr of the CMake build), in the Filter context:
   0, -1 and 0.75, give the source plus the effect (the output with Mix 1 and no mask, minus the source) times Mix
   times the mask clamped to [0, 1], as the reference host; SeExpr and SeExprSimple 2, SeGrain and SeNoise 1, kept for
   old projects, don't clamp it.
+* **SeGrain 2** ([#653](https://github.com/NatronGitHub/openfx-io/issues/653)): the render against a model written in
+  the test, SeExpr's FBM at Rx(-a) Ry(-a) (x / (rs w), y / (rs h), z) at the pixel (x, y), with a 2-D size per
+  channel, at render scales 1 and 0.5 (a is 45 irregularity degrees, rs the render scale): irregularity 0 is the
+  identity transform, and the pixel (0, 0), at an integer z, is a lattice point, so it has no grain (sampled at the
+  pixel centre, it had). Apply Only Through Alpha (on by default) weights the grain by the Source's alpha clamped to
+  [0, 1] (0, 0.25, 1, 1.5, -0.5...), Invert Alpha by one minus it, Invert Alpha alone changes nothing, the alpha
+  passes through, and an RGB Source is opaque; without a Source (RGB output, Black 0.1), there is no grain through the
+  alpha and the grain from Black without it. With a Mask and Mix, the grain weighted by the alpha is weighted again by
+  Mix times the mask, clamped to [0, 1]. **SeGrain 1**'s output on an 8x4 image whose alpha varies, with its defaults
+  at render scale 1, and at render scale 0.5 with other sizes, irregularities 0, 0.3 and 1, Black, Minimum and
+  Correlation, is the output of the code before #653 (`seexpr_test_segrain_v1.inc`, printed by
+  `SEEXPR_TEST_PRINT_SEGRAIN_V1=1 seexpr_test`), within 4 ulp.
 
 It also passes when built with `-O3 -ffast-math` and with `-fsanitize=undefined,float-cast-overflow`.
 
@@ -2589,8 +2601,9 @@ IO_TEST_WRAPPER=/tmp/ff9/natron-lldb.sh timeout -s TERM 1800 /tmp/ff9/natron-lld
 Grain is random, so this local pytest ([`nuke/test_grain_parity.py`](nuke/test_grain_parity.py)) compares the
 statistics of the grain, never its pixels. Each case ([`nuke/grain_cases.py`](nuke/grain_cases.py)) renders flat grey
 720x576 images of a few brightness levels through SeGrain in openfx's hostDemo and through the reference host's Grain
-node, with the same params, at four seeds on each side. [`nuke/grain.py`](nuke/grain.py) takes the grain (the output
-minus the input) of each channel and level and compares two statistics:
+node, at four seeds on each side: the reference with the case's params, SeGrain with their mapping to its noise
+(`tools/segrain_presets.py`, which also maps SeGrain's presets). [`nuke/grain.py`](nuke/grain.py) takes the grain (the
+output minus the input) of each channel and level and compares two statistics:
 
 - the histogram (the `histogram` tests): the mean, the standard deviation (the intensity) and the shape, the
   quantiles divided by the standard deviation;
@@ -2602,13 +2615,24 @@ Both sides scale one grain pattern by the level, so the levels check that scalin
 are twice its sampling spread, the largest difference between two seeds of one side. A known difference is a strict
 expected failure, and its twin, `<case>/<check>, bound`, must pass at a tolerance set just above the measured
 difference, so that a difference that grows still fails (a change that brings SeGrain closer passes it). Measured
-with the reference host's current release ([`nuke/grain_cases.py`](nuke/grain_cases.py) has the numbers): SeGrain's
-grain is weaker (its standard deviation 0.70 to 0.93 times the reference's, at every level and in every channel),
-symmetric where the reference's is skewed (a longer tail above the mean), and smaller (its spectrum centroid up to
-5.6 % higher; the large grain's 4.4 %, in the same direction, is within its larger spread). The reference's
-irregularity changes its intensity and grain size; SeGrain's changes its statistics only near 0, so the tests notice
-a change of SeGrain's irregularity only there. SeGrain's Correlation has no knob in the reference, so no case changes
-it.
+with the reference host's current release ([`nuke/grain_cases.py`](nuke/grain_cases.py) has the numbers): with the
+mapped params, SeGrain's grain has the reference's intensity (within 1.3 %, but up to 4 % where Minimum clamps it) and
+size (within 1.1 %, but for the sub-pixel sizes, which are not mapped, and for Black at level 0, where the output is
+clamped), at every irregularity. Its histogram is symmetric where the reference's is skewed (a longer tail above the
+mean), and the shape of its spectrum differs for some presets. These differences come from SeExpr's noise, which
+SeGrain keeps: they are accepted under option (c) of [#653](https://github.com/NatronGitHub/openfx-io/issues/653),
+where SeGrain keeps SeExpr's noise, its presets are mapped to match the reference's standard deviation and size, and
+the other shape (the skew) is accepted. SeGrain's Correlation has no knob in the reference, so no case changes it, and
+no case covers Apply Only Through Alpha (the inputs are opaque).
+
+[`nuke/grain_probe.py`](nuke/grain_probe.py), not a test, measures on the reference's renders what SeGrain 2 takes
+from its Grain beyond the knob values of its Grain2.gizmo: the weight of its alpha mask, the sampling at the pixel
+(the grain is 0 at the lattice points), and the order of the rotations (a lattice period along the rotated z axis is
+a whole-pixel shift for Rx(-a) Ry(-a) only). It runs on its own, with `$REFHOST_RUN` set, and ends with `PASS` when each measurement is as expected. Give it a new
+work directory under `/tmp/ff9` (as the other local tests' work directories, so that the reference host and the
+EXR files stay out of `~/Documents`):
+`python3 tests/nuke/grain_probe.py "$(mktemp -d /tmp/ff9/grain_probe.XXXXXX)"`. What the reference does with an RGB
+input and the mask on is printed for information only.
 
 Requirements: as section 4b, but the reference host runs through SupportExt's
 [`parity/refhost.py`](../SupportExt/parity/refhost.py): `$REFHOST_RUN` names a program called as
@@ -2654,7 +2678,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ofx_actions_test.cpp`      | In-process OFX host + action-dispatch integration test (all plugins). |
 | `ofx_test_host.h`           | Minimal in-process OFX host (suites, param values, image clips) and test helpers (`check()`, `instanceChanged()`...) shared by the test programs that link the plug-ins; its property and param suite calls lock the host's data (reads shared, writes exclusive), so that render threads may read params while the main thread sets them. |
 | `ofx_render_test.cpp`       | Full WriteFFmpeg encode -> ReadFFmpeg decode round-trip through the plugins, and the tests of WriteOIIO, WritePFM, ReadPFM, WritePNG and GenericWriter (with a test writer). |
-| `seexpr_test.cpp`           | SeExpr's frames needed, `cpixel()` domain and parameter variables at the render time, SeNoise and SeGrain with degenerate params (`test-seexpr`); `seexpr_test_pre176.inc`: the frames needed before #176 for the review corpus. |
+| `seexpr_test.cpp`           | SeExpr's frames needed, `cpixel()` domain and parameter variables at the render time, SeNoise and SeGrain with degenerate params, SeGrain 2's noise transform and alpha mask, SeGrain 1's unchanged output (`test-seexpr`); `seexpr_test_pre176.inc`: the frames needed before #176 for the review corpus; `seexpr_test_segrain_v1.inc`: SeGrain 1's output before #653. |
 | `reader_hooks_test.cpp`     | GenericReader's `isOutputFrameVarying()`, `getRenderTime()`, `refreshFrameBounds()`, `clipToFile()` and `getFrameBoundsAndMipmapLevel()` hooks, on test readers. |
 | `sequence_parsing_utf8_test.cpp` | SequenceParsing on UTF-8 file names, the cases that SequenceParsing's own test (built as `sequence_parsing_test`) doesn't cover: 3-byte characters, `%v` of an empty view name, `%V` (`test-sequence-parsing`). With UBSan except on MS Windows, for SequenceParsing's arithmetic: UBSan can't detect #357. |
 | `ocio_cdl_test.cpp`         | OCIOCDLTransform's Export param: the .cc file it writes is read back by OCIO. |

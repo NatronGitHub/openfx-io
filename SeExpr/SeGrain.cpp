@@ -85,19 +85,40 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 
 #define kPluginName "SeGrain"
 #define kPluginGrouping "Draw"
-#define kPluginDescription                                                                                                                                                                                                                                                                                    \
-    "Adds synthetic grain.\n"                                                                                                                                                                                                                                                                                 \
-    "Push \"presets\" to get predefined types of grain, these are the correct size for 2K scans.\n"                                                                                                                                                                                                           \
-    "Note that some presets require applying per-channel Blur to the output (see the Presets documentation).\n"                                                                                                                                                                                               \
-    "\n"                                                                                                                                                                                                                                                                                                      \
-    "You can also adjust the sliders to match a sample piece of grain. Find a sample with a rather constant background, blur it to remove the grain, and use as input to this. View with a wipe in the viewer so you can make a match. It helps to view and match each of the red, green, blue separately.\n" \
-    "See also https://web.archive.org/web/20210728000722/opticalenquiry.com/nuke/index.php?title=Integration"
+#define kPluginDescriptionCommon \
+    "Adds synthetic grain.\n" \
+    "Push \"presets\" to get predefined types of grain, these are the correct size for 2K scans.\n" \
+    "Note that some presets require applying per-channel Blur to the output (see the Presets documentation).\n" \
+    "\n" \
+    "You can also adjust the sliders to match a sample piece of grain. Find a sample with a rather constant background, blur it to remove the grain, and use as input to this. View with a wipe in the viewer so you can make a match. It helps to view and match each of the red, green, blue separately.\n"
+#define kPluginDescriptionGrain \
+    "\n" \
+    "The grain of each channel is a fractal sum of two octaves of SeExpr's gradient noise, sampled at the pixel " \
+    "(x, y) on a plane of the 3-D noise: x and y are divided by the channel's size (width, height), the plane is " \
+    "turned by 45 degrees times the irregularity about the x and y axes, and its depth is the frame plus the seed " \
+    "times the channel number (1 to 3) plus half the irregularity (the frame is left out with Static Seed). The grain " \
+    "is added as max(Minimum, v + noise * (v * Intensity + Black)), and, with Apply Only Through Alpha, weighted by " \
+    "the Source's alpha (clamped to [0, 1]).\n" \
+    "The presets are mapped to SeGrain's noise, which is weaker and finer for the same values: each channel's grain " \
+    "has the standard deviation and the size (the centroid of its power spectrum) that the original values give in " \
+    "the Grain node whose presets menu the first six come from (the other five, added later, are taken in the same " \
+    "units). The shape of its histogram is not matched: SeGrain's grain is symmetric about its mean, where that " \
+    "node's is slightly skewed (its tail is longer above the mean). At even irregularities (0, 2...), the plane is " \
+    "parallel to the planes of the noise lattice, which shows the lattice; avoid these values.\n"
+#define kPluginDescriptionSeeAlso "See also https://web.archive.org/web/20210728000722/opticalenquiry.com/nuke/index.php?title=Integration"
+#define kPluginDescription kPluginDescriptionCommon kPluginDescriptionGrain kPluginDescriptionSeeAlso
+#define kPluginDescriptionV1 kPluginDescriptionCommon kPluginDescriptionSeeAlso
 
 #define kPluginIdentifier "net.sf.openfx.SeGrain"
 // History:
 // version 1.0: initial version
 // version 2.0: the weight of the mask is clamped to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete)
-//              is kept, so that old projects render as before
+//              is kept, so that old projects render as before. Changed before any release (#653): the noise is
+//              sampled at Rx(-a) Ry(-a) (x / width, y / height, z), as the reference's Grain (the development builds
+//              applied a permuted rotation, in the other order, at the pixel centres), the size is 2-D (width and
+//              height), the grain is masked by the Source's alpha (Apply Only Through Alpha, on by default), and the
+//              presets are mapped to SeGrain's noise (tools/segrain_presets.py); projects of those development
+//              builds render differently
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
 #define kPluginVersionMinorV1 0 // the minor version of version 1
@@ -145,7 +166,11 @@ struct PresetStruct {
 };
 
 #define NUMPRESETS 11
-static struct PresetStruct gPresets[NUMPRESETS] = {
+// The original presets, in the units of the reference's Grain (its noise): the first 6 are the "presets" menu of its
+// Grain2.gizmo (shipped in readable form); the last 5 were added to SeGrain in f63c2731, with no recorded source, and
+// are taken in the same units. Version 1 uses them as they are. tools/segrain_presets.py's PRESETS is a copy of this
+// table: keep the two equal.
+static const PresetStruct gReferenceGrainPresets[NUMPRESETS] = {
     { /*red_size*/ 3.30, /*green_size*/ 2.90, /*blue_size*/ 2.50, /*red_i*/ 0.60, /*green_i*/ 0.60, /*blue_i*/ 0.60, /*red_m*/ 0.42, /*green_m*/ 0.46, /*blue_m*/ 0.85, /*label*/ "Kodak 5248", /* hint*/ nullptr },
     { /*red_size*/ 2.70, /*green_size*/ 2.60, /*blue_size*/ 2.40, /*red_i*/ 1.00, /*green_i*/ 0.76, /*blue_i*/ 0.65, /*red_m*/ 0.37, /*green_m*/ 0.60, /*blue_m*/ 1.65, /*label*/ "Kodak 5279", /* hint*/ nullptr },
     { /*red_size*/ 1.87, /*green_size*/ 2.60, /*blue_size*/ 2.44, /*red_i*/ 1.00, /*green_i*/ 0.76, /*blue_i*/ 0.79, /*red_m*/ 0.41, /*green_m*/ 0.60, /*blue_m*/ 1.80, /*label*/ "Kodak FX214", /* hint*/ nullptr },
@@ -157,6 +182,28 @@ static struct PresetStruct gPresets[NUMPRESETS] = {
     { /*red_size*/ 0.60, /*green_size*/ 0.80, /*blue_size*/ 1.00, /*red_i*/ 0.70, /*green_i*/ 1.00, /*blue_i*/ 0.30, /*red_m*/ 0.34, /*green_m*/ 0.38, /*blue_m*/ 0.85, /*label*/ "Kodak 5213", /* hint*/ "Combine with Blur(R,size=1), Blur(G,size=1), Blur(B,size=1.1)" }, // add blur with size (1, 1, 1.1)
     { /*red_size*/ 1.50, /*green_size*/ 1.00, /*blue_size*/ 1.30, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 3.43, /*red_m*/ 0.08, /*green_m*/ 0.12, /*blue_m*/ 0.32, /*label*/ "Kodak 5245", /* hint*/ "Combine with Blur(G,size=1.2), Blur(B,size=1.15)" }, // add blur with size (0, 1.2, 1.15)
     { /*red_size*/ 1.70, /*green_size*/ 1.70, /*blue_size*/ 1.70, /*red_i*/ 0.30, /*green_i*/ 0.30, /*blue_i*/ 0.30, /*red_m*/ 0.15, /*green_m*/ 0.15, /*blue_m*/ 0.15, /*label*/ "Digital Noise", /* hint*/ nullptr },
+};
+
+// SeGrain's presets (version 2): the original presets mapped to SeGrain's noise by tools/segrain_presets.py (#653),
+// so that the grain of each channel has the standard deviation and the size (the spectrum centroid) of the original's
+// in the reference's Grain (for the last 5, taken in its units too): SeGrain's noise is weaker and finer for the same
+// values. The intensities are about 1.21 times the original ones above 2 pixels and 1.08 times below (where that node
+// computes one octave), and the mapped sizes 1 to 9 % larger. Sizes below 0.7 pixel are not mapped (their grain is
+// finer than the pixel grid, which sets its spectrum), nor are the sizes near 1 pixel whose spectrum can't be matched
+// (Kodak GT5274's blue, 5219's red, 5201's green and blue, 5213's green and blue, 5245's green): only their
+// intensities are mapped. The irregularities are not mapped. Re-run the script if the noise changes.
+static const PresetStruct gPresets[NUMPRESETS] = {
+    { /*red_size*/ 3.39, /*green_size*/ 2.98, /*blue_size*/ 2.57, /*red_i*/ 0.60, /*green_i*/ 0.60, /*blue_i*/ 0.60, /*red_m*/ 0.510, /*green_m*/ 0.557, /*blue_m*/ 1.033, /*label*/ "Kodak 5248", /* hint*/ nullptr },
+    { /*red_size*/ 2.73, /*green_size*/ 2.66, /*blue_size*/ 2.47, /*red_i*/ 1.00, /*green_i*/ 0.76, /*blue_i*/ 0.65, /*red_m*/ 0.449, /*green_m*/ 0.728, /*blue_m*/ 1.998, /*label*/ "Kodak 5279", /* hint*/ nullptr },
+    { /*red_size*/ 1.99, /*green_size*/ 2.66, /*blue_size*/ 2.49, /*red_i*/ 1.00, /*green_i*/ 0.76, /*blue_i*/ 0.79, /*red_m*/ 0.445, /*green_m*/ 0.728, /*blue_m*/ 2.181, /*label*/ "Kodak FX214", /* hint*/ nullptr },
+    { /*red_size*/ 0.04, /*green_size*/ 0.10, /*blue_size*/ 0.90, /*red_i*/ 0.90, /*green_i*/ 0.76, /*blue_i*/ 0.81, /*red_m*/ 0.532, /*green_m*/ 0.542, /*blue_m*/ 1.679, /*label*/ "Kodak GT5274", /* hint*/ nullptr },
+    { /*red_size*/ 0.23, /*green_size*/ 1.24, /*blue_size*/ 1.46, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.60, /*red_m*/ 0.521, /*green_m*/ 0.456, /*blue_m*/ 0.944, /*label*/ "Kodak 5217", /* hint*/ nullptr },
+    { /*red_size*/ 0.10, /*green_size*/ 1.68, /*blue_size*/ 2.08, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.73, /*red_m*/ 0.412, /*green_m*/ 0.184, /*blue_m*/ 0.944, /*label*/ "Kodak 5218", /* hint*/ nullptr },
+    { /*red_size*/ 1.20, /*green_size*/ 1.46, /*blue_size*/ 1.34, /*red_i*/ 1.20, /*green_i*/ 0.60, /*blue_i*/ 0.90, /*red_m*/ 0.401, /*green_m*/ 0.336, /*blue_m*/ 0.921, /*label*/ "Kodak 5219", /* hint*/ nullptr },
+    { /*red_size*/ 0.10, /*green_size*/ 1.00, /*blue_size*/ 1.00, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.73, /*red_m*/ 0.217, /*green_m*/ 0.260, /*blue_m*/ 0.509, /*label*/ "Kodak 5201", /* hint*/ nullptr },
+    { /*red_size*/ 0.60, /*green_size*/ 0.80, /*blue_size*/ 1.00, /*red_i*/ 0.70, /*green_i*/ 1.00, /*blue_i*/ 0.30, /*red_m*/ 0.368, /*green_m*/ 0.412, /*blue_m*/ 0.922, /*label*/ "Kodak 5213", /* hint*/ "Combine with Blur(R,size=1), Blur(G,size=1), Blur(B,size=1.1)" },
+    { /*red_size*/ 1.57, /*green_size*/ 1.00, /*blue_size*/ 1.31, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 3.43, /*red_m*/ 0.087, /*green_m*/ 0.130, /*blue_m*/ 0.348, /*label*/ "Kodak 5245", /* hint*/ "Combine with Blur(G,size=1.2), Blur(B,size=1.15)" },
+    { /*red_size*/ 1.83, /*green_size*/ 1.83, /*blue_size*/ 1.83, /*red_i*/ 0.30, /*green_i*/ 0.30, /*blue_i*/ 0.30, /*red_m*/ 0.163, /*green_m*/ 0.162, /*blue_m*/ 0.163, /*label*/ "Digital Noise", /* hint*/ nullptr },
 };
 
 #define kParamGroupSize "grainSize"
@@ -171,36 +218,34 @@ static struct PresetStruct gPresets[NUMPRESETS] = {
 #define kParamSizeRed "grainSizeRed"
 #define kParamSizeRedLabel "Red"
 #define kParamSizeRedHint "Red grain size (in pixels)."
-#define kParamSizeRedDefault (gPresets[0].red_size)
+#define kParamSizeRedHint2D "Red grain size, its width and height (in pixels)."
 
 #define kParamSizeGreen "grainSizeGreen"
 #define kParamSizeGreenLabel "Green"
 #define kParamSizeGreenHint "Green grain size (in pixels)."
-#define kParamSizeGreenDefault (gPresets[0].green_size)
+#define kParamSizeGreenHint2D "Green grain size, its width and height (in pixels)."
 
 #define kParamSizeBlue "grainSizeBlue"
 #define kParamSizeBlueLabel "Blue"
 #define kParamSizeBlueHint "Blue grain size (in pixels)."
-#define kParamSizeBlueDefault (gPresets[0].blue_size)
+#define kParamSizeBlueHint2D "Blue grain size, its width and height (in pixels)."
 
 #define kParamGroupIrregularity "grainIrregularity"
 #define kParamGroupIrregularityLabel "Irregularity"
 #define kParamGroupIrregularityHint "Grain irregularity."
+#define kParamGroupIrregularityHint2 "Grain irregularity: the plane of the noise is turned by 45 degrees times the irregularity about its x and y axes. At even values (0, 2...), it is parallel to the planes of the noise lattice, which shows the lattice: avoid these values."
 
 #define kParamIrregularityRed "grainIrregularityRed"
 #define kParamIrregularityRedLabel "Red"
 #define kParamIrregularityRedHint "Red grain irregularity."
-#define kParamIrregularityRedDefault (gPresets[0].red_i)
 
 #define kParamIrregularityGreen "grainIrregularityGreen"
 #define kParamIrregularityGreenLabel "Green"
 #define kParamIrregularityGreenHint "Green grain irregularity."
-#define kParamIrregularityGreenDefault (gPresets[0].green_i)
 
 #define kParamIrregularityBlue "grainIrregularityBlue"
 #define kParamIrregularityBlueLabel "Blue"
 #define kParamIrregularityBlueHint "Blue grain irregularity."
-#define kParamIrregularityBlueDefault (gPresets[0].blue_i)
 
 #define kParamGroupIntensity "grainIntensity"
 #define kParamGroupIntensityLabel "Intensity"
@@ -209,17 +254,14 @@ static struct PresetStruct gPresets[NUMPRESETS] = {
 #define kParamIntensityRed "grainIntensityRed"
 #define kParamIntensityRedLabel "Red"
 #define kParamIntensityRedHint "Amount of red grain to add to a white pixel."
-#define kParamIntensityRedDefault (gPresets[0].red_m)
 
 #define kParamIntensityGreen "grainIntensityGreen"
 #define kParamIntensityGreenLabel "Green"
 #define kParamIntensityGreenHint "Amount of green grain to add to a white pixel."
-#define kParamIntensityGreenDefault (gPresets[0].green_m)
 
 #define kParamIntensityBlue "grainIntensityBlue"
 #define kParamIntensityBlueLabel "Blue"
 #define kParamIntensityBlueHint "Amount of blue grain to add to a white pixel."
-#define kParamIntensityBlueDefault (gPresets[0].blue_m)
 
 #define kParamColorCorr "colorCorr"
 #define kParamColorCorrLabel "Correlation"
@@ -236,7 +278,29 @@ static struct PresetStruct gPresets[NUMPRESETS] = {
 #define kParamIntensityMinimumHint "Minimum black level."
 #define kParamIntensityMinimumDefault 0., 0., 0.
 
+#define kParamMaskGrain "maskGrain"
+#define kParamMaskGrainLabel "Apply Only Through Alpha"
+#define kParamMaskGrainHint "Weight the grain by the Source's alpha, clamped to [0, 1]: no grain where the alpha is 0. A Source without alpha (RGB) is opaque; where there is no Source pixel (outside the Source, or without a Source), the alpha is 0. The Mask input and Mix apply on top of it."
+
+#define kParamMaskGrainInvert "maskGrainInvert"
+#define kParamMaskGrainInvertLabel "Invert Alpha"
+#define kParamMaskGrainInvertHint "With Apply Only Through Alpha, weight the grain by one minus the Source's alpha (clamped to [0, 1]) instead."
+
 static bool gHostIsNatron = false;
+
+// The version of the grain: version 1 (obsolete) keeps its transform and its sampling at the pixel centres
+enum class GrainVersionEnum {
+    eGrainVersion1,
+    eGrainVersion2,
+};
+
+// The weight of the grain (version 2): 1, the Source's alpha (Apply Only Through Alpha), or one minus it (Invert
+// Alpha), the alpha clamped to [0, 1]
+enum class AlphaMaskEnum {
+    eAlphaMaskNone,
+    eAlphaMaskAlpha,
+    eAlphaMaskInverted,
+};
 
 class SeGrainProcessorBase
     : public ImageProcessor {
@@ -256,6 +320,8 @@ protected:
     double _colorCorr;
     double _black[3];
     double _minimum[3];
+    AlphaMaskEnum _alphaMask; // the weight of the grain
+    bool _pixelCentres; // sample the noise at the pixel centres (version 1), else at the pixel (x, y)
     Matrix3x3 _invtransform[3];
 
 public:
@@ -272,6 +338,8 @@ public:
         , _time(args.time)
         , _seed(0.)
         , _colorCorr(0.)
+        , _alphaMask(AlphaMaskEnum::eAlphaMaskNone)
+        , _pixelCentres(false)
     {
     }
 
@@ -288,41 +356,63 @@ public:
 
     void doMasking(bool v) { _doMasking = v; }
 
+    // size[c] is the width and height of the grain of channel c (in pixels at render scale 1). Version 1 samples
+    // its noise at the pixel centres, at rotY * rotX * (x / size, y / size, z) where rotY is a permuted rotation
+    // (Pi Ry(-a), Pi the permutation (x, y, z) -> (y, z, x)), and has no alpha mask. Version 2 samples it at the
+    // pixel (x, y), at Rx(-a) Ry(-a) (x / width, y / height, z), with the reference's Grain's knob values: its
+    // Grain2.gizmo (shipped in readable form) sets size {width height}, xrotate = yrotate = 45 * irregularity and
+    // zoffset = frame + (1 + c) * seed + irregularity / 2. The order of the rotations and the sampling at the pixel
+    // were measured on its renders (tests/nuke/grain_probe.py): moving zoffset by one lattice period (16) along the
+    // z axis of Rx(-a) Ry(-a) shifts its image by whole pixels (correlation 1, about 0 for the other orders), and at
+    // irregularity 0, size 4 and an integer zoffset, its grain is 0 at the pixels (4i, 4j), the lattice points.
     void setValues(double mix,
                    double seed,
                    bool staticSeed,
-                   double size[3],
-                   double irregularity[3],
-                   double intensity[3],
+                   const double size[3][2],
+                   const double irregularity[3],
+                   const double intensity[3],
                    double colorCorr,
-                   double black[3],
-                   double minimum[3])
+                   const double black[3],
+                   const double minimum[3],
+                   AlphaMaskEnum alphaMask,
+                   GrainVersionEnum version)
     {
+        const bool legacy = (version == GrainVersionEnum::eGrainVersion1);
         _mix = mix;
         // set plugin parameter values
         _seed = seed;
         _colorCorr = colorCorr;
+        _alphaMask = alphaMask;
+        _pixelCentres = legacy;
         for (int c = 0; c < 3; ++c) {
-            //_size[c] = size[c];
-            //_irregularity[c] = irregularity[c];
             _intensity[c] = intensity[c];
             _black[c] = black[c];
             _minimum[c] = minimum[c];
 
             // the y axis is scaled by the y render scale (it was the x render scale)
-            Matrix3x3 sizeMat(1. / _renderScale.x / (std::max)(size[c], kSizeMin), 0., 0.,
-                              0., 1. / _renderScale.y / (std::max)(size[c], kSizeMin), 0.,
+            Matrix3x3 sizeMat(1. / _renderScale.x / (std::max)(size[c][0], kSizeMin), 0., 0.,
+                              0., 1. / _renderScale.y / (std::max)(size[c][1], kSizeMin), 0.,
                               0., 0., (staticSeed ? 0. : _time) + (1 + c) * seed + irregularity[c] / 2.);
             double rads = irregularity[c] * 45. * OFXS_PI / 180.;
             double ca = std::cos(rads);
             double sa = std::sin(rads);
+            // Rx(-a)
             Matrix3x3 rotX(1, 0, 0,
                            0, ca, sa,
                            0, -sa, ca);
-            Matrix3x3 rotY(0, 1, 0,
-                           sa, 0, ca,
-                           ca, 0, -sa);
-            _invtransform[c] = rotY * rotX * sizeMat;
+            if (legacy) {
+                // Pi Ry(-a) (version 1)
+                Matrix3x3 rotY(0, 1, 0,
+                               sa, 0, ca,
+                               ca, 0, -sa);
+                _invtransform[c] = rotY * rotX * sizeMat;
+            } else {
+                // Ry(-a)
+                Matrix3x3 rotY(ca, 0, -sa,
+                               0, 1, 0,
+                               sa, 0, ca);
+                _invtransform[c] = rotX * rotY * sizeMat;
+            }
         }
     }
 };
@@ -347,6 +437,7 @@ public:
         const int octaves = 2;
         const double lacunarity = 2.;
         const double gain = 0.5;
+        const double offset = _pixelCentres ? 0.5 : 0.;
         float unpPix[4];
 
         for (int y = procWindow.y1; y < procWindow.y2; y++) {
@@ -356,7 +447,7 @@ public:
 
             PIX* dstPix = (PIX*)_dstImg->getPixelAddress(procWindow.x1, y);
             for (int x = procWindow.x1; x < procWindow.x2; x++) {
-                Point3D p(x + 0.5, y + 0.5, 1);
+                Point3D p(x + offset, y + offset, 1);
                 const PIX* srcPix = (const PIX*)(_srcImg ? _srcImg->getPixelAddress(x, y) : 0);
                 ofxsToRGBA<PIX, nComponents, maxValue>(srcPix, unpPix);
 
@@ -377,8 +468,18 @@ public:
                         result[c] = result[c] * (1. - _colorCorr) + l * _colorCorr;
                     }
                 }
+                // the weight of the grain: the Source's alpha, clamped to [0, 1] (an image without alpha is opaque, a
+                // missing Source pixel transparent)
+                double weight = 1.;
+                if (_alphaMask != AlphaMaskEnum::eAlphaMaskNone) {
+                    const double alpha = !srcPix ? 0. : (nComponents == 4) ? (std::max)(0., (std::min)((double)unpPix[3], 1.)) : 1.;
+                    weight = (_alphaMask == AlphaMaskEnum::eAlphaMaskInverted) ? 1. - alpha : alpha;
+                }
                 for (int c = 0; c < 3; ++c) {
-                    unpPix[c] = (std::max)(_minimum[c], unpPix[c] + result[c] * (unpPix[c] * _intensity[c] + _black[c]));
+                    const double grained = (std::max)(_minimum[c], unpPix[c] + result[c] * (unpPix[c] * _intensity[c] + _black[c]));
+                    // at weight 1 (always in version 1), the grained value as it is: v + weight * (grained - v)
+                    // would round differently, and change version 1's output
+                    unpPix[c] = (weight == 1.) ? (float)grained : (float)(unpPix[c] + weight * (grained - unpPix[c]));
                 }
                 ofxsMaskMixPix<PIX, nComponents, maxValue, true>(unpPix, x, y, srcPix, _doMasking, _maskImg, (float)_mix, _maskInvert, dstPix, /*maskFringe=*/false, _maskClamp);
                 dstPix += nComponents;
@@ -393,7 +494,7 @@ class SeGrainPlugin
     : public ImageEffect {
 public:
     /** @brief ctor */
-    SeGrainPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp)
+    SeGrainPlugin(OfxImageEffectHandle handle, unsigned int majorVersion)
         : ImageEffect(handle)
         , _dstClip(NULL)
         , _srcClip(NULL)
@@ -401,7 +502,9 @@ public:
         , _mix(NULL)
         , _maskApply(NULL)
         , _maskInvert(NULL)
-        , _maskClamp(maskClamp)
+        , _maskClamp(ofxsMaskClampFromMajor(majorVersion, kPluginVersionMajorMaskClamp))
+        , _legacy(majorVersion < 2)
+        , _presetTable(majorVersion < 2 ? gReferenceGrainPresets : gPresets)
     {
 
         _dstClip = fetchClip(kOfxImageEffectOutputClipName);
@@ -422,9 +525,16 @@ public:
         _staticSeed = fetchBooleanParam(kParamStaticSeed);
         _presets = fetchChoiceParam(kParamPresets);
         _sizeAll = fetchDoubleParam(kParamSizeAll);
-        _size[0] = fetchDoubleParam(kParamSizeRed);
-        _size[1] = fetchDoubleParam(kParamSizeGreen);
-        _size[2] = fetchDoubleParam(kParamSizeBlue);
+        const char* const sizeNames[3] = { kParamSizeRed, kParamSizeGreen, kParamSizeBlue };
+        for (int c = 0; c < 3; ++c) {
+            // version 1: one size; version 2: the width and height
+            _size[c] = _legacy ? fetchDoubleParam(sizeNames[c]) : nullptr;
+            _size2D[c] = _legacy ? nullptr : fetchDouble2DParam(sizeNames[c]);
+        }
+        _maskGrain = _legacy ? nullptr : fetchBooleanParam(kParamMaskGrain);
+        _maskGrainInvert = _legacy ? nullptr : fetchBooleanParam(kParamMaskGrainInvert);
+        assert(_legacy || (_maskGrain && _maskGrainInvert && _size2D[0] && _size2D[1] && _size2D[2]));
+        assert(!_legacy || (_size[0] && _size[1] && _size[2]));
         _irregularity[0] = fetchDoubleParam(kParamIrregularityRed);
         _irregularity[1] = fetchDoubleParam(kParamIrregularityGreen);
         _irregularity[2] = fetchDoubleParam(kParamIrregularityBlue);
@@ -434,7 +544,7 @@ public:
         _colorCorr = fetchDoubleParam(kParamColorCorr);
         _intensityBlack = fetchRGBParam(kParamIntensityBlack);
         _intensityMinimum = fetchRGBParam(kParamIntensityMinimum);
-        assert(_seed && _staticSeed && _presets && _sizeAll && _size[0] && _size[1] && _size[2] && _irregularity[0] && _irregularity[1] && _irregularity[2] && _intensity[0] && _intensity[1] && _intensity[2] && _colorCorr && _intensityBlack && _intensityMinimum);
+        assert(_seed && _staticSeed && _presets && _sizeAll && _irregularity[0] && _irregularity[1] && _irregularity[2] && _intensity[0] && _intensity[1] && _intensity[2] && _colorCorr && _intensityBlack && _intensityMinimum);
         _sublabel = fetchStringParam(kNatronOfxParamStringSublabelName);
         assert(_sublabel);
 
@@ -443,7 +553,7 @@ public:
         if ((preset < 0) || (preset >= NUMPRESETS)) {
             _sublabel->setValue("");
         } else {
-            _sublabel->setValue(gPresets[preset].label);
+            _sublabel->setValue(_presetTable[preset].label);
         }
     }
 
@@ -483,11 +593,16 @@ private:
     BooleanParam* _maskApply;
     BooleanParam* _maskInvert;
     const MaskClampEnum _maskClamp; // eMaskClampNone in version 1
+    const bool _legacy; // version 1: one size per channel, the version 1 transform, no alpha mask
+    const PresetStruct* const _presetTable; // the presets of this version
     DoubleParam* _seed;
     BooleanParam* _staticSeed;
     ChoiceParam* _presets;
     DoubleParam* _sizeAll;
-    DoubleParam* _size[3];
+    DoubleParam* _size[3]; // version 1
+    Double2DParam* _size2D[3]; // version 2
+    BooleanParam* _maskGrain; // version 2
+    BooleanParam* _maskGrainInvert; // version 2
     DoubleParam* _irregularity[3];
     DoubleParam* _intensity[3];
     DoubleParam* _colorCorr;
@@ -552,11 +667,17 @@ SeGrainPlugin::setupAndProcess(SeGrainProcessorBase& processor,
     double seed = _seed->getValueAtTime(time);
     bool staticSeed = _staticSeed->getValueAtTime(time);
     double sizeAll = _sizeAll->getValueAtTime(time);
-    double size[3];
+    double size[3][2];
     double irregularity[3];
     double intensity[3];
     for (int c = 0; c < 3; ++c) {
-        size[c] = _size[c]->getValueAtTime(time) * sizeAll;
+        if (_legacy) {
+            size[c][0] = size[c][1] = _size[c]->getValueAtTime(time) * sizeAll;
+        } else {
+            _size2D[c]->getValueAtTime(time, size[c][0], size[c][1]);
+            size[c][0] *= sizeAll;
+            size[c][1] *= sizeAll;
+        }
         irregularity[c] = _irregularity[c]->getValueAtTime(time);
         intensity[c] = _intensity[c]->getValueAtTime(time);
     }
@@ -567,7 +688,13 @@ SeGrainPlugin::setupAndProcess(SeGrainProcessorBase& processor,
     double minimum[3];
     _intensityMinimum->getValueAtTime(time, minimum[0], minimum[1], minimum[2]);
 
-    processor.setValues(mix, seed, staticSeed, size, irregularity, intensity, colorCorr, black, minimum);
+    AlphaMaskEnum alphaMask = AlphaMaskEnum::eAlphaMaskNone;
+    if (!_legacy && _maskGrain->getValueAtTime(time)) {
+        alphaMask = _maskGrainInvert->getValueAtTime(time) ? AlphaMaskEnum::eAlphaMaskInverted : AlphaMaskEnum::eAlphaMaskAlpha;
+    }
+
+    processor.setValues(mix, seed, staticSeed, size, irregularity, intensity, colorCorr, black, minimum, alphaMask,
+                        _legacy ? GrainVersionEnum::eGrainVersion1 : GrainVersionEnum::eGrainVersion2);
     processor.process();
 } // SeGrainPlugin::setupAndProcess
 
@@ -692,17 +819,24 @@ SeGrainPlugin::changedParam(const InstanceChangedArgs& args,
         if ((preset < 0) || (preset >= NUMPRESETS)) {
             _sublabel->setValue("");
         } else {
-            _sublabel->setValue(gPresets[preset].label);
+            const PresetStruct& p = _presetTable[preset];
+            _sublabel->setValue(p.label);
             _sizeAll->setValue(1.);
-            _size[0]->setValue(gPresets[preset].red_size);
-            _size[1]->setValue(gPresets[preset].green_size);
-            _size[2]->setValue(gPresets[preset].blue_size);
-            _irregularity[0]->setValue(gPresets[preset].red_i);
-            _irregularity[1]->setValue(gPresets[preset].green_i);
-            _irregularity[2]->setValue(gPresets[preset].blue_i);
-            _intensity[0]->setValue(gPresets[preset].red_m);
-            _intensity[1]->setValue(gPresets[preset].green_m);
-            _intensity[2]->setValue(gPresets[preset].blue_m);
+            const double sizes[3] = { p.red_size, p.green_size, p.blue_size };
+            for (int c = 0; c < 3; ++c) {
+                if (_legacy) {
+                    _size[c]->setValue(sizes[c]);
+                } else {
+                    // a preset sets the width and the height to its size
+                    _size2D[c]->setValue(sizes[c], sizes[c]);
+                }
+            }
+            _irregularity[0]->setValue(p.red_i);
+            _irregularity[1]->setValue(p.green_i);
+            _irregularity[2]->setValue(p.blue_i);
+            _intensity[0]->setValue(p.red_m);
+            _intensity[1]->setValue(p.green_m);
+            _intensity[2]->setValue(p.blue_m);
             _colorCorr->setValue(0.);
             _intensityBlack->setValue(0., 0., 0.);
             _intensityMinimum->setValue(0., 0., 0.);
@@ -721,7 +855,7 @@ SeGrainPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
     //  basic labels
     desc.setLabel(kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
-    desc.setPluginDescription(kPluginDescription);
+    desc.setPluginDescription(majorVersion < 2 ? kPluginDescriptionV1 : kPluginDescription);
 
     desc.addSupportedContext(eContextFilter);
     desc.addSupportedContext(eContextGeneral);
@@ -812,12 +946,16 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
         }
     }
 
+    // version 1 has the original presets and ranges, version 2 the mapped presets, whose intensities and
+    // irregularities may be above 1 (as some of the original presets): the ranges are only display ranges
+    const bool legacy = (majorVersion < 2);
+    const PresetStruct* const presets = legacy ? gReferenceGrainPresets : gPresets;
     {
         ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamPresets);
         param->setLabel(kParamPresetsLabel);
         param->setHint(kParamPresetsHint);
         for (int i = 0; i < NUMPRESETS; ++i) {
-            param->appendOption(gPresets[i].label, gPresets[i].hint ? gPresets[i].hint : "");
+            param->appendOption(presets[i].label, presets[i].hint ? presets[i].hint : "");
         }
         param->appendOption(kParamPresetsOptionOther);
         param->setDefault(0);
@@ -826,6 +964,10 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
         }
     }
 
+    const PresetStruct& defaults = presets[0];
+    const double sizeDefaults[3] = { defaults.red_size, defaults.green_size, defaults.blue_size };
+    const double irregularityDefaults[3] = { defaults.red_i, defaults.green_i, defaults.blue_i };
+    const double intensityDefaults[3] = { defaults.red_m, defaults.green_m, defaults.blue_m };
     {
         GroupParamDescriptor* group = desc.defineGroupParam(kParamGroupSize);
         if (group) {
@@ -849,46 +991,35 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
                 page->addChild(*param);
             }
         }
-        {
-            DoubleParamDescriptor* param = desc.defineDoubleParam(kParamSizeRed);
-            param->setLabel(kParamSizeRedLabel);
-            param->setHint(kParamSizeRedHint);
-            param->setRange(0., DBL_MAX);
-            param->setDisplayRange(0., 100.);
-            param->setDefault(kParamSizeRedDefault);
+        const char* const names[3] = { kParamSizeRed, kParamSizeGreen, kParamSizeBlue };
+        const char* const labels[3] = { kParamSizeRedLabel, kParamSizeGreenLabel, kParamSizeBlueLabel };
+        const char* const hints[3] = { kParamSizeRedHint, kParamSizeGreenHint, kParamSizeBlueHint };
+        const char* const hints2D[3] = { kParamSizeRedHint2D, kParamSizeGreenHint2D, kParamSizeBlueHint2D };
+        for (int c = 0; c < 3; ++c) {
+            ParamDescriptor* desc1 = nullptr;
+            if (legacy) {
+                DoubleParamDescriptor* param = desc.defineDoubleParam(names[c]);
+                param->setHint(hints[c]);
+                param->setRange(0., DBL_MAX);
+                param->setDisplayRange(0., 100.);
+                param->setDefault(sizeDefaults[c]);
+                desc1 = param;
+            } else {
+                // the width and the height, as the reference's size knobs
+                Double2DParamDescriptor* param = desc.defineDouble2DParam(names[c]);
+                param->setHint(hints2D[c]);
+                param->setDimensionLabels("w", "h");
+                param->setRange(0., 0., DBL_MAX, DBL_MAX);
+                param->setDisplayRange(0., 0., 100., 100.);
+                param->setDefault(sizeDefaults[c], sizeDefaults[c]);
+                desc1 = param;
+            }
+            desc1->setLabel(labels[c]);
             if (group) {
-                param->setParent(*group);
+                desc1->setParent(*group);
             }
             if (page) {
-                page->addChild(*param);
-            }
-        }
-        {
-            DoubleParamDescriptor* param = desc.defineDoubleParam(kParamSizeGreen);
-            param->setLabel(kParamSizeGreenLabel);
-            param->setHint(kParamSizeGreenHint);
-            param->setRange(0., DBL_MAX);
-            param->setDisplayRange(0., 100.);
-            param->setDefault(kParamSizeGreenDefault);
-            if (group) {
-                param->setParent(*group);
-            }
-            if (page) {
-                page->addChild(*param);
-            }
-        }
-        {
-            DoubleParamDescriptor* param = desc.defineDoubleParam(kParamSizeBlue);
-            param->setLabel(kParamSizeBlueLabel);
-            param->setHint(kParamSizeBlueHint);
-            param->setRange(0., DBL_MAX);
-            param->setDisplayRange(0., 100.);
-            param->setDefault(kParamSizeBlueDefault);
-            if (group) {
-                param->setParent(*group);
-            }
-            if (page) {
-                page->addChild(*param);
+                page->addChild(*desc1);
             }
         }
 
@@ -901,43 +1032,18 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
         GroupParamDescriptor* group = desc.defineGroupParam(kParamGroupIrregularity);
         if (group) {
             group->setLabel(kParamGroupIrregularityLabel);
-            group->setHint(kParamGroupIrregularityHint);
+            group->setHint(legacy ? kParamGroupIrregularityHint : kParamGroupIrregularityHint2);
             group->setOpen(true);
         }
-        {
-            DoubleParamDescriptor* param = desc.defineDoubleParam(kParamIrregularityRed);
-            param->setLabel(kParamIrregularityRedLabel);
-            param->setHint(kParamIrregularityRedHint);
-            param->setDefault(kParamIrregularityRedDefault);
-            param->setRange(0., 1.);
-            param->setDisplayRange(0., 1.);
-            if (group) {
-                param->setParent(*group);
-            }
-            if (page) {
-                page->addChild(*param);
-            }
-        }
-        {
-            DoubleParamDescriptor* param = desc.defineDoubleParam(kParamIrregularityGreen);
-            param->setLabel(kParamIrregularityGreenLabel);
-            param->setHint(kParamIrregularityGreenHint);
-            param->setDefault(kParamIrregularityGreenDefault);
-            param->setRange(0., 1.);
-            param->setDisplayRange(0., 1.);
-            if (group) {
-                param->setParent(*group);
-            }
-            if (page) {
-                page->addChild(*param);
-            }
-        }
-        {
-            DoubleParamDescriptor* param = desc.defineDoubleParam(kParamIrregularityBlue);
-            param->setLabel(kParamIrregularityBlueLabel);
-            param->setHint(kParamIrregularityBlueHint);
-            param->setDefault(kParamIrregularityBlueDefault);
-            param->setRange(0., 1.);
+        const char* const names[3] = { kParamIrregularityRed, kParamIrregularityGreen, kParamIrregularityBlue };
+        const char* const labels[3] = { kParamIrregularityRedLabel, kParamIrregularityGreenLabel, kParamIrregularityBlueLabel };
+        const char* const hints[3] = { kParamIrregularityRedHint, kParamIrregularityGreenHint, kParamIrregularityBlueHint };
+        for (int c = 0; c < 3; ++c) {
+            DoubleParamDescriptor* param = desc.defineDoubleParam(names[c]);
+            param->setLabel(labels[c]);
+            param->setHint(hints[c]);
+            param->setDefault(irregularityDefaults[c]);
+            param->setRange(0., legacy ? 1. : DBL_MAX);
             param->setDisplayRange(0., 1.);
             if (group) {
                 param->setParent(*group);
@@ -959,40 +1065,15 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
             group->setHint(kParamGroupIntensityHint);
             group->setOpen(true);
         }
-        {
-            DoubleParamDescriptor* param = desc.defineDoubleParam(kParamIntensityRed);
-            param->setLabel(kParamIntensityRedLabel);
-            param->setHint(kParamIntensityRedHint);
-            param->setDefault(kParamIntensityRedDefault);
-            param->setRange(0., 1.);
-            param->setDisplayRange(0., 1.);
-            if (group) {
-                param->setParent(*group);
-            }
-            if (page) {
-                page->addChild(*param);
-            }
-        }
-        {
-            DoubleParamDescriptor* param = desc.defineDoubleParam(kParamIntensityGreen);
-            param->setLabel(kParamIntensityGreenLabel);
-            param->setHint(kParamIntensityGreenHint);
-            param->setDefault(kParamIntensityGreenDefault);
-            param->setRange(0., 1.);
-            param->setDisplayRange(0., 1.);
-            if (group) {
-                param->setParent(*group);
-            }
-            if (page) {
-                page->addChild(*param);
-            }
-        }
-        {
-            DoubleParamDescriptor* param = desc.defineDoubleParam(kParamIntensityBlue);
-            param->setLabel(kParamIntensityBlueLabel);
-            param->setHint(kParamIntensityBlueHint);
-            param->setDefault(kParamIntensityBlueDefault);
-            param->setRange(0., 1.);
+        const char* const names[3] = { kParamIntensityRed, kParamIntensityGreen, kParamIntensityBlue };
+        const char* const labels[3] = { kParamIntensityRedLabel, kParamIntensityGreenLabel, kParamIntensityBlueLabel };
+        const char* const hints[3] = { kParamIntensityRedHint, kParamIntensityGreenHint, kParamIntensityBlueHint };
+        for (int c = 0; c < 3; ++c) {
+            DoubleParamDescriptor* param = desc.defineDoubleParam(names[c]);
+            param->setLabel(labels[c]);
+            param->setHint(hints[c]);
+            param->setDefault(intensityDefaults[c]);
+            param->setRange(0., legacy ? 1. : DBL_MAX);
             param->setDisplayRange(0., 1.);
             if (group) {
                 param->setParent(*group);
@@ -1047,6 +1128,28 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
         }
     }
 
+    if (!legacy) {
+        {
+            BooleanParamDescriptor* param = desc.defineBooleanParam(kParamMaskGrain);
+            param->setLabel(kParamMaskGrainLabel);
+            param->setHint(kParamMaskGrainHint);
+            param->setDefault(true); // as the reference's Grain
+            param->setLayoutHint(eLayoutHintNoNewLine, 1);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            BooleanParamDescriptor* param = desc.defineBooleanParam(kParamMaskGrainInvert);
+            param->setLabel(kParamMaskGrainInvertLabel);
+            param->setHint(kParamMaskGrainInvertHint);
+            param->setDefault(false);
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+    }
+
     ofxsMaskMixDescribeParams(desc, page);
 
     // sublabel
@@ -1055,7 +1158,7 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
         param->setIsSecretAndDisabled(true); // always secret
         param->setIsPersistent(false);
         param->setEvaluateOnChange(false);
-        param->setDefault(gPresets[0].label);
+        param->setDefault(presets[0].label);
         if (page) {
             page->addChild(*param);
         }
@@ -1069,7 +1172,7 @@ ImageEffect*
 SeGrainPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
                                                    ContextEnum /*context*/)
 {
-    return new SeGrainPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp));
+    return new SeGrainPlugin(handle, this->getMajorVersion());
 }
 
 static SeGrainPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);
