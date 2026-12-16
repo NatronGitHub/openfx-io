@@ -43,14 +43,19 @@ pixel grid, so its centroid can't be measured (it is the grid's), and only
 their intensity is mapped. So are the sizes whose centroid the search can't
 match within CENTROID_TOLERANCE: around 1 pixel, where the reference
 computes one octave and SeGrain two, SeGrain's centroid (its second
-octave, aliased) stays above the reference's at every size.
+octave, aliased) is largest at a size of about 1 pixel, where it hardly
+changes with the size: the search's fixed-point step, which assumes a
+centroid inversely proportional to the size, moves the size by only 2 to
+4 % a step there, and stalls within ITERATIONS; and some of the reference's
+centroids there (Kodak 5219's red, 5213's blue) are above SeGrain's
+largest, so that no size matches them.
 
 Usage (from the repository root):
     python3 tools/segrain_presets.py [--tables DIR/SeNoiseTables.h]
         [--cases]
 prints the mapped presets as the rows of SeGrain.cpp's gPresets table,
 then, with --cases, the mapped sizes and intensity factors of the parity
-tests' cases, the presets among them (CASE_PRESETS) then the others, as
+tests' cases, the presets (each preset is a case) then the others, as
 the lines of tests/nuke/grain_cases.py's _MAPPED.
 It needs numpy, and takes a few minutes.
 """
@@ -93,8 +98,6 @@ CASES = (
     ("irregularity 0", PRESETS[0][1], (0., 0., 0.), PRESETS[0][3]),
     ("irregularity 2", PRESETS[0][1], (2., 2., 2.), PRESETS[0][3]),
 )
-# The presets that the parity tests' cases use (tests/nuke/grain_cases.py)
-CASE_PRESETS = ("Kodak 5248", "Kodak 5279", "Kodak GT5274")
 SEEDS = (134., 7., 31., 1000.)  # the parity tests' seeds (grain.py)
 FRAME = 1.
 WIDTH = HEIGHT = 512  # the measured image, in pixels
@@ -324,7 +327,7 @@ def _tables_path(arg):
 
 def _mapped_line(name, mapped, factors):
     """A line of grain_cases.py's _MAPPED: name: ((sizes), (factors))."""
-    return "    %r: ((%s), (%s))," % (
+    return '    "%s": ((%s), (%s)),' % (
         name, ", ".join("%.2f" % v for v in mapped),
         ", ".join("%.4f" % f for f in factors))
 
@@ -351,10 +354,9 @@ def main():
                   + ["%.2f" % i for i in irregularities]
                   + ["%.3f" % (m * f) for m, f in zip(intensities, factors)])
         rows.append((name, values, '"%s"' % hint[0] if hint else "nullptr"))
-        if name in CASE_PRESETS:
-            # the sizes as gPresets rounds them
-            case_lines.append(_mapped_line(
-                name, [float("%.2f" % s) for s in mapped], factors))
+        # the sizes as gPresets rounds them
+        case_lines.append(_mapped_line(
+            name, [float("%.2f" % s) for s in mapped], factors))
     keys = ("red_size", "green_size", "blue_size", "red_i", "green_i",
             "blue_i", "red_m", "green_m", "blue_m")
     for name, values, hint in rows:

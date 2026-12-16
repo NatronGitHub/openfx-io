@@ -210,8 +210,10 @@ def run_segrain(hostdemo, plugin_path, case, level, seed, case_dir):
 # The script of the reference: for each case, the Grain node with the case's
 # knobs, on a Constant of each level, at each seed, written by a Write node
 # (32-bit float OpenEXR). Its config is written into the script, so that it
-# takes no argument, and every case runs in the same three nodes (a
-# Non-Commercial session allows only 10 node objects).
+# takes no argument, and every case runs in the same three nodes: a
+# Non-Commercial session allows only 10 node objects, and a deleted node
+# still counts. Every case sets the same knobs (grain_cases._case()), so
+# none keeps the value of the case before.
 REFERENCE_SCRIPT = """\
 import nuke
 
@@ -219,20 +221,18 @@ cfg = %r
 nuke.addFormat("%%d %%d 1 GRAIN" %% (cfg["w"], cfg["h"]))
 nuke.root()["format"].setValue("GRAIN")
 constant = nuke.nodes.Constant(format="GRAIN")
+grain = nuke.nodes.Grain2(inputs=[constant])
 write = nuke.nodes.Write(file_type="exr", datatype="32 bit float", raw=True,
-                         channels="rgba")
+                         channels="rgba", inputs=[grain])
 for case in cfg["cases"]:
-    grain = nuke.nodes.Grain2(inputs=[constant])
     for knob, value in sorted(case["knobs"].items()):
         grain[knob].setValue(value)
-    write.setInput(0, grain)
     for level in case["levels"]:
         constant["color"].setValue([level, level, level, 1.])
         for seed in cfg["seeds"]:
             grain["seed"].setValue(seed)
             write["file"].setValue(case["files"] %% (level, seed))
             nuke.execute(write, 1, 1)
-    nuke.delete(grain)
 print("DONE")
 """
 
@@ -258,7 +258,11 @@ def run_reference(cases, work):
 
     Raises:
         harness.CaseError: the reference failed.
+        ValueError: the cases don't all set the same knobs.
     """
+    if len({frozenset(case["ref"]) for case in cases}) > 1:
+        raise ValueError("the cases set different knobs of the reference's"
+                         " Grain node, which they share")
     config = []
     for case in cases:
         files = os.path.join(_case_dir(case, work), "ref_%g_%g.exr")
