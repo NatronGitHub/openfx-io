@@ -817,7 +817,8 @@ testMaskMix(OfxPlugin* p,
         setOverrideDoubles(&ctx, "mix", { 1. });
         instanceChanged(p, inst, "mix");
         check(glSupported() == "true", "Mix 1 again: OpenGL render supported (got \"%s\")", glSupported().c_str());
-        // Mix 2, which the render clamps to 1 (eMixClamp; Mix has no hard range): no mix, the OpenGL render (#639)
+        // Mix 2, which a host that doesn't enforce Mix's hard range [0, 1] may give, and which the render clamps to 1
+        // (eMixClamp): no mix, the OpenGL render (#639)
         setOverrideDoubles(&ctx, "mix", { 2. });
         instanceChanged(p, inst, "mix");
         check(glSupported() == "true", "Mix 2 (rendered as 1): OpenGL render supported (got \"%s\")", glSupported().c_str());

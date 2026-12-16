@@ -36,6 +36,7 @@
 #include <algorithm> // std::min(), std::max()
 #include <cerrno>
 #include <cstdlib> // mkostemp (glibc)
+#include <iterator> // std::begin(), std::end()
 #include <memory>
 #include <stdio.h> // for snprintf & _snprintf
 #include <string>
@@ -53,6 +54,7 @@
 #endif // defined(_WIN32) || defined(__WIN32__) || defined(WIN32)
 
 #include "ofxsCopier.h"
+#include "ofxsTime.h" // ofxsTimeDomainUnionOfConnectedClips()
 
 #include "RunScriptOutput.h"
 
@@ -155,8 +157,13 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     kPluginDescriptionWindows
 
 #define kPluginIdentifier "fr.inria.openfx.RunScript"
+// History:
+// version 1.0: initial version
+// version 1.1: in the general context, the time domain is the union of the frame ranges of the connected inputs (1 to
+//      10, all optional; an input unlimited on one side makes it unlimited on that side); a host that follows the OFX
+//      spec made it infinite; with no input connected, the host decides (Natron#3010)
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 1 // Increment this when you have fixed a bug or made it faster.
 
 #define kSupportsTiles 0
 #define kSupportsMultiResolution 0
@@ -282,6 +289,18 @@ public:
 
     // override the roi call
     virtual void getRegionsOfInterest(const RegionsOfInterestArguments& args, RegionOfInterestSetter& rois) OVERRIDE FINAL;
+
+    // the time domain, in the general context, where every input is optional: the spec's default (the union of the
+    // non-optional inputs) would be infinite, so it is the union of the connected inputs; the host decides with no
+    // input connected, and in the other contexts (Natron#3010)
+    virtual bool getTimeDomain(OfxRangeD& range) OVERRIDE FINAL
+    {
+        if (getContext() != eContextGeneral) {
+            return false;
+        }
+
+        return ofxsTimeDomainUnionOfConnectedClips(std::begin(_srcClip), std::end(_srcClip), range);
+    }
 
     /** @brief The sync private data action, called when the effect needs to sync any private data to persistent parameters */
     virtual void syncPrivateData(void) OVERRIDE FINAL

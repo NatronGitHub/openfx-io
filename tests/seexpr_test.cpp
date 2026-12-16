@@ -780,7 +780,8 @@ testMaskClamp()
 }
 
 // isIdentity decides on Mix as the render does, which clamps it to [0, 1] (eMixClamp): SeGrain and SeNoise are the
-// Source at a Mix of 0 or less (Mix has no hard range), not above 0 (#639: a Mix below 0 was not an identity)
+// Source at a Mix of 0 or less (which a host that doesn't enforce Mix's hard range [0, 1] may give), not above 0
+// (#639: a Mix below 0 was not an identity)
 void
 testMixIdentity()
 {

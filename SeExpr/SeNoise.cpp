@@ -112,6 +112,7 @@ Vec3d pvoronoiFn(VoronoiPointData& data, int n, const Vec3d* args);
 #include "ofxsProcessing.H"
 #include "ofxsRamp.h"
 #include "ofxsThreadSuite.h"
+#include "ofxsTime.h" // ofxsTimeDomainUnionOfConnectedClips()
 #include "ofxsTransformInteract.h"
 
 using namespace OFX;
@@ -130,6 +131,9 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //              the default Center is the project centre in hosts that ignore normalised defaults (OFX 1.1, Resolve)
 // version 2.0: the weight of the mask is clamped to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete)
 //              is kept, so that old projects render as before
+// versions 1.1 and 2.0: in the general context, the time domain is the frame range of Source, which is optional,
+//              when it is connected (Mask doesn't count); a host that follows the OFX spec made it infinite; with
+//              Source not connected, the host decides (Natron#3010)
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
 #define kPluginVersionMinorV1 1 // the minor version of version 1
@@ -743,6 +747,18 @@ private:
         }
     }
     virtual void changedClip(const InstanceChangedArgs& args, const std::string& clipName) OVERRIDE FINAL;
+
+    // the time domain, in the general context, where Source is optional: the spec's default (the union of the
+    // non-optional inputs) would be infinite, so it is Source's frame range when Source is connected (Mask doesn't
+    // count); the host decides with Source not connected, and in the other contexts (Natron#3010)
+    virtual bool getTimeDomain(OfxRangeD& range) OVERRIDE FINAL
+    {
+        if (getContext() != eContextGeneral) {
+            return false;
+        }
+
+        return ofxsTimeDomainUnionOfConnectedClips({ _srcClip }, range);
+    }
 
     void resetCenter(double time);
 
