@@ -2604,10 +2604,11 @@ presets, a large grain, irregularities 0 and 2, Black and Minimum. Each case ren
 few brightness levels through SeGrain in openfx's hostDemo and through the reference host's Grain node, at four seeds
 on each side: the reference with the case's params, SeGrain with their mapping to its noise
 (`tools/segrain_presets.py`, which also maps SeGrain's presets). [`nuke/grain.py`](nuke/grain.py) takes the grain (the
-output minus the input) of each channel and level and compares two statistics:
+output minus the input) of each channel and level and compares two statistics, measured and compared by SupportExt's
+[`parity/grainstats.py`](../SupportExt/parity/grainstats.py):
 
-- the histogram (the `histogram` tests): the mean, the standard deviation (the intensity) and the shape, the
-  quantiles divided by the standard deviation;
+- the histogram (the `histogram` tests): the mean in standard deviations, the standard deviation (the intensity) and
+  the shape, the quantiles minus the mean, divided by the standard deviation;
 - the power spectrum (the `spectrum` tests): its radial average, normalised to a sum of 1, whose centroid gives the
   grain size and whose L1 distance between the two sides gives the difference of their shapes; its integral is the
   variance, already compared by the histogram.
@@ -2617,9 +2618,10 @@ twice its sampling spread, the largest difference between two seeds of one side.
 failure, and its twin, `<case>/<check>, bound`, must pass at a tolerance set just above the measured difference, so that
 a difference that grows still fails (a change that brings SeGrain closer passes it). Measured with the reference host's
 current release ([`nuke/grain_cases.py`](nuke/grain_cases.py) has the numbers): with the mapped params, SeGrain's grain
-has the reference's intensity (within 1.3 %, but up to 4 % where Minimum clamps it) and size (within 1.1 %, and 2.2 %
-for the large grain, within its sampling spread, but for the sizes near 1 pixel or less, which are not mapped, up to
-2.8 %, and for Black at level 0, where the output is clamped), at every irregularity. Its histogram is symmetric where
+has the reference's intensity (within 1.3 %, but up to 4 % where Minimum clamps it, and with it the mean in standard
+deviations) and size (within 1.1 %, and 2.2 % for the large grain, within its sampling spread, but for the sizes near 1
+pixel or less, which are not mapped, up to 2.8 %, and for Black at level 0, where the output is clamped), at every
+irregularity. Its histogram is symmetric where
 the reference's is skewed (a longer tail above the mean), and the shape of its spectrum differs for every preset but
 Kodak 5248. These differences come from SeExpr's noise, which SeGrain keeps: they are accepted under option (c) of
 [#653](https://github.com/NatronGitHub/openfx-io/issues/653), where SeGrain keeps SeExpr's noise, its presets are mapped

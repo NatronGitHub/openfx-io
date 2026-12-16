@@ -8,8 +8,8 @@ weaker and finer for the same size and intensity. So a preset copied as it
 is gives other grain. This script finds, for each channel of a preset, the
 SeGrain size and intensity whose grain has the same standard deviation and
 the same size (the centroid of its power spectrum, as tests/nuke/grain.py
-measures it) as the reference's with the original values. The
-irregularity is not mapped.
+measures it, with SupportExt's parity/grainstats.py) as the reference's
+with the original values. The irregularity is not mapped.
 
 Both noises are sampled as the plug-ins do, at the integer pixel (x, y), at
 Rx(-a) Ry(-a) (x / size, y / size, z), a = 45 irregularity degrees, z = 1 +
@@ -69,6 +69,11 @@ import sys
 
 import numpy as np
 
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "SupportExt", "parity"))
+import grainstats  # noqa: E402  pylint: disable=wrong-import-position
+
 # The original presets, in the reference Grain's units: name, sizes,
 # irregularities, intensities, and the hint of the menu entry. A copy of
 # SeGrain.cpp's gReferenceGrainPresets: keep the two equal.
@@ -106,7 +111,6 @@ ITERATIONS = 4  # of the size search
 # the largest relative difference of the centroids after the search: past
 # it, the size can't be matched, and is kept
 CENTROID_TOLERANCE = .01
-SPECTRUM_MAX = .5  # cycles per pixel: the centroid's band (grain.py)
 
 
 # SeExpr 2.11's noise (SeNoise.cpp)
@@ -247,16 +251,12 @@ def plane(size, irregularity, channel, seed):
 
 
 def statistics(field):
-    """(standard deviation, spectrum centroid in cycles per pixel)."""
-    field = field - field.mean()
-    power = np.abs(np.fft.fft2(field)) ** 2
-    fy = np.fft.fftfreq(field.shape[0])[:, None]
-    fx = np.fft.fftfreq(field.shape[1])[None, :]
-    radius = np.hypot(fx, fy)
-    inside = radius < SPECTRUM_MAX
-    centroid = float((radius[inside] * power[inside]).sum()
-                     / power[inside].sum())
-    return float(field.std()), centroid
+    """(standard deviation, spectrum centroid in cycles per pixel).
+
+    As the parity tests measure them (grainstats.grain_statistics()).
+    """
+    stats = grainstats.grain_statistics(field)
+    return stats["sigma"], stats["centroid"]
 
 
 def mean_statistics(noise, size, irregularity, channel):
