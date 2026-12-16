@@ -37,6 +37,13 @@
  *    (a mask of 4 with Mix 0.5 extrapolates the effect, with a weight of 2).
  *  - isIdentity: SeGrain and SeNoise decide on Mix as the render, which clamps it to [0, 1]: a Mix below 0 is the
  *    Source, as a Mix of 0 (#639).
+ *  - SeGrain (#653): version 2 samples SeExpr's FBM at Rx(-a) Ry(-a) (x / (rs w), y / (rs h), z) at the pixel (x, y)
+ *    (a = 45 irregularity degrees, rs the render scale, (w, h) the channel's 2-D size), against a model written here,
+ *    at render scales 1 and 0.5: irregularity 0 is the identity transform, and the pixel (0, 0) at an integer z is a
+ *    lattice point (no grain); Apply Only Through Alpha (on by default) weights the grain by the Source's alpha
+ *    clamped to [0, 1], Invert Alpha by one minus it, and an RGB Source is opaque. Version 1's output is unchanged:
+ *    compared with the output of the code before #653 (seexpr_test_segrain_v1.inc, printed by
+ *    SEEXPR_TEST_PRINT_SEGRAIN_V1=1 seexpr_test).
  *  - render: in the filter and generator contexts, where the host chooses the Output components, SeExpr and SeExprSimple
  *    render into the components the host gives, the channels that Output Components does not select being the
  *    Source's, alpha 1 for Output Components RGB without a Source (#692: the render failed when they were not those
@@ -50,13 +57,19 @@
  */
 #include "ofx_test_host.h"
 #include "ofxsFilter.h" // the filters of cpixel()'s interp, as references
+#include "ofxsMacros.h" // OFXS_PI
+
+#include <SeNoise.h> // SeExpr::FBM, the noise of SeGrain's model
 
 #include <algorithm>
 #include <cstdarg>
 #include <cfenv> // feclearexcept, fetestexcept
+#include <cfloat> // FLT_EPSILON
 #include <pthread.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib> // getenv
+#include <functional>
 #include <cmath>
 #include <cstring>
 #include <chrono>
@@ -818,6 +831,398 @@ testMixIdentity()
         }
         p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     }
+}
+
+// SeGrain (#653). Version 2 samples SeExpr's FBM at Rx(-a) Ry(-a) (x / (rs w), y / (rs h), t + (1 + c) seed + i / 2)
+// at the pixel (x, y), a = 45 i degrees, rs the render scale, (w, h) the 2-D size of channel c, and weights the grain
+// by the Source's alpha clamped to [0, 1] (Apply Only Through Alpha), as the reference's Grain; version 1 (obsolete)
+// keeps its output (a permuted rotation in the other order, at the pixel centres, no alpha mask).
+
+// The FBM of version 2 at the pixel (x, y): the model of the render, written independently of SeGrain.cpp
+double
+segrainModelNoise(int x,
+                  int y,
+                  int c,
+                  const double size[2],
+                  double irregularity,
+                  double seed,
+                  double time,
+                  double renderScale)
+{
+    const double a = irregularity * 45. * OFXS_PI / 180.;
+    const double ca = std::cos(a), sa = std::sin(a);
+    const double u = x / (renderScale * size[0]), v = y / (renderScale * size[1]);
+    const double z = time + (1 + c) * seed + irregularity / 2.;
+    // Ry(-a), then Rx(-a)
+    const double u1 = ca * u - sa * z, z1 = sa * u + ca * z;
+    double in[3] = { u1, ca * v + sa * z1, -sa * v + ca * z1 };
+    double r = 0.;
+    SeExpr::FBM<3, 1, false>(in, &r, 2, 2., 0.5);
+
+    return r;
+}
+
+// The Source of the SeGrain tests, at the pixel (x, y), component c (3 is alpha)
+using GrainSource = std::function<float(int, int, int)>;
+using GrainParams = std::function<void(Effect&)>;
+// The Mask of the SeGrain tests, at the pixel (x, y)
+using GrainMask = std::function<float(int, int)>;
+
+// Render SeGrain (described, of the major of p) in the filter context: a Source of w x h pixels of src with components
+// comps (RGBA or RGB), at time t and render scale rs, with the params set by setParams and, if mask is set, a Mask of
+// it (Apply Mask on), into *pixels; without connectSource, the Source is disconnected (the output has comps). Returns
+// the render status.
+OfxStatus
+renderGrain(OfxPlugin* p,
+            const char* comps,
+            int w,
+            int h,
+            const GrainSource& src,
+            const GrainParams& setParams,
+            double t,
+            double rs,
+            std::vector<float>* pixels,
+            const GrainMask& mask = GrainMask(),
+            bool connectSource = true)
+{
+    Effect ctx;
+    PropSet inArgs;
+    pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
+    if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
+        return kOfxStatFailed;
+    }
+    setParams(ctx);
+    Clip* srcClip = ctx.clips[kOfxImageEffectSimpleSourceClipName];
+    Clip* out = ctx.clips[kOfxImageEffectOutputClipName];
+    srcClip->connected = connectSource;
+    out->connected = true;
+    setupClipImage(srcClip, w, h, comps, kOfxBitDepthFloat, false);
+    setupClipImage(out, w, h, comps, kOfxBitDepthFloat, false);
+    const int n = (std::strcmp(comps, kOfxImageComponentRGBA) == 0) ? 4 : 3;
+    float* sp = reinterpret_cast<float*>(srcClip->buffer.data());
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            for (int c = 0; c < n; ++c) {
+                sp[(y * w + x) * n + c] = src(x, y, c);
+            }
+        }
+    }
+    if (mask) {
+        Clip* maskClip = ctx.clips["Mask"];
+        if (!maskClip) {
+            return kOfxStatFailed;
+        }
+        setOverrideInt(&ctx, "maskInvert", 0);
+        setOverrideInt(&ctx, "mask", 1); // Apply Mask (if the host has it)
+        maskClip->connected = true;
+        setupClipImage(maskClip, w, h, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+        float* mp = reinterpret_cast<float*>(maskClip->buffer.data());
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                mp[y * w + x] = mask(x, y);
+            }
+        }
+    }
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, w, h, 100, kOfxImageEffectContextFilter);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+        return kOfxStatFailed;
+    }
+    PropSet a = makeRenderInArgs(t, w, h);
+    double scale[2] = { rs, rs };
+    pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, scale);
+    pSetDoubleN(PH(&out->image), kOfxImageEffectPropRenderScale, 2, scale);
+    pSetDoubleN(PH(&srcClip->image), kOfxImageEffectPropRenderScale, 2, scale);
+    if (mask) {
+        pSetDoubleN(PH(&ctx.clips["Mask"]->image), kOfxImageEffectPropRenderScale, 2, scale);
+    }
+    OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+    const float* px = reinterpret_cast<const float*>(out->buffer.data());
+    pixels->assign(px, px + (size_t)w * h * n);
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+
+    return st;
+}
+
+// Version 1's output on kV1W x kV1H pixels of grainV1Source() at time 3, for each of kV1Cases: computed by the code of
+// version 1 before #653 (origin/master a0e95264), which must not change. The Source's alpha varies, to show that
+// version 1 has no alpha mask.
+const int kV1W = 8, kV1H = 4;
+const struct {
+    double renderScale;
+    bool defaults; // the default params (the Kodak 5248 preset), else those of grainV1Params()
+} kV1Cases[] = { { 1., true }, { 0.5, false } };
+const int kV1NumCases = sizeof(kV1Cases) / sizeof(kV1Cases[0]);
+
+// The params of the second case of version 1: other sizes, an irregularity of 0 (the identity), 0.3 and 1, Black,
+// Minimum and Correlation
+void
+grainV1Params(Effect& ctx)
+{
+    const char* const names[3][2] = { { "grainSizeRed", "grainIrregularityRed" },
+                                      { "grainSizeGreen", "grainIrregularityGreen" },
+                                      { "grainSizeBlue", "grainIrregularityBlue" } };
+    const double sizes[3] = { 2.2, 1.6, 3.1 };
+    const double irregularity[3] = { 0., 0.3, 1. };
+    for (int c = 0; c < 3; ++c) {
+        ctx.params[names[c][0]].hasOv = true;
+        ctx.params[names[c][0]].ov.d = { sizes[c] };
+        ctx.params[names[c][1]].hasOv = true;
+        ctx.params[names[c][1]].ov.d = { irregularity[c] };
+    }
+    ctx.params["grainBlack"].hasOv = true;
+    ctx.params["grainBlack"].ov.d = { 0.03, 0.01, 0.02 };
+    ctx.params["grainMinimum"].hasOv = true;
+    ctx.params["grainMinimum"].ov.d = { 0.35, 0., 0. };
+    ctx.params["colorCorr"].hasOv = true;
+    ctx.params["colorCorr"].ov.d = { 0.5 };
+}
+float
+grainV1Source(int x,
+              int y,
+              int c)
+{
+    return (c == 3) ? 0.25f * (float)((x + y) % 5) : 0.3f + 0.05f * x + 0.03f * y + 0.1f * c;
+}
+const float kSeGrainV1Expected[kV1NumCases * kV1W * kV1H * 4] = {
+#include "seexpr_test_segrain_v1.inc"
+};
+
+void
+testSeGrain()
+{
+    const bool printV1 = std::getenv("SEEXPR_TEST_PRINT_SEGRAIN_V1") != nullptr;
+    // version 1: its output is unchanged
+    {
+        std::printf("==== SeGrain 1: the output of version 1 is unchanged ====\n");
+        OfxPlugin* p = findPlugin(kPluginIdentifierSeGrain, 1);
+        Effect describeEffect;
+        if (p) {
+            p->setHost(&gOfxHost);
+        }
+        if (!p || !ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(describeEffect), nullptr, nullptr))) {
+            check(false, "SeGrain 1: load/describe");
+        } else {
+            for (int k = 0; k < kV1NumCases; ++k) {
+                std::vector<float> px;
+                const OfxStatus st = renderGrain(p, kOfxImageComponentRGBA, kV1W, kV1H, grainV1Source,
+                                                 kV1Cases[k].defaults ? GrainParams([](Effect&) {}) : GrainParams(grainV1Params),
+                                                 3., kV1Cases[k].renderScale, &px);
+                check(ok(st), "render = %d", st);
+                if (printV1) {
+                    std::printf("// case %d: render scale %g, %s\n", k, kV1Cases[k].renderScale,
+                                kV1Cases[k].defaults ? "the default params" : "grainV1Params()");
+                    for (size_t i = 0; i < px.size(); ++i) {
+                        std::printf("%.9g,%s", px[i], (i % 4 == 3) ? "\n" : " ");
+                    }
+                } else if (ok(st)) {
+                    // within 4 ulp (fused multiply-adds may differ between compilers, G50)
+                    float worst = 0.f;
+                    for (size_t i = 0; i < px.size(); ++i) {
+                        const float e = kSeGrainV1Expected[k * kV1W * kV1H * 4 + i];
+                        worst = (std::max)(worst, std::fabs(px[i] - e) / ((std::max)(1.f, std::fabs(e)) * FLT_EPSILON));
+                    }
+                    check(worst <= 4.f, "version 1's output, case %d (render scale %g): largest difference %g ulp from before #653 (expected at most 4)",
+                          k, kV1Cases[k].renderScale, worst);
+                }
+            }
+            Effect ctx;
+            PropSet inArgs;
+            pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
+            p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr);
+            check(ctx.params.count("maskGrain") == 0 && ctx.params["grainSizeRed"].type == kOfxParamTypeDouble,
+                  "version 1 has no alpha mask and one size per channel");
+            p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        }
+    }
+    if (printV1) {
+        return;
+    }
+
+    OfxPlugin* p = findPlugin(kPluginIdentifierSeGrain, 2);
+    Effect describeEffect;
+    if (!p) {
+        check(false, "SeGrain 2 not found");
+
+        return;
+    }
+    p->setHost(&gOfxHost);
+    if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(describeEffect), nullptr, nullptr))) {
+        check(false, "SeGrain 2: load/describe");
+
+        return;
+    }
+
+    // version 2 against the model, at render scales 1 and 0.5: red has a 2-D size, green irregularity 0, blue 1.3
+    const double sizes[3][2] = { { 3.3, 2.1 }, { 2.9, 2.9 }, { 1.7, 4.2 } };
+    const double irregularity[3] = { 0.6, 0., 1.3 };
+    const double intensity[3] = { 0.5, 0.6, 1.2 };
+    const double black[3] = { 0.01, 0.02, 0. };
+    const double seed = 134., time = 3.;
+    const int W = 24, H = 16;
+    const GrainSource flat = [](int x, int y, int c) { return (c == 3) ? 1.f : 0.2f + 0.02f * x + 0.01f * y + 0.1f * c; };
+    const GrainParams params = [&](Effect& ctx) {
+        const char* const names[3][3] = { { "grainSizeRed", "grainIrregularityRed", "grainIntensityRed" },
+                                          { "grainSizeGreen", "grainIrregularityGreen", "grainIntensityGreen" },
+                                          { "grainSizeBlue", "grainIrregularityBlue", "grainIntensityBlue" } };
+        for (int c = 0; c < 3; ++c) {
+            ctx.params[names[c][0]].hasOv = true;
+            ctx.params[names[c][0]].ov.d = { sizes[c][0], sizes[c][1] };
+            ctx.params[names[c][1]].hasOv = true;
+            ctx.params[names[c][1]].ov.d = { irregularity[c] };
+            ctx.params[names[c][2]].hasOv = true;
+            ctx.params[names[c][2]].ov.d = { intensity[c] };
+        }
+        ctx.params["grainBlack"].hasOv = true;
+        ctx.params["grainBlack"].ov.d = { black[0], black[1], black[2] };
+        ctx.params["grainSeed"].hasOv = true;
+        ctx.params["grainSeed"].ov.d = { seed };
+    };
+    for (const double rs : { 1., 0.5 }) {
+        std::printf("==== SeGrain 2, render scale %g: the noise at Rx(-a) Ry(-a) (x / w, y / h, z) at the pixel (x, y), a 2-D size ====\n", rs);
+        std::vector<float> px;
+        const OfxStatus st = renderGrain(p, kOfxImageComponentRGBA, W, H, flat, params, time, rs, &px);
+        check(ok(st), "render = %d", st);
+        if (!ok(st)) {
+            continue;
+        }
+        float worst = 0.f, worstIdentity = 0.f;
+        bool alphaKept = true;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    const double v = flat(x, y, c);
+                    const double f = segrainModelNoise(x, y, c, sizes[c], irregularity[c], seed, time, rs);
+                    const float expected = (float)(std::max)(0., v + f * (v * intensity[c] + black[c]));
+                    worst = (std::max)(worst, std::fabs(px[(y * W + x) * 4 + c] - expected));
+                    if (c == 1) {
+                        // irregularity 0: no rotation, the noise at (x / w, y / h, z)
+                        double in[3] = { x / (rs * sizes[1][0]), y / (rs * sizes[1][1]), time + 2. * seed };
+                        double r = 0.;
+                        SeExpr::FBM<3, 1, false>(in, &r, 2, 2., 0.5);
+                        const float e = (float)(std::max)(0., v + r * (v * intensity[c] + black[c]));
+                        worstIdentity = (std::max)(worstIdentity, std::fabs(px[(y * W + x) * 4 + c] - e));
+                    }
+                }
+                alphaKept = alphaKept && (px[(y * W + x) * 4 + 3] == 1.f);
+            }
+        }
+        check(alphaKept, "the alpha is the Source's");
+        check(worst <= 1e-5f, "the model: largest difference %g (expected at most 1e-5)", worst);
+        check(worstIdentity <= 1e-5f, "irregularity 0 is the identity transform: largest difference %g (expected at most 1e-5)", worstIdentity);
+        // at irregularity 0, z = 3 + 2 * 134 is an integer: the pixel (0, 0) is a lattice point, where the noise is 0
+        // (sampled at the pixel centre, it was not)
+        check(px[1] == flat(0, 0, 1), "the pixel (0, 0) is sampled at (0, 0), a lattice point: green %.9g, the Source's %.9g", px[1], flat(0, 0, 1));
+    }
+
+    // the alpha mask: Apply Only Through Alpha (on by default) and Invert Alpha
+    {
+        const float alphas[8] = { 0.f, 0.25f, 1.f, 1.5f, -0.5f, 0.75f, 0.5f, 1.f };
+        const GrainSource src = [&](int x, int y, int c) { return (c == 3) ? alphas[(x + 3 * y) % 8] : 0.5f + 0.1f * c; };
+        const auto maskParams = [](int maskGrain, int invert) {
+            return [=](Effect& ctx) {
+                if (maskGrain >= 0) {
+                    setOverrideInt(&ctx, "maskGrain", maskGrain);
+                }
+                setOverrideInt(&ctx, "maskGrainInvert", invert);
+            };
+        };
+        std::vector<float> full, deflt, masked, inverted, off;
+        const OfxStatus st0 = renderGrain(p, kOfxImageComponentRGBA, W, H, src, maskParams(0, 0), time, 1., &full);
+        const OfxStatus st1 = renderGrain(p, kOfxImageComponentRGBA, W, H, src, maskParams(-1, 0), time, 1., &deflt);
+        const OfxStatus st2 = renderGrain(p, kOfxImageComponentRGBA, W, H, src, maskParams(1, 0), time, 1., &masked);
+        const OfxStatus st3 = renderGrain(p, kOfxImageComponentRGBA, W, H, src, maskParams(1, 1), time, 1., &inverted);
+        const OfxStatus st4 = renderGrain(p, kOfxImageComponentRGBA, W, H, src, maskParams(0, 1), time, 1., &off);
+        std::printf("==== SeGrain 2: Apply Only Through Alpha (the default), Invert Alpha ====\n");
+        check(ok(st0) && ok(st1) && ok(st2) && ok(st3) && ok(st4), "renders = %d, %d, %d, %d, %d", st0, st1, st2, st3, st4);
+        if (ok(st0) && ok(st1) && ok(st2) && ok(st3) && ok(st4)) {
+            check(deflt == masked, "Apply Only Through Alpha is on by default");
+            check(off == full, "Invert Alpha changes nothing without Apply Only Through Alpha");
+            float worst = 0.f;
+            bool grainy = false, alphaKept = true;
+            for (int i = 0; i < W * H; ++i) {
+                const float a = (std::max)(0.f, (std::min)(src(i % W, i / W, 3), 1.f));
+                for (int c = 0; c < 3; ++c) {
+                    const float s = src(i % W, i / W, c);
+                    const float g = full[4 * i + c] - s;
+                    grainy = grainy || (std::fabs(g) > 1e-3f);
+                    worst = (std::max)(worst, std::fabs(masked[4 * i + c] - (s + a * g)));
+                    worst = (std::max)(worst, std::fabs(inverted[4 * i + c] - (s + (1.f - a) * g)));
+                }
+                alphaKept = alphaKept && (masked[4 * i + 3] == src(i % W, i / W, 3)) && (inverted[4 * i + 3] == src(i % W, i / W, 3));
+            }
+            check(alphaKept, "the alpha is the Source's");
+            check(grainy, "the test image has grain");
+            check(worst <= 1e-6f, "the grain weighted by the alpha clamped to [0, 1], or one minus it: largest difference %g", worst);
+        }
+        std::printf("==== SeGrain 2: a Source without alpha (RGB) is opaque ====\n");
+        std::vector<float> rgbFull, rgbMasked, rgbInverted;
+        const OfxStatus s0 = renderGrain(p, kOfxImageComponentRGB, W, H, src, maskParams(0, 0), time, 1., &rgbFull);
+        const OfxStatus s1 = renderGrain(p, kOfxImageComponentRGB, W, H, src, maskParams(1, 0), time, 1., &rgbMasked);
+        const OfxStatus s2 = renderGrain(p, kOfxImageComponentRGB, W, H, src, maskParams(1, 1), time, 1., &rgbInverted);
+        check(ok(s0) && ok(s1) && ok(s2), "renders = %d, %d, %d", s0, s1, s2);
+        if (ok(s0) && ok(s1) && ok(s2)) {
+            check(rgbMasked == rgbFull, "RGB, Apply Only Through Alpha: all the grain");
+            bool source = true;
+            for (int i = 0; i < W * H * 3; ++i) {
+                source = source && (rgbInverted[i] == src((i / 3) % W, (i / 3) / W, i % 3));
+            }
+            check(source, "RGB, Invert Alpha: no grain");
+        }
+        std::printf("==== SeGrain 2: no Source (RGB), Black: no grain through the alpha, grain from Black without it ====\n");
+        {
+            const auto blackParams = [&](int maskGrain, int invert) {
+                return [=](Effect& ctx) {
+                    maskParams(maskGrain, invert)(ctx);
+                    ctx.params["grainBlack"].hasOv = true;
+                    ctx.params["grainBlack"].ov.d = { 0.1, 0.1, 0.1 };
+                };
+            };
+            std::vector<float> noSrcOff, noSrcOn, noSrcInverted;
+            const OfxStatus n0 = renderGrain(p, kOfxImageComponentRGB, W, H, src, blackParams(0, 0), time, 1., &noSrcOff, GrainMask(), false);
+            const OfxStatus n1 = renderGrain(p, kOfxImageComponentRGB, W, H, src, blackParams(1, 0), time, 1., &noSrcOn, GrainMask(), false);
+            const OfxStatus n2 = renderGrain(p, kOfxImageComponentRGB, W, H, src, blackParams(1, 1), time, 1., &noSrcInverted, GrainMask(), false);
+            check(ok(n0) && ok(n1) && ok(n2), "renders = %d, %d, %d", n0, n1, n2);
+            if (ok(n0) && ok(n1) && ok(n2)) {
+                bool grainy = false, none = true;
+                for (int i = 0; i < W * H * 3; ++i) {
+                    grainy = grainy || (noSrcOff[i] > 1e-3f);
+                    none = none && (noSrcOn[i] == 0.f);
+                }
+                check(grainy, "without Apply Only Through Alpha: grain from Black");
+                check(none, "Apply Only Through Alpha: no grain where there is no Source pixel (alpha 0)");
+                check(noSrcInverted == noSrcOff, "Invert Alpha: all the grain where there is no Source pixel");
+            }
+        }
+        std::printf("==== SeGrain 2: Apply Only Through Alpha, then the Mask input and Mix ====\n");
+        const float maskValues[4] = { 0.5f, 1.f, 2.f, 0.f };
+        const GrainMask mask = [&](int x, int y) { return maskValues[(x + y) % 4]; };
+        const double kMix = 0.6;
+        const auto mixParams = [&](Effect& ctx) {
+            maskParams(1, 0)(ctx);
+            ctx.params["mix"].hasOv = true;
+            ctx.params["mix"].ov.d = { kMix };
+        };
+        std::vector<float> mixed;
+        const OfxStatus sm = renderGrain(p, kOfxImageComponentRGBA, W, H, src, mixParams, time, 1., &mixed, mask);
+        check(ok(sm) && ok(st0), "renders = %d, %d", sm, st0);
+        if (ok(sm) && ok(st0)) {
+            // the grain weighted by the alpha a, then by Mix times the mask, clamped to [0, 1] (version 2)
+            float worst = 0.f;
+            for (int i = 0; i < W * H; ++i) {
+                const int x = i % W, y = i / W;
+                const float a = (std::max)(0.f, (std::min)(src(x, y, 3), 1.f));
+                const float k = (std::max)(0.f, (std::min)((float)kMix * mask(x, y), 1.f));
+                for (int c = 0; c < 3; ++c) {
+                    const float s = src(x, y, c);
+                    worst = (std::max)(worst, std::fabs(mixed[4 * i + c] - (s + k * a * (full[4 * i + c] - s))));
+                }
+            }
+            check(worst <= 1e-6f, "the grain weighted by the alpha, then by Mix and the Mask: largest difference %g", worst);
+        }
+    }
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 }
 
 // The output of a render of p (described) in context, with the string params strings, Output Components
@@ -1814,6 +2219,7 @@ main(int /*argc*/,
 
     testSeNoise();
     testMaskClamp();
+    testSeGrain();
     testMixIdentity();
     testHostComponents();
     testClipPreferencesPremult();
