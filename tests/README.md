@@ -2599,9 +2599,10 @@ IO_TEST_WRAPPER=/tmp/ff9/natron-lldb.sh timeout -s TERM 1800 /tmp/ff9/natron-lld
 ### 4c. `tests/nuke` — SeGrain and the reference host's Grain, by the statistics of the grain (local only)
 
 Grain is random, so this local pytest ([`nuke/test_grain_parity.py`](nuke/test_grain_parity.py)) compares the
-statistics of the grain, never its pixels. Each case ([`nuke/grain_cases.py`](nuke/grain_cases.py)) renders flat grey
-720x576 images of a few brightness levels through SeGrain in openfx's hostDemo and through the reference host's Grain
-node, at four seeds on each side: the reference with the case's params, SeGrain with their mapping to its noise
+statistics of the grain, never its pixels. The cases ([`nuke/grain_cases.py`](nuke/grain_cases.py)) are SeGrain's 11
+presets, a large grain, irregularities 0 and 2, Black and Minimum. Each case renders flat grey 720x576 images of a
+few brightness levels through SeGrain in openfx's hostDemo and through the reference host's Grain node, at four seeds
+on each side: the reference with the case's params, SeGrain with their mapping to its noise
 (`tools/segrain_presets.py`, which also maps SeGrain's presets). [`nuke/grain.py`](nuke/grain.py) takes the grain (the
 output minus the input) of each channel and level and compares two statistics:
 
@@ -2611,19 +2612,20 @@ output minus the input) of each channel and level and compares two statistics:
   grain size and whose L1 distance between the two sides gives the difference of their shapes; its integral is the
   variance, already compared by the histogram.
 
-Both sides scale one grain pattern by the level, so the levels check that scaling. Each case's standard tolerances
-are twice its sampling spread, the largest difference between two seeds of one side. A known difference is a strict
-expected failure, and its twin, `<case>/<check>, bound`, must pass at a tolerance set just above the measured
-difference, so that a difference that grows still fails (a change that brings SeGrain closer passes it). Measured
-with the reference host's current release ([`nuke/grain_cases.py`](nuke/grain_cases.py) has the numbers): with the
-mapped params, SeGrain's grain has the reference's intensity (within 1.3 %, but up to 4 % where Minimum clamps it) and
-size (within 1.1 %, but for the sub-pixel sizes, which are not mapped, and for Black at level 0, where the output is
-clamped), at every irregularity. Its histogram is symmetric where the reference's is skewed (a longer tail above the
-mean), and the shape of its spectrum differs for some presets. These differences come from SeExpr's noise, which
-SeGrain keeps: they are accepted under option (c) of [#653](https://github.com/NatronGitHub/openfx-io/issues/653),
-where SeGrain keeps SeExpr's noise, its presets are mapped to match the reference's standard deviation and size, and
-the other shape (the skew) is accepted. SeGrain's Correlation has no knob in the reference, so no case changes it, and
-no case covers Apply Only Through Alpha (the inputs are opaque).
+Both sides scale one grain pattern by the level, so the levels check that scaling. Each case's standard tolerances are
+twice its sampling spread, the largest difference between two seeds of one side. A known difference is a strict expected
+failure, and its twin, `<case>/<check>, bound`, must pass at a tolerance set just above the measured difference, so that
+a difference that grows still fails (a change that brings SeGrain closer passes it). Measured with the reference host's
+current release ([`nuke/grain_cases.py`](nuke/grain_cases.py) has the numbers): with the mapped params, SeGrain's grain
+has the reference's intensity (within 1.3 %, but up to 4 % where Minimum clamps it) and size (within 1.1 %, and 2.2 %
+for the large grain, within its sampling spread, but for the sizes near 1 pixel or less, which are not mapped, up to
+2.8 %, and for Black at level 0, where the output is clamped), at every irregularity. Its histogram is symmetric where
+the reference's is skewed (a longer tail above the mean), and the shape of its spectrum differs for every preset but
+Kodak 5248. These differences come from SeExpr's noise, which SeGrain keeps: they are accepted under option (c) of
+[#653](https://github.com/NatronGitHub/openfx-io/issues/653), where SeGrain keeps SeExpr's noise, its presets are mapped
+to match the reference's standard deviation and size, and the other shape (the skew) is accepted. SeGrain's Correlation
+has no knob in the reference, so no case changes it, and no case covers Apply Only Through Alpha (the inputs are
+opaque).
 
 [`nuke/grain_probe.py`](nuke/grain_probe.py), not a test, measures on the reference's renders what SeGrain 2 takes
 from its Grain beyond the knob values of its Grain2.gizmo: the weight of its alpha mask, the sampling at the pixel
