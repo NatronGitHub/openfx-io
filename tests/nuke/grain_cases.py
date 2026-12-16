@@ -31,7 +31,9 @@ reference's original values:
 - the histogram, in every case: the intensity (sigma) matches, within 1.3 %
   at every level, in every channel, at every irregularity, but where
   Minimum clamps the grain (4 % with Black at level 0, 2.4 % with
-  Minimum); the shape doesn't: SeGrain's histogram is symmetric, where the
+  Minimum), where the mean in standard deviations, the mean of each side
+  divided by its sigma, is also off (0.042 and 0.025, past the tolerance);
+  the shape doesn't: SeGrain's histogram is symmetric, where the
   reference's is skewed (its median is 0.03 sigma below its mean, and its
   1 % and 99 % quantiles are -2.20 and 2.42 sigma, SeGrain's -2.23 and
   2.23), but at irregularity 0, where the z plane of the reference's lattice
@@ -66,8 +68,9 @@ _CLAMPED = ("where the output is clamped, the other shape also changes the"
 _SPECTRUM_SHAPE = ("SeGrain's spectrum (SeExpr's noise) has another shape"
                    " than the reference's")
 _HISTOGRAM = "%s: %s" % (_SKEW, _ACCEPTED)
-_HISTOGRAM_CLAMPED = "%s; %s (its intensity, up to 4 %%): %s" % (
-    _SKEW, _CLAMPED, _ACCEPTED)
+_HISTOGRAM_CLAMPED = ("%s; %s (its intensity, up to 4 %%, and so its mean"
+                      " in standard deviations): %s"
+                      % (_SKEW, _CLAMPED, _ACCEPTED))
 _SPECTRUM = "%s: %s" % (_SPECTRUM_SHAPE, _ACCEPTED)
 _SPECTRUM_CLAMPED = "%s (its size, 2.6 %% at level 0): %s" % (_CLAMPED,
                                                               _ACCEPTED)
@@ -178,7 +181,7 @@ _5248 = ((3.3, 2.9, 2.5), (.6, .6, .6), (.42, .46, .85))
 CASES = [
     # the default (the first preset): (0.006, 0.007, 0.196; 0.009, 0.050)
     _case("Kodak 5248", LEVELS, _5248,
-          _tolerance(.023, .012, .034, .012, .056),
+          _tolerance(.022, .012, .034, .012, .056),
           {"histogram": {"shape": .24}}),
     # irregularities from 0.65 to 1: (0.006, 0.005, 0.196; 0.004, 0.107)
     _case("Kodak 5279", LEVELS,
@@ -210,18 +213,18 @@ CASES = [
           {"histogram": {"shape": .38}}),
     # Black adds grain everywhere, also at level 0, where the output is
     # clamped at Minimum (0), so the other shape also gives another clamped
-    # grain: (0.021, 0.041, 0.207; 0.026, 0.052)
+    # grain: (0.042, 0.041, 0.207; 0.026, 0.052)
     _case("black", (0., .5), _5248,
-          _tolerance(.023, .016, .035, .012, .056),
-          {"histogram": {"intensity": .057, "shape": .25},
+          _tolerance(.022, .016, .035, .012, .056),
+          {"histogram": {"mean": .064, "intensity": .057, "shape": .25},
            "spectrum": {"size": .038}},
           black=.05, reasons={"histogram": _HISTOGRAM_CLAMPED,
                               "spectrum": _SPECTRUM_CLAMPED}),
     # Minimum clamps about a fifth of the grain at level 0.1, none at 0.5:
-    # (0.019, 0.024, 0.196; 0.011, 0.050)
+    # (0.025, 0.024, 0.196; 0.011, 0.050)
     _case("minimum", (.1, .5), _5248,
-          _tolerance(.023, .012, .034, .012, .056),
-          {"histogram": {"intensity": .037, "shape": .24}},
+          _tolerance(.022, .012, .034, .012, .056),
+          {"histogram": {"mean": .047, "intensity": .037, "shape": .24}},
           minimum=.09, reasons={"histogram": _HISTOGRAM_CLAMPED}),
     # the other presets, in the order of gPresets: (0.006, 0.005, 0.205;
     # 0.003, 0.142)

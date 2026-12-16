@@ -2,9 +2,11 @@
 
 Grain is random, so the two renders are never compared pixel by pixel:
 the tests compare the statistics of the grain, the output minus the input,
-per channel and per brightness level (openfx-io#653):
-- its histogram: the mean and the standard deviation (the intensity), and
-  the shape, the quantiles of the grain divided by its standard deviation;
+per channel and per brightness level (openfx-io#653), as SupportExt's
+parity/grainstats.py measures and compares them:
+- its histogram: the mean in standard deviations, the standard deviation
+  (the intensity), and the shape, the quantiles of the grain minus its
+  mean divided by its standard deviation;
 - its power spectrum: the radial average of the squared modulus of its
   Fourier transform, normalised to a sum of 1. Its centroid, the mean
   spatial frequency, gives the grain size, and the L1 distance between
@@ -30,7 +32,6 @@ harness.run_hostdemo(), with $IO_TEST_WRAPPER.
 """
 
 import json
-import math
 import os
 import sys
 
@@ -42,6 +43,7 @@ import harness
 sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
         __file__)))), "SupportExt", "parity"))
+import grainstats  # noqa: E402  pylint: disable=wrong-import-position
 import refhost  # noqa: E402  pylint: disable=wrong-import-position
 
 PLUGIN = "net.sf.openfx.SeGrain"
@@ -49,15 +51,19 @@ PLUGIN = "net.sf.openfx.SeGrain"
 WIDTH, HEIGHT = 720, 576
 SEEDS = (134., 7., 31., 1000.)  # SeGrain's default seed, then others
 CHANNELS = "rgb"
-# the ranks of the shape quantiles
-RANKS = (.01, .05, .1, .25, .5, .75, .9, .95, .99)
-# the radial frequency bins of the power spectrum, in cycles per pixel
-SPECTRUM_BINS = np.linspace(0., .5, 33)
 REFERENCE_TIMEOUT = 1200  # seconds, for all the cases
-# the statistics of each check of the tests (deviations())
+# the statistics of each check of the tests (measure())
 CHECKS = {"histogram": ("mean", "intensity", "shape"),
           "spectrum": ("size", "spectrum")}
 STATISTICS = CHECKS["histogram"] + CHECKS["spectrum"]
+# grainstats.compare()'s tolerances in measure(): no floor and twice the
+# sampling spread, the largest difference between two seeds of one side.
+# measure() uses compare() only for its differences, and reads the spread
+# back from its bound, bound / standard_errors, which holds only with the
+# floors 0; the tests' verdicts compare the differences with the cases'
+# tolerances (grain_cases.py), not with compare()'s bound.
+SPREAD = grainstats.SPREAD_TOLERANCES._replace(
+    floors=dict.fromkeys(grainstats.STATISTICS, 0.), standard_errors=2.)
 
 
 def write_pfm(path, rgb):
@@ -68,53 +74,6 @@ def write_pfm(path, rgb):
         f.write(np.ascontiguousarray(rgb, "<f4").tobytes())
 
 
-def grain_histogram(values):
-    """The histogram statistics of one channel of grain.
-
-    Args:
-        values: the grain, an array.
-
-    Returns:
-        {"mean", "sigma", "quantiles"}: the quantiles at RANKS of the grain
-        minus its mean, divided by sigma (0 for a zero sigma).
-    """
-    mean = float(values.mean())
-    sigma = float(values.std())
-    q = np.quantile(values, RANKS) - mean
-    if sigma:
-        q = q / sigma
-    else:
-        q = np.zeros_like(q)
-    return {"mean": mean, "sigma": sigma, "quantiles": [float(v) for v in q]}
-
-
-def grain_spectrum(values):
-    """The normalised radial power spectrum of one channel of grain.
-
-    Args:
-        values: the grain, a 2D array.
-
-    Returns:
-        {"centroid", "spectrum"}: the mean radial frequency, in cycles per
-        pixel, weighted by the power, and the power in each
-        SPECTRUM_BINS ring, normalised to a sum of 1 (all 0 for a flat
-        grain). The frequencies above 0.5 (the corners) are left out.
-    """
-    power = np.abs(np.fft.fft2(values - values.mean())) ** 2
-    fy = np.fft.fftfreq(values.shape[0])[:, None]
-    fx = np.fft.fftfreq(values.shape[1])[None, :]
-    radius = np.hypot(fx, fy)
-    inside = radius < SPECTRUM_BINS[-1]
-    rings, _ = np.histogram(radius[inside], SPECTRUM_BINS,
-                            weights=power[inside])
-    total = float(rings.sum())
-    if not total:
-        return {"centroid": 0., "spectrum": [0.] * len(rings)}
-    centroid = float((radius[inside] * power[inside]).sum()) / total
-    return {"centroid": centroid,
-            "spectrum": [float(v) for v in rings / total]}
-
-
 def statistics(output, level):
     """The grain statistics of a render of a flat image of level.
 
@@ -123,7 +82,7 @@ def statistics(output, level):
         level: the grey level of the input.
 
     Returns:
-        {channel: dict(grain_histogram(), **grain_spectrum())}.
+        {channel: grainstats.grain_statistics() of its grain}.
 
     Raises:
         harness.CaseError: the render has a NaN or an infinite value (it
@@ -136,38 +95,8 @@ def statistics(output, level):
                                 % int((~np.isfinite(rgb)).sum()))
     stats = {}
     for c, name in enumerate(CHANNELS):
-        values = rgb[..., c] - level
-        stats[name] = dict(grain_histogram(values), **grain_spectrum(values))
+        stats[name] = grainstats.grain_statistics(rgb[..., c] - level)
     return stats
-
-
-def deviations(ref, ofx):
-    """The differences between the statistics of a channel and level.
-
-    Args:
-        ref: the reference's statistics (statistics()[channel]).
-        ofx: SeGrain's.
-
-    Returns:
-        {statistic: difference} for each of STATISTICS: inf for all where
-        one side has grain and the other none, 0 for all but the mean (in
-        absolute value) where neither has.
-    """
-    if not ref["sigma"] and not ofx["sigma"]:
-        differences = dict.fromkeys(STATISTICS, 0.)
-        differences["mean"] = abs(ofx["mean"] - ref["mean"])
-        return differences
-    if not ref["sigma"] or not ofx["sigma"]:
-        return dict.fromkeys(STATISTICS, math.inf)
-    return {
-        "mean": abs(ofx["mean"] - ref["mean"]) / ref["sigma"],
-        "intensity": abs(math.log(ofx["sigma"] / ref["sigma"])),
-        "shape": max(abs(a - b) for a, b in zip(ofx["quantiles"],
-                                                ref["quantiles"])),
-        "size": abs(math.log(ofx["centroid"] / ref["centroid"])),
-        "spectrum": sum(abs(a - b) for a, b in zip(ofx["spectrum"],
-                                                   ref["spectrum"])),
-    }
 
 
 def run_segrain(hostdemo, plugin_path, case, level, seed, case_dir):
@@ -333,34 +262,50 @@ def run_case(hostdemo, plugin_path, case, ref, work):
 def measure(stats, check):
     """The worst differences of the statistics of a check, over a case.
 
+    Each channel and level compares the seed s of the reference with the
+    seed s of SeGrain (grainstats.compare(), paired, with SPREAD), one pair
+    at a time for the worst difference and its seed, all the seeds at once
+    for the spread.
+
     Args:
         stats: run_case()'s statistics of the case.
         check: a key of CHECKS.
 
     Returns:
         (worst, spread): worst is {statistic: (the worst difference between
-        the sides, where)}, over the channels, the levels and the seeds (the
-        seed s of the reference with the seed s of SeGrain); spread is
-        {statistic: the worst difference between two seeds of one side},
-        the sampling spread.
+        the sides, where)}, over the channels, the levels and the seeds;
+        spread is {statistic: the worst difference between two seeds of one
+        side}, the sampling spread. Grain is flat for a standard deviation
+        below grainstats.FLAT (1e-9): a flat sample differs by inf from one
+        with grain, and makes the spread 0; where neither has grain, only
+        the mean is compared, in absolute value.
     """
     worst = {k: (0., "nowhere") for k in CHECKS[check]}
     spread = dict.fromkeys(CHECKS[check], 0.)
     for level, ref_seeds in stats["ref"].items():
         ofx_seeds = stats["ofx"][level]
         for c in CHANNELS:
-            for seed, ref, ofx in zip(SEEDS, ref_seeds, ofx_seeds):
-                d = deviations(ref[c], ofx[c])
-                for k in CHECKS[check]:
-                    if d[k] > worst[k][0]:
-                        worst[k] = (d[k], "%s at level %g, seed %g"
+            ref = [s[c] for s in ref_seeds]
+            ofx = [s[c] for s in ofx_seeds]
+            # one seed pair at a time, for where the worst is: with one
+            # sample a side, the difference is that pair's
+            for seed, r, o in zip(SEEDS, ref, ofx):
+                for result in grainstats.compare([r], [o], SPREAD,
+                                                 CHECKS[check], paired=True):
+                    k = result.statistic
+                    # (compare() returns only the mean where neither side
+                    # has grain, which the spectrum check doesn't have)
+                    if k in worst and result.difference > worst[k][0]:
+                        worst[k] = (result.difference,
+                                    "%s at level %g, seed %g"
                                     % (c, level, seed))
-            for side in (ref_seeds, ofx_seeds):
-                for i, first in enumerate(side):
-                    for second in side[i + 1:]:
-                        d = deviations(first[c], second[c])
-                        for k in CHECKS[check]:
-                            spread[k] = max(spread[k], d[k])
+            # all the seeds, for the spread
+            for result in grainstats.compare(ref, ofx, SPREAD, CHECKS[check],
+                                             paired=True):
+                k = result.statistic
+                if k in spread:
+                    spread[k] = max(spread[k],
+                                    result.bound / SPREAD.standard_errors)
     return worst, spread
 
 

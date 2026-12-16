@@ -3,8 +3,8 @@
 For each case of grain_cases.py, SeGrain's grain must have the statistics
 of the reference's Grain node, at every brightness level of the case, in
 red, green and blue:
-- histogram: the same mean, intensity (standard deviation) and shape (the
-  normalised quantiles);
+- histogram: the same mean (in standard deviations), intensity (standard
+  deviation) and shape (the normalised quantiles);
 - spectrum: the same grain size (the centroid of the power spectrum) and
   spectrum shape (the normalised radial power spectrum).
 Each check is one test, whose differences must stay within the case's
