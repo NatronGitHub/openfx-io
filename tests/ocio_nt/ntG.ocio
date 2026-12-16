@@ -1,0 +1,17 @@
+ocio_profile_version: 2.1
+search_path: "."
+strictparsing: true
+roles: {default: lin, reference: lin, scene_linear: lin, data: raw}
+displays:
+  d1:
+    - !<View> {name: v1, colorspace: lin}
+active_displays: []
+active_views: []
+colorspaces:
+  - !<ColorSpace> {name: lin, family: a, bitdepth: 32f}
+  - !<ColorSpace> {name: raw, family: a, bitdepth: 32f, isdata: true}
+
+# transforms that read or change alpha: OCIO sees an alpha of 1, and the plug-in keeps the source alpha
+named_transforms:
+  - !<NamedTransform> {name: alpha_half, family: A, transform: !<MatrixTransform> {matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.5]}}
+  - !<NamedTransform> {name: alpha_reads, family: A, transform: !<MatrixTransform> {matrix: [1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]}}

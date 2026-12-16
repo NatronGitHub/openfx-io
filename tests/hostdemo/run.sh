@@ -374,6 +374,9 @@ printf 'LUT_1D_SIZE 2\n0 0 0\n1 1 1\n' > "$FILES/identity.cube"
 run OCIOFileTransform $P.OCIOFileTransform filter "$FILES/identity.cube" -- -s "file=$(native "$FILES/identity.cube")"
 run OCIOLogConvert    $P.OCIOLogConvert    filter
 run OCIOLookTransform $P.OCIOLookTransform filter
+# OCIONamedTransform: test.ocio has no named transform; ntD.ocio has two, and a new instance gets its first one (+0.5)
+cp "$SRC/tests/ocio_nt/ntD.ocio" "$FILES/ntD.ocio"
+OCIO=$(native "$FILES/ntD.ocio") run OCIONamedTransform $P.OCIONamedTransform filter "$FILES/ntD.ocio"
 # (OIIOText needs one of OpenImageIO's default fonts, DroidSans, cour, Courier New or FreeMono, or else it reports
 # "Could not set default font face": Ubuntu's fonts-freefont-ttf has FreeMono)
 run OIIOText          $P.OIIOText          filter

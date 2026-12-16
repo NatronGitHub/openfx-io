@@ -227,6 +227,24 @@ public:
 #ifdef OFX_IO_USING_OCIO
     // the context of config (the one returned by getConfig()) with the OCIO Context params at time
     OCIO_NAMESPACE::ConstContextRcPtr getLocalContext(const OCIO_NAMESPACE::ConstConfigRcPtr& config, double time) const;
+    // The OCIO Context params of describeInContextContext(), for an effect that doesn't use a GenericOCIO
+    // (OCIONamedTransform): fetchContextParams() fetches them (all NULL if the effect doesn't have them), and
+    // localContext() is getLocalContext() with them: the current context of config, where each pair whose key is not
+    // empty sets that variable, also to an empty value.
+    static constexpr int kContextVariables = 4;
+    static void fetchContextParams(OFX::ImageEffect& effect,
+                                   OFX::StringParam* (&keys)[kContextVariables],
+                                   OFX::StringParam* (&values)[kContextVariables]);
+    static OCIO_NAMESPACE::ConstContextRcPtr localContext(const OCIO_NAMESPACE::ConstConfigRcPtr& config,
+                                                          OFX::StringParam* const (&keys)[kContextVariables],
+                                                          OFX::StringParam* const (&values)[kContextVariables],
+                                                          double time);
+    // text (e.g. a description of the config) on one line, for a menu hint or a help message: trimmed, with its tabs
+    // and line breaks as spaces
+    static std::string oneLine(const std::string& text);
+    // the string param has an expression or a link (Natron's two keys, see hasExpressionKeys() in GenericOCIO.cpp): its
+    // value is that of the expression, and the plug-in must not set it
+    static bool stringHasExpression(OFX::StringParam* str);
     // a copy of the config, taken under its lock: a render uses its copy, which the main thread can't replace (#275)
     OCIO_NAMESPACE::ConstConfigRcPtr getConfig() const
     {
@@ -375,7 +393,6 @@ private:
 #endif
     // the OCIO Context params (kOCIOParamContextKey1... and kOCIOParamContextValue1...), NULL if the effect doesn't
     // have them
-    static constexpr int kContextVariables = 4;
     OFX::StringParam* _contextKeys[kContextVariables];
     OFX::StringParam* _contextValues[kContextVariables];
 
@@ -461,9 +478,19 @@ public:
         _proc = proc;
     }
 
+    // keepAlpha: OCIO sees an alpha of 1 (an RGBA image's alpha is then restored, bit for bit; an RGB image is
+    // processed as RGBA pixels whose alpha is 1), whatever the version of OpenColorIO (OCIOAlphaEnum::eAlphaKept,
+    // OCIOPluginBase.h). Not a 3-channel view of the pixels: OCIO's CPU packing gives the missing alpha 0 in
+    // OpenColorIO 2.5.1 and 1 in 2.6.0 (src/OpenColorIO/ImagePacking.cpp, Generic<>::PackRGBAFromImageDesc).
+    void setKeepAlpha(bool keepAlpha)
+    {
+        _keepAlpha = keepAlpha;
+    }
+
 private:
     OCIO_NAMESPACE::ConstProcessorRcPtr _proc;
     OFX::ImageEffect* _instance;
+    bool _keepAlpha = false;
 };
 #endif
 

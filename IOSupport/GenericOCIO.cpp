@@ -320,15 +320,7 @@ GenericOCIO::GenericOCIO(ImageEffect* parent,
 #endif
     }
 #endif
-    if (_parent->paramExists(kOCIOParamContextKey1)) {
-        static const char* const keyNames[kContextVariables] = { kOCIOParamContextKey1, kOCIOParamContextKey2, kOCIOParamContextKey3, kOCIOParamContextKey4 };
-        static const char* const valueNames[kContextVariables] = { kOCIOParamContextValue1, kOCIOParamContextValue2, kOCIOParamContextValue3, kOCIOParamContextValue4 };
-        for (int i = 0; i < kContextVariables; ++i) {
-            _contextKeys[i] = _parent->fetchStringParam(keyNames[i]);
-            _contextValues[i] = _parent->fetchStringParam(valueNames[i]);
-            assert(_contextKeys[i] && _contextValues[i]);
-        }
-    }
+    fetchContextParams(*_parent, _contextKeys, _contextValues);
 #endif
 #ifdef OFX_IO_USING_OCIO
     // the keys that a project saved when these params animated may have (#544, see removeSavedKeys())
@@ -416,7 +408,7 @@ buildChoiceMenu(const OCIOMenuEntries& entries,
             }
         }
         string csdesc = cs ? cs->getDescription() : "(no colorspace)";
-        csdesc = whitespacify(trim(csdesc));
+        csdesc = GenericOCIO::oneLine(csdesc);
         int csdesclen = csdesc.size();
         if (csdesclen > 0) {
             msg += csdesc;
@@ -492,7 +484,7 @@ buildChoiceMenu(const OCIOMenuEntries& entries,
             def = numColorSpaces + i;
         }
         const OCIO::ConstNamedTransformRcPtr nt = config->getNamedTransform(ntname.c_str());
-        string msg = nt ? whitespacify(trim(nt->getDescription())) : string();
+        string msg = nt ? GenericOCIO::oneLine(nt->getDescription()) : string();
         msg += msg.empty() ? "(named transform)" : " (named transform)";
         if (cascading && nt && *nt->getFamily()) {
             ntname = string(nt->getFamily()) + "/" + ntname;
@@ -578,9 +570,35 @@ GenericOCIO::configIsDefault() const
 }
 
 #ifdef OFX_IO_USING_OCIO
+// static
+string
+GenericOCIO::oneLine(const string& text)
+{
+    return whitespacify(trim(text));
+}
+
+// static
+void
+GenericOCIO::fetchContextParams(ImageEffect& effect,
+                                StringParam* (&keys)[kContextVariables],
+                                StringParam* (&values)[kContextVariables])
+{
+    static const char* const keyNames[kContextVariables] = { kOCIOParamContextKey1, kOCIOParamContextKey2, kOCIOParamContextKey3, kOCIOParamContextKey4 };
+    static const char* const valueNames[kContextVariables] = { kOCIOParamContextValue1, kOCIOParamContextValue2, kOCIOParamContextValue3, kOCIOParamContextValue4 };
+    const bool has = effect.paramExists(kOCIOParamContextKey1);
+    for (int i = 0; i < kContextVariables; ++i) {
+        keys[i] = has ? effect.fetchStringParam(keyNames[i]) : NULL;
+        values[i] = has ? effect.fetchStringParam(valueNames[i]) : NULL;
+        assert(!has || (keys[i] && values[i]));
+    }
+}
+
+// static
 OCIO::ConstContextRcPtr
-GenericOCIO::getLocalContext(const OCIO::ConstConfigRcPtr& config,
-                             double time) const
+GenericOCIO::localContext(const OCIO::ConstConfigRcPtr& config,
+                          StringParam* const (&keys)[kContextVariables],
+                          StringParam* const (&values)[kContextVariables],
+                          double time)
 {
     assert(config);
     AutoSetAndRestoreThreadLocale locale;
@@ -588,14 +606,14 @@ GenericOCIO::getLocalContext(const OCIO::ConstConfigRcPtr& config,
     OCIO::ContextRcPtr mutableContext;
 
     for (int i = 0; i < kContextVariables; ++i) {
-        if (!_contextKeys[i]) {
+        if (!keys[i]) {
             continue;
         }
         string contextKey;
-        _contextKeys[i]->getValueAtTime(time, contextKey);
+        keys[i]->getValueAtTime(time, contextKey);
         if (!contextKey.empty()) {
             string contextValue;
-            _contextValues[i]->getValueAtTime(time, contextValue);
+            values[i]->getValueAtTime(time, contextValue);
 
             if (!mutableContext) {
                 mutableContext = context->createEditableCopy();
@@ -609,7 +627,14 @@ GenericOCIO::getLocalContext(const OCIO::ConstConfigRcPtr& config,
     }
 
     return context;
-} // GenericOCIO::getLocalContext
+} // GenericOCIO::localContext
+
+OCIO::ConstContextRcPtr
+GenericOCIO::getLocalContext(const OCIO::ConstConfigRcPtr& config,
+                             double time) const
+{
+    return localContext(config, _contextKeys, _contextValues, time);
+}
 
 #endif // ifdef OFX_IO_USING_OCIO
 
@@ -792,6 +817,13 @@ removeSavedKeysT(ParamT* p)
 }
 
 } // namespace
+
+// static
+bool
+GenericOCIO::stringHasExpression(StringParam* str)
+{
+    return hasExpressionKeys(str);
+}
 
 void
 GenericOCIO::removeSavedKeys(StringParam* p)
@@ -998,15 +1030,63 @@ OCIOProcessor::multiThreadProcessImages(const OfxRectI& renderWindow, const OfxP
     float* pix = (float*)(((char*)_dstPixelData) + pixelDataOffset); // (char*)dstImg->getPixelAddress(renderWindow.x1, renderWindow.y1);
     try {
         AutoSetAndRestoreThreadLocale locale;
-        OCIO::PackedImageDesc img(pix, renderWindow.x2 - renderWindow.x1, renderWindow.y2 - renderWindow.y1, numChannels,
-                                  OCIO::BIT_DEPTH_F32, // For now, only float
-                                  sizeof(float), pixelBytes, _dstRowBytes);
+        const int w = renderWindow.x2 - renderWindow.x1;
+        const int h = renderWindow.y2 - renderWindow.y1;
         OCIO::ConstCPUProcessorRcPtr cpuproc;
         {
             OCIOOptimizedProcessorLock lock;
             cpuproc = _proc->getOptimizedCPUProcessor(OCIO::BIT_DEPTH_F32, OCIO::BIT_DEPTH_F32, OCIO::OPTIMIZATION_DEFAULT);
         }
-        cpuproc->apply(img);
+        auto row = [&](int y) { return reinterpret_cast<float*>(reinterpret_cast<char*>(pix) + (ptrdiff_t)y * (ptrdiff_t)_dstRowBytes); };
+        if (!_keepAlpha) {
+            OCIO::PackedImageDesc img(pix, w, h, numChannels,
+                                      OCIO::BIT_DEPTH_F32, // For now, only float
+                                      sizeof(float), pixelBytes, _dstRowBytes);
+            cpuproc->apply(img);
+        } else if (numChannels == 4) {
+            // _keepAlpha, RGBA: the alpha of this tile is saved, OCIO sees 1, and the alpha is restored (memcpy: bit
+            // for bit, NaN included), whatever the transform does to it
+            std::vector<float> alpha((size_t)w * (size_t)h);
+            for (int y = 0; y < h; ++y) {
+                float* p = row(y);
+                for (int x = 0; x < w; ++x, p += 4) {
+                    std::memcpy(&alpha[(size_t)y * w + x], &p[3], sizeof(float));
+                    p[3] = 1.f;
+                }
+            }
+            OCIO::PackedImageDesc img(pix, w, h, 4, OCIO::BIT_DEPTH_F32, sizeof(float), pixelBytes, _dstRowBytes);
+            cpuproc->apply(img);
+            for (int y = 0; y < h; ++y) {
+                float* p = row(y);
+                for (int x = 0; x < w; ++x, p += 4) {
+                    std::memcpy(&p[3], &alpha[(size_t)y * w + x], sizeof(float));
+                }
+            }
+        } else {
+            // _keepAlpha, RGB: the tile is processed as packed RGBA pixels whose alpha is 1, then its RGB copied back
+            std::vector<float> rgba((size_t)w * (size_t)h * 4);
+            for (int y = 0; y < h; ++y) {
+                const float* p = row(y);
+                float* q = &rgba[(size_t)y * w * 4];
+                for (int x = 0; x < w; ++x, p += 3, q += 4) {
+                    q[0] = p[0];
+                    q[1] = p[1];
+                    q[2] = p[2];
+                    q[3] = 1.f;
+                }
+            }
+            OCIO::PackedImageDesc img(rgba.data(), w, h, 4, OCIO::BIT_DEPTH_F32, sizeof(float), 4 * sizeof(float), (ptrdiff_t)w * 4 * sizeof(float));
+            cpuproc->apply(img);
+            for (int y = 0; y < h; ++y) {
+                float* p = row(y);
+                const float* q = &rgba[(size_t)y * w * 4];
+                for (int x = 0; x < w; ++x, p += 3, q += 4) {
+                    p[0] = q[0];
+                    p[1] = q[1];
+                    p[2] = q[2];
+                }
+            }
+        }
     } catch (OCIO::Exception& e) {
         _instance->setPersistentMessage(Message::eMessageError, "", string("OpenColorIO error: ") + e.what());
         throw std::runtime_error(string("OpenColorIO error: ") + e.what());
@@ -1206,7 +1286,7 @@ GenericOCIO::changedParam(const InstanceChangedArgs& args,
         msg += '\n';
         if (const OCIO::ConstConfigRcPtr config = mainConfig()) {
             string configdesc = config->getDescription();
-            configdesc = whitespacify(trim(configdesc));
+            configdesc = oneLine(configdesc);
             if (configdesc.size() > 0) {
                 msg += "\nThis OCIO configuration is ";
                 msg += configdesc;
@@ -1337,7 +1417,7 @@ GenericOCIO::changedParam(const InstanceChangedArgs& args,
                     msg += ')';
                 }
                 string csdesc = cs ? cs->getDescription() : "(no colorspace)";
-                csdesc = whitespacify(trim(csdesc));
+                csdesc = oneLine(csdesc);
                 if (!csdesc.empty()) {
                     msg += ": ";
                     msg += csdesc;
@@ -1352,7 +1432,7 @@ GenericOCIO::changedParam(const InstanceChangedArgs& args,
                 for (int i = 0; i < config->getNumNamedTransforms(); ++i) {
                     const char* ntname = config->getNamedTransformNameByIndex(i);
                     const OCIO::ConstNamedTransformRcPtr nt = config->getNamedTransform(ntname);
-                    const string ntdesc = nt ? whitespacify(trim(nt->getDescription())) : string();
+                    const string ntdesc = nt ? oneLine(nt->getDescription()) : string();
                     msg += "- ";
                     msg += ntname;
                     msg += ntdesc.empty() ? string() : (": " + ntdesc);

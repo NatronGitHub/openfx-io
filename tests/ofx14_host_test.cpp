@@ -1780,6 +1780,19 @@ main(int argc,
         }
     }
 
+    // a config with an identity named transform for OCIONamedTransform (test.ocio has none)
+    {
+        std::FILE* f = std::fopen((gWork + "/named_transform.ocio").c_str(), "w");
+        if (f) {
+            std::fputs("ocio_profile_version: 2.1\nroles: {default: lin, reference: lin, scene_linear: lin}\n"
+                       "displays:\n  d1:\n    - !<View> {name: v1, colorspace: lin}\n"
+                       "colorspaces:\n  - !<ColorSpace> {name: lin, bitdepth: 32f}\n"
+                       "named_transforms:\n  - !<NamedTransform> {name: identity, transform: !<MatrixTransform> {}}\n",
+                       f);
+            std::fclose(f);
+        }
+    }
+
     // tolerances: lossless formats (with 8-bit quantization), lossy formats (MOV)
     const double kLossless = 0.003, kLossy = 0.03, kNone = -1.;
     // writers first, then the readers of their files, then the filters
@@ -1807,6 +1820,8 @@ main(int argc,
         { "fr.inria.openfx.OCIOFileTransform", eFilter, "", kLossless, { { "file", "@/identity.cube" } }, {} },
         { "fr.inria.openfx.OCIOLogConvert", eFilter, "", kNone, {}, {} },
         { "fr.inria.openfx.OCIOLookTransform", eFilter, "", kNone, {}, {} },
+        // (test.ocio has no named transform: a config with an identity one)
+        { "fr.inria.openfx.OCIONamedTransform", eFilter, "", kLossless, { { "ocioConfigFile", "@/named_transform.ocio" }, { "namedTransform", "identity" } }, {} },
         { "fr.inria.openfx.OIIOText", eFilter, "", kNone, {}, {} },
         { "fr.inria.openfx.OIIOResize", eFilter, "", kNone, {}, {} },
         // SeExpr, SeExprSimple (in hosts other than Natron) and RunScript don't render until their script is

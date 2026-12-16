@@ -1,0 +1,13 @@
+ocio_profile_version: 2.1
+search_path: "."
+strictparsing: true
+roles: {default: lin, reference: lin, scene_linear: lin, data: raw}
+displays:
+  d1:
+    - !<View> {name: v1, colorspace: lin}
+active_displays: []
+active_views: []
+colorspaces:
+  - !<ColorSpace> {name: lin, family: a, bitdepth: 32f}
+  - !<ColorSpace> {name: raw, family: a, bitdepth: 32f, isdata: true}
+

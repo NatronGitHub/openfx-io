@@ -598,7 +598,7 @@ if(TARGET io_tests_ofx)
   # test-ocio-processor-cache: the processor caches of the OCIO plug-ins (#282, #283, #284) and GenericOCIO's config
   # (#275), and with ThreadSanitizer
   set(_io_ocio_pc_srcs ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp ${S}/OCIO/OCIOFileTransform.cpp
-      ${S}/OCIO/OCIOLogConvert.cpp ${S}/OCIO/OCIOLookTransform.cpp ${_io_ocio_cdl_srcs})
+      ${S}/OCIO/OCIOLogConvert.cpp ${S}/OCIO/OCIOLookTransform.cpp ${S}/OCIO/OCIONamedTransform.cpp ${_io_ocio_cdl_srcs})
   io_test_program(ocio_processor_cache_test OFX THREADS SOURCES ${T}/ocio_processor_cache_test.cpp ${_io_ocio_pc_srcs}
                   DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
   # (with DIR, run_test.cmake runs the program: give its path, not the target name)
@@ -629,11 +629,26 @@ if(TARGET io_tests_ofx)
   io_test(test-ocio-v2 ENV "OCIO=${T}/v2.ocio" COMMAND ocio_v2_test "${T}/test.ocio")
   io_test(test-ocio-v2-cascading ENV "OCIO=${T}/v2.ocio" COMMAND ocio_v2_test "${T}/test.ocio" --cascading)
 
+  # test-ocio-named-transform: OCIONamedTransform (functional), with the hand-written configs of tests/ocio_nt: its
+  # menu, renders, name lookup (aliases, case, an inactive name), errors, context params, mask, mix and premult, the
+  # source's alpha kept bit for bit, config changes and loaded projects, in a Natron-like host with cascading menus;
+  # -not-natron: in another host; -builtin: a built-in OCIO config (OpenColorIO 2.4 and later, else skipped, exit
+  # status 77)
+  io_test_program(ocio_named_transform_test OFX SOURCES ${T}/ocio_named_transform_test.cpp ${S}/OCIO/OCIONamedTransform.cpp
+                  ${_io_ocio_v2_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
+  io_test(test-ocio-named-transform ENV "OCIO=${T}/ocio_nt/ntA.ocio" COMMAND ocio_named_transform_test "${T}/ocio_nt")
+  io_test(test-ocio-named-transform-not-natron ENV "OCIO=${T}/ocio_nt/ntA.ocio"
+          COMMAND ocio_named_transform_test "${T}/ocio_nt" --not-natron)
+  io_test(test-ocio-named-transform-builtin ENV "OCIO=${T}/ocio_nt/ntA.ocio"
+          COMMAND ocio_named_transform_test "${T}/ocio_nt" --builtin)
+  set_tests_properties(test-ocio-named-transform-builtin PROPERTIES SKIP_RETURN_CODE 77)
+
   # test-ocio-static-params: the colorspace params of GenericOCIO and the like don't animate (#544): the descriptors,
   # the keys of a project saved when they animated, the menus, Swap Colorspaces and expressions, in a host that
   # animates strings and choices like Natron (and in another host)
   io_test_program(ocio_static_params_test OFX SOURCES ${T}/ocio_static_params_test.cpp ${S}/OCIO/OCIOColorSpace.cpp
-                  ${S}/OCIO/OCIODisplay.cpp ${S}/OCIO/OCIOLookTransform.cpp ${S}/OCIO/OCIOPluginBase.cpp ${_io_gl_srcs}
+                  ${S}/OCIO/OCIODisplay.cpp ${S}/OCIO/OCIOLookTransform.cpp ${S}/OCIO/OCIONamedTransform.cpp
+                  ${S}/OCIO/OCIOPluginBase.cpp ${_io_gl_srcs}
                   ${_io_plugin_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
   io_test(test-ocio-static-params ENV "${_io_swap_env}" COMMAND ocio_static_params_test)
   io_test(test-ocio-static-params-not-natron ENV "${_io_swap_env}" OCIO_STATIC_NOT_NATRON=1
@@ -950,7 +965,7 @@ if(TARGET io_tests_ofx)
       ${S}/OIIO/ReadOIIO.cpp ${S}/OIIO/WriteOIIO.cpp ${S}/OIIO/OIIOGlobal.cpp ${S}/OIIO/OIIOText.cpp ${S}/OIIO/OIIOResize.cpp
       ${S}/PFM/ReadPFM.cpp ${S}/PFM/WritePFM.cpp
       ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp ${S}/OCIO/OCIOCDLTransform.cpp ${S}/OCIO/OCIOFileTransform.cpp
-      ${S}/OCIO/OCIOLogConvert.cpp ${S}/OCIO/OCIOLookTransform.cpp ${S}/OCIO/OCIOPluginBase.cpp
+      ${S}/OCIO/OCIOLogConvert.cpp ${S}/OCIO/OCIOLookTransform.cpp ${S}/OCIO/OCIONamedTransform.cpp ${S}/OCIO/OCIOPluginBase.cpp
       ${S}/IOSupport/GenericReader.cpp ${S}/IOSupport/ExrThreads.cpp ${S}/IOSupport/GenericWriter.cpp ${S}/IOSupport/GenericOCIO.cpp
       ${S}/IOSupport/ICCProfile.cpp ${S}/IOSupport/GenericOCIOOpenGL.cpp ${S}/IOSupport/glsl.cpp ${S}/IOSupport/SequenceParsing/SequenceParsing.cpp
       ${S}/RunScript/RunScript.cpp ${S}/RunScript/RunScriptWin32.cpp
