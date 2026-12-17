@@ -105,6 +105,9 @@
  *      below V, and at least as many as the reader: the failure is that of the linked libavcodec, and the reader adds
  *      none; run_ffmpeg_read_test.sh may report it as an expected failure (XFAIL). Otherwise (more low samples in the
  *      reader, none in the decoder, or a Y'CbCr decoder, whose samples can't be compared) it is a plain failure.
+ *  23. optionally (--log TEXT) checks that the messages of FFmpeg (av_log(), which still prints them) during the
+ *      sequential and out-of-order decodes contain TEXT: e.g. the time, in seconds, of a damaged FFV1 slice, which
+ *      the decoder only knows from the packet time base that the reader gives it (issue #684).
  *
  * A wrong seek target (e.g. the old frameToPts operator-precedence bug that
  * dropped the stream start PTS) makes seeked frames land on the wrong frame,
@@ -120,6 +123,9 @@
 extern "C" {
 #include <libavutil/pixdesc.h>
 }
+
+#include <cstdarg>
+#include <mutex>
 
 #include <algorithm>
 #include <cerrno>
@@ -189,8 +195,34 @@ constexpr int kExitSkipped = 77;
 // Exit status of a --min-sample failure that the decoder of the linked libavcodec gives by itself
 constexpr int kExitLibavcodecFailure = 3;
 
+// --log: the messages of av_log() (all of them, from every thread), and whether the next one starts a line
+std::mutex gLogMutex;
+std::string gLog;
+int gLogPrintPrefix = 1;
+
+// The av_log() callback of --log: records the message, then prints it as FFmpeg does
+void
+recordLog(void* avcl,
+          int level,
+          const char* fmt,
+          va_list vl)
+{
+    if (level <= av_log_get_level()) {
+        char line[1024];
+        va_list copy;
+        va_copy(copy, vl);
+        {
+            std::lock_guard<std::mutex> lock(gLogMutex);
+            av_log_format_line2(avcl, level, fmt, copy, line, sizeof(line), &gLogPrintPrefix);
+            gLog += line;
+        }
+        va_end(copy);
+    }
+    av_log_default_callback(avcl, level, fmt, vl);
+}
+
 // The arguments (the checks are described at the top of this file)
-constexpr const char* kUsage = "--image-files NAME=0|1... | <file> [--tol N] [--monotonic] [--nearest] [--ramp OFFSET,STEP] [--frames N] [--fps F] [--positions P0,P1,...] [--max-seeks N] [--no-seek-check F1,F2,...] [--max-open-bytes N] [--open-only] [--seek-bytes F,N] [--max-indexed-frame N] [--fail F1,F2,...] [--gaps F1,F2,...] [--concealed F1,F2,...] [--fresh F1,F2,...] [--max-seq-bytes N] [--max-reverse-bytes N] [--max-random-bytes N] [--order F1,F2,...] [--order-seek F1,F2,...] [--order-no-seek F1,F2,...] [--order-no-start-seek] [--order-max-seeks N] [--reference CLEAN --reference-frames F1,F2,...] [--matrix N] [--range N] [--rgb R,G,B[,TOL]] [--bit-depth N] [--fine-ramp MAX_STEP,MIN_LEVELS] [--components N] [--alpha A[,TOL]] [--warning TEXT | --no-warning] [--min-sample V] [--skip-without-decoder] [--verbose]";
+constexpr const char* kUsage = "--image-files NAME=0|1... | <file> [--tol N] [--monotonic] [--nearest] [--ramp OFFSET,STEP] [--frames N] [--fps F] [--positions P0,P1,...] [--max-seeks N] [--no-seek-check F1,F2,...] [--max-open-bytes N] [--open-only] [--seek-bytes F,N] [--max-indexed-frame N] [--fail F1,F2,...] [--gaps F1,F2,...] [--concealed F1,F2,...] [--fresh F1,F2,...] [--max-seq-bytes N] [--max-reverse-bytes N] [--max-random-bytes N] [--order F1,F2,...] [--order-seek F1,F2,...] [--order-no-seek F1,F2,...] [--order-no-start-seek] [--order-max-seeks N] [--reference CLEAN --reference-frames F1,F2,...] [--matrix N] [--range N] [--rgb R,G,B[,TOL]] [--bit-depth N] [--fine-ramp MAX_STEP,MIN_LEVELS] [--components N] [--alpha A[,TOL]] [--warning TEXT | --no-warning] [--min-sample V] [--log TEXT] [--skip-without-decoder] [--verbose]";
 
 // Whether v contains x
 template <typename T>
@@ -426,6 +458,7 @@ main(int argc, char** argv)
     bool skipWithoutDecoder = false; // --skip-without-decoder
     bool checkWarning = false; // --warning or --no-warning
     std::string expectedWarning; // --warning (empty: --no-warning)
+    std::string expectedLog; // --log (empty: not checked)
     double minSample = -1.; // --min-sample (negative: not checked)
     double expectedFps = -1.; // --fps (to 0.001 fps; negative: not checked)
     for (int i = 2; i < argc; ++i) {
@@ -492,6 +525,8 @@ main(int argc, char** argv)
         } else if (a == "--warning" && i + 1 < argc && argv[i + 1][0] != '\0') {
             checkWarning = true;
             expectedWarning = argv[++i];
+        } else if (a == "--log" && i + 1 < argc && argv[i + 1][0] != '\0') {
+            expectedLog = argv[++i];
         } else if (a == "--no-warning") {
             checkWarning = true;
             expectedWarning.clear();
@@ -615,6 +650,9 @@ main(int argc, char** argv)
         expectedComponents = 4;
     }
 
+    if (!expectedLog.empty()) {
+        av_log_set_callback(recordLog);
+    }
     FFmpegFile file(filename);
     if (file.isInvalid()) {
         if (skipWithoutDecoder && hasNoVideoDecoder(filename)) {
@@ -1235,10 +1273,18 @@ main(int argc, char** argv)
     }
     const double seekMs = std::chrono::duration<double, std::milli>(seekEnd - seekStart).count();
 
-    std::printf("Result: seekChecks=%zu mismatches=%d monotonicViolations=%d contentErrors=%d holdErrors=%d seekErrors=%d failErrors=%d seekPhaseMs=%.1f\n",
-                order.size(), mismatches, monotonicViolations, contentErrors, holdErrors, seekErrors, failErrors, seekMs);
+    int logErrors = 0;
+    if (!expectedLog.empty()) {
+        std::lock_guard<std::mutex> lock(gLogMutex);
+        if (gLog.find(expectedLog) == std::string::npos) {
+            std::printf("  LOG: the FFmpeg messages do not contain \"%s\":\n%s\n", expectedLog.c_str(), gLog.c_str());
+            logErrors = 1;
+        }
+    }
+    std::printf("Result: seekChecks=%zu mismatches=%d monotonicViolations=%d contentErrors=%d holdErrors=%d seekErrors=%d failErrors=%d logErrors=%d seekPhaseMs=%.1f\n",
+                order.size(), mismatches, monotonicViolations, contentErrors, holdErrors, seekErrors, failErrors, logErrors, seekMs);
 
-    if (mismatches != 0 || monotonicViolations != 0 || contentErrors != 0 || holdErrors != 0 || seekErrors != 0 || failErrors != 0) {
+    if (mismatches != 0 || monotonicViolations != 0 || contentErrors != 0 || holdErrors != 0 || seekErrors != 0 || failErrors != 0 || logErrors != 0) {
         std::printf("FAIL\n");
         return 1;
     }

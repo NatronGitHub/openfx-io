@@ -88,6 +88,8 @@
 #     MPEG-2), in reverse order, must not decode from the start of the file for each request, also with a GOP longer than
 #     the first retry (H.264, 5 s) (issue #440). HEVC in such a MOV with a damaged first
 #     IDR picture: the frames from the next IDR picture on must be those of the clean file (issue #441).
+#     FFV1 with slice CRCs and two damaged frames: the decoder reports the time of the damage in seconds, from the
+#     packet time base that the reader gives it (issue #684).
 #   * A ProRes run of 100 frames with damaged slices, which the decoder conceals: they fail as a run of damaged
 #     packets, and a random order must not decode the run again for each request (issue #434).
 #   * H.264 with intra refresh in MP4 (recovery points instead of IDR frames): every frame after seeks, and a bound on
@@ -2113,6 +2115,31 @@ else
                 rc=1
             fi
         done
+    done
+fi
+# FFV1 (level 3, slice CRCs, every frame a keyframe) with two damaged frames, whose damaged slices the decoder conceals:
+# it reports each damaged slice with its time in seconds when it has the time base of the packets
+# (AVCodecContext::pkt_timebase, FFmpeg n9.1 libavcodec/ffv1dec.c:819-823), which the reader gives its decoders as
+# ffplay and the ffmpeg CLI do (issue #684); without it, the message gives the timestamp in ticks ("at 542"). Frame 14
+# is at 542 ms in Matroska.
+echo "== MKV (FFV1 with slice CRCs, two damaged frames: the time of the damage in seconds) =="
+if ! have_encoder ffv1; then
+    skip "no ffv1 encoder in the ffmpeg CLI"
+elif ! ffmpeg -y -loglevel error -f lavfi -i "$(ramp 24)" -frames:v "$NFRAMES" -c:v ffv1 -level 3 -slicecrc 1 -slices 4 -g 1 \
+    "$tmp/clean_ffv1.mkv" ||
+    ! ffmpeg -y -loglevel error -i "$tmp/clean_ffv1.mkv" -c copy -bsf:v "noise=amount=if(eq(n\,13)+eq(n\,27)\,20\,0)" \
+        "$tmp/damaged_ffv1.mkv"; then
+    echo "FAIL: could not generate damaged_ffv1.mkv"
+    rc=1
+else
+    for threads in 1 8; do
+        # shellcheck disable=SC2086
+        if ! FFMPEG_READ_TEST_THREADS=$threads "$bin" "$tmp/damaged_ffv1.mkv" --tol 3 --ramp 16,4 --concealed 14,28 \
+            --log "at 0.542000 seconds" ${FFMPEG_READ_TEST_ARGS:-} >"$tmp/damaged_ffv1.out" 2>&1; then
+            grep -E '^(FAIL|  LOG)' "$tmp/damaged_ffv1.out" || echo "FAIL"
+            echo "(damaged_ffv1.mkv, with $threads decoder threads)"
+            rc=1
+        fi
     done
 fi
 # Longer MOVs without a sync-sample table (480 frames, 160x120, GOP 12): MPEG-4 Part 2 (no B-frames), H.264 and MPEG-2

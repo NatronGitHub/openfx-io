@@ -1418,8 +1418,8 @@ public:
         int first = 0; // the first and last of them (when withGrain > 0)
         int last = 0;
         unsigned models = 0; // their models: a bit (1 << AVFilmGrainParamsType) per model
-        bool synthesized = false; // some of them have film grain that FFmpeg synthesizes when it applies it
-        bool notSynthesized = false; // some of them have only film grain that FFmpeg does not synthesize
+        bool synthesized = false; // some of them change when the decoder applies the film grain
+        bool notSynthesized = false; // some of them are the same whether the decoder applies the film grain or not
         bool cancelled = false; // the scan was cancelled (progress returned false)
         bool failed = false; // the scan stopped at a read error
         bool firstFrameOnly = false; // the scan of the first frame only (maxFrames 1)

@@ -1080,6 +1080,10 @@ public:
         : _files(files)
     {
     }
+    explicit ScopedRemove(std::vector<std::string> files)
+        : _files(std::move(files))
+    {
+    }
     ScopedRemove(const ScopedRemove&) = delete;
     ScopedRemove& operator=(const ScopedRemove&) = delete;
     ~ScopedRemove()
