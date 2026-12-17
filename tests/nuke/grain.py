@@ -33,18 +33,13 @@ harness.run_hostdemo(), with $IO_TEST_WRAPPER.
 
 import json
 import os
-import sys
 
 import numpy as np
 
 import grain_cases
-import harness
-
-sys.path.insert(0, os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
-        __file__)))), "SupportExt", "parity"))
-import grainstats  # noqa: E402  pylint: disable=wrong-import-position
-import refhost  # noqa: E402  pylint: disable=wrong-import-position
+import harness  # (puts SupportExt/parity on sys.path)
+import grainstats  # pylint: disable=wrong-import-order
+import refhost  # pylint: disable=wrong-import-order
 
 PLUGIN = "net.sf.openfx.SeGrain"
 # hostDemo's project size (PAL SD), which clips its render window

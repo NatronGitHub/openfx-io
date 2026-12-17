@@ -44,6 +44,9 @@
  * Colorspace of the instance; in tests/test.ocio and its copy, whose colorspaces are all the identity, that checks only
  * the render, and the Input Colorspace check is the assertion.
  *
+ * $OIIO_COLORSPACE_REQUIRE_UHDR=1: the Ultra HDR JPEG part fails instead of its SKIP line (the linux-natron job, whose
+ * SDK's OpenImageIO has libuhdr).
+ *
  * Usage: oiio_colorspace_test <scratch dir>   (needs $OCIO, see tests/CMakeLists.txt)
  * Exit status: 0 = all checks passed.
  */
@@ -626,10 +629,17 @@ main(int argc,
                 }
             }
         } else {
-            std::printf("SKIP: Ultra HDR JPEG files: OpenImageIO %s does not write them, or does not read the colorspace of "
-                        "their HDR image (read back: %s, oiio:ColorSpace \"%s\"; it needs libuhdr)\n",
-                        OIIO_VERSION_STRING, format.c_str(), cs.c_str());
-            ++skipped;
+            const char* const require = std::getenv("OIIO_COLORSPACE_REQUIRE_UHDR");
+            const bool required = require && !std::strcmp(require, "1");
+            std::printf("%s: Ultra HDR JPEG files: OpenImageIO %s does not write them, or does not read the colorspace of "
+                        "their HDR image (read back: %s, oiio:ColorSpace \"%s\"; it needs libuhdr)%s\n",
+                        required ? "FAIL" : "SKIP", OIIO_VERSION_STRING, format.c_str(), cs.c_str(),
+                        required ? " ($OIIO_COLORSPACE_REQUIRE_UHDR=1)" : "");
+            if (required) {
+                ++gFailures;
+            } else {
+                ++skipped;
+            }
         }
     }
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);

@@ -2616,22 +2616,25 @@ ICO, 32-bit float TIFF, PSD and GIF files are left out.
 
 Requirements: a build with openfx's example hosts (`-DBUILD_EXAMPLE_HOSTS=ON`, target `hostDemo`) and the `IO`
 bundle, OpenImageIO's Python module and NumPy, pytest, `maketx` and `exrmaketiled` (the cases that need a missing tool
-are skipped), and the reference host, signed in (a Non-Commercial licence is enough: one `--nc --safe -t` process per
-case). Without the Python modules, the bundle, hostDemo or the reference host, every test is skipped. There is no
-default path for the reference host: give it with `--reference` or `$REFERENCE_HOST`. On the shared Mac, inside the
-build slot:
+are skipped), and the reference host, signed in (a Non-Commercial licence is enough: one process per case), which
+runs through SupportExt's [`parity/refhost.py`](../SupportExt/parity/refhost.py), as in section 4c: `$REFHOST_RUN`
+names a program called as `$REFHOST_RUN SCRIPT.py LOG`, which runs the script headless in the reference host's Python,
+without the user's init files and plug-in path (the host's `--safe`), so that the reference has only its own knob
+defaults (with a wrapper that runs only the scripts under some directories, give `--keep` one of them). Without the
+Python modules, the bundle, hostDemo or `$REFHOST_RUN`, or if the reference fails to render a Constant node, every
+test is skipped. On the shared Mac, inside the build slot:
 
 ```sh
-IO_TEST_WRAPPER=/tmp/ff9/natron-lldb.sh timeout -s TERM 1800 /tmp/ff9/natron-lldb.sh \
-  /opt/local/bin/python3.11 -m pytest tests/nuke --io-plugin-path build/Plugins \
-  --hostdemo build/openfx/HostSupport/examples/hostDemo --reference "$REFERENCE_HOST" [--keep DIR] [-n 2]
+REFHOST_RUN=... IO_TEST_WRAPPER=/tmp/ff9/natron-lldb.sh timeout -s TERM 1800 /tmp/ff9/natron-lldb.sh \
+  /opt/local/bin/python3.11 -m pytest tests/nuke/test_reader_parity.py --io-plugin-path build/Plugins \
+  --hostdemo build/openfx/HostSupport/examples/hostDemo [--keep DIR] [-n 2]
 ```
 
-- `--io-plugin-path`, `--hostdemo` and `--reference` default to `$IO_PLUGIN_PATH`, `$HOSTDEMO_BIN` and
-  `$REFERENCE_HOST`.
-- `$IO_TEST_WRAPPER` is a command that runs the reference and hostDemo (e.g. `natron-lldb.sh`). It is not
-  openfx-misc's `$HOSTDEMO`, which replaces hostDemo itself.
-- A command that times out gets SIGTERM, and SIGKILL only 10 s later if it still runs.
+- `--io-plugin-path` and `--hostdemo` default to `$IO_PLUGIN_PATH` and `$HOSTDEMO_BIN`.
+- `$IO_TEST_WRAPPER` is a command that runs hostDemo (e.g. `natron-lldb.sh`). It is not openfx-misc's `$HOSTDEMO`,
+  which replaces hostDemo itself.
+- A hostDemo run that times out gets SIGTERM, and SIGKILL only 10 s later if it still runs; a reference run gets
+  `$REFHOST_TIMEOUT` (300 s per case), then `refhost.py`'s SIGTERM to the wrapper.
 - hostDemo always gets [`test.ocio`](test.ocio) as `$OCIO`: its colour spaces are identities, as the reference reads
   raw.
 - pytest-xdist: `-n 2` at most (two reference sessions at once); more is refused.
@@ -2680,10 +2683,7 @@ EXR files stay out of `~/Documents`):
 `python3 tests/nuke/grain_probe.py "$(mktemp -d /tmp/ff9/grain_probe.XXXXXX)"`. What the reference does with an RGB
 input and the mask on is printed for information only.
 
-Requirements: as section 4b, but the reference host runs through SupportExt's
-[`parity/refhost.py`](../SupportExt/parity/refhost.py): `$REFHOST_RUN` names a program called as
-`$REFHOST_RUN SCRIPT.py LOG`, which runs the script headless in the reference host's Python (all the cases in one
-process; with a wrapper that runs only the scripts under some directories, give `--keep` one of them). Without
+Requirements: as section 4b, with the reference host through `$REFHOST_RUN` (all the cases in one process). Without
 `$REFHOST_RUN`, the bundle or hostDemo, every test is skipped; with `$REFHOST_RUN` set, a reference host that fails
 makes every test fail, and a render with a NaN or an infinite value fails its case.
 
@@ -2735,7 +2735,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `reader_window_test.cpp`    | ReadOIIO, ReadPFM and ReadPNG (`test-reader-window`): narrow render windows, windows out of the RoD, render scale 1/2, scales that are not a power of two (#194), PNG offsets near the int limits at scales 1/2 and 1/4, rewritten files, with ASan, UBSan (signed-integer-overflow) and guard pages. |
 | `oiio_layer_menu_test.cpp`  | ReadOIIO's output-layer menu, rebuilt by file changes on the main thread while 4 threads render one instance and call isIdentity, in a Natron-like host (`test-oiio-layer-menu`, `test-oiio-layer-menu-tsan`, #298); the subimages that are layers (#563). |
 | `oiio_one_channel_test.cpp` | ReadOIIO's output components, pixels (as guessed, as RGBA and as Alpha) and Output Layer menu for files of one channel and of a channel and alpha: OpenEXR Y, R, G, B, A, alpha, Z and mask, grey TIFF, 8- and 16-bit PNG, JPEG, PGM and PBM, grey and alpha PNG and OpenEXR, R and A OpenEXR; a one-channel layer next to another layer (OpenEXR Y and Z, R and Z); grey and grey-and-alpha TIFF files whose PhotometricInterpretation is MinIsWhite, in 8, 16 and 32 bits and float; in a Natron-like host, a layer picked in the Output Layer menu (depth.Z: RGB) and Reads restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change) (`test-oiio-one-channel`, `test-oiio-one-channel-multiplane`). |
-| `oiio_colorspace_test.cpp` | ReadOIIO's Input Colorspace, warning and pixels for files whose oiio:ColorSpace is a Color Interop ID, in OCIO's built-in config (names and aliases), a copy of it without aliases (Color Interop IDs), the built-in studio config for OCIO 2.1 and the ACES 1.2 config (`IO_TESTS_ACES_1_2_CONFIG` or `IO_TESTS_ACES_1_2_DOWNLOAD`, else a `SKIP:` line) (IdentifyBuiltinColorSpace()), and tests/test.ocio (no equivalent: the warning; no pixel check, its colorspaces are identities); OpenEXR files written with OpenEXR (colorInteropID and oiio:ColorSpace, read by OpenImageIO 3 and 2.5), and Ultra HDR JPEG files when OpenImageIO writes them and reads their colorspace back, else a `SKIP:` line (`test-oiio-colorspace`, #644). |
+| `oiio_colorspace_test.cpp` | ReadOIIO's Input Colorspace, warning and pixels for files whose oiio:ColorSpace is a Color Interop ID, in OCIO's built-in config (names and aliases), a copy of it without aliases (Color Interop IDs), the built-in studio config for OCIO 2.1 and the ACES 1.2 config (`IO_TESTS_ACES_1_2_CONFIG` or `IO_TESTS_ACES_1_2_DOWNLOAD`, else a `SKIP:` line) (IdentifyBuiltinColorSpace()), and tests/test.ocio (no equivalent: the warning; no pixel check, its colorspaces are identities); OpenEXR files written with OpenEXR (colorInteropID and oiio:ColorSpace, read by OpenImageIO 3 and 2.5), and Ultra HDR JPEG files when OpenImageIO writes them and reads their colorspace back, else a `SKIP:` line (`OIIO_COLORSPACE_REQUIRE_UHDR=1` makes it a failure, as in the linux-natron job, whose SDK's OpenImageIO has libuhdr) (`test-oiio-colorspace`, #644, #685). |
 | `png_corrupt_test.cpp`      | ReadPNG and WritePNG on libpng errors (`test-png-corrupt`): corrupt and truncated PNG files, an image too wide for libpng, an oFFs offset out of range, text chunk labels, an 8 TB image, with ASan, UBSan (signed overflow) and a leak check. |
 | `nuke/*.py`, `nuke/pytest.ini` | ReadOIIO and the reference host on multi-resolution and one-channel files: samples, cases, harness and tests (a local pytest, section 4b); SeGrain and the reference host's Grain by the statistics of the grain: `grain.py`, `grain_cases.py`, `test_grain_parity.py` (section 4c). |
 | `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (ctest `io-reader-window`, or `test-reader-window-host` without `IO_HOSTDEMO_TESTS`). |

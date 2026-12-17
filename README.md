@@ -305,15 +305,19 @@ fontconfig, and the Ubuntu libraries that it does carry (e.g. libpng) are Ubuntu
 
 These bundles are built on standard GitHub runners, with Natron's own scripts at the Natron commit `NATRON_CI_COMMIT`
 of [`ci.yml`](.github/workflows/ci.yml), and, except `ubuntu_24`, like Natron's own packages, with Natron's prebuilt
-SDK of the platform:
+SDK of the platform: the one that the RB-2.6 lines of Natron's
+[`tools/sdk-pins.txt`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/tools/sdk-pins.txt) pin at that commit,
+read in the `natron-sdks` job by Natron's own parsers (`linux_sdk.sh pin`, `macos_sdk.sh pin`), never the newest
+archive of the SDK release. Two runs at one `NATRON_CI_COMMIT` build against the same SDKs, which move only when it
+is bumped:
 - Linux: [Rocky Linux](https://rockylinux.org) 9 with
   [GCC Toolset](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/developing_c_and_cpp_applications_in_rhel_9/assembly_additional-toolsets-for-development-rhel-9_developing-applications)
-  14 and Natron's Linux SDK (the newest archive, by upload date, on Natron's
-  [`linux-sdk`](https://github.com/NatronGitHub/Natron/releases/tag/linux-sdk) release:
-  `natron-sdk-linux-x86_64-<key>-<YYYYMMDD>-<run>.tar.zst`, named by its SDK id, as Natron's `tools/sdk-pins.txt` pins
-  it, or the older `natron-sdk-linux-x86_64-<hash>.tar.zst`; found and downloaded by Natron's
-  [`sdk_release.sh`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/.github/workflows/sdk_release.sh) in the
-  `natron-sdks` job, unpacked into `/opt/Natron-sdk`, whose `natron-sdk-setup.sh` installs the image's packages):
+  14 and Natron's pinned Linux SDK (the `linux-x86_64` pin, `natron-sdk-linux-x86_64-<key>-<YYYYMMDD>-<run>`: the
+  archive `<id>.tar.zst` of Natron's [`linux-sdk`](https://github.com/NatronGitHub/Natron/releases/tag/linux-sdk)
+  release, downloaded by Natron's
+  [`sdk_release.sh`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/.github/workflows/sdk_release.sh), whose
+  `natron-sdk.txt` must name the pin's id and image digest, unpacked into `/opt/Natron-sdk`, whose
+  `natron-sdk-setup.sh` installs the image's packages):
   FFmpeg 9, OpenImageIO, OpenColorIO, LibRaw (the SDK's GPL build that its OpenImageIO uses: `libraw-gpl2`, or
   `libraw-gpl3` with the GPL 3.0 AMaZE demosaic pack), SeExpr 2.11. The job loads the build-tree
   `IO.ofx` (`io-load`, `io-icons`, with the SDK's `LD_LIBRARY_PATH`), and loads and renders every plug-in of the
@@ -345,9 +349,10 @@ SDK of the platform:
   installed by Natron's `install_natron_pacman_repo.sh`: Natron's OpenImageIO, GPL FFmpeg 9 and LibRaw (the one
   that Natron's OpenImageIO depends on: `natron_libraw-gpl2`, or `natron_libraw-gpl3` with the GPL 3.0 AMaZE
   demosaic pack), and SeExpr 2.11.
-- macOS (arm64): macOS 15 targeting macOS 14.0, with Natron's macOS SDK (the newest
-  `natron-sdk-macos-arm64-<key>.tar.zst` on Natron's `macos-sdk` release, downloaded and unpacked into `/opt/local` by
-  Natron's `macos_sdk.sh`). Without one, the `macos-natron` job is skipped. Natron's CI uses no macOS bundle.
+- macOS (arm64 on every run, x86_64 on the weekly, manual and tag runs): macOS 15 targeting macOS 14.0, with Natron's
+  pinned macOS SDK of the architecture (the `macos-arm64` and `macos-x86_64` pins: the archive `<id>.tar.zst` of
+  Natron's `macos-sdk` release, checked against the pin's SHA-256, downloaded and unpacked into `/opt/local` by
+  Natron's `macos_sdk.sh`). Natron's CI uses no macOS bundle.
 
 They run on pushes to master, `RB-*` and tags, weekly and on demand, not for pull requests: the per-PR `linux`,
 `windows` and `macos` jobs use Ubuntu's, MSYS2's and MacPorts' packages.
@@ -391,8 +396,8 @@ gives them), which are not every library's own notice (e.g. FFmpeg's, LibRaw's, 
   `NO_LICENCE_FILE_PACKAGES` in `check_bundled_licenses.sh`) get, in `spdx`, the texts of the SPDX ids that pacman
   reports (or of the legacy names that map to them, from
   [SPDX's licence list](https://github.com/spdx/license-list-data)), but not the projects' copyright notices;
-- macOS (`macos_arm64`): the licence files of each [MacPorts](https://www.macports.org/) port (or its `port info`,
-  `PORT-INFO.txt`), and always Natron's texts of its component.
+- macOS (`macos_arm64`, `macos_x86_64`): the licence files of each [MacPorts](https://www.macports.org/) port (or
+  its `port info`, `PORT-INFO.txt`), and always Natron's texts of its component.
 
 The other artifacts (`openfx-io-build-ubuntu_26-testing` of the `linux` job, which needs Ubuntu 26.04,
 `openfx-io-build-windows_ucrt64-msys2-testing` of the `windows` job, with MSYS2's libraries, and the macOS bundles) are

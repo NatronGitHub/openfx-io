@@ -7,16 +7,17 @@ name: Continuous Integration
 # Every build, test and dependency build uses CMake (and ctest), openfx-io's only build system.
 #
 # Natron's testing bundles (the natron_testing assets, see "Natron's testing bundles" in README.md) are built by the
-# natron_testing jobs (#541): linux-natron (a rockylinux/rockylinux:9 container with Natron's Linux SDK, found and
-# downloaded by sdk_release.sh in natron-sdks: openfx-io-build-rocky9-testing), linux-ubuntu24 (ubuntu-24.04 with
+# natron_testing jobs (#541): linux-natron (a rockylinux/rockylinux:9 container with Natron's Linux SDK, the one that
+# Natron's tools/sdk-pins.txt pins, read in natron-sdks and downloaded by sdk_release.sh:
+# openfx-io-build-rocky9-testing), linux-ubuntu24 (ubuntu-24.04 with
 # Ubuntu's libraries, and FFmpeg (with the patches of Natron's Linux SDK), OpenColorIO and OpenImageIO built from
 # source by ubuntu24_libs_build.sh, for hosts built on Ubuntu 24.04 such as Natron's Linux CI:
 # openfx-io-build-ubuntu_24-testing), windows-natron (MSYS2 UCRT64 with Natron's package repository, installed by
 # install_natron_pacman_repo.sh: openfx-io-build-windows_ucrt64-testing)
-# and macos-natron (macOS 15 targeting macOS 14.0, arm64, with Natron's macOS SDK, unpacked by macos_sdk.sh, skipped if
-# Natron publishes none: openfx-io-build-macos_arm64-testing). They run on pushes to master, RB-* and tags, weekly and
-# on demand, not for pull requests. Weekly and on demand, rocky9-clean also loads the rocky9 bundle in a clean Rocky
-# Linux 9 container (#554).
+# and macos-natron (macOS 15 targeting macOS 14.0, arm64, and x86_64 on weekly, manual and tag runs, with the pinned
+# macOS SDKs, unpacked by macos_sdk.sh: openfx-io-build-macos_<arch>-testing). They run on pushes to master, RB-* and
+# tags, weekly and on demand, not for pull requests. Weekly and on demand, rocky9-clean also loads the rocky9 bundle in
+# a clean Rocky Linux 9 container (#554).
 #
 # Weekly packages (https://github.com/NatronGitHub/Natron/issues/2156): the weekly run, and a manual run on master,
 # publish the rocky9, ubuntu_24 and windows_ucrt64 bundles on this repository's natron_testing pre-release, each once
@@ -27,15 +28,17 @@ name: Continuous Integration
 # weekly_release.yml (pinned) uploads them and deletes the dated assets older than 30 days, except the 2 newest of each
 # platform; it never deletes a stable name. The build key (weekly-inputs, then Natron's read-only weekly_key.yml in
 # weekly-key, which also keeps it as the run's weekly-key artifact) is recorded with each package. Pinned jobs: none.
-# Every job installs a rolling toolchain (apt on the ubuntu-24.04 image, dnf in rockylinux:9, MSYS2) and takes the
-# newest Natron SDK, so the weekly run builds and publishes even when the key is unchanged. Pull requests, pushes, tags
+# Every job installs a rolling toolchain (apt on the ubuntu-24.04 image, dnf in rockylinux:9, MSYS2; linux-natron takes
+# the pinned SDK, but its natron-sdk-setup.sh installs the current Rocky Linux packages that dnf no longer has at the
+# SDK's versions), so the weekly run builds and publishes even when the key is unchanged. Pull requests, pushes, tags
 # and manual runs on other branches publish nothing (manual runs still upload the pkg-* artifacts).
 #
 # Weekly run (Saturdays): every job's upstream moves (linux: Ubuntu 26.04's updates and runner image; windows: MSYS2
 # UCRT64, a rolling distribution; macos: MacPorts, updated by "port selfupdate"; the natron_testing jobs: the
-# container's and MSYS2's packages, and the newest SDKs), so they all run every week, even if master didn't change, so
-# that an upstream update that breaks the build is seen within a week. (linux-sanitizers and linux-tsan move as linux;
-# linux-tsan's TSan-built libraries are cached across weeks, and rebuilt when their key changes.)
+# container's and MSYS2's packages; their SDKs move only with NATRON_CI_COMMIT), so they all run every week, even if
+# master didn't change, so that an upstream update that breaks the build is seen within a week. (linux-sanitizers and
+# linux-tsan move as linux; linux-tsan's TSan-built libraries are cached across weeks, and rebuilt when their key
+# changes.)
 #
 # Frugal CI (NatronGitHub runners are shared by all repos): one run per change. The macOS job (scarce runners)
 # only runs after the Linux and Windows jobs passed; merging requires only Linux and Windows. Pushes run CI only on
@@ -131,9 +134,10 @@ env:
   # or lacks a plug-in, or if oiiotool is missing
   IO_HOSTDEMO_STRICT: 1
   # The Natron commit (RB-2.6) whose scripts the natron_testing jobs and the licence collection use (natron-sdks,
-  # linux-natron, windows-natron, macos-natron, and the licences of every testing bundle): sdk_release.sh, which finds
-  # and downloads Natron's prebuilt SDKs, install_natron_pacman_repo.sh (and the package repository version it pins,
-  # tools/MINGW-packages/windows_pacman_repo_version.txt), macos_sdk.sh, tools/tart/check-minos.sh, and
+  # linux-natron, windows-natron, macos-natron, and the licences of every testing bundle): tools/sdk-pins.txt, the
+  # Linux and macOS SDKs that the jobs build with (its RB-2.6 lines, read by linux_sdk.sh and macos_sdk.sh), and
+  # sdk_release.sh, which downloads them; install_natron_pacman_repo.sh (and the package repository version it pins,
+  # tools/MINGW-packages/windows_pacman_repo_version.txt), tools/tart/check-minos.sh, and
   # collect_bundled_licenses.sh (https://github.com/NatronGitHub/Natron/pull/2333) with the lists and texts it reads
   # (tools/license: bundled-libraries.txt, components/), checked out into natron-ci and natron-licences. A sparse
   # checkout of that one commit, not copies that drift. It has the licence collection's fixes of
@@ -141,10 +145,10 @@ env:
   # licences of libuhdr and libvpl, which the SDKs with OpenImageIO 3.2.3 (Ultra HDR,
   # https://github.com/NatronGitHub/Natron/pull/2622) and FFmpeg's QSV encoders (oneVPL,
   # https://github.com/NatronGitHub/Natron/pull/2645) bundle; install_natron_pacman_repo.sh checks the package
-  # repository zip against its .sha256 (https://github.com/NatronGitHub/Natron/pull/2669). The lists are pinned, but
-  # natron-sdks takes the newest SDKs: a library that a newer SDK adds and bundled-libraries.txt doesn't list fails
-  # linux-natron (-s) until Natron's list has it and this pin is bumped.
-  NATRON_CI_COMMIT: 040f0ddf71d6c729dcc3d52e5c7cf95dea8b1ace
+  # repository zip against its .sha256 (https://github.com/NatronGitHub/Natron/pull/2669). It pins the SDKs with
+  # LibRaw's half-size centring patch (https://github.com/NatronGitHub/Natron/pull/2968), and its package repository
+  # has it too. The SDKs, the package repository and the licence lists all move together, when this pin is bumped.
+  NATRON_CI_COMMIT: 6b5d127f2c4a2ba71fd087a40520823c80f462ba
 
   # SeExpr 2.11 is built (by seexpr211_build.sh) with the patches of Natron's SDKs, at this Natron commit, in this
   # order: those of the MacPorts seexpr211 port (tools/MacPorts/graphics/seexpr211/Portfile) on macOS, and the same ones
@@ -1205,54 +1209,76 @@ jobs:
   # install move) and on demand. The bundle artifacts are uploaded for tags and manual runs (UPLOAD_BUNDLES), the
   # weekly packages for weekly and manual runs (WEEKLY_PACKAGES, published by weekly-publish).
   natron-sdks:
-    # Natron's Linux and macOS SDKs: the newest complete archive of each, found by Natron's sdk_release.sh
-    # (NATRON_CI_COMMIT), which linux-natron and macos-natron then use. (windows-natron uses the package repository
-    # version of NATRON_CI_COMMIT, which Natron's install_natron_pacman_repo.sh downloads.) A missing Linux SDK fails
-    # it. The macOS SDK is arm64 only for now: without it, macos-natron is skipped, with a notice.
-    name: Natron's SDKs (sdk_release.sh find)
+    # Natron's Linux and macOS SDKs: those that the RB-2.6 lines of Natron's tools/sdk-pins.txt pin at
+    # NATRON_CI_COMMIT ("RB-2.6 <platform>-<arch> <SDK id> <SHA-256>"), read by Natron's own parsers (linux_sdk.sh pin,
+    # macos_sdk.sh pin), which linux-natron and macos-natron then download. Not the newest archive of each release:
+    # an SDK built later, or one that no branch pins, is never taken, and two runs at one NATRON_CI_COMMIT build against
+    # the same SDKs. (windows-natron uses the package repository version of NATRON_CI_COMMIT, which Natron's
+    # install_natron_pacman_repo.sh downloads.) SDK_BRANCH=RB-2.6: the lines of the branch that the plug-ins are built
+    # for (without it, the parsers would derive the branch from this repository's ref and Natron's sources). "any":
+    # without the parsers' staleness check (the SDK's definition key against that of the Natron commit), which is
+    # Natron's CI's job. A missing or invalid pin fails this job.
+    name: Natron's SDKs (tools/sdk-pins.txt)
     if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      linux: ${{ steps.find.outputs.linux }}
-      macos: ${{ steps.find.outputs.macos }}
+      # the Linux x86_64 SDK id and its image digest (natron-sdk.txt's digest line)
+      linux: ${{ steps.pins.outputs.linux }}
+      linux_digest: ${{ steps.pins.outputs.linux_digest }}
+      # macos-natron's matrix include list: arch, runner, sdk (the SDK id), sha256 (of <sdk>.tar.zst)
+      macos: ${{ steps.pins.outputs.macos }}
     defaults:
       run:
         shell: bash -eo pipefail {0}
     steps:
-      - name: Checkout Natron's sdk_release.sh
+      - name: Checkout Natron's SDK pins and their parsers
         uses: actions/checkout@v7.0.1
         with:
           repository: NatronGitHub/Natron
           ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-ci
           persist-credentials: false
-          sparse-checkout: .github/workflows/sdk_release.sh
+          # linux_sdk.sh pin runs linux_sdk_hash.sh (git ls-tree only); macos_sdk.sh sources macos_sdk_definition.sh
+          sparse-checkout: |
+            .github/workflows/linux_sdk.sh
+            .github/workflows/linux_sdk_hash.sh
+            .github/workflows/macos_sdk.sh
+            .github/workflows/macos_sdk_definition.sh
+            tools/sdk-pins.txt
           sparse-checkout-cone-mode: false
-      - name: Find the SDKs
-        id: find
+      - name: Read the pins
+        id: pins
         env:
-          GH_TOKEN: ${{ github.token }}
+          SDK_BRANCH: RB-2.6
+          EVENT: ${{ github.event_name }}
         run: |
-          # sdk_release.sh find reports any failure to read a release (an API or token error too) as no archive: fail
-          # loudly here first, so that an empty result below means a missing archive
-          gh release view linux-sdk -R NatronGitHub/Natron --json tagName > /dev/null
-          find_newest() { natron-ci/.github/workflows/sdk_release.sh -R NatronGitHub/Natron find "$@" | awk 'NR == 1 {print $2}'; }
-          # ("<upload date> <ID>" lines, newest first: by the upload date of the archive's files, not by name, so the
-          # Linux SDKs named by their id, natron-sdk-linux-x86_64-<key>-<YYYYMMDD>-<run>, and the older ones,
-          # natron-sdk-linux-x86_64-<hash>, are compared by their dates)
-          linux=$(find_newest linux-sdk natron-sdk-linux-x86_64-)
-          macos=$(find_newest macos-sdk natron-sdk-macos-arm64-)
-          { echo "linux=$linux"; echo "macos=$macos"; } | tee -a "$GITHUB_OUTPUT"
-          {
-            echo "### Natron's SDKs (NatronGitHub/Natron, sdk_release.sh at $NATRON_CI_COMMIT)"
-            echo "- Linux (linux-sdk): ${linux:-none}"
-            echo "- macOS (macos-sdk): ${macos:-none, macos-natron is skipped}"
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ -z "$macos" ]; then
-            echo "::notice::Natron's macos-sdk release has no natron-sdk-macos-arm64- archive: macos-natron is skipped"
+          # (the log only: a missing line is reported by the parsers below)
+          grep "^$SDK_BRANCH " natron-ci/tools/sdk-pins.txt || true
+          # "<SDK id> <image digest>"
+          pin=$(natron-ci/.github/workflows/linux_sdk.sh pin x86_64 any) ||
+            { echo "::error::no valid $SDK_BRANCH linux-x86_64 SDK pin in NatronGitHub/Natron's tools/sdk-pins.txt at $NATRON_CI_COMMIT"; exit 1; }
+          read -r linux linux_digest <<< "$pin"
+          # "<SDK id> <SHA-256 of <SDK id>.tar.zst>", for each macOS architecture and its runner: arm64 on every run,
+          # x86_64 only on the weekly, manual and tag runs (macos-15-intel runners are the scarcest, and no Natron
+          # job uses a macOS bundle; the weekly run catches an x86_64-only breakage within a week)
+          archs="arm64=macos-15"
+          if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ] || [[ $GITHUB_REF == refs/tags/* ]]; then
+            archs="$archs x86_64=macos-15-intel"
           fi
-          [ -n "$linux" ] || { echo "::error::no natron-sdk-linux-x86_64- archive on Natron's linux-sdk release"; exit 1; }
+          macos=$(for a in $archs; do
+              arch=${a%%=*} runner=${a#*=}
+              pin=$(natron-ci/.github/workflows/macos_sdk.sh pin "$arch" any) ||
+                { echo "::error::no valid $SDK_BRANCH macos-$arch SDK pin in NatronGitHub/Natron's tools/sdk-pins.txt at $NATRON_CI_COMMIT" >&2; exit 1; }
+              read -r id sum <<< "$pin"
+              jq -cn --arg arch "$arch" --arg runner "$runner" --arg sdk "$id" --arg sha256 "$sum" '$ARGS.named'
+            done | jq -cs .)
+          { echo "linux=$linux"; echo "linux_digest=$linux_digest"; echo "macos=$macos"; } | tee -a "$GITHUB_OUTPUT"
+          {
+            echo "### Natron's SDKs (NatronGitHub/Natron's tools/sdk-pins.txt at $NATRON_CI_COMMIT, $SDK_BRANCH)"
+            echo "- Linux x86_64 (linux-sdk): $linux (image sha256:$linux_digest)"
+            jq -r '.[] | "- macOS \(.arch) (macos-sdk): \(.sdk)"' <<< "$macos"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   linux-natron:
     # Natron's Linux testing bundle, the natron_testing asset openfx-io-build-rocky9-testing.zip: built in a plain
@@ -1267,7 +1293,9 @@ jobs:
     container: rockylinux/rockylinux:9
     timeout-minutes: 120
     env:
+      # the pinned SDK (natron-sdks) and the digest of its image
       SDK: ${{ needs.natron-sdks.outputs.linux }}
+      SDK_DIGEST: ${{ needs.natron-sdks.outputs.linux_digest }}
       SDK_HOME: /opt/Natron-sdk
       # The SDK's GPL FFmpeg and LibRaw, in their own prefixes, as Natron's GPL builds use them (FFMPEG_PATH and
       # LIBRAW_PATH in Natron's tools/jenkins/common.sh). LIBRAW_PATH depends on the SDK: it is set when the SDK is
@@ -1325,18 +1353,15 @@ jobs:
           rm -rf "$RUNNER_TEMP/sdk"
           df -h / "$RUNNER_TEMP"
           cat "$SDK_HOME/natron-sdk.txt"
-          # The archive is the SDK of its name: its natron-sdk.txt has the line "id <the archive's name>", or, in the
-          # SDKs made before Natron's tools/sdk-pins.txt pinned them (natron-sdk-linux-x86_64-<hash>), "hash <hash>"
-          id=$(sed -n 's/^id //p' "$SDK_HOME/natron-sdk.txt")
-          if [ -n "$id" ]; then
-            test "$id" = "$SDK"
-          else
-            test "$(sed -n 's/^hash //p' "$SDK_HOME/natron-sdk.txt")" = "${SDK#natron-sdk-linux-x86_64-}"
-          fi
-          # The SDK's GPL LibRaw, the one that its OpenImageIO is built with and its environment (natron-sdk-env.sh)
-          # has: libraw-gpl2 in the older SDKs, libraw-gpl3 (with the GPL 3.0 AMaZE demosaic pack) in those made
-          # after https://github.com/NatronGitHub/Natron/pull/2553. Not the first that exists: the older SDKs may have a
-          # libraw-gpl3 that their OpenImageIO doesn't use.
+          # The archive is the pinned SDK: its natron-sdk.txt has the lines "id <the pin's SDK id>" and
+          # "digest sha256:<the pin's image digest>" (the image that Natron's packages build in)
+          test "$(sed -n 's/^id //p' "$SDK_HOME/natron-sdk.txt")" = "$SDK" ||
+            { echo "::error::$SDK.tar.zst is not the SDK $SDK (natron-sdk.txt)"; exit 1; }
+          test "$(sed -n 's/^digest //p' "$SDK_HOME/natron-sdk.txt")" = "sha256:$SDK_DIGEST" ||
+            { echo "::error::$SDK.tar.zst is not the SDK of the image sha256:$SDK_DIGEST that tools/sdk-pins.txt pins (natron-sdk.txt)"; exit 1; }
+          # The SDK's GPL LibRaw, the one that its OpenImageIO is built with: the libraw-gpl* directory of its
+          # environment's LD_LIBRARY_PATH (natron-sdk-env.sh; libraw-gpl3, with the GPL 3.0 AMaZE demosaic pack, in
+          # the pinned SDK), not the first that exists.
           libraw=$(. "$SDK_HOME/natron-sdk-env.sh"; tr ':' '\n' <<< "$LD_LIBRARY_PATH" |
             sed -n "s|^\($SDK_HOME/libraw-gpl[0-9]*\)/lib\$|\1|p" | sort -u)
           if [ "$(grep -c . <<< "$libraw")" != 1 ] || [ ! -d "$libraw/lib" ]; then
@@ -1372,7 +1397,7 @@ jobs:
           # The prefixes of Natron's GPL builds (tools/jenkins/build-plugins.sh). BUILD_EXAMPLE_HOSTS: openfx's C++
           # hostDemo (not built by default: openfx is EXCLUDE_FROM_ALL), and io_verify_plugin_loads, for the checks
           # below. The tests are built too (with FFmpeg 9), but only the load checks of ctest run here, the reduced
-          # resolutions of test-reader-window, and test-reader-window-raw-fringes.
+          # resolutions of test-reader-window, test-reader-window-raw-fringes, and test-oiio-colorspace.
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME="$SDK_HOME" \
             -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PATH/lib/pkgconfig" -DCMAKE_PREFIX_PATH="$LIBRAW_PATH;$FFMPEG_PATH;$SDK_HOME" \
             -DCMAKE_INSTALL_PREFIX="$PWD" -DPLUGIN_INSTALLDIR=Bundle -DBUILD_EXAMPLE_HOSTS=ON -DOFX_IO_SDK_RPATH=ON
@@ -1389,10 +1414,9 @@ jobs:
         # (#73) the SDK's OpenImageIO has Natron's patches (NatronGitHub/Natron#2622): with the oiio:ReducedResolutions
         # hint, it decodes the JPEG 2000, JPEG and RAW reduced resolutions as MIP levels, which the stock OpenImageIO of
         # the PR jobs doesn't. Strict: a file without them fails. (Only here: macos-natron runs only the load, DNxHR and
-        # hostDemo checks, and windows-natron uses the package repository of NATRON_CI_COMMIT, which predates the patches
-        # until NATRON_CI_COMMIT moves past NatronGitHub/Natron#2954.) test-reader-window-raw-fringes (#647, #704):
+        # hostDemo checks, and windows-natron only the bundle's checks.) test-reader-window-raw-fringes (#647, #704):
         # ReadOIIO at scale 1/2 reads RAW's half-size level of Bayer and X-Trans files with the SDK's OpenImageIO and
-        # LibRaw, whose half-size image must be centred (READER_WINDOW_REQUIRE_CENTRED=1: the newest Linux SDK, which
+        # LibRaw, whose half-size image must be centred (READER_WINDOW_REQUIRE_CENTRED=1: the pinned Linux SDK, which
         # natron-sdks takes, has LibRaw's half-size centring patch, NatronGitHub/Natron#2968).
         shell: scl enable gcc-toolset-14 -- bash -eo pipefail {0}
         run: |
@@ -1401,6 +1425,16 @@ jobs:
             ctest --test-dir build --output-on-failure --no-tests=error -R '^test-reader-window$'
           READER_WINDOW_REQUIRE_REDUCED=1 READER_WINDOW_REQUIRE_CENTRED=1 \
             ctest --test-dir build --output-on-failure --no-tests=error -R '^test-reader-window-raw-fringes$'
+      - name: Ultra HDR JPEG files with the SDK's OpenImageIO (ctest test-oiio-colorspace)
+        # (#644, #685) the SDK's OpenImageIO has libuhdr (NatronGitHub/Natron#2622), which the OpenImageIO of the PR jobs
+        # lacks: there, the Ultra HDR part of test-oiio-colorspace (ReadOIIO's File Colorspace of the HDR image,
+        # lin_p3d65_scene and lin_rec2020_scene) is skipped. Strict here: OIIO_COLORSPACE_REQUIRE_UHDR=1 makes its SKIP
+        # line a failure. (The ACES 1.2 part stays skipped here: the weekly runs of linux, macos and windows download
+        # its config, IO_TESTS_ACES_1_2_DOWNLOAD.)
+        shell: scl enable gcc-toolset-14 -- bash -eo pipefail {0}
+        run: |
+          . "$SDK_HOME/natron-sdk-env.sh"
+          OIIO_COLORSPACE_REQUIRE_UHDR=1 ctest --test-dir build --output-on-failure --no-tests=error -R '^test-oiio-colorspace$'
       - name: Load the build-tree and installed IO.ofx without LD_LIBRARY_PATH (OFX_IO_SDK_RPATH)
         run: |
           # The SDK's directories are implicit link directories (natron-sdk-env.sh's LIBRARY_PATH makes GCC pass them
@@ -2043,19 +2077,25 @@ jobs:
           retention-days: 14
 
   macos-natron:
-    # The macOS testing bundle (openfx-io-build-macos_arm64-testing; Natron's CI doesn't use one today): macOS 15,
-    # targeting macOS 14.0 (Natron 2.6's macOS target), with Natron's macOS SDK (MacPorts with Natron's ports, in
-    # /opt/local: FFmpeg 9, OpenImageIO, OpenColorIO, LibRaw, SeExpr 2.11...), downloaded and unpacked by Natron's
+    # The macOS testing bundles (openfx-io-build-macos_<arch>-testing; Natron's CI doesn't use them today): macOS 15,
+    # targeting macOS 14.0 (Natron 2.6's macOS target), arm64 (macos-15) and, on weekly, manual and tag runs only
+    # (natron-sdks), x86_64 (macos-15-intel), each with the macOS SDK of its architecture that Natron's
+    # tools/sdk-pins.txt pins (natron-sdks: MacPorts with Natron's ports, in /opt/local: FFmpeg 9, OpenImageIO,
+    # OpenColorIO, LibRaw, SeExpr 2.11...), downloaded, checked against the pin's SHA-256 and unpacked by Natron's
     # macos_sdk.sh as Natron's macos_dmg.yml does (download, restore, select-xcode: the Xcode of that SDK,
-    # hide-homebrew). arm64 only: the x86_64 SDK isn't published yet. Skipped while Natron's macos-sdk release has no
-    # arm64 archive (natron-sdks). macOS runners are scarce: only once linux-natron passed.
-    name: macOS testing bundle for Natron (macOS 15 for macOS 14, Natron's macOS SDK)
+    # hide-homebrew). macOS runners are scarce: only once linux-natron passed.
+    name: macOS ${{ matrix.arch }} testing bundle for Natron (macOS 15 for macOS 14, Natron's macOS SDK)
     needs: [natron-sdks, linux-natron]
-    if: ${{ !cancelled() && needs.linux-natron.result == 'success' && needs.natron-sdks.outputs.macos != '' }}
-    runs-on: macos-15
+    if: ${{ !cancelled() && needs.linux-natron.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.natron-sdks.outputs.macos) }}
     env:
-      SDK: ${{ needs.natron-sdks.outputs.macos }}
+      SDK: ${{ matrix.sdk }}
+      SDK_SHA256: ${{ matrix.sha256 }}
       MACOSX_DEPLOYMENT_TARGET: '14.0'
     defaults:
       run:
@@ -2085,10 +2125,12 @@ jobs:
           ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-ci
           persist-credentials: false
-          # macos_sdk.sh and its sdk_release.sh; restore installs MacPorts (for its macports user) with
-          # tools/tart/provision.sh, which sources tools/jenkins/macos-release.sh; check-minos.sh is used below
+          # macos_sdk.sh with its macos_sdk_definition.sh and sdk_release.sh; restore installs MacPorts (for its
+          # macports user) with tools/tart/provision.sh, which sources tools/jenkins/macos-release.sh; check-minos.sh is
+          # used below
           sparse-checkout: |
             .github/workflows/macos_sdk.sh
+            .github/workflows/macos_sdk_definition.sh
             .github/workflows/sdk_release.sh
             tools/tart/provision.sh
             tools/tart/check-minos.sh
@@ -2102,8 +2144,9 @@ jobs:
         run: |
           echo "SDK: $SDK"
           tool=natron-ci/.github/workflows/macos_sdk.sh
-          # the asset $SDK.tar.zst of the macos-sdk release (its parts joined), as $RUNNER_TEMP/sdk/natron-sdk.tar.zst
-          "$tool" download "$SDK" release "$RUNNER_TEMP/sdk"
+          # the asset $SDK.tar.zst of the macos-sdk release (its parts joined), as $RUNNER_TEMP/sdk/natron-sdk.tar.zst,
+          # checked against the pin's SHA-256
+          "$tool" download "$SDK" release "$RUNNER_TEMP/sdk" "$SDK_SHA256"
           # /opt/local (and /opt/osmesa, /opt/llvm...) at their own paths, with Homebrew's zstd
           "$tool" restore "$RUNNER_TEMP/sdk/natron-sdk.tar.zst"
           "$tool" select-xcode
@@ -2131,7 +2174,8 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons|load-installed)$'
       - name: 10-bit DNxHR white with the SDK's FFmpeg (ctest test-ffmpeg-read-dnxhr-10bit)
         # (#266) the SDK's FFmpeg has Natron's IDCT patch (patch-libavcodec-simple_idct10-saturate.diff), so the C 10-bit
-        # IDCT of arm64 must decode it: strict, an XFAIL fails (the build above built its harness, ffmpeg_read_test)
+        # IDCT of arm64 must decode it (x86_64's SIMD IDCT saturates anyway): strict, an XFAIL fails (the build above
+        # built its harness, ffmpeg_read_test)
         run: |
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
           FFMPEG_READ_TEST_STRICT=1 ctest --test-dir build --output-on-failure --no-tests=error -R '^test-ffmpeg-read-dnxhr-10bit$'
@@ -2162,7 +2206,7 @@ jobs:
             build/io_verify_plugin_loads "$PWD/hostdemo-testing"
           mkdir TestingBundle
           cp -R Bundle/IO.ofx.bundle TestingBundle/
-          printf '%s\n' "macOS arm64 testing build for macOS 14.0 or later ($(cat "$RUNNER_TEMP/ffmpeg-version.txt"), Natron's macOS SDK $SDK), not a release." \
+          printf '%s\n' "macOS ${{ matrix.arch }} testing build for macOS 14.0 or later ($(cat "$RUNNER_TEMP/ffmpeg-version.txt"), Natron's macOS SDK $SDK), not a release." \
             "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             "The licences of the bundled libraries are in IO.ofx.bundle/Contents/Resources/Licenses: the licence files" \
             "of each MacPorts port, or its port information (PORT-INFO.txt), and Natron's licence texts of its" \
@@ -2185,14 +2229,14 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: openfx-io-hostdemo-macos_arm64-testing
+          name: openfx-io-hostdemo-macos_${{ matrix.arch }}-testing
           path: hostdemo-testing/out
           if-no-files-found: ignore
       - name: Upload testing artifacts
         if: env.UPLOAD_BUNDLES == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: openfx-io-build-macos_arm64-testing
+          name: openfx-io-build-macos_${{ matrix.arch }}-testing
           path: TestingBundle
           # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it
           retention-days: 90
@@ -2250,9 +2294,9 @@ jobs:
   weekly-key:
     name: Weekly build key
     needs: weekly-inputs
-    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@040f0ddf71d6c729dcc3d52e5c7cf95dea8b1ace
+    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@6b5d127f2c4a2ba71fd087a40520823c80f462ba
     with:
-      script_ref: 040f0ddf71d6c729dcc3d52e5c7cf95dea8b1ace
+      script_ref: 6b5d127f2c4a2ba71fd087a40520823c80f462ba
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-inputs.outputs.inputs }}
@@ -2277,9 +2321,9 @@ jobs:
        needs.windows-natron.result == 'success')
     permissions:
       contents: write
-    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@040f0ddf71d6c729dcc3d52e5c7cf95dea8b1ace
+    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@6b5d127f2c4a2ba71fd087a40520823c80f462ba
     with:
-      script_ref: 040f0ddf71d6c729dcc3d52e5c7cf95dea8b1ace
+      script_ref: 6b5d127f2c4a2ba71fd087a40520823c80f462ba
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-key.outputs.inputs }}
