@@ -1116,6 +1116,22 @@ if(TARGET io_tests_ofx)
       ${S}/SupportExt/ofxsThreadSuite.cpp
       INCLUDES ${S}/openfx/Support/Plugins/include LIBS SeExpr::SeExpr OpenGL::GL)
     io_test(test-seexpr COMMAND seexpr_test)
+    # test-time-domain: the time domain of the plug-ins whose non-mask inputs are all optional (SeExpr, SeExprSimple,
+    # SeNoise, and RunScript if it is built) in the general context, and in their other contexts (Natron#3010)
+    set(_io_time_domain_srcs)
+    set(_io_time_domain_defs)
+    if(_io_t_runscript)
+      set(_io_time_domain_srcs ${S}/RunScript/RunScript.cpp ${S}/RunScript/RunScriptWin32.cpp)
+      set(_io_time_domain_defs IO_TEST_RUNSCRIPT)
+    endif()
+    io_test_program(time_domain_test OFX SOURCES ${T}/time_domain_test.cpp
+      ${S}/SeExpr/SeExpr.cpp ${S}/SeExpr/SeNoise.cpp ${_io_time_domain_srcs}
+      ${S}/SupportExt/ofxsRectangleInteract.cpp ${S}/SupportExt/ofxsTransformInteract.cpp ${S}/SupportExt/ofxsRamp.cpp
+      ${S}/SupportExt/ofxsOGLTextRenderer.cpp ${S}/SupportExt/ofxsOGLFontData.cpp
+      ${S}/SupportExt/ofxsThreadSuite.cpp
+      DEFINITIONS ${_io_time_domain_defs}
+      INCLUDES ${S}/openfx/Support/Plugins/include ${S}/RunScript LIBS SeExpr::SeExpr OpenGL::GL)
+    io_test(test-time-domain COMMAND time_domain_test)
   endif()
 elseif(_io_t_ocio OR _io_t_oiio OR _io_t_ffmpeg)
   message(STATUS "tests: no tests that link the plug-ins (they need OpenColorIO, OpenImageIO and FFmpeg)")

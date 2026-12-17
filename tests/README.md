@@ -192,6 +192,7 @@ test-ofx14-scan-asan # the same, built with AddressSanitizer
 test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow and enum checks (#456)
 test-ofx14-choices # every Choice param of every plug-in out of its range (-1, its number of options, INT_MAX), with ASan and UBSan's enum check: no crash; the render fails with an error where the option selects what is rendered or written (WritePNG's Bit Depth crashed, #299)
 test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, SeGrain 1's output unchanged (#653)
+test-time-domain # the time domain of SeExpr, SeExprSimple, SeNoise and RunScript (all non-mask inputs optional): the union of the connected non-mask inputs in the general context (an infinite start or end stays infinite), not trapped without inputs or in the other contexts (Natron#3010)
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
 
@@ -1958,6 +1959,18 @@ with the SeExpr of the CMake build), in the Filter context:
 
 It also passes when built with `-O3 -ffast-math` and with `-fsanitize=undefined,float-cast-overflow`.
 
+### 1m. `test-time-domain` — the time domain of the plug-ins whose non-mask inputs are all optional (Natron#3010)
+
+`time_domain_test.cpp` links `SeExpr.cpp`, `SeNoise.cpp` and `RunScript.cpp` (with the SeExpr of the build, as
+`test-seexpr`) and calls `kOfxImageEffectActionGetTimeDomain` on every registered major of SeExpr, SeExprSimple, SeNoise
+and RunScript. The OFX spec only calls that action in the general context, where its default is "the union of all the
+frame ranges of the non optional input clips, infinite if there are no non optional input clips" (`ofxImageEffect.h`).
+These plug-ins have no non-optional input there, so they trap it: with inputs of different frame ranges connected, the
+time domain is the union of their ranges; an unconnected input and a connected Mask do not count, and an input whose
+range is infinite on one side makes the union infinite on that side; with no input connected, or only Mask, the action is not
+trapped (`kOfxStatReplyDefault`) and the host decides. In the other contexts (filter,
+generator, paint), it is not trapped either.
+
 ### 2. `test-ffmpeg-read-*` — FFmpeg reader core (direct coverage of the reader fixes)
 
 `run_ffmpeg_read_test.sh` groups its sections into parts (its `if part NAME; then` blocks), each a ctest test,
@@ -2712,6 +2725,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ofx_test_host.h`           | Minimal in-process OFX host (suites, param values, image clips) and test helpers (`check()`, `instanceChanged()`...) shared by the test programs that link the plug-ins; its property and param suite calls lock the host's data (reads shared, writes exclusive), so that render threads may read params while the main thread sets them. |
 | `ofx_render_test.cpp`       | Full WriteFFmpeg encode -> ReadFFmpeg decode round-trip through the plugins, and the tests of WriteOIIO, WritePFM, ReadPFM, WritePNG and GenericWriter (with a test writer). |
 | `seexpr_test.cpp`           | SeExpr's frames needed, `cpixel()` domain and parameter variables at the render time, SeNoise and SeGrain with degenerate params, SeGrain 2's noise transform and alpha mask, SeGrain 1's unchanged output (`test-seexpr`); `seexpr_test_pre176.inc`: the frames needed before #176 for the review corpus; `seexpr_test_segrain_v1.inc`: SeGrain 1's output before #653. |
+| `time_domain_test.cpp`      | The time domain of SeExpr, SeExprSimple, SeNoise and RunScript, whose non-mask inputs are all optional, in the general context and the others (`test-time-domain`, Natron#3010). |
 | `reader_hooks_test.cpp`     | GenericReader's `isOutputFrameVarying()`, `getRenderTime()`, `refreshFrameBounds()`, `clipToFile()` and `getFrameBoundsAndMipmapLevel()` hooks, on test readers. |
 | `sequence_parsing_utf8_test.cpp` | SequenceParsing on UTF-8 file names, the cases that SequenceParsing's own test (built as `sequence_parsing_test`) doesn't cover: 3-byte characters, `%v` of an empty view name, `%V` (`test-sequence-parsing`). With UBSan except on MS Windows, for SequenceParsing's arithmetic: UBSan can't detect #357. |
 | `ocio_cdl_test.cpp`         | OCIOCDLTransform's Export param: the .cc file it writes is read back by OCIO. |

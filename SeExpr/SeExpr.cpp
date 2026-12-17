@@ -60,6 +60,7 @@
 #include "ofxsMacros.h"
 #include "ofxsMultiThread.h"
 #include "ofxsRectangleInteract.h"
+#include "ofxsTime.h" // ofxsTimeDomainUnionOfConnectedClips()
 
 #define SEEXPR2
 #ifdef SEEXPR2
@@ -297,6 +298,9 @@ static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first ma
 //   as on the edge (NatronGitHub/openfx-misc#492)
 // version 3: the weight of the mask is clamped to [0, 1] (MaskClampEnum::eMaskClampWeight); version 2 (obsolete) is
 //   kept, so that old projects render as before
+// versions 2.1 and 3.0: in the general context, the time domain is the union of the frame ranges of the connected
+//   inputs 1 to 10 (all optional; Mask doesn't count; an input unlimited on one side makes it unlimited on that side);
+//   a host that follows the OFX spec made it infinite; with no input connected, the host decides (Natron#3010)
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -640,6 +644,19 @@ public:
     virtual void getRegionsOfInterest(const RegionsOfInterestArguments& args, RegionOfInterestSetter& rois) OVERRIDE FINAL;
     virtual void getFramesNeeded(const FramesNeededArguments& args, FramesNeededSetter& frames) OVERRIDE FINAL;
     virtual void getClipPreferences(ClipPreferencesSetter& clipPreferences) OVERRIDE FINAL;
+
+    // the time domain, in the general context, where every input is optional: the spec's default (the union of the
+    // non-optional inputs) would be infinite, so it is the union of the connected inputs 1 to 10 (Mask doesn't
+    // count); the host decides with no input connected, and in the other contexts (Natron#3010)
+    virtual bool getTimeDomain(OfxRangeD& range) OVERRIDE FINAL
+    {
+        if (getContext() != eContextGeneral) {
+            return false;
+        }
+
+        return ofxsTimeDomainUnionOfConnectedClips(std::begin(_srcClip), std::end(_srcClip), range);
+    }
+
     Clip* getClip(int index) const
     {
         assert(index >= 0 && index < kSourceClipCount);
