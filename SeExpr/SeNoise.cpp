@@ -1005,10 +1005,7 @@ SeNoisePlugin::setupAndProcess(SeNoiseProcessorBase& processor,
         // Rx(-xRotate) Ry(-yRotate) (x / size, y / size, z): NoiseOFX's plane, rotated about Y then about X
         // (SupportExt's noisePlane()), at the pixel (x, y)
         const OFX::Noise::NoisePlane plane = OFX::Noise::noisePlane(sizeMat * invtransform * toCanonicalMat, z, xRotate, yRotate);
-        // (the columns dx, dy, origin; SupportExt's coming NoisePlane::matrix() in ofxsNoise.h will replace this)
-        noiseTransform = Matrix3x3(Point3D(plane.dx[0], plane.dx[1], plane.dx[2]),
-                                   Point3D(plane.dy[0], plane.dy[1], plane.dy[2]),
-                                   Point3D(plane.origin[0], plane.origin[1], plane.origin[2]));
+        noiseTransform = plane.matrix();
     }
 
     processor.setValues(mix,
