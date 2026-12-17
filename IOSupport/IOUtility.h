@@ -57,7 +57,7 @@
 #include <sys/stat.h> // stat, chmod
 #endif
 
-#include "ofxsChoiceToEnum.h" // ofxsChoiceToEnum(), for the Choice params
+#include "ofxsParamHelpers.h" // ofxsChoiceToEnum(), for the Choice params
 #include "ofxsImageEffect.h"
 #include "ofxsMacros.h" // OFXS_LN2
 

@@ -27,10 +27,15 @@
  *  - SeNoise with a noise size of 0 (the range of the param starts at 0) or a render scale of 0: the scale was
  *    infinite, and the noise NaN. A size of 0 or less is replaced by 0.001; a positive size (e.g. 0.0005) is used
  *    as is.
+ *  - SeNoise's X Rotate and Y Rotate (#731): version 2 samples the noise at Rx(-xRotate) Ry(-yRotate) (u, v, z), the
+ *    rotation of NoiseOFX, at its sample position, (u, v) = (x, y) / size, against a model written here; version 1
+ *    (obsolete) keeps rotY * rotX, rotY a rotation about Y with permuted axes, at (u, v) = (x + 1, y + 1) / size.
  *  - SeNoise's Reset Center sets the center and the translation between paramEditBegin and paramEditEnd (one undo
  *    step): the EditBlock was an unnamed temporary, which ended the block before the params were set. After the user
  *    moved the center, Reset Center also clears the hidden "center changed" flag in that block (#351): it was cleared
  *    after the block, so undoing a Reset Center left it false, and the next source reconnection re-centred again.
+ *    Its new Translate, the old one plus M d - d (d the move of the center), is exact at Scale 2, and Translate is
+ *    left as it is at Scale DBL_MAX / 2, where M d overflowed to infinity and the noise was NaN (#714).
  *  - the mask clamp: SeExpr and SeExprSimple 3, SeGrain and SeNoise 2 clamp the weight of the effect, Mix times the
  *    mask, to [0, 1], as the reference host (with Mix 0.5, a mask of 2 or more applies the effect fully, a negative
  *    mask not at all); their versions 2 (SeExpr, SeExprSimple) and 1 (SeGrain, SeNoise), kept for old projects, don't
@@ -62,6 +67,7 @@
 #include <SeNoise.h> // SeExpr::FBM, the noise of SeGrain's model
 
 #include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <cfenv> // feclearexcept, fetestexcept
 #include <cfloat> // FLT_EPSILON
@@ -87,6 +93,7 @@ const char* const kPluginIdentifierSeGrain = "net.sf.openfx.SeGrain";
 const char* const kParamTransformResetCenter = "transformResetCenter";
 const char* const kParamTransformCenter = "transformCenter";
 const char* const kParamTransformTranslate = "transformTranslate";
+const char* const kParamTransformScale = "transformScale";
 const char* const kParamTransformCenterChanged = "transformCenterChanged";
 
 // Is *p finite (not NaN or infinite)? Tested on its bits in memory, never passed as a float value (see isUnwritten()
@@ -421,19 +428,23 @@ testParamsAtTime(OfxPlugin* p,
 
 } // namespace
 
-// Render SeNoise (or, if size < 0, SeGrain with its default params) with the given noise size and render scale, into
-// *pixels. Returns the render status.
+// Render SeNoise (or, if size < 0, SeGrain with its default params) with the given noise size and render scale, and
+// the other params that params sets (if any), into *pixels. Returns the render status.
 OfxStatus
 renderSeNoise(OfxPlugin* p,
               double size,
               double renderScale,
-              std::vector<float>* pixels)
+              std::vector<float>* pixels,
+              const std::function<void(Effect&)>& params = {})
 {
     Effect describeEffect, ctx;
     PropSet inArgs;
     pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
     if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
         return kOfxStatFailed;
+    }
+    if (params) {
+        params(ctx);
     }
     const int W = 8, H8 = 8;
     if (size >= 0.) {
@@ -526,19 +537,18 @@ userChangedParam(OfxPlugin* p,
     return instanceChanged(p, inst, paramName);
 }
 
-// SeNoise's Reset Center, after the user moved the center, sets the center and the translation, and clears the
-// "center changed" flag, in one edit block, so that it is one undo step
-void
-testSeNoiseResetCenter(OfxPlugin* p)
+// An instance of SeNoise in the filter context, on an 8x8 Source: inst, whose descriptor is ctx
+bool
+createSeNoiseFilterInstance(OfxPlugin* p,
+                            Effect& ctx,
+                            Effect& inst)
 {
-    std::printf("==== SeNoise, Reset Center: the center, translation and center-changed flag are set in one edit block ====\n");
-    Effect ctx;
     PropSet inArgs;
     pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
     if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
         check(false, "describe in context");
 
-        return;
+        return false;
     }
     const int W = 8, H8 = 8;
     Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
@@ -547,12 +557,25 @@ testSeNoiseResetCenter(OfxPlugin* p)
     out->connected = true;
     setupClipImage(src, W, H8, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
     setupClipImage(out, W, H8, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
-    Effect inst;
     inst.delegate = &ctx;
     setInstanceProps(inst, W, H8, 100, kOfxImageEffectContextFilter);
     if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
         check(false, "create instance");
 
+        return false;
+    }
+
+    return true;
+}
+
+// SeNoise's Reset Center, after the user moved the center, sets the center and the translation, and clears the
+// "center changed" flag, in one edit block, so that it is one undo step
+void
+testSeNoiseResetCenter(OfxPlugin* p)
+{
+    std::printf("==== SeNoise, Reset Center: the center, translation and center-changed flag are set in one edit block ====\n");
+    Effect ctx, inst;
+    if (!createSeNoiseFilterInstance(p, ctx, inst)) {
         return;
     }
     // the user moves the center: the host sets it, then sends instanceChanged
@@ -582,6 +605,126 @@ testSeNoiseResetCenter(OfxPlugin* p)
     check(has(gSetInsideEdit, kParamTransformCenterChanged) && !has(gSetOutsideEdit, kParamTransformCenterChanged),
           "%s is cleared inside the edit block, so that undo restores it (#351)", kParamTransformCenterChanged);
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+}
+
+// SeNoise's Reset Center changes Translate by M d - d, M = R(-rotate) Skew Scale and d the move of the center, so that
+// the noise doesn't move; for a scale near DBL_MAX, where M d would overflow (Translate +-inf, a NaN noise), it leaves
+// Translate as it is (#714)
+void
+testSeNoiseResetCenterTranslate(OfxPlugin* p)
+{
+    for (const double scale : { 2., DBL_MAX / 2. }) {
+        const bool huge = (scale > 1e300);
+        std::printf("==== SeNoise, Reset Center at Scale %g: %s ====\n", scale,
+                    huge ? "Translate is left as it is (M d would overflow)" : "Translate becomes M d - d");
+        Effect ctx, inst;
+        if (!createSeNoiseFilterInstance(p, ctx, inst)) {
+            return;
+        }
+        ParamRec* center = &ctx.params[kParamTransformCenter];
+        ParamRec* translate = &ctx.params[kParamTransformTranslate];
+        prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params[kParamTransformScale]), scale, scale);
+        prmSetValue(reinterpret_cast<OfxParamHandle>(center), 1., 2.);
+        prmSetValue(reinterpret_cast<OfxParamHandle>(translate), 0.5, -0.25);
+        check(ok(userChangedParam(p, inst, kParamTransformCenter)), "instance changed (%s)", kParamTransformCenter);
+        const OfxStatus st = userChangedParam(p, inst, kParamTransformResetCenter);
+        check(ok(st), "instance changed = %d", st);
+        const double cx = paramDouble(center, 0), cy = paramDouble(center, 1);
+        const double tx = paramDouble(translate, 0), ty = paramDouble(translate, 1);
+        check(cx == 4. && cy == 4., "the center is the middle of the Source, (%g, %g) (expected (4, 4))", cx, cy);
+        // d = (3, 2): no rotation or skew, so M d - d = (scale - 1) d
+        const double ex = huge ? 0.5 : 0.5 + (scale - 1.) * 3., ey = huge ? -0.25 : -0.25 + (scale - 1.) * 2.;
+        check(tx == ex && ty == ey, "Translate (%g, %g) (expected (%g, %g))", tx, ty, ex, ey);
+        p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    }
+}
+
+// SeNoise's X Rotate and Y Rotate (#731) and its sample position on the 8x8 image of renderSeNoise(): the Noise type,
+// replacing RGBA with the noise times the ramp's second colour (white, no ramp), against a model written independently
+// of SeNoise.cpp. The default transform is the identity, and the depth is z = Z0. Version 2 samples the noise as
+// NoiseOFX: the pixel (x, y) is at (u, v) = (x, y) / size, turned by Rx(-xRotate) Ry(-yRotate) (u, v, z), about Y
+// first. Version 1 keeps its plane: the pixel is at (u, v) = (x + 1, y + 1) / size (its processor adds half a pixel,
+// the pixel centre, to the half pixel of its matrix's toCanonical), turned by rotY * rotX (u, v, z), with
+// rotX = Rx(-xRotate) and rotY = Pi Ry(-yRotate), Pi the permutation (x, y, z) -> (y, z, x).
+void
+testSeNoiseRotation()
+{
+    const double size = 3., xRotate = 30., yRotate = 50., z0 = 0.3;
+    const auto params = [&](Effect& ctx) {
+        setOverrideInt(&ctx, "noiseType", 1); // Noise
+        setOverrideInt(&ctx, "replace", 1);
+        setOverrideInt(&ctx, "rampType", 5); // None
+        ctx.params["rampColor1"].hasOv = true;
+        ctx.params["rampColor1"].ov.d = { 1., 1., 1., 1. };
+        ctx.params["XRotate"].hasOv = true;
+        ctx.params["XRotate"].ov.d = { xRotate };
+        ctx.params["YRotate"].hasOv = true;
+        ctx.params["YRotate"].ov.d = { yRotate };
+        ctx.params["noiseZ"].hasOv = true;
+        ctx.params["noiseZ"].ov.d = { z0 };
+    };
+    const double ax = xRotate * OFXS_PI / 180., ay = yRotate * OFXS_PI / 180.;
+    const double cx = std::cos(ax), sx = std::sin(ax), cy = std::cos(ay), sy = std::sin(ay);
+    // the lattice point of the pixel (x, y), with the rotation of version rotationMajor at the sample position of
+    // version positionMajor
+    const auto point = [&](int rotationMajor, int positionMajor, int x, int y) -> std::array<double, 3> {
+        const double offset = (positionMajor >= 2) ? 0. : 1.;
+        const double u = (x + offset) / size, v = (y + offset) / size, z = z0;
+        if (rotationMajor >= 2) {
+            // Ry(-yRotate), then Rx(-xRotate)
+            const double u1 = cy * u - sy * z, z1 = sy * u + cy * z;
+
+            return { u1, cx * v + sx * z1, -sx * v + cx * z1 };
+        }
+        // Rx(-xRotate), then Pi Ry(-yRotate)
+        const double v1 = cx * v + sx * z, z1 = -sx * v + cx * z;
+
+        return { v1, sy * u + cy * z1, cy * u - sy * z1 };
+    };
+    for (int major : { 2, 1 }) {
+        std::printf("==== SeNoise %d: X Rotate and Y Rotate, %s ====\n", major,
+                    major >= 2 ? "Rx(-xRotate) Ry(-yRotate) at the pixel (x, y) (NoiseOFX's plane)"
+                               : "rotY * rotX at (x + 1, y + 1) (version 1's, kept)");
+        OfxPlugin* p = findPlugin(kPluginIdentifierSeNoise, major);
+        Effect describeEffect;
+        if (!p) {
+            check(false, "SeNoise %d not found", major);
+
+            continue;
+        }
+        p->setHost(&gOfxHost);
+        if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(describeEffect), nullptr, nullptr))) {
+            check(false, "SeNoise %d: load/describe", major);
+
+            continue;
+        }
+        std::vector<float> px;
+        const OfxStatus st = renderSeNoise(p, size, 1., &px, params);
+        check(ok(st), "render = %d", st);
+        if (ok(st)) {
+            const int W = 8, H = 8;
+            const int other = (major >= 2) ? 1 : 2;
+            // the largest difference with the model of a rotation and a sample position
+            const auto worst = [&](int rotationMajor, int positionMajor) {
+                float d = 0.f;
+                for (int y = 0; y < H; ++y) {
+                    for (int x = 0; x < W; ++x) {
+                        const std::array<double, 3> at = point(rotationMajor, positionMajor, x, y);
+                        double n = 0.;
+                        SeExpr::Noise<3, 1>(at.data(), &n);
+                        d = (std::max)(d, std::fabs(px[(y * W + x) * 4] - (float)(0.5 * n + 0.5)));
+                    }
+                }
+
+                return d;
+            };
+            const float model = worst(major, major), otherRotation = worst(other, major), otherPosition = worst(major, other);
+            check(model <= 1e-6f, "the model: largest difference %g (expected at most 1e-6)", model);
+            check(otherRotation > 1e-3f, "the other version's rotation: largest difference %g (expected more than 1e-3)", otherRotation);
+            check(otherPosition > 1e-3f, "the other version's sample position: largest difference %g (expected more than 1e-3)", otherPosition);
+        }
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    }
 }
 
 // SeNoise: a noise size of 0 or a render scale of 0 gives finite values; any positive size is used as is
@@ -620,6 +763,7 @@ testSeNoise()
     OfxStatus st2 = renderSeNoise(p, 0.001, 1., &min);
     check(ok(st1) && ok(st2) && small != min, "size 0.0005 and size 0.001 give different images");
     testSeNoiseResetCenter(p);
+    testSeNoiseResetCenterTranslate(p);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 
     std::printf("==== SeGrain, render scale 0: no NaN ====\n");
@@ -2219,6 +2363,7 @@ main(int /*argc*/,
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 
     testSeNoise();
+    testSeNoiseRotation();
     testMaskClamp();
     testSeGrain();
     testMixIdentity();

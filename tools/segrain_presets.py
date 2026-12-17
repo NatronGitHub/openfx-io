@@ -1,78 +1,81 @@
 #!/usr/bin/env python3
-"""Maps grain presets from the reference Grain's units to SeGrain's (#653).
+"""Fits SeGrain's presets to the reference host's Grain node (#653).
 
 SeGrain and the Grain node that its presets come from compute the same
 grain, max(minimum, v + F (v m + b)), for a pixel value v, an intensity m
 and a black b, but with different noises F: SeGrain uses SeExpr's FBM,
 weaker and finer for the same size and intensity. So a preset copied as it
-is gives other grain. This script finds, for each channel of a preset, the
-SeGrain size and intensity whose grain has the same standard deviation and
-the same size (the centroid of its power spectrum, as tests/nuke/grain.py
-measures it, with SupportExt's parity/grainstats.py) as the reference's
-with the original values. The irregularity is not mapped.
-
-Both noises are sampled as the plug-ins do, at the integer pixel (x, y), at
-Rx(-a) Ry(-a) (x / size, y / size, z), a = 45 irregularity degrees, z = 1 +
-(channel + 1) seed + irregularity / 2 (frame 1), over the parity tests'
-seeds:
-- SeGrain: SeExpr 2.11's FBM<3,1,false> (2 octaves, lacunarity 2, gain
-  0.5, the point moved by 1234 between the octaves), a numpy port of its
-  SeNoise.cpp with its gradient table, read from SeNoiseTables.h;
-- the reference: a statistical model of its Noise node, the noise of
-  SupportExt's ofxsNoise.h with its period of 16 along z (gradient noise
-  with the cubic fade, the 16 gradients of Perlin's improved noise, the z
-  lattice coordinate added to the hash of x and y, so that z neighbours
-  take consecutive gradients), (fBm + 1) / 2 with 2 octaves cut to 1 when
-  the size is 2 pixels or less (its "nyquist" knob). ofxsNoise.h's
-  "measured" notes give where this model comes from: black-box renders of
-  the reference's Noise node, not its code. Its knob values are those of
-  the reference's Grain2.gizmo (shipped in readable form), and the order
-  of the rotations and the sampling at the pixel were measured on its
-  renders by tests/nuke/grain_probe.py. Against the reference's renders of
-  the parity cases (tests/nuke/grain.py's statistics), the model gives its
-  standard deviation within 1 % and its spectrum centroid within 1 %. Its
-  hash is its own: its statistics are the reference's, its pixels are
-  not.
-
-The standard deviation of the grain is proportional to the intensity, so
-the intensity (and black) is multiplied by the ratio of the noises'
-standard deviations at the mapped size. The size is found by a fixed-point
-iteration on the centroid, which is about inversely proportional to the
-size. Sizes below MIN_SIZE pixels are kept: their grain is finer than the
-pixel grid, so its centroid can't be measured (it is the grid's), and only
-their intensity is mapped. So are the sizes whose centroid the search can't
-match within CENTROID_TOLERANCE: around 1 pixel, where the reference
-computes one octave and SeGrain two, SeGrain's centroid (its second
-octave, aliased) is largest at a size of about 1 pixel, where it hardly
-changes with the size: the search's fixed-point step, which assumes a
-centroid inversely proportional to the size, moves the size by only 2 to
-4 % a step there, and stalls within ITERATIONS; and some of the reference's
-centroids there (Kodak 5219's red, 5213's blue) are above SeGrain's
-largest, so that no size matches them.
+is gives other grain. This script renders each preset (and, with --cases,
+each parity case) with the reference's Grain node, at its original
+values, and fits SeGrain's sizes and intensities to the render with
+SupportExt's grain fit (parity/grainfit.py, the numpy twin of
+ofxsGrainFit.h; its method is in SupportExt's doc/film-grain.md):
+- the sample: flat grey images of each level of LEVELS, at each seed of
+  SEEDS (the frames of the sample), WIDTH x HEIGHT pixels, with Minimum -1
+  so that no pixel is clamped (the grain is the same), measured level by
+  level against the flat source, at the lags 1 to MAX_LAG;
+- the model: SeGrain's noise on each channel's plane, SeExpr 2.11's
+  FBM<3,1,false> (2 octaves, lacunarity 2, gain 0.5, the point moved by
+  1234 between the octaves; a numpy port of its SeNoise.cpp with its
+  gradient table, read from SeNoiseTables.h), at Rx(-a) Ry(-a) (X, Y, z),
+  a = 45 irregularity degrees, z = 1 + (channel + 1) 134 + irregularity / 2
+  (frame 1, SeGrain's default seed), no mix (SeGrain's Correlation is not
+  part of a preset), the black fixed at 0 (a preset has none);
+- the fit: per channel, the size along x and y, the intensity, and a
+  Gaussian blur of the grain (one for the three channels, 0 unless the
+  sample identifies it), with the fit's flags. SeGrain has no blur: where
+  the fit identifies one (a parity case whose grain the model fits less
+  well), SeGrain's values are those of the fit without a blur, and the
+  blur is reported.
+The irregularity is not fitted (the fit uses the model's planes, at the
+preset's irregularity). SeGrain's size is the geometric mean of the sizes
+fitted along x and y. They differ: on SeGrain's planes, the reference's
+grain fits wider along x than along y, by 10 % at irregularity 0.6 (Kodak
+5248's red: x 3.545, y 3.225), 6 % at irregularity 0 and 14 % at 0.3 (the
+large grain), but 24 % narrower at irregularity 2 (x 3.241, y 4.259). An
+anisotropy whose sign flips with the irregularity comes from the
+reference's noise lattice and plane, not from its grain, so SeGrain's
+presets don't copy it (one size per channel, the same along x and y). A
+channel that the fit flags below its limit (finer than the noise lets it
+identify: its fitted sizes are then about 1.2 pixels) gets the smaller of
+its original size and that geometric mean: in every preset, its original
+size, a grain finer than the pixel grid, as the reference's.
 
 Usage (from the repository root):
-    python3 tools/segrain_presets.py [--tables DIR/SeNoiseTables.h]
-        [--cases]
-prints the mapped presets as the rows of SeGrain.cpp's gPresets table,
-then, with --cases, the mapped sizes and intensity factors of the parity
-tests' cases, the presets (each preset is a case) then the others, as
-the lines of tests/nuke/grain_cases.py's _MAPPED.
-It needs numpy, and takes a few minutes.
+    REFHOST_RUN=... python3 tools/segrain_presets.py --work DIR
+        [--tables DIR/SeNoiseTables.h] [--cases] [--reuse]
+renders the reference into DIR (through SupportExt's parity/refhost.py:
+$REFHOST_RUN names a program called as `$REFHOST_RUN SCRIPT.py LOG`, which
+runs the script headless in the reference host's Python; a program with a
+timeout of its own must allow REFERENCE_TIMEOUT), fits, and
+prints the fitted presets as the rows of SeGrain.cpp's gPresets table,
+then, with --cases, the sizes and intensity factors of the parity tests'
+cases (the presets, then the others) as the lines of
+tests/nuke/grain_cases.py's _FITTED. The fit of each channel (sizes along
+x and y, the below-limit flags, the blur, its evidence and flags, the
+residual) goes to stderr, and all of it to DIR/fit.json. --reuse keeps the
+reference's renders already in DIR. It needs numpy and OpenImageIO's
+Python module; the renders take about 1.5 GB, the whole run about 10
+minutes.
 """
 
 import argparse
-import functools
+import json
 import math
 import os
 import re
 import sys
 
 import numpy as np
+import OpenImageIO as oiio
 
 sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "SupportExt", "parity"))
-import grainstats  # noqa: E402  pylint: disable=wrong-import-position
+import grainfit  # noqa: E402  pylint: disable=wrong-import-position  # pyright: ignore[reportMissingImports]
+import refhost  # noqa: E402  pylint: disable=wrong-import-position  # pyright: ignore[reportMissingImports]
+
+DESCRIPTION = "Fits SeGrain's presets to the reference host's Grain node."
 
 # The original presets, in the reference Grain's units: name, sizes,
 # irregularities, intensities, and the hint of the menu entry. A copy of
@@ -103,14 +106,40 @@ CASES = (
     ("irregularity 0", PRESETS[0][1], (0., 0., 0.), PRESETS[0][3]),
     ("irregularity 2", PRESETS[0][1], (2., 2., 2.), PRESETS[0][3]),
 )
-SEEDS = (134., 7., 31., 1000.)  # the parity tests' seeds (grain.py)
-FRAME = 1.
-WIDTH = HEIGHT = 512  # the measured image, in pixels
-MIN_SIZE = .7  # pixels: smaller sizes are kept
-ITERATIONS = 4  # of the size search
-# the largest relative difference of the centroids after the search: past
-# it, the size can't be matched, and is kept
-CENTROID_TOLERANCE = .01
+LEVELS = (.25, .5, 1.)  # the grey levels of the sample
+SEEDS = (134., 7., 31.)  # the reference's seeds, the frames of the sample
+WIDTH = HEIGHT = 1024  # the rendered images, in pixels
+MAX_LAG = 32  # the largest lag measured, in pixels (grainfit.BLUR_LAGS)
+REFERENCE_TIMEOUT = 1800  # seconds, for all the renders
+# SeGrain's noise plane: the frame and the seed of the model
+MODEL_FRAME, MODEL_SEED = 1., 134.
+
+# The reference's script: for each entry, its Grain node with the original
+# knobs, on a Constant of each level, at each seed, written by a Write node
+# (32-bit float OpenEXR, RGB). Every entry runs in the same three nodes: a
+# Non-Commercial session allows only 10 node objects, and a deleted node
+# still counts.
+REFERENCE_SCRIPT = """\
+import nuke
+
+cfg = %r
+nuke.addFormat("%%d %%d 1 GRAINFIT" %% (cfg["w"], cfg["h"]))
+nuke.root()["format"].setValue("GRAINFIT")
+constant = nuke.nodes.Constant(format="GRAINFIT")
+grain = nuke.nodes.Grain2(inputs=[constant])
+write = nuke.nodes.Write(file_type="exr", datatype="32 bit float", raw=True,
+                         channels="rgb", inputs=[grain])
+for entry in cfg["entries"]:
+    for knob, value in sorted(entry["knobs"].items()):
+        grain[knob].setValue(value)
+    for level in cfg["levels"]:
+        constant["color"].setValue([level, level, level, 1.])
+        for seed in cfg["seeds"]:
+            grain["seed"].setValue(seed)
+            write["file"].setValue(entry["files"] %% (level, seed))
+            nuke.execute(write, 1, 1)
+print("DONE")
+"""
 
 
 # SeExpr 2.11's noise (SeNoise.cpp)
@@ -170,139 +199,156 @@ def seexpr_fbm(gradients, p, octaves=2):
     return out
 
 
-# The reference's noise (a statistical model, see the module's docstring)
+def segrain_plane(gradients, irregularity, channel):
+    """grainfit.PlaneStats of SeGrain's noise on the plane of a channel.
 
-# SupportExt's ofxsNoise.h (kGradients3, hash32) with NoisePeriod{{0, 0, 16}},
-# which has the reference's noise statistics
-_REF_GRADIENTS = np.array(
-    [(1, 1, 0), (-1, 1, 0), (1, -1, 0), (-1, -1, 0), (1, 0, 1), (-1, 0, 1),
-     (0, 1, 1), (0, -1, 1), (1, 0, -1), (-1, 0, -1), (0, 1, -1), (0, -1, -1),
-     (1, 1, 0), (-1, 1, 0), (0, -1, 1), (0, -1, -1)], float)
-
-
-def _hash32(v, seed):
-    """ofxsNoise.h's hash32(): lowbias32 of v ^ seed (uint32 arrays)."""
-    with np.errstate(over="ignore"):
-        v = v ^ seed
-        v ^= v >> np.uint32(16)
-        v *= np.uint32(0x7feb352d)
-        v ^= v >> np.uint32(15)
-        v *= np.uint32(0x846ca68b)
-        v ^= v >> np.uint32(16)
-    return v
-
-
-def reference_noise(p):
-    """Gradient noise on the reference's lattice: cubic fade, z added.
-
-    ofxsNoise.h's noise<3, 1> with a period of 16 along z: the gradient of a
-    corner is kGradients3[(hash32(x, hash32(y)) + z mod 16) & 15], so that
-    the corners next to each other along z take consecutive gradients.
+    The plane of SeGrain 2 (SupportExt's noisePlane()): Rx(-a) Ry(-a)
+    (X, Y, z) in noise units, a = 45 irregularity degrees.
     """
-    floor = [np.floor(v) for v in p]
-    index = [v.astype(np.int64) for v in floor]
-    frac = [v - f for v, f in zip(p, floor)]
-    fade = [t * t * (3 - 2 * t) for t in frac]
-    out = 0.
-    for corner in range(8):
-        o = [(corner >> k) & 1 for k in range(3)]
-        cx, cy, cz = [i + ok for i, ok in zip(index, o)]
-        h = _hash32(cy.astype(np.uint32), np.uint32(0))
-        h = _hash32(cx.astype(np.uint32), h)
-        with np.errstate(over="ignore"):
-            h = h + (cz % 16).astype(np.uint32)
-        g = _REF_GRADIENTS[(h & np.uint32(15)).astype(np.int64)]
-        value = sum(g[..., k] * (frac[k] - o[k]) for k in range(3))
-        weight = 1.
-        for k in range(3):
-            weight = weight * (fade[k] if o[k] else 1 - fade[k])
-        out = out + weight * value
-    return out
-
-
-def reference_octaves(size, octaves=2):
-    """The reference Noise's octaves with "nyquist" on: 1 for size <= 2."""
-    if size <= 0.:
-        return 1
-    return max(1, min(octaves, int(math.ceil(math.log2(size / 2.))) + 1))
-
-
-def reference_fbm(p, octaves):
-    """The reference's fBm (2A - 1 of its Noise node), gain 0.5."""
-    out, amplitude = 0., 1.
-    for octave in range(octaves):
-        out = out + amplitude * reference_noise(p)
-        amplitude *= .5
-        p = [v * 2. for v in p]
-    return out
-
-
-# The grain of one channel, and its statistics
-
-def plane(size, irregularity, channel, seed):
-    """The noise coordinates of the pixels: Rx(-a) Ry(-a) (x/s, y/s, z)."""
-    y, x = np.mgrid[0:HEIGHT, 0:WIDTH].astype(float)
-    z = FRAME + (channel + 1) * seed + irregularity / 2.
     a = math.radians(45. * irregularity)
     ca, sa = math.cos(a), math.sin(a)
-    u, v = x / size, y / size
-    u1, z1 = ca * u - sa * z, sa * u + ca * z  # Ry(-a)
-    return [u1, ca * v + sa * z1, -sa * v + ca * z1]  # Rx(-a)
+    z = MODEL_FRAME + (channel + 1) * MODEL_SEED + irregularity / 2.
+
+    def field(x, y):
+        u1, z1 = ca * x - sa * z, sa * x + ca * z  # Ry(-a)
+        return seexpr_fbm(gradients, [u1, ca * y + sa * z1, -sa * y + ca * z1])
+
+    return grainfit.plane_stats(field)
 
 
-def statistics(field):
-    """(standard deviation, spectrum centroid in cycles per pixel).
+# The reference's renders
 
-    As the parity tests measure them (grainstats.grain_statistics()).
+def _slug(name):
+    """A directory name for an entry."""
+    return re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_")
+
+
+def _files(work, name):
+    """The %-pattern (level, seed) of the reference's renders of an entry."""
+    return os.path.join(work, _slug(name), "ref_%g_%g.exr")
+
+
+def render_reference(entries, work, reuse):
+    """Renders every entry at its original values with the reference's Grain.
+
+    Raises:
+        refhost.RefhostError: the reference failed.
     """
-    stats = grainstats.grain_statistics(field)
-    return stats["sigma"], stats["centroid"]
+    config = []
+    for name, sizes, irregularities, intensities, *_ in entries:
+        files = _files(work, name)
+        if reuse and all(os.path.exists(files % (level, seed))
+                         for level in LEVELS for seed in SEEDS):
+            continue
+        os.makedirs(os.path.dirname(files), exist_ok=True)
+        knobs = {"black": 0., "minimum": -1.}
+        for c, channel in enumerate(("red", "green", "blue")):
+            knobs["%s_size" % channel] = sizes[c]
+            knobs["%s_i" % channel] = irregularities[c]
+            knobs["%s_m" % channel] = intensities[c]
+        config.append({"knobs": knobs, "files": files})
+    if not config:
+        return
+    script = os.path.join(work, "ref_grainfit.py")
+    with open(script, "w", encoding="utf-8") as f:
+        f.write(REFERENCE_SCRIPT % {"w": WIDTH, "h": HEIGHT,
+                                    "levels": list(LEVELS),
+                                    "seeds": list(SEEDS), "entries": config})
+    log = os.path.join(work, "ref_grainfit.log")
+    status = refhost.run(script, log, REFERENCE_TIMEOUT)
+    with open(log, encoding="utf-8", errors="replace") as f:
+        done = "DONE" in f.read()
+    if status != 0 or not done:
+        raise refhost.RefhostError("the reference failed (exit status %d),"
+                                   " see %s" % (status, log))
 
 
-def mean_statistics(noise, size, irregularity, channel):
-    """statistics() averaged over SEEDS (variances and centroids)."""
-    results = [statistics(noise(plane(size, irregularity, channel, seed)))
-               for seed in SEEDS]
-    sigma = math.sqrt(sum(s * s for s, _ in results) / len(results))
-    return sigma, sum(c for _, c in results) / len(results)
+def read_rgb(path):
+    """The RGB pixels of an image file, (h, w, 3) float32."""
+    pixels = oiio.ImageBuf(path).get_pixels(oiio.FLOAT)
+    if pixels is None or pixels.shape[:2] != (HEIGHT, WIDTH):
+        raise ValueError("%s: not a %dx%d image" % (path, WIDTH, HEIGHT))
+    return pixels[..., :3]
 
 
-def map_channel(gradients, size, irregularity, channel):
-    """SeGrain's size, and the factor of the intensity, for one channel.
+def measure(work, name):
+    """grainfit.SampleStats of the reference's renders of an entry.
+
+    Each level is measured against its flat source, its seeds being the
+    frames of the sample; the levels make the bins.
+    """
+    options = grainfit.MeasureOptions(level_bins=1, max_lag=MAX_LAG)
+    levels = []
+    for level in LEVELS:
+        frames = np.stack([read_rgb(_files(work, name) % (level, seed))
+                           for seed in SEEDS])
+        source = np.full(frames.shape[1:], level, np.float64)
+        levels += grainfit.measure(frames, source, options).levels
+    return grainfit.SampleStats(levels)
+
+
+# The fit
+
+def fit_entry(gradients, planes, work, entry):
+    """Fits SeGrain to the reference's renders of an entry.
+
+    Args:
+        gradients: SeExpr's gradients.
+        planes: a cache {(irregularity, channel): PlaneStats}.
+        work: the work directory.
+        entry: (name, sizes, irregularities, intensities[, hint]).
 
     Returns:
-        (size, factor, the reference's (sigma, centroid), SeGrain's).
+        {"sizes", "intensities", "factors": SeGrain's values, and the
+        intensity over the original's; "fit": the fit's results}.
     """
-    ref = mean_statistics(
-        lambda p: reference_fbm(p, reference_octaves(size)),
-        size, irregularity, channel)
-    segrain = functools.partial(seexpr_fbm, gradients)
-    unmapped = mean_statistics(segrain, size, irregularity, channel)
-    mapped, ours = size, unmapped
-    if size >= MIN_SIZE:
-        for _ in range(ITERATIONS):
-            mapped *= ours[1] / ref[1]
-            ours = mean_statistics(segrain, mapped, irregularity, channel)
-        if abs(ours[1] / ref[1] - 1.) > CENTROID_TOLERANCE:
-            mapped, ours = size, unmapped
-    return mapped, ref[0] / ours[0], ref, ours
-
-
-def map_preset(gradients, sizes, irregularities, intensities):
-    """The mapped (sizes, intensity factors) of a preset, and a log."""
-    mapped, factors, log = [], [], []
-    for channel in range(3):
-        size, factor, ref, ours = map_channel(
-            gradients, sizes[channel], irregularities[channel], channel)
-        mapped.append(size)
-        factors.append(factor)
-        log.append("%s: size %g -> %.3f, intensity %g x %.4f = %.4f"
-                   " (reference sigma %.4f centroid %.4f; SeGrain %.4f %.4f)"
-                   % ("rgb"[channel], sizes[channel], size,
-                      intensities[channel], factor,
-                      intensities[channel] * factor, ref[0], ref[1], ours[0],
-                      ours[1]))
-    return mapped, factors, log
+    name, sizes, irregularities, intensities = entry[:4]
+    for c in range(3):
+        if (irregularities[c], c) not in planes:
+            planes[irregularities[c], c] = segrain_plane(
+                gradients, irregularities[c], c)
+    model = grainfit.Model(
+        planes=[planes[irregularities[c], c] for c in range(3)],
+        has_mix=False)
+    stats = measure(work, name)
+    options = grainfit.FitOptions(fixed_black=0.)
+    result = grainfit.fit(stats, model, options)
+    blurred = result
+    if result.blur_identified:
+        # SeGrain has no blur: its values are those of the fit without one,
+        # which no evidence identifies. (Setting grainfit's module constant
+        # is a stopgap until SupportExt's FitOptions has a switch for it, in
+        # parity/grainfit.py and its twin ofxsGrainFit.h: openfx-supportext
+        # issue 461.)
+        evidence, grainfit.BLUR_EVIDENCE = grainfit.BLUR_EVIDENCE, math.inf
+        try:
+            result = grainfit.fit(stats, model, options)
+        finally:
+            grainfit.BLUR_EVIDENCE = evidence
+    out_sizes, out_intensities = [], []
+    for c in range(3):
+        size = math.sqrt(result.size_x[c] * result.size_y[c])
+        if result.below_limit[c]:
+            size = min(sizes[c], size)
+        out_sizes.append(size)
+        out_intensities.append(float(result.intensity[c]))
+    return {
+        "sizes": out_sizes,
+        "intensities": out_intensities,
+        "factors": [m / o for m, o in zip(out_intensities, intensities)],
+        "fit": {
+            "size_x": [float(v) for v in result.size_x],
+            "size_y": [float(v) for v in result.size_y],
+            "below_limit": [bool(v) for v in result.below_limit],
+            "blur_sigma": float(blurred.blur_sigma),
+            "blur_identified": bool(blurred.blur_identified),
+            "blur_ambiguous": bool(blurred.blur_ambiguous),
+            "blur_evidence": float(blurred.blur_evidence),
+            "residual": float(result.residual),
+            "blurred_residual": float(blurred.residual),
+            "skew": [float(v) for v in result.skew],
+        },
+    }
 
 
 def _tables_path(arg):
@@ -325,52 +371,79 @@ def _tables_path(arg):
     sys.exit("SeNoiseTables.h not found: use --tables or $SEEXPR_HOME")
 
 
-def _mapped_line(name, mapped, factors):
-    """A line of grain_cases.py's _MAPPED: name: ((sizes), (factors))."""
+def _log(entry, fitted):
+    """The lines of stderr for an entry's fit."""
+    fit = fitted["fit"]
+    lines = ["%s: blur %.3f (identified %s, ambiguous %s, evidence %.1f),"
+             " residual %.4f (with the blur %.4f)"
+             % (entry[0], fit["blur_sigma"], fit["blur_identified"],
+                fit["blur_ambiguous"], fit["blur_evidence"], fit["residual"],
+                fit["blurred_residual"])]
+    for c in range(3):
+        lines.append(
+            "  %s: size %g -> %.3f (x %.3f, y %.3f%s), intensity %g -> %.4f"
+            " (x %.4f), skew %.3f"
+            % ("rgb"[c], entry[1][c], fitted["sizes"][c], fit["size_x"][c],
+               fit["size_y"][c], ", below the limit" if fit["below_limit"][c]
+               else "", entry[3][c], fitted["intensities"][c],
+               fitted["factors"][c], fit["skew"][c]))
+    return "\n".join(lines)
+
+
+def _fitted_line(name, sizes, factors):
+    """A line of grain_cases.py's _FITTED: name: ((sizes), (factors))."""
     return '    "%s": ((%s), (%s)),' % (
-        name, ", ".join("%.2f" % v for v in mapped),
+        name, ", ".join("%.2f" % v for v in sizes),
         ", ".join("%.4f" % f for f in factors))
 
 
 def main():
-    """Maps the presets (and, with --cases, the parity cases), prints them.
+    """Renders, fits, and prints the presets (and, with --cases, the cases).
 
-    The C rows of gPresets, and the _MAPPED lines, go to stdout; the
-    statistics of each channel, to stderr.
+    The C rows of gPresets, and the _FITTED lines, go to stdout; the fit of
+    each entry to stderr and to WORK/fit.json.
     """
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(description=DESCRIPTION)
+    parser.add_argument("--work", required=True,
+                        help="the directory of the reference's renders")
     parser.add_argument("--tables", help="SeExpr's SeNoiseTables.h")
     parser.add_argument("--cases", action="store_true",
-                        help="also map the parity tests' cases (CASES)")
+                        help="also fit the parity tests' cases (CASES)")
+    parser.add_argument("--reuse", action="store_true",
+                        help="keep the reference's renders already in WORK")
     args = parser.parse_args()
     gradients = load_seexpr_gradients(_tables_path(args.tables))
-    rows, case_lines = [], []
-    for name, sizes, irregularities, intensities, *hint in PRESETS:
-        mapped, factors, log = map_preset(gradients, sizes, irregularities,
-                                          intensities)
-        print("// %s:\n//   %s" % (name, "\n//   ".join(log)),
-              file=sys.stderr, flush=True)
-        values = (["%.2f" % s for s in mapped]
-                  + ["%.2f" % i for i in irregularities]
-                  + ["%.3f" % (m * f) for m, f in zip(intensities, factors)])
-        rows.append((name, values, '"%s"' % hint[0] if hint else "nullptr"))
-        # the sizes as gPresets rounds them
-        case_lines.append(_mapped_line(
-            name, [float("%.2f" % s) for s in mapped], factors))
+    entries = PRESETS + (CASES if args.cases else ())
+    os.makedirs(args.work, exist_ok=True)
+    render_reference(entries, args.work, args.reuse)
+    planes, results = {}, {}
+    for entry in entries:
+        results[entry[0]] = fit_entry(gradients, planes, args.work, entry)
+        print(_log(entry, results[entry[0]]), file=sys.stderr, flush=True)
+    with open(os.path.join(args.work, "fit.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(results, f, indent=1)
     keys = ("red_size", "green_size", "blue_size", "red_i", "green_i",
             "blue_i", "red_m", "green_m", "blue_m")
-    for name, values, hint in rows:
+    for name, _, irregularities, _, *hint in PRESETS:
+        fitted = results[name]
+        values = (["%.2f" % s for s in fitted["sizes"]]
+                  + ["%.2f" % i for i in irregularities]
+                  + ["%.3f" % m for m in fitted["intensities"]])
         print("    { %s, /*label*/ \"%s\", /* hint*/ %s }," % (", ".join(
-            "/*%s*/ %s" % kv for kv in zip(keys, values)), name, hint))
+            "/*%s*/ %s" % kv for kv in zip(keys, values)), name,
+            '"%s"' % hint[0] if hint else "nullptr"))
     if args.cases:
-        for line in case_lines:
-            print(line)
-        for name, sizes, irregularities, intensities in CASES:
-            mapped, factors, log = map_preset(gradients, sizes,
-                                              irregularities, intensities)
-            print("# %s:\n#   %s" % (name, "\n#   ".join(log)),
-                  file=sys.stderr, flush=True)
-            print(_mapped_line(name, mapped, factors))
+        for name, _, _, intensities, *_ in PRESETS:
+            # the presets as gPresets rounds them
+            fitted = results[name]
+            print(_fitted_line(
+                name, [float("%.2f" % s) for s in fitted["sizes"]],
+                [float("%.3f" % m) / o
+                 for m, o in zip(fitted["intensities"], intensities)]))
+        for name, *_ in CASES:
+            print(_fitted_line(name, results[name]["sizes"],
+                               results[name]["factors"]))
 
 
 if __name__ == "__main__":

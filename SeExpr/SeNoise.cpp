@@ -109,6 +109,7 @@ Vec3d pvoronoiFn(VoronoiPointData& data, int n, const Vec3d* args);
 #include "ofxsCoords.h"
 #include "ofxsMaskMix.h"
 #include "ofxsMatrix2D.h"
+#include "ofxsNoise.h" // Noise::noisePlane()
 #include "ofxsProcessing.H"
 #include "ofxsRamp.h"
 #include "ofxsThreadSuite.h"
@@ -131,6 +132,10 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //              the default Center is the project centre in hosts that ignore normalised defaults (OFX 1.1, Resolve)
 // version 2.0: the weight of the mask is clamped to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete)
 //              is kept, so that old projects render as before
+//              (#731): X Rotate and Y Rotate turn the noise as NoiseOFX's do, Rx(-xRotate) Ry(-yRotate) (SupportExt's
+//              noisePlane()), where version 1 applies rotY * rotX, rotY a rotation about Y with permuted axes; and the
+//              noise is sampled at the pixel (x, y), as NoiseOFX's, where version 1 samples it at (x + 1, y + 1) (the
+//              pixel centre, plus the half pixel of its toCanonical matrix)
 // versions 1.1 and 2.0: in the general context, the time domain is the frame range of Source, which is optional,
 //              when it is connected (Mask doesn't count); a host that follows the OFX spec made it infinite; with
 //              Source not connected, the host decides (Natron#3010)
@@ -139,6 +144,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginVersionMinorV1 1 // the minor version of version 1
 #define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
+#define kPluginVersionMajorNoisePlane 2 // the first major version that samples the noise on NoiseOFX's plane (NoisePlaneEnum)
+static_assert(kPluginVersionMajorNoisePlane <= kPluginVersionMajor, "the first major version on NoiseOFX's plane must exist");
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -259,7 +266,7 @@ enum VoronoiTypeEnum {
 
 #define kParamXRotate "XRotate"
 #define kParamXRotateLabel "X Rotate"
-#define kParamXRotateHint "Rotation about the X axis in the 3D noise space (X,Y,Z). Noise artifacts may appear if it is 0 or a multiple of 90."
+#define kParamXRotateHint "Rotation about the X axis in the 3D noise space (X,Y,Z), applied after Y Rotate. Noise artifacts may appear if it is 0 or a multiple of 90."
 #define kParamXRotateDefault 27.
 
 #define kParamYRotate "YRotate"
@@ -280,6 +287,12 @@ enum VoronoiTypeEnum {
 #define kGroupColor "colorGroup"
 
 static bool gHostIsNatron = false;
+
+// The plane of the noise: where the pixel (x, y) samples the 3D noise
+enum class NoisePlaneEnum {
+    eNoisePlaneVersion1, // version 1 (kept): rotY * rotX (u, v, z) at (u, v) = (x + 1, y + 1) / size (setupAndProcess())
+    eNoisePlaneNoiseOFX, // NoiseOFX's: Rx(-xRotate) Ry(-yRotate) (u, v, z) at (u, v) = (x, y) / size
+};
 
 class SeNoiseProcessorBase
     : public ImageProcessor {
@@ -304,6 +317,7 @@ protected:
     double _lacunarity;
     double _gain;
     Matrix3x3 _invtransform;
+    bool _pixelCentres; // the processor samples the pixel centre (x + 0.5, y + 0.5) (version 1), else the pixel (x, y)
     RampTypeEnum _type;
     OfxPointD _point0;
     OfxRGBAColourD _color0;
@@ -338,6 +352,7 @@ public:
         , _lacunarity(2.)
         , _gain(0.5)
         , _invtransform()
+        , _pixelCentres(false)
         , _type(eRampTypeNone)
         , _point0()
         , _color0()
@@ -377,6 +392,7 @@ public:
                    double lacunarity,
                    double gain,
                    const Matrix3x3& invtransform,
+                   bool pixelCentres,
                    RampTypeEnum type,
                    const OfxPointD& point0,
                    const OfxRGBAColourD& color0,
@@ -401,6 +417,7 @@ public:
         _lacunarity = lacunarity;
         _gain = gain;
         _invtransform = invtransform;
+        _pixelCentres = pixelCentres;
         _type = type;
         _point0 = point0;
         _color0 = color0;
@@ -443,6 +460,7 @@ public:
         const double nx = norm2 == 0. ? 0. : (_point1.x - _point0.x) / norm2;
         const double ny = norm2 == 0. ? 0. : (_point1.y - _point0.y) / norm2;
         int noiseComponents = _noiseColored ? 3 : 1;
+        const double offset = _pixelCentres ? 0.5 : 0.;
 
         for (int y = procWindow.y1; y < procWindow.y2; y++) {
             if (_effect.abort()) {
@@ -457,7 +475,7 @@ public:
                 double t_g = _replace ? 0. : unpPix[1];
                 double t_b = _replace ? 0. : unpPix[2];
                 double t_a = _replace ? 0. : unpPix[3];
-                Point3D p(x + 0.5, y + 0.5, 1);
+                Point3D p(x + offset, y + offset, 1);
                 p = _invtransform * p;
                 double args[3] = { p.x, p.y, p.z };
                 // process the pixel (the actual computation goes here)
@@ -564,7 +582,9 @@ class SeNoisePlugin
     : public ImageEffect {
 public:
     /** @brief ctor */
-    SeNoisePlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp)
+    SeNoisePlugin(OfxImageEffectHandle handle,
+                  MaskClampEnum maskClamp,
+                  NoisePlaneEnum noisePlane)
         : ImageEffect(handle)
         , _dstClip(NULL)
         , _srcClip(NULL)
@@ -578,6 +598,7 @@ public:
         , _maskApply(NULL)
         , _maskInvert(NULL)
         , _maskClamp(maskClamp)
+        , _noisePlane(noisePlane)
         , _noiseType(NULL)
         , _noiseColored(NULL)
         , _noiseSize(NULL)
@@ -776,6 +797,7 @@ private:
     BooleanParam* _maskApply;
     BooleanParam* _maskInvert;
     const MaskClampEnum _maskClamp; // eMaskClampNone in version 1
+    const NoisePlaneEnum _noisePlane; // eNoisePlaneVersion1 in version 1
     ChoiceParam* _noiseType;
     BooleanParam* _noiseColored;
     Double2DParam* _noiseSize;
@@ -942,33 +964,52 @@ SeNoisePlugin::setupAndProcess(SeNoiseProcessorBase& processor,
     const OfxPointD rs = OFX::IO::validRenderScale(args.renderScale);
     const double rsx = rs.x;
     const double rsy = rs.y;
-    Matrix3x3 toCanonicalMat(par / rsx, 0., 0.5 * par / rsx,
-                             0., 1. / rsy, 0.5 / rsy,
+    const bool version1 = (_noisePlane == NoisePlaneEnum::eNoisePlaneVersion1);
+    // the pixel (x, y) to canonical coordinates; version 1 adds half a pixel here, on top of the processor's pixel
+    // centre, so that it samples (x + 1, y + 1) (kept, so that old projects render as before)
+    const double pixelOffset = version1 ? 0.5 : 0.;
+    Matrix3x3 toCanonicalMat(par / rsx, 0., pixelOffset * par / rsx,
+                             0., 1. / rsy, pixelOffset / rsy,
                              0., 0., 1);
     // the noise size param may be 0 (its range starts at 0), or a denormal, which would give an infinite scale (and
     // inf * 0 = NaN in the matrix product): a size below 1e-300 (or NaN, from the host) is replaced by kNoiseSizeMin,
     // any other positive size is used as is
+    const double z = noiseZ + time * noiseZSlope;
     Matrix3x3 sizeMat(1. / validNoiseSize(noiseSize.x), 0., 0.,
                       0., 1. / validNoiseSize(noiseSize.y), 0.,
-                      0., 0., noiseZ + time * noiseZSlope);
+                      0., 0., z); // (noisePlane() ignores the last row, and takes z on its own)
     Matrix3x3 invtransform;
     getInverseTransformCanonical(time, &invtransform);
 
-    double xRotate, yRotate, rads, c, s;
+    double xRotate, yRotate;
     _xRotate->getValueAtTime(time, xRotate);
-    rads = xRotate * OFXS_PI / 180.;
-    c = std::cos(rads);
-    s = std::sin(rads);
-    Matrix3x3 rotX(1, 0, 0,
-                   0, c, s,
-                   0, -s, c);
     _yRotate->getValueAtTime(time, yRotate);
-    rads = yRotate * OFXS_PI / 180.;
-    c = std::cos(rads);
-    s = std::sin(rads);
-    Matrix3x3 rotY(0, 1, 0,
-                   s, 0, c,
-                   c, 0, -s);
+    Matrix3x3 noiseTransform;
+    if (version1) {
+        // version 1: rotY * rotX, with rotX = Rx(-xRotate) and rotY = Pi Ry(-yRotate), where Pi permutes the axes
+        // (x, y, z) -> (y, z, x): kept, so that old projects render as before
+        const double radsX = xRotate * OFXS_PI / 180.;
+        const double cX = std::cos(radsX);
+        const double sX = std::sin(radsX);
+        Matrix3x3 rotX(1, 0, 0,
+                       0, cX, sX,
+                       0, -sX, cX);
+        const double radsY = yRotate * OFXS_PI / 180.;
+        const double cY = std::cos(radsY);
+        const double sY = std::sin(radsY);
+        Matrix3x3 rotY(0, 1, 0,
+                       sY, 0, cY,
+                       cY, 0, -sY);
+        noiseTransform = rotY * rotX * sizeMat * invtransform * toCanonicalMat;
+    } else {
+        // Rx(-xRotate) Ry(-yRotate) (x / size, y / size, z): NoiseOFX's plane, rotated about Y then about X
+        // (SupportExt's noisePlane()), at the pixel (x, y)
+        const OFX::Noise::NoisePlane plane = OFX::Noise::noisePlane(sizeMat * invtransform * toCanonicalMat, z, xRotate, yRotate);
+        // (the columns dx, dy, origin; SupportExt's coming NoisePlane::matrix() in ofxsNoise.h will replace this)
+        noiseTransform = Matrix3x3(Point3D(plane.dx[0], plane.dx[1], plane.dx[2]),
+                                   Point3D(plane.dy[0], plane.dy[1], plane.dy[2]),
+                                   Point3D(plane.origin[0], plane.origin[1], plane.origin[2]));
+    }
 
     processor.setValues(mix,
                         processR, processG, processB, processA, replace,
@@ -977,7 +1018,7 @@ SeNoisePlugin::setupAndProcess(SeNoiseProcessorBase& processor,
                         voronoiType, jitter, fbmScale,
 #endif
                         octaves, lacunarity, gain,
-                        rotY * rotX * sizeMat * invtransform * toCanonicalMat,
+                        noiseTransform, /*pixelCentres=*/version1,
                         type, point0, color0, point1, color1);
     processor.process();
 } // SeNoisePlugin::setupAndProcess
@@ -1138,6 +1179,42 @@ SeNoisePlugin::isIdentity(const IsIdentityArguments& args,
     return false;
 } // SeNoisePlugin::isIdentity
 
+// Whether Reset Center's new Translate, translate + M d - d, stays finite, where d is the move of the center and
+// M = R(-rotate) Skew(skewX, skewY) Scale(scale). Each factor's infinity norm is bounded: R's by 2, the skew's by
+// (1 + |skewX|) (1 + |skewY|), the scale's by its largest |scale|. The bound of |M d| is checked against a quarter of
+// DBL_MAX by divisions, so that the check itself doesn't overflow (no behaviour depends on testing for inf or NaN), and
+// so are |translate| and |d|: the sum is then at most 3/4 DBL_MAX. A scale near DBL_MAX, with a center that moves,
+// fails it. Every comparison is written so that it holds only for an input within its bound, so that any other input
+// (also one that is not a number, which nothing tests for) fails the check, and Translate is left as it is.
+static bool
+resetCenterTranslateFits(const OfxPointD& translate,
+                         const OfxPointD& scale,
+                         double skewX,
+                         double skewY,
+                         const OfxPointD& d)
+{
+    const double limit = DBL_MAX / 4.;
+    // each coordinate on its own (the max of two values keeps only one of them)
+    for (const double v : { translate.x, translate.y, d.x, d.y, scale.x, scale.y }) {
+        if (!(std::fabs(v) <= limit)) {
+            return false;
+        }
+    }
+    const double dMax = (std::max)(std::fabs(d.x), std::fabs(d.y));
+    double budget = limit / 2.; // (2: the rotation)
+    const double factors[3] = { 1. + std::fabs(skewX), 1. + std::fabs(skewY), (std::max)(std::fabs(scale.x), std::fabs(scale.y)) };
+    for (const double f : factors) {
+        if (!(f <= budget)) {
+            return false;
+        }
+        if (f > 1.) { // (a factor below 1 only makes |M d| smaller)
+            budget /= f;
+        }
+    }
+
+    return dMax <= budget;
+}
+
 void
 SeNoisePlugin::resetCenter(double time)
 {
@@ -1204,9 +1281,12 @@ SeNoisePlugin::resetCenter(double time)
     if (_center) {
         _center->setValue(newCenter.x, newCenter.y);
     }
-    if (_translate) {
-        double dxrot = newCenter.x - center.x;
-        double dyrot = newCenter.y - center.y;
+    // the new Translate keeps the noise where it is, unless it would overflow (a scale near DBL_MAX): then
+    // Translate is left as it is
+    const OfxPointD move = { newCenter.x - center.x, newCenter.y - center.y };
+    if (_translate && resetCenterTranslateFits(translate, scale, skewX, skewY, move)) {
+        double dxrot = move.x;
+        double dyrot = move.y;
         Point3D dRot;
         dRot.x = dxrot;
         dRot.y = dyrot;
@@ -1675,7 +1755,11 @@ ImageEffect*
 SeNoisePluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
                                                    ContextEnum /*context*/)
 {
-    return new SeNoisePlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp));
+    const unsigned int major = this->getMajorVersion();
+
+    return new SeNoisePlugin(handle,
+                             ofxsMaskClampFromMajor(major, kPluginVersionMajorMaskClamp),
+                             (major < kPluginVersionMajorNoisePlane) ? NoisePlaneEnum::eNoisePlaneVersion1 : NoisePlaneEnum::eNoisePlaneNoiseOFX);
 }
 
 static SeNoisePluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);
