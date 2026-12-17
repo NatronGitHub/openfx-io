@@ -51,7 +51,9 @@
  *    same in the generator context, where the host chooses the output components (RGBA) whatever Output Components
  *    (guessed from the file: RGB or Alpha) asks (#692: the render failed); an RGBA TIFF and PNG with Output Components
  *    RGB into an RGBA output (Opaque, as declared: the file's colours, not premultiplied, and alpha 1), and Output
- *    Components RGBA into an RGB output
+ *    Components RGBA into an RGB output; RGB, RGBA and grey files into an Alpha output that the host chooses (#694:
+ *    one rule for every reader): 1 with Output Components RGB (Opaque), else the file's alpha, the grey of a grey
+ *    file, and 1 for an RGB file
  *  - ReadPNG files with an offset (oFFs) near the limits of an int, at scales 1/2 and 1/4: the render of the file
  *    without an offset, translated (#371)
  *  - ReadOIIO, tiled data windows that end near INT_MAX, in a synthetic OpenImageIO format: the windows are the ones
@@ -279,6 +281,7 @@ struct Reader {
     int outputComponents = 0;
     const char* outComps = kOfxImageComponentRGBA;
     std::string preferredComponents; // the Output components that getClipPreferences asks for
+    std::string preferredPremult; // the premultiplication that getClipPreferences declares
 
     bool create(OfxPlugin* plugin, const std::string& filename, int filePremult, const std::string& outputLayer = std::string())
     {
@@ -339,6 +342,10 @@ struct Reader {
         const char* prefsComponents = nullptr;
         if (ok(pGetString(PH(&o), "OfxImageClipPropComponents_" kOfxImageEffectOutputClipName, 0, &prefsComponents)) && prefsComponents) {
             preferredComponents = prefsComponents;
+        }
+        const char* prefsPremult = nullptr;
+        if (ok(pGetString(PH(&o), kOfxImageEffectPropPreMultiplication, 0, &prefsPremult)) && prefsPremult) {
+            preferredPremult = prefsPremult;
         }
         // (as the host does with the clip preferences)
         double prefsPar = 0.;
@@ -1745,6 +1752,89 @@ testGivenComponents(OfxPlugin* p,
                 check(bad == 0, "the file's colours%s, not premultiplied%s (%d wrong)", withOCIO ? " times 2" : "", (n == 4) ? ", and alpha 1" : "", bad);
             }
         }
+    }
+}
+
+// A file read into an Alpha output in the generator context, where the host chooses the output components whatever
+// Output Components asks (#692, #694): one rule for every reader. Output Components from the file (RGB for a file
+// without alpha) is Opaque, as getClipPreferences declares it: alpha 1. Output Components RGBA is the file's alpha:
+// that of a file with alpha, the grey of a grey file, and 1 for an RGB file, which is opaque (#694: ReadPFM gave its
+// red channel, and GenericReader's conversion of ReadPNG and ReadFFmpeg gave 0; ReadOIIO gave 1). ReadPNG does not
+// list Alpha in its supported components: its case checks GenericReader's conversion, which ReadFFmpeg also uses.
+// alphaOption: if not negative, the index of Alpha in the Output Components menu: also Output Components Alpha set by
+// the user, in the reader context (the case that 2.5.0 reaches: ReadPFM gave the red channel of an RGB file),
+// declared PreMultiplied.
+void
+testAlphaOutput(OfxPlugin* p,
+                const std::string& dir,
+                const char* name,
+                const File& f,
+                int alphaOption = -1)
+{
+    const std::string path = dir + "/" + name + "-alphaout" + extension(f.kind);
+    if (!writeFile(path, f)) {
+        check(false, "%s: write the file", name);
+
+        return;
+    }
+    for (int k = 0; k < 3; ++k) {
+        // from the file, RGBA (the host gives Alpha), and Alpha (the user's choice)
+        const bool userAlpha = (k == 2);
+        const int outputComponents = (k == 0) ? -1 : (userAlpha ? alphaOption : 0);
+        if (userAlpha && (alphaOption < 0)) {
+            continue;
+        }
+        const std::string title = userAlpha ? strprintf("%s %s, Output Components Alpha", f.plugin + 16, name)
+                                            : strprintf("%s %s, generator context, Output Components %s, the host gives Alpha", f.plugin + 16, name,
+                                                        (outputComponents < 0) ? "from the file" : "RGBA");
+        if (!selected(title)) {
+            continue;
+        }
+        std::printf("==== %s ====\n", title.c_str());
+        Reader r;
+        r.context = userAlpha ? kOfxImageEffectContextReader : kOfxImageEffectContextGenerator;
+        r.outputComponents = outputComponents;
+        r.outComps = kOfxImageComponentAlpha;
+        if (!r.create(p, path, 0)) {
+            check(false, "create");
+
+            continue;
+        }
+        // (else the test checks nothing that a host which follows getClipPreferences does not; Output Components from
+        // a grey file may be Alpha)
+        if (userAlpha) {
+            check((r.preferredComponents == kOfxImageComponentAlpha) && (r.preferredPremult == kOfxImagePreMultiplied),
+                  "getClipPreferences asks for %s, %s (expected Alpha, PreMultiplied)", r.preferredComponents.c_str(), r.preferredPremult.c_str());
+        } else if (outputComponents >= 0) {
+            check(r.preferredComponents != kOfxImageComponentAlpha, "getClipPreferences asks for %s, not Alpha", r.preferredComponents.c_str());
+        }
+        const bool opaque = (r.preferredComponents == kOfxImageComponentRGB);
+        OfxStatus st = r.getRoD(1.);
+        if (!ok(st)) {
+            check(false, "getRegionOfDefinition = %d", st);
+
+            continue;
+        }
+        r.setImage(r.rod, 1., true);
+        gPersistentError.clear();
+        st = r.render(r.rod, 1., false);
+        check(ok(st) && gPersistentError.empty(), "render = %d%s%s", st, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+        int bad = 0;
+        for (int y = r.rod.y1; y < r.rod.y2; ++y) {
+            for (int x = r.rod.x1; x < r.rod.x2; ++x) {
+                // PFM is stored bottom-up, the others top-down
+                const int fy = (f.kind == ePFM) ? y : f.height - 1 - y;
+                const float v = (opaque || (f.nchannels == 3)) ? 1.f : f.fileValue(x, fy, (f.nchannels == 1) ? 0 : 3);
+                const float px = r.pixel(x, y)[0];
+                if (!(std::fabs(px - v) <= 1e-6f * (1.f + std::fabs(v)))) {
+                    if (bad < 3) {
+                        std::printf("  pixel (%d,%d): %.9g, expected %.9g\n", x, y, px, v);
+                    }
+                    ++bad;
+                }
+            }
+        }
+        check(bad == 0, "alpha is %s (%d wrong)", (opaque || (f.nchannels == 3)) ? "1" : ((f.nchannels == 1) ? "the grey" : "the file's"), bad);
     }
 }
 
@@ -3253,6 +3343,12 @@ main(int argc,
     testRGBAlpha(oiio, dir, "rgb", tiffRGB);
     testRGBAlpha(oiio, dir, "grey", tiffGrey);
     testGivenComponents(oiio, dir, "rgba", tiffRGBA);
+    // into an Alpha output (#694)
+    testAlphaOutput(oiio, dir, "rgb", tiffRGB);
+    testAlphaOutput(oiio, dir, "rgba", tiffRGBA);
+    testAlphaOutput(oiio, dir, "grey", tiffGrey);
+    testAlphaOutput(pfm, dir, "rgb", pfmRGB, /*alphaOption=*/2); // (RGBA, RGB, Alpha)
+    testAlphaOutput(pfm, dir, "grey", pfmGrey);
 #ifdef HAVE_PNG
     OfxPlugin* png = findPlugin("fr.inria.openfx.ReadPNG");
     const File pngRGB = { "fr.inria.openfx.ReadPNG", ePNG, 61, 47, 3, 0, 0, 0, 0 };
@@ -3260,6 +3356,8 @@ main(int argc,
     testFile(png, dir, "rgb", pngRGB);
     testRGBAlpha(png, dir, "rgb", pngRGB);
     testGivenComponents(png, dir, "rgba", pngRGBA);
+    testAlphaOutput(png, dir, "rgb", pngRGB);
+    testAlphaOutput(png, dir, "rgba", pngRGBA);
     testFileAndScales(png, dir, "rgba", pngRGBA);
     // read row by row, only down to the window, unless interlaced (read whole)
     const File pngGrey16 = { "fr.inria.openfx.ReadPNG", ePNG, 61, 47, 1, 0, 0, 0, 0, 16 };

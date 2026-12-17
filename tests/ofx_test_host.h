@@ -121,7 +121,8 @@ struct Clip {
     // that is not there has those of this clip
     std::map<int, Clip*> views;
     // the clips that hold the image of other planes in the plane suite V2 (owned by the test), by plane (e.g. a
-    // Natron plane string); a plane that is not there has the image of this clip (or of its view)
+    // Natron plane string); a plane that is not there has the image of this clip (or of its view), and a plane mapped
+    // to nullptr has no image (clipGetImagePlane fails, as for a plane that the view lacks)
     std::map<std::string, Clip*> planes;
 };
 
@@ -715,6 +716,9 @@ OfxStatus fnClipGetImagePlaneV2(OfxImageClipHandle c, OfxTime t, int view, const
 {
     const Clip* clip = reinterpret_cast<Clip*>(viewClip(c, view));
     const auto it = plane ? clip->planes.find(plane) : clip->planes.end();
+    if ((it != clip->planes.end()) && !it->second) {
+        return kOfxStatFailed; // (no image of that plane)
+    }
     return ieClipGetImage((it == clip->planes.end()) ? reinterpret_cast<OfxImageClipHandle>(const_cast<Clip*>(clip)) : reinterpret_cast<OfxImageClipHandle>(it->second), t, nullptr, out);
 }
 OfxStatus fnClipGetRoDV2(OfxImageClipHandle c, OfxTime t, int view, OfxRectD* b) { return ieClipGetRoD(viewClip(c, view), t, b); }

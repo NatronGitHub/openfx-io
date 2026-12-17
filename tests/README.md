@@ -120,7 +120,7 @@ test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be writte
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
 test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; Clip To RoD shown in a format with a display window, any Format Type (#593)
-test-writeoiio-exr-features # WriteOIIO: Tile Size Custom, ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619)
+test-writeoiio-exr-features # WriteOIIO: Tile Size Custom, ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619); a layer that a view lacks, with each Parts option (#680)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the PixelAspectRatio of the output format (Input, Project, Fixed) in EXR, TIFF and DPX, and with Clip To RoD the display window in the source's pixels; the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
 test-writeoiio-views-hidden # WriteOIIO: Views, hidden by the host for a %V view pattern, stays hidden after getClipPreferences, a change of the project's views and a compression change, and each view asks for its own input view; an EXR file name shows it, a TIFF one hides it
@@ -634,7 +634,11 @@ first), Truncate Channel Names (31 bytes; two names that become the same fail th
 (the depth parts first; a layer that is not written fails the render), and First Part Layer rgba with a third layer
 (the other layers in alphanumeric order). Hero View and Standard Layer Names are shown only for a single-part EXR with
 two views, and First Part Layer only with Split Views,Layers (EXR and TIFF). These are the names that the reference host
-writes for the same options.
+writes for the same options. A layer that the right view lacks (the host gives no image of it), with each Parts
+option, is black in its part or its channels, and the other layers keep theirs (#680: with Split Views,Layers, the
+next layer was written into its part). A layer that the rendered view lacks (the left one, which writes every view)
+is black in the writer's output too. A layer that the right view has with other channels than the left one (RGB, not
+RGBA) fails the render.
 
 `test-writeoiio-windows-metadata` (issue #81) runs `ofx_render_test OUT --writeoiio-windows-metadata`. WriteOIIO writes a
 48x32 frame to DPX, RLA and EXR files, with Clip To RoD (shown for the formats that OpenImageIO writes with a display
@@ -1807,6 +1811,12 @@ buffer, which it then premultiplies (UnPreMultiplied files):
   garbles ([#703](https://github.com/NatronGitHub/openfx-io/issues/703)), must be read at scale 1/2 as level 0 halved.
 * **the file's pixels** at scale 1, including alpha: the file's alpha for RGBA files, 1 for Opaque RGB files (also in
   the black border that ReadOIIO adds around a data window, which is in the RoD), 0 out of the data window otherwise.
+* **an Alpha output** that the host chooses in the generator context, whatever Output Components asks (#694): the same
+  alpha in every reader. With Output Components from the file, an RGB file is Opaque (alpha 1, as declared); with
+  Output Components RGBA, the alpha of an RGBA TIFF and PNG, the grey of a grey TIFF and PFM, and 1 for an RGB TIFF,
+  PFM and PNG (ReadPFM gave the red channel, and GenericReader's conversion, used by ReadPNG and ReadFFmpeg, gave 0).
+  ReadPNG lists no Alpha output: its case checks that conversion. Also Output Components Alpha set by the user on an
+  RGB PFM, in the reader context: declared PreMultiplied, alpha 1.
 * **narrow render windows**: a few columns, a few rows, a box, a pixel, the edges, at scale 1 and 1/2, in an output
   image of the RoD (and, for ReadOIIO, which supports tiles, of the window): only the window is written, with the
   pixels of the render of the whole RoD (#163). ReadPNG reads a non-interlaced file only down to the last row of the
