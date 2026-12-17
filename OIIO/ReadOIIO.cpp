@@ -134,17 +134,26 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "MIP-mapped OpenEXR files, TIFF textures such as those of maketx or of "            \
     "WriteOIIO's \"Texture Format\", DDS files, and, with an OpenImageIO that "         \
     "decodes reduced resolutions as MIP levels, as Natron's does, JPEG 2000, JPEG "     \
-    "and RAW files), and if each pixel of the level covers exactly "                    \
+    "and RAW files with a Bayer or X-Trans CFA), and if each pixel of the "             \
+    "level covers exactly "                                                             \
     "2x2 pixels of the level above: the width and height halve without rounding, "      \
     "the left and top edges of the data window are on that grid (a multiple of 2 "      \
     "at 1/2, of 4 at 1/4...), and the image has no black border from \"Edge "           \
     "Pixels\" (so an OpenEXR file whose data window is smaller than its display "       \
     "window never uses its levels with Edge Pixels set to Auto). Otherwise the "        \
     "largest level that does is read (the full-resolution image at worst), and "        \
-    "downscaled. The half-size level of a RAW file is not demosaiced (each pixel is "   \
-    "a 2x2 block of the sensor), so \"Demosaic\" applies only when the "                \
-    "full-resolution image is read. JPEG 2000 levels are shifted by up to half a "      \
-    "proxy pixel (RAW's R and B by a quarter of a proxy pixel); JPEG levels are not. "  \
+    "downscaled. The samples of a JPEG 2000 level are on the top-left "                 \
+    "full-resolution pixel of each of its pixels, and are interpolated at their "       \
+    "middle, as in the downscaled image. The half-size level of a RAW file is not "     \
+    "demosaiced (each pixel is a 2x2 block of the sensor), so the \"Demosaic\" "        \
+    "choices other than None apply only at full resolution (None is read at full "      \
+    "resolution at every scale). Natron's builds carry a LibRaw patch that "            \
+    "centres the three colours of each pixel of the half-size image on its 2x2 "        \
+    "block; a stock LibRaw leaves them off its middle (half a full-resolution "         \
+    "pixel for R and B in Bayer files, more in X-Trans files), which gives colour "     \
+    "fringes at edges at scales below 1 only. RAW files without a Bayer or "            \
+    "X-Trans CFA (linear DNG, sRAW, Foveon, 4-colour CFAs) are read at full "           \
+    "resolution and downscaled. "                                                       \
     "The bounds are the same whichever level is read, and the image at full scale "     \
     "is always the full-resolution one. RIP-mapped OpenEXR files and pyramid TIFF "     \
     "files whose reduced images are plain pages are read at full resolution and "       \
@@ -459,7 +468,7 @@ private:
 
     virtual bool getFrameBounds(const string& filename, OfxTime time, int view, OfxRectI* bounds, OfxRectI* format, double* par, string* error, int* tile_width, int* tile_height) OVERRIDE FINAL;
 
-    virtual bool getFrameBoundsAndMipmapLevel(const string& filename, OfxTime time, int view, unsigned int level, OfxRectI* bounds, OfxRectI* format, double* par, string* error, int* tile_width, int* tile_height, unsigned int* fileLevel) OVERRIDE FINAL;
+    virtual bool getFrameBoundsAndMipmapLevel(const string& filename, OfxTime time, int view, unsigned int level, OfxRectI* bounds, OfxRectI* format, double* par, string* error, int* tile_width, int* tile_height, unsigned int* fileLevel, OfxPointD* fileLevelOffset) OVERRIDE FINAL;
 
     string metadata(const string& filename);
 
@@ -1529,8 +1538,9 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
     config->attribute("oiio:UnassociatedAlpha", 1);
 
     // Ask for the reduced resolutions that a decoder can make (JPEG 2000, JPEG, RAW) as MIP levels (#73), which
-    // getFrameBoundsAndMipmapLevel() may then read at render scales below 1. Level 0 is read as without the hint. Only
-    // an OpenImageIO with Natron's patches knows it (NatronGitHub/Natron#2622, openfx-io #632); the others ignore it.
+    // getFrameBoundsAndMipmapLevel() may then read at render scales below 1 (RAW's only for a Bayer or X-Trans CFA,
+    // rawFileHasBayerOrXTransCfa(), #647, #704). Level 0 is read as without the hint. Only an OpenImageIO with Natron's
+    // patches knows it (NatronGitHub/Natron#2622, openfx-io #632); the others ignore it.
     config->attribute("oiio:ReducedResolutions", 1);
 
     if (_rawAutoBright->getValue()) {
@@ -2267,10 +2277,7 @@ struct MipLevelWindow {
 // the data window of the level above): its pixels would be up to half a level pixel off. Else nothing. This also
 // rejects OpenEXR's RIPMAP levels: OpenImageIO reads their diagonal levels, but reports them at the size of level 0
 // (the RIPMAP_LEVELS case of compute_mipres() leaves it, exrinput.cpp:1012-1013), so their size is not known. Only
-// the size and the origin are checked, not where the decoder sites a level's samples: the JPEG 2000 and HTJ2K levels
-// are sited on the full-resolution pixels 2^level k, (2^level - 1) / 2 full-resolution pixels off the middle of the
-// boxes, and RAW's half-size R and B half a full-resolution pixel off, which is accepted (see
-// GenericReaderPlugin::getFrameBoundsAndMipmapLevel()).
+// the size and the origin are checked, not where the decoder sites a level's samples (mipLevelSampleOffset()).
 static std::optional<MipLevelWindow>
 mipLevelWindow(const OfxRectI& level0,
                const ImageSpec& levelSpec,
@@ -2938,8 +2945,76 @@ ReadOIIOPlugin::getFrameBounds(const string& filename,
                                int* tile_height)
 {
     unsigned int fileLevel;
+    OfxPointD fileLevelOffset;
 
-    return getFrameBoundsAndMipmapLevel(filename, time, view, 0, bounds, format, par, error, tile_width, tile_height, &fileLevel);
+    return getFrameBoundsAndMipmapLevel(filename, time, view, 0, bounds, format, par, error, tile_width, tile_height, &fileLevel, &fileLevelOffset);
+}
+
+// Whether the RAW file filename has a 2x2 Bayer CFA or a 6x6 Fuji X-Trans one, so that its half-size image is
+// LibRaw's, with its three colours at the middle of each 2x2 block with the half-size centring patch of Natron's
+// LibRaw (#647, #704). LibRaw halves only CFA images (raw2image.cpp:49-56): for a LinearRaw DNG, a Foveon or an sRAW
+// file, it returns the image at full size, which OpenImageIO 3.2.3 reads with the half-size spec
+// (rawinput.cpp:537-541), garbled (#703). Leaf and 4-colour CFAs are halved, but the patch doesn't centre them.
+// OpenImageIO reports the CFA only when it opens the file with "raw:Demosaic" set to "none", in "raw:FilterPattern"
+// (rawinput.cpp:796-813): for a Bayer CFA, the colours of its 2x2 cells from the top left ("RGGB", "RRRR" without a
+// CFA); for X-Trans (LibRaw's filters 9, and a Make of "Fujifilm"), the 6 rows of its 6x6 cells, separated by spaces
+// (rawinput.cpp:272-292), 8 R, 20 G and 8 B. That open reads the metadata only (0.8 ms for an 18 MP CR2).
+static bool
+rawFileHasBayerOrXTransCfa(const string& filename)
+{
+    ImageSpec config;
+    config.attribute("raw:Demosaic", "none");
+    std::unique_ptr<ImageInput> img = ImageInput::open(filename, &config);
+    if (!img) {
+        (void)OIIO::geterror();
+
+        return false;
+    }
+    string pattern = img->spec().get_string_attribute("raw:FilterPattern");
+    img->close();
+    pattern.erase(std::remove(pattern.begin(), pattern.end(), ' '), pattern.end());
+    const auto count = [&pattern](char c) { return std::count(pattern.begin(), pattern.end(), c); };
+    const size_t cells = (size_t)(count('R') + count('G') + count('B'));
+    if (cells != pattern.size()) {
+        return false;
+    }
+
+    return ((cells == 4) && (count('R') == 1) && (count('B') == 1)) || ((cells == 36) && (count('R') == 8) && (count('B') == 8));
+}
+
+// Where the decoder of img sites the samples of its MIP levels (#647, see
+// GenericReaderPlugin::getFrameBoundsAndMipmapLevel()). OpenImageIO says nothing about it (ImageSpec has no attribute
+// for it, and ImageInput::supports() no query), so this tests the reader's name: a format-specific case (#335), until
+// Natron's OpenImageIO patches report it on the level's spec.
+// - "jpeg2000" (OpenJPEG and OpenJPH, OpenImageIO 3.2.3 jpeg2000input.cpp:130; levels decoded with the
+//   oiio:ReducedResolutions hint of Natron's patch, which discards the codestream's highest resolutions): the sample
+//   k of level m is the wavelet low-pass at the reference grid's 2^m k (ISO/IEC 15444-1 Annex F, the low-pass band
+//   takes the even samples at each decomposition level), the first full-resolution pixel of the box, in x and in y
+//   (top-down): (2^m - 1) / 2 full-resolution pixels, (1 - 2^-m) / 2 pixels of the level, off the middle of the box,
+//   left and up (+y in OFX's coordinates).
+// - "raw" (LibRaw's half size, OpenImageIO 3.2.3 rawinput.cpp:534-537): each pixel of the half-size image is a 2x2
+//   block of the sensor (LibRaw 0.22.3 raw2image.cpp:49-56, shrink). A stock LibRaw puts the block's own R and B sensor
+//   pixels there, half a full-resolution pixel off the middle on either side, and the mean of its two G pixels
+//   (dcraw_process.cpp:204-208, mix_green). The camera-to-RGB matrix then mixes them into every channel
+//   (convert_to_rgb(), dcraw_process.cpp:254), so no offset puts the samples in the middle of the boxes: colour fringes
+//   at edges at scales below 1 only, which is accepted (#647). A stock LibRaw's X-Trans half size is further off: each
+//   colour of a block is the last of its sensor pixels of that colour in row order (with OpenMP, either row's: a data
+//   race; raw2image.cpp copy_bayer()), or the mean of the blocks left and right of it for the R and B of an all-green
+//   block (misc_demosaic.cpp pre_interpolate()). Natron's SDKs carry LibRaw's half-size centring patch (#702), which
+//   interpolates R and B at the middle of the block for a Bayer CFA, and R, G and B for X-Trans (linearly, in the
+//   triangle of same-colour sensor pixels around the middle). Either way the offset is 0, and the level is used only
+//   for a Bayer or X-Trans CFA (rawFileHasBayerOrXTransCfa()).
+// - The others (JPEG's DCT scaling, stored levels): in the middle of the box.
+static OfxPointD
+mipLevelSampleOffset(const ImageInput& img,
+                     unsigned int level)
+{
+    if (std::strcmp(img.format_name(), "jpeg2000") != 0) {
+        return { 0., 0. };
+    }
+    const double offset = (1. - std::ldexp(1., -(int)level)) / 2.;
+
+    return { -offset, offset };
 }
 
 // #73: the MIP level of a multi-resolution file to read at the render scale 1/2^level: the largest m <= level that
@@ -2948,13 +3023,15 @@ ReadOIIOPlugin::getFrameBounds(const string& filename,
 // MIP levels, ImageInput::spec_dimensions(subimage, miplevel): MIP-mapped OpenEXR files, TIFF files with a texture
 // format tag (maketx's and WriteOIIO's textures, whose pages OpenImageIO's TIFF reader reports as the MIP levels of one
 // subimage, tiffinput.cpp:80-93 and :1432-1435 in 3.1.17), DDS files, and the reduced resolutions that the JPEG 2000,
-// JPEG and RAW readers decode with the oiio:ReducedResolutions hint of getConfig() (OpenImageIO with Natron's patches).
+// JPEG and RAW readers decode with the oiio:ReducedResolutions hint of getConfig() (OpenImageIO with Natron's patches;
+// RAW's only for a Bayer or X-Trans CFA, rawFileHasBayerOrXTransCfa()).
 // No size or format is guessed: the reduced pages of a pyramid TIFF without that tag are subimages, not levels (they
 // are not read, and level 0 is downscaled), so the files whose pages only happen to halve are not taken for pyramids.
 // Only for a file whose subimages all have the frame bounds as their data window (no black border of the Edge Pixels
 // param, which a level doesn't have): else 0, and GenericReader halves level 0.
 static unsigned int
-mipmapLevelOfSpecs(ImageInput& img,
+mipmapLevelOfSpecs(const string& filename,
+                   ImageInput& img,
                    const vector<ImageSpec>& specs,
                    const vector<int>& fileSubimages,
                    bool offsetNegativeDisplayWindow,
@@ -2981,6 +3058,10 @@ mipmapLevelOfSpecs(ImageInput& img,
         }
     }
     (void)img.geterror(); // (the levels that don't exist)
+    if ((m > 0) && !std::strcmp(img.format_name(), "raw") && !rawFileHasBayerOrXTransCfa(filename)) {
+        // (no CFA, or neither a Bayer nor an X-Trans one: level 0, downscaled)
+        return 0;
+    }
 
     return m;
 }
@@ -2996,9 +3077,10 @@ ReadOIIOPlugin::getFrameBoundsAndMipmapLevel(const string& filename,
                                              string* error,
                                              int* tile_width,
                                              int* tile_height,
-                                             unsigned int* fileLevel)
+                                             unsigned int* fileLevel,
+                                             OfxPointD* fileLevelOffset)
 {
-    assert(bounds && par && fileLevel);
+    assert(bounds && par && fileLevel && fileLevelOffset);
     *fileLevel = 0;
     vector<ImageSpec> specs;
     // (the file stays open to find the level: one opening of the file per render, #73)
@@ -3034,8 +3116,12 @@ ReadOIIOPlugin::getFrameBoundsAndMipmapLevel(const string& filename,
         *tile_width = *tile_height = 0;
         *par = 1.;
     }
+    *fileLevelOffset = { 0., 0. };
     if (img) {
-        *fileLevel = mipmapLevelOfSpecs(*img, specs, fileSubimages, offsetNegativeDisplayWindow, *bounds, level);
+        *fileLevel = mipmapLevelOfSpecs(filename, *img, specs, fileSubimages, offsetNegativeDisplayWindow, *bounds, level);
+        if (*fileLevel > 0) {
+            *fileLevelOffset = mipLevelSampleOffset(*img, *fileLevel);
+        }
         img->close();
     }
 

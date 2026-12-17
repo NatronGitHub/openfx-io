@@ -476,13 +476,20 @@ private:
      * file or decodes it (e.g. maketx's filters, or a wavelet or DCT decoder), and may differ slightly from render()'s
      * 2x2 box filter; the frame bounds, the RoD and the pixel aspect ratio don't depend on the level.
      *
-     * Where a level's samples are: JPEG levels are box-sited, each sample in the middle of the 2^m x 2^m box of
-     * full-resolution pixels it covers; DDS and texture levels are sited where the tool that wrote them put them (in
-     * the middle of the box for a box filter). The levels that a JPEG 2000 or HTJ2K decoder makes are sited on the
-     * full-resolution pixel 2^m k (the wavelet low-pass), (2^m - 1) / 2 full-resolution pixels off the middle of the
-     * box, towards its first pixel: 0.25 proxy pixel at 1/2, up to 0.44 at 1/8. RAW's half-size level puts R and B
-     * half a full-resolution pixel (0.25 proxy pixel) off the middle of the Bayer quad, on either side. These levels
-     * are used, with that shift (https://github.com/NatronGitHub/openfx-io/issues/647 is its correction).
+     * Where a level's samples are (#647): render() takes each pixel of level m to be the box of 2^m x 2^m
+     * full-resolution pixels it covers, sampled in its middle, as the pixels that it halves itself are. A reader whose
+     * level m has its samples elsewhere sets *fileLevelOffset to where the sample of each box is, relative to the
+     * middle of the box, in pixels of level m (OFX pixel coordinates, y up; less than one pixel in x and y); render()
+     * then interpolates the level bilinearly at the middle of each box, reading one more pixel of the level on each
+     * side of the window (the nearest pixel of the frame bounds at their edges). E.g. the levels that a JPEG 2000 or
+     * HTJ2K decoder makes are sited on the full-resolution pixel 2^m k (the wavelet low-pass), the top-left pixel of
+     * the box, (1 - 2^-m) / 2 level pixels off its middle (-x and +y). JPEG levels are box-sited, and DDS and texture
+     * levels are taken to be (they are sited where the tool that wrote them put them, in the middle of the box for a
+     * box filter): their offset is 0. A level whose samples can't be put in the middle of the boxes this way (e.g.
+     * RAW's half-size level, whose R and B are half a full-resolution pixel off on either side, before the
+     * camera-to-RGB matrix mixes them into every channel) is either not returned, or returned with an offset of 0 when
+     * its error is accepted (ReadOIIO's half-size level of a Bayer or X-Trans RAW file: colour fringes at scales below
+     * 1 with a stock LibRaw). *fileLevelOffset is 0 when *fileLevel is 0.
      *
      * The default calls getFrameBounds() and sets *fileLevel to 0: render() reads the full-resolution image, and
      * halves it level times.
@@ -497,9 +504,11 @@ private:
                                               std::string* error,
                                               int* tile_width,
                                               int* tile_height,
-                                              unsigned int* fileLevel)
+                                              unsigned int* fileLevel,
+                                              OfxPointD* fileLevelOffset)
     {
         *fileLevel = 0;
+        *fileLevelOffset = { 0., 0. };
 
         return getFrameBounds(filename, time, view, bounds, format, par, error, tile_width, tile_height);
     }

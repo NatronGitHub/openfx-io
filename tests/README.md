@@ -179,7 +179,7 @@ test-exr      # ReadEXR: pixels, data/display windows, UINT, truncated file, con
 test-exr-tsan # test-exr, built with ThreadSanitizer
 test-exr-ubsan # test-exr, built with UndefinedBehaviorSanitizer
 test-exr-tsan-debug # test-exr and test-reader-hooks, DEBUG builds with ThreadSanitizer
-test-reader-window # ReadOIIO, ReadPFM, ReadPNG: narrow render windows, render scales (1/2, 1/4, 0.75, 1/3, 0.5 x 0.75, 1 x 0.5, 2), rewritten files, ReadOIIO windows at the limits of int (#466, #485), ReadOIIO display window params shown for the formats with a display window (#335), ReadOIIO multi-resolution files at scales below 1, from their MIP levels (#73, #563, #566), and the reduced resolutions of JPEG, JPEG 2000 and HTJ2K files (#73) (ASan, UBSan, guard pages); test-reader-window-multiplane: its 2-part EXR run in a Natron-like host, and 2-part MIP-mapped EXRs written with the OpenEXR API (both parts with levels, or only the first) read at scales below 1 (#73)
+test-reader-window # ReadOIIO, ReadPFM, ReadPNG: narrow render windows, render scales (1/2, 1/4, 0.75, 1/3, 0.5 x 0.75, 1 x 0.5, 2), rewritten files, ReadOIIO windows at the limits of int (#466, #485), ReadOIIO display window params shown for the formats with a display window (#335), ReadOIIO multi-resolution files at scales below 1, from their MIP levels (#73, #563, #566), and the reduced resolutions of JPEG, JPEG 2000 and HTJ2K files (#73) (ASan, UBSan, guard pages); test-reader-window-multiplane: its 2-part EXR run in a Natron-like host, and 2-part MIP-mapped EXRs written with the OpenEXR API (both parts with levels, or only the first) read at scales below 1 (#73); test-reader-window-raw-fringes (with LibRaw): the colour fringes of LibRaw's half-size image of Bayer and X-Trans files at an edge (a stock LibRaw, or one centred by the half-size centring patch), ReadOIIO's RAW output at scale 1/2 from that level, and LinearRaw DNGs read at full resolution (#647, #703, #704)
 test-oiio-layer-menu # ReadOIIO: the output-layer menu rebuilt by a file change while renders and isIdentity run on other threads (#298); the pages of a pyramid or multi-page TIFF are not layers (#563)
 test-oiio-layer-menu-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-oiio-one-channel # ReadOIIO: files of one channel (and of a channel and alpha) by channel name, as the reference host (tests/nuke): A (alpha) is Alpha, R, G or B that color only, any other channel (Y, a grey TIFF, PNG, JPEG or PNM file, Z, mask) grey RGB, rendered as guessed, as RGBA and as Alpha; a one-channel layer next to another layer (Y and Z) read as its layer; grey TIFF files whose PhotometricInterpretation is MinIsWhite read inverted in 8, 16 and 32 bits (not their alpha), a floating-point one as it is; test-oiio-one-channel-multiplane: also the Output Layer menu, a layer picked in it (depth.Z: RGB), and a Read restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change), in a Natron-like host
@@ -1129,7 +1129,11 @@ host of `ofx_test_host.h`, linked with `GenericReader.cpp` and its dependencies 
   only: `decode()` gets the render scale of the level (1/4 at scale 1/8), the RoD is the full-resolution frame bounds,
   and the output is the level's pixels, halved once at scale 1/8 (the 2x2 box cut by the edges). The same with and
   without tiles (`getFrameBounds()` reports them or not). Each render calls the hook once, which also gives the frame
-  bounds (so that a reader opens the file once), asking for a level only at scales below 1.
+  bounds (so that a reader opens the file once), asking for a level only at scales below 1. Levels whose samples the
+  reader reports off the middle of their boxes ([#647](https://github.com/NatronGitHub/openfx-io/issues/647)), as
+  JPEG 2000's ((1 - 2^-m) / 2 level pixels left and up), linear in x and y: the output is the level at the middle of
+  each box (the nearest sample at the edges), halved once at scale 1/8, with and without tiles, for the whole RoD and
+  for one-pixel windows in a corner and inside (which need level pixels out of the window).
 * **Frame bounds on the infinite flags** (#371): a test reader whose bounds touch `INT_MAX` or `INT_MIN`
   (`kOfxFlagInfiniteMax`/`kOfxFlagInfiniteMin`), rendered at scales 1/2 and 1/4: the render succeeds (GenericReader
   clamps the bounds one pixel inside the flags).
@@ -1710,23 +1714,48 @@ buffer, which it then premultiplies (UnPreMultiplied files):
 * **reduced resolutions** ([#73](https://github.com/NatronGitHub/openfx-io/issues/73)): 8-bit RGB JPEG, JPEG 2000 and
   HTJ2K files of a smooth image (64x48, and JPEG 2000 files of 60x44 and 61x44), written with OpenImageIO; an
   uncompressed 64x48 DDS file with 4 levels, each the rounded 2x2 box mean of the one above (OpenImageIO has no DDS
-  writer, the test writes it); and, with LibRaw, a 64x48 16-bit CFA DNG of a smooth gradient (`dng_writer.h`, also
-  used by `test-raw-unload`), without and with Auto Bright. They are rendered at scales 1 to 1/8 with an identity OCIO
+  writer, the test writes it); and, with LibRaw, a 64x48 16-bit CFA DNG of a smooth gradient (`dng_writer.h`, also used
+  by `test-raw-unload`), without and with Auto Bright. They are rendered at scales 1 to 1/8 with an identity OCIO
   conversion. ReadOIIO opens files with the `oiio:ReducedResolutions` hint, with which an OpenImageIO with Natron's
   patches decodes the reduced resolutions of JPEG, JPEG 2000 and RAW files as MIP levels; others ignore it. At scale
-  1/2^L the pixels are those of the level m that OpenImageIO gives with the hint and ReadOIIO's open config (the
-  largest m <= L whose size is exactly level 0's divided by 2^m: levels 1 to 3 of the 64x48 files, level 1 of the DNG,
-  levels 1 and 2 of the 60x44 one, none of the 61x44 one), halved L - m times; with an OpenImageIO without the patch,
-  m = 0 except for the DDS file, and the log has a `NOTE:` line for each file (`READER_WINDOW_REQUIRE_REDUCED=1` makes
-  it a failure, as in the linux-natron job, whose SDK has the patches). A level differs from level 0 halved but stays
-  close to it: within 2/255, plus, for JPEG 2000, the shift of its samples, which are on the full-resolution pixels
-  2^m k, not in the middle of the boxes ((2^m - 1) / 2 pixels, times the image's gradient); level 0 halved is the
-  same. The R and B samples of RAW's half-size level are half a pixel off too, in the camera's colours, which the
-  camera-to-sRGB matrix then mixes: on the gradient DNG the difference (0.026 at most, about 1.6 times the shift times
-  the output's gradient) is logged, not checked; the flat DNG files must be level 0 halved within 2/255. The
-  mean brightness at scale 1/2 is that of scale 1 (within 2/255 plus 0.1 %), also with Auto Bright, which LibRaw
-  computes on the image it processes. At scale 1, the file read without the hint. A format that this OpenImageIO
-  can't write (e.g. HTJ2K without OpenJPH) is skipped with a `SKIP:` line, as the DNG without LibRaw.
+  1/2^L the pixels are those of the level m that OpenImageIO gives with the hint and ReadOIIO's open config (the largest
+  m <= L whose size is exactly level 0's divided by 2^m: levels 1 to 3 of the 64x48 files, levels 1 and 2 of the 60x44
+  one, none of the 61x44 one), halved L - m times; with an OpenImageIO without the patch, m = 0 except for the DDS file,
+  and the log has a `NOTE:` line for each file (`READER_WINDOW_REQUIRE_REDUCED=1` makes it a failure, as in the
+  linux-natron job, whose SDK has the patches). The samples of a JPEG 2000 level are on the full-resolution pixels 2^m
+  k, the top-left pixel of each box ([#647](https://github.com/NatronGitHub/openfx-io/issues/647)): the expected level
+  is interpolated bilinearly at the middle of each box (its sample is (1 - 2^-m) / 2 level pixels left and up of it; the
+  nearest sample at the edges), as ReadOIIO does. RAW's half-size level is read too; with a stock LibRaw, its R and B
+  are half a full-resolution pixel off before the camera-to-sRGB matrix mixes them, which the tolerance allows for
+  (that shift times the gradient, times 3.2 for the matrix). A level differs from level 0 halved
+  but stays close to it: within 2/255 (1.3/255 measured for JPEG 2000 level 3, whose samples, not interpolated, would be
+  10.5/255 off), and on the edge pixels of the output within 2/255 plus the shift of the samples ((2^m - 1) / 2 pixels)
+  times the image's gradient; level 0 halved is the same. The mean brightness at scale 1/2 is that of scale 1 (within
+  2/255 plus 0.1 %), also with Auto Bright, which LibRaw computes on the image it processes. At scale 1, the file read
+  without the hint. A format that this OpenImageIO can't write (e.g. HTJ2K without OpenJPH) is skipped with a `SKIP:`
+  line, as the DNG without LibRaw.
+* **RAW fringes at scale 1/2** (`test-reader-window-raw-fringes`, a run of its own, `READER_WINDOW_RAW_FRINGES=1`, only
+  with LibRaw, with `OMP_NUM_THREADS=1`, since a stock LibRaw built with OpenMP races on the X-Trans half size;
+  [#647](https://github.com/NatronGitHub/openfx-io/issues/647),
+  [#704](https://github.com/NatronGitHub/openfx-io/issues/704)): CFA DNGs of a neutral edge, 5 degrees from the
+  vertical, so that it crosses the CFA cells at every phase, blurred as by a lens (a Gaussian of 1 sensor pixel): a
+  128x128 Bayer one, and a 512x512 X-Trans one (the X-Pro1's 6x6 CFA and a Make of FUJIFILM, for which OpenImageIO
+  reports an X-Trans `raw:FilterPattern`; LibRaw demosaics X-Trans files of at least 512x512 only). The
+  `raw:FilterPattern` that OpenImageIO reports must be the file's (`RGGB`, or the 6 rows of the X-Trans CFA), with
+  OpenImageIO 3.2 or later (older ones report other strings, and make no RAW level: a `NOTE:` line gives it). Each
+  channel is normalised from 0 on the dark flat to 1 on the bright flat; the fringe is the largest difference between
+  the channels near the edge, relative to the edge contrast, and the edge position of R and B is measured from that of
+  G. LibRaw's half-size image (`raw:half_size`) is either a stock LibRaw's, whose colours are off the middle of the 2x2
+  blocks (Bayer: R and B at least 0.25 pixel apart, 1.21 measured, fringes 1.02; X-Trans: fringes of at least 1, 1.88
+  measured), or one with the half-size centring patch of Natron's SDKs (R and B within 0.2 pixel of G, 0.102 and 0.046
+  measured; fringes of at most 0.3 for Bayer, 0.23 measured, and 0.5 for X-Trans, 0.34 measured); the log says which
+  with a `NOTE:` line, anything between fails, and a stock LibRaw fails with `READER_WINDOW_REQUIRE_CENTRED=1` (the
+  linux-natron job, whose SDK has the patch). With the `oiio:ReducedResolutions` hint, level 1 must be that image, and
+  ReadOIIO at scale 1/2 must be level 1 (a `NOTE:` line with an OpenImageIO without Natron's patches, a failure with
+  `READER_WINDOW_REQUIRE_REDUCED=1` as in the linux-natron job: then ReadOIIO reads level 0 and halves it, which must
+  have fringes of at most 0.1 and R and B within 0.05 pixel of G; Bayer 0.016 and 0.009, X-Trans 0.002 and 0.001
+  measured, which the log gives in every case). A LinearRaw DNG (RGB, no CFA), whose half-size image OpenImageIO 3.2.3
+  garbles ([#703](https://github.com/NatronGitHub/openfx-io/issues/703)), must be read at scale 1/2 as level 0 halved.
 * **the file's pixels** at scale 1, including alpha: the file's alpha for RGBA files, 1 for Opaque RGB files (also in
   the black border that ReadOIIO adds around a data window, which is in the RoD), 0 out of the data window otherwise.
 * **narrow render windows**: a few columns, a few rows, a box, a pixel, the edges, at scale 1 and 1/2, in an output
@@ -2704,7 +2733,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `runscript_render_test.cpp` | RunScript's render: an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), a short write of the script file (RLIMIT_FSIZE of 64 bytes) fails the render with "cannot write the script" instead of running the truncated script, and a script file that can't be created (RLIMIT_NOFILE) with "cannot create the script file" (`test-runscript`, POSIX only). |
 | `runscript_win32_test.cpp`  | RunScript on MS Windows: quoting, program/batch/shebang launch, abort, the child's environment block sorted, WSL's bash.exe skipped by `#!bash` and rejected by its full path, also through an alias of the system directory (`System32\.`, `..`, `\\?\`, and an 8.3 name when it differs, which it does not on a standard install), which a Unix-style name skips in the PATH too (#131). The rest of #131: a line of stderr that is not valid UTF-8 is read in the OEM code page (`stderrLineToUtf8()`, and a batch file's `echo`, skipped if the OEM code page is not 437, 850 or 858), and is unchanged after `chcp 65001`; the private directory is removed with a file, a read-only file, a subdirectory and a junction that the script wrote in it, and the junction's target is kept; `removeStaleDirectories()` removes the private directory of a process that has exited, with a junction in it removed itself, and keeps a directory with an inherited DACL, a junction named `runscript<pid>_*`, the current process's directory and that of another running process (the exited process's handle is kept open until the check, so that its id is not reused) (skipped if the temporary directory has no ACLs); and each allowed Windows PowerShell 5.1 option (its shortest form, full name, `/` dash, other case) runs the script with `-File` in the real `powershell.exe`, with the arguments as literal strings, while the other options (a typo, `--name`, a Unicode dash, a missing value, a bare word, `-NoExit`, `-Version`, ...) are an error and run nothing, as is a control character (a NUL) on the shebang line. The check of the private directory after it is opened has only its normal path tested (#131): an owner mismatch and a junction in its place need a second account, and the skip on a file system without ACLs (FAT, exFAT) and the removal after a failed query need another file system or a failing system call (`test-runscript`, MS Windows only). |
 | `hostdemo/exit_without_unload.cpp`, `hostdemo/exit_without_unload.sh` | A host that renders ReadOIIO, destroys the instance and exits without kOfxActionUnload (`test-exit-without-unload`, #250). |
-| `dng_writer.h` | Writes a minimal uncompressed 16-bit CFA DNG file that LibRaw reads (`test-raw-unload`, `test-reader-window`). |
+| `dng_writer.h` | Writes a minimal uncompressed 16-bit CFA DNG file (Bayer or X-Trans), or a LinearRaw (RGB) one, that LibRaw reads (`test-raw-unload`, `test-reader-window`, `test-reader-window-raw-fringes`). |
 | `hostdemo/raw_unload.cpp`, `hostdemo/raw_unload.sh` | A host that renders a DNG file with ReadOIIO (LibRaw, OpenMP), unloads the plug-ins and keeps running; the binary must be unmapped (`test-raw-unload`, #239, #264). |
 | `ofx14_names.h`             | The names defined by the OFX 1.4 headers, for the OFX 1.4-only mode of `ofx_test_host.h`. |
 | `oiio_layers_test.cpp`      | ReadOIIO's EXR channel name -> view/layer mapping (OpenEXR and Nuke multi-view layouts), on in-memory `ImageSpec`s, also with a `multiView` that is a float[5] (#557). |

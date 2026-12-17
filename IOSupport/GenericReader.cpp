@@ -1116,6 +1116,51 @@ resampleWindow(const OfxRectI& window,
     }
 }
 
+// A MIP level whose samples are off the middle of their boxes (#647, see
+// GenericReaderPlugin::getFrameBoundsAndMipmapLevel()): update the window of dst from src, at the same level, with each
+// pixel the bilinear interpolation of src at the middle of its box. offset is where the sample of each box of src is,
+// relative to the middle of the box, in pixels (less than one in x and y): the middle of box x is at x - offset.x,
+// between the samples floor(x - offset.x) and the next one. srcWindow is where src has pixels: a sample out of it is
+// the nearest one in it. Each pixel depends only on its own position, so that a render window gives the pixels of the
+// render of the whole RoD.
+static void
+resiteWindow(const OfxRectI& window,
+             const OfxPointD& offset,
+             const float* srcPixels,
+             const OfxRectI& srcBounds,
+             int srcRowBytes,
+             const OfxRectI& srcWindow,
+             float* dstPixels,
+             const OfxRectI& dstBounds,
+             int dstRowBytes,
+             int nComponents)
+{
+    assert(std::fabs(offset.x) < 1. && std::fabs(offset.y) < 1.);
+    assert(srcBounds.x1 <= srcWindow.x1 && srcWindow.x1 < srcWindow.x2 && srcWindow.x2 <= srcBounds.x2 && srcBounds.y1 <= srcWindow.y1 && srcWindow.y1 < srcWindow.y2 && srcWindow.y2 <= srcBounds.y2);
+    const std::ptrdiff_t srcRowSize = srcRowBytes / (std::ptrdiff_t)sizeof(float);
+    const std::ptrdiff_t dstRowSize = dstRowBytes / (std::ptrdiff_t)sizeof(float);
+    // the middle of box x is at x + dx + tx in the samples of src (dx is -1 or 0, 0 <= tx < 1), likewise in y
+    const double dx = std::floor(-offset.x), tx = -offset.x - dx;
+    const double dy = std::floor(-offset.y), ty = -offset.y - dy;
+    const auto clampTo = [](std::ptrdiff_t i, int i1, int i2) { return (std::min)((std::max)(i, (std::ptrdiff_t)i1), (std::ptrdiff_t)i2 - 1); };
+    // (a weight of 0 is left out, so that an infinite sample there gives no NaN)
+    const auto lerp = [](double a, double b, double t) { return (t == 0.) ? a : ((1. - t) * a + t * b); };
+    for (int y = window.y1; y < window.y2; ++y) {
+        const std::ptrdiff_t j0 = (std::ptrdiff_t)y + (std::ptrdiff_t)dy;
+        const float* row0 = srcPixels + (clampTo(j0, srcWindow.y1, srcWindow.y2) - srcBounds.y1) * srcRowSize;
+        const float* row1 = srcPixels + (clampTo(j0 + 1, srcWindow.y1, srcWindow.y2) - srcBounds.y1) * srcRowSize;
+        float* dst = dstPixels + ((std::ptrdiff_t)y - dstBounds.y1) * dstRowSize + ((std::ptrdiff_t)window.x1 - dstBounds.x1) * nComponents;
+        for (int x = window.x1; x < window.x2; ++x, dst += nComponents) {
+            const std::ptrdiff_t i0 = (std::ptrdiff_t)x + (std::ptrdiff_t)dx;
+            const std::ptrdiff_t c0 = (clampTo(i0, srcWindow.x1, srcWindow.x2) - srcBounds.x1) * nComponents;
+            const std::ptrdiff_t c1 = (clampTo(i0 + 1, srcWindow.x1, srcWindow.x2) - srcBounds.x1) * nComponents;
+            for (int k = 0; k < nComponents; ++k) {
+                dst[k] = (float)lerp(lerp(row0[c0 + k], row0[c1 + k], tx), lerp(row1[c0 + k], row1[c1 + k], tx), ty);
+            }
+        }
+    }
+}
+
 template <typename PIX>
 static void
 buildMipMapLevelGeneric(ImageEffect* instance,
@@ -1883,17 +1928,26 @@ GenericReaderPlugin::render(const RenderArguments& args)
     // the render scale (at most downscaleLevels), found along with the frame bounds
     const unsigned int wantedFileLevel = (kSupportsRenderScale && !resample && !readsProxy && (downscaleLevels > 0)) ? (unsigned int)downscaleLevels : 0;
     unsigned int fileLevel = 0;
+    // where the samples of that level are, relative to the middle of their boxes, in pixels of the level (#647)
+    OfxPointD fileLevelOffset = { 0., 0. };
     // the frame bounds, and fileLevel (0 if clampProxyFrameBounds() changed the bounds the level was found for)
     const auto getFrameBoundsAndLevel = [&]() {
-        if (!getFrameBoundsAndMipmapLevel(filename, sequenceTime, args.renderView, wantedFileLevel, &frameBounds, &format, &par, &error, &tile_width, &tile_height, &fileLevel)) {
+        if (!getFrameBoundsAndMipmapLevel(filename, sequenceTime, args.renderView, wantedFileLevel, &frameBounds, &format, &par, &error, &tile_width, &tile_height, &fileLevel, &fileLevelOffset)) {
             return false;
         }
         const OfxRectI readerBounds = frameBounds;
+        const unsigned int readerLevel = fileLevel;
         clampProxyFrameBounds(downscaleLevels, &frameBounds);
         if ((frameBounds.x1 != readerBounds.x1) || (frameBounds.y1 != readerBounds.y1) || (frameBounds.x2 != readerBounds.x2) || (frameBounds.y2 != readerBounds.y2)) {
             fileLevel = 0;
         }
         fileLevel = (std::min)(fileLevel, wantedFileLevel);
+        if ((fileLevel != readerLevel) && ((fileLevelOffset.x != 0.) || (fileLevelOffset.y != 0.))) {
+            fileLevel = 0; // (the offset is that of the reader's level, not of this one)
+        }
+        if (fileLevel == 0) {
+            fileLevelOffset = { 0., 0. };
+        }
 
         return true;
     };
@@ -1997,6 +2051,15 @@ GenericReaderPlugin::render(const RenderArguments& args)
     // See below: we round the render window to the tile size
     renderWindowNotRounded = renderWindowFullRes;
 
+    // A level whose samples are off the middle of their boxes (#647): it is read one pixel larger on each side, in the
+    // frame bounds (readWindow), and interpolated at the middle of the boxes of renderWindowNotRounded (resiteWindow())
+    const bool resite = (fileLevelOffset.x != 0.) || (fileLevelOffset.y != 0.);
+    if (resite) {
+        const OfxRectI grown = { renderWindowFullRes.x1 - 1, renderWindowFullRes.y1 - 1, renderWindowFullRes.x2 + 1, renderWindowFullRes.y2 + 1 };
+        intersect(grown, frameBounds, &renderWindowFullRes);
+    }
+    const OfxRectI readWindow = renderWindowFullRes;
+
     // decode() and decodePlane() get a window in the pixel coordinates of the file, at full resolution or at the MIP
     // level fileLevel (the scaling to the render scale, if any, is done below by scalePixelData() or
     // resampleWindow()): their render scale is fileScale.
@@ -2071,7 +2134,7 @@ GenericReaderPlugin::render(const RenderArguments& args)
 
             // (renderMipmapLevel == fileLevel: at scale 1, or a MIP level of the file at the render scale, #73;
             // renderWindow is then in the pixel coordinates of what decode() reads)
-            if (!mustPremult && isOCIOIdentity && (!kSupportsRenderScale || (!resample && (renderMipmapLevel == fileLevel)))) {
+            if (!mustPremult && isOCIOIdentity && !resite && (!kSupportsRenderScale || (!resample && (renderMipmapLevel == fileLevel)))) {
                 // no colorspace conversion, no premultiplication, no proxy, just read file
                 DBG(std::printf("decode (to dst)\n"));
 
@@ -2160,7 +2223,7 @@ GenericReaderPlugin::render(const RenderArguments& args)
                         assert(remappedComponents == ePixelComponentRGBA);
                         DBG(std::printf("unpremult (tmp in-place)\n"));
                         // tmpPixelData[0] = tmpPixelData[1] = tmpPixelData[2] = tmpPixelData[3] = 0.5;
-                        unPremultPixelData(renderWindowNotRounded, args.renderScale, tmpPixelData, renderWindowFullRes, remappedComponents, it->numChans, firstDepth, tmpRowBytes, tmpPixelData, renderWindowFullRes, remappedComponents, it->numChans, firstDepth, tmpRowBytes);
+                        unPremultPixelData(readWindow, args.renderScale, tmpPixelData, renderWindowFullRes, remappedComponents, it->numChans, firstDepth, tmpRowBytes, tmpPixelData, renderWindowFullRes, remappedComponents, it->numChans, firstDepth, tmpRowBytes);
 
                         if (abort()) {
                             return;
@@ -2178,6 +2241,21 @@ GenericReaderPlugin::render(const RenderArguments& args)
                 // (only where the image comes from the file, as above)
                 if (opaqueAlpha && hasDecodedWindow) {
                     setOpaqueAlpha(decodedWindow, tmpPixelData, renderWindowFullRes, it->numChans, tmpRowBytes);
+                }
+
+                // the level's pixels at the middle of their boxes (#647), as those of the halved image are
+                std::unique_ptr<ImageMemory> resitedMem;
+                if (resite) {
+                    assert(firstDepth == eBitDepthFloat); // (resiteWindow() reads floats)
+                    resitedMem = std::make_unique<ImageMemory>(memSize, this);
+                    float* resitedPixelData = (float*)resitedMem->lock();
+                    resiteWindow(renderWindowNotRounded, fileLevelOffset, tmpPixelData, renderWindowFullRes, tmpRowBytes, readWindow,
+                                 resitedPixelData, renderWindowFullRes, tmpRowBytes, it->numChans);
+                    tmpPixelData = resitedPixelData;
+
+                    if (abort()) {
+                        return;
+                    }
                 }
 
                 if (kSupportsRenderScale && (resample || (downscaleLevels > 0))) {
