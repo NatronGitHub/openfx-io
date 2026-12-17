@@ -1,9 +1,9 @@
 """Renders the sample files with ReadOIIO and with the reference host.
 
 Each case (cases.py) reads one sample file (samples.py) with the reference
-host's Read node, in the host's terminal mode (one process per case: a
-Non-Commercial session allows only 10 node objects), and with ReadOIIO in
-openfx's hostDemo, at full scale and at proxy scales. The tests then
+host's Read node, headless (one process per case: a Non-Commercial session
+allows only 10 node objects), and with ReadOIIO in openfx's hostDemo, at
+full scale and at proxy scales. The tests then
 compare, at each scale, the output bounds (pixels at that scale, from the
 bottom left), the stored level the pixels come from, and the pixels. The
 layers that each side offers are not compared here: hostDemo's report has
@@ -12,11 +12,15 @@ the value of ReadOIIO's Output Layer param, not its options.
 The reference renders a scale s with the root proxy mode on, proxy type
 "scale", proxy scale s and no proxy file; hostDemo with --scale s.
 
-$IO_TEST_WRAPPER, if set, is a command (e.g. natron-lldb.sh) that runs the
-reference and hostDemo: `$IO_TEST_WRAPPER program args...`.
+The reference runs through SupportExt's parity/refhost.py: $REFHOST_RUN
+names a program called as `$REFHOST_RUN SCRIPT.py LOG`, which runs the
+script headless in the reference host's Python, without the user's init
+files and plug-in path (e.g. the host's --safe), so that the reference has
+only its own knob defaults. $IO_TEST_WRAPPER, if set, is a command (e.g.
+natron-lldb.sh) that runs hostDemo: `$IO_TEST_WRAPPER program args...`.
 
-Generic parts (run_command, read_pfm, the reference's command line and
---safe) follow openfx-misc's tests/nuke/harness.py.
+Generic parts (run_command, read_pfm) follow openfx-misc's
+tests/nuke/harness.py.
 """
 
 import json
@@ -24,19 +28,21 @@ import math
 import os
 import re
 import subprocess
+import sys
 
 import numpy as np
 import OpenImageIO as oiio
 
 import samples
 
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
+        __file__)))), "SupportExt", "parity"))
+import refhost  # noqa: E402  pylint: disable=wrong-import-position
+
 READER = "fr.inria.openfx.ReadOIIO"
 SCALES = (1., .5, .25)
-# The reference host's terminal mode, Non-Commercial; --safe skips the
-# user's init files and plug-in path, so the reference has only its own
-# knob defaults.
-REFERENCE_ARGS = ["--nc", "--safe", "-t"]
-REFERENCE_TIMEOUT = 300  # seconds, per case
+REFERENCE_TIMEOUT = 300  # seconds, per case (and check_reference())
 HOSTDEMO_TIMEOUT = 120  # seconds, per render
 TERM_GRACE = 10  # seconds between SIGTERM and SIGKILL, after a timeout
 CHANNEL_INDEX = {"r": 0, "g": 1, "b": 2, "a": 3}
@@ -60,7 +66,7 @@ def case_slug(case):
 
 
 def wrapped(command):
-    """The command, run by $IO_TEST_WRAPPER if it is set."""
+    """The hostDemo command, run by $IO_TEST_WRAPPER if it is set."""
     wrapper = os.environ.get("IO_TEST_WRAPPER")
     return [wrapper] + command if wrapper else command
 
@@ -153,8 +159,9 @@ def read_exr(path):
     return Image(bounds, pixels[::-1])
 
 
-# The script of the reference, run as `<host> --nc --safe -t script FILE
-# OUTDIR [--not-raw] SCALE...`: a Read node of FILE, made as the user would
+# The script of the reference, run by run_reference() after a line that sets
+# ARGS = [FILE, OUTDIR, (--not-raw,) SCALE...] (refhost.run() gives a script
+# no command-line arguments): a Read node of FILE, made as the user would
 # (createNode, then the file as typed), raw (no colour conversion; with
 # --not-raw, its default colour space, linear for an OpenEXR file: its raw
 # mode also leaves a luminance channel in red only, where the default mode
@@ -164,11 +171,10 @@ def read_exr(path):
 REFERENCE_SCRIPT = """\
 import json
 import os
-import sys
 
 import nuke
 
-path, outdir, scales = sys.argv[1], sys.argv[2], sys.argv[3:]
+path, outdir, scales = ARGS[0], ARGS[1], ARGS[2:]  # (ARGS: the line above)
 raw = scales[:1] != ["--not-raw"]
 if not raw:
     scales = scales[1:]
@@ -216,48 +222,66 @@ with open(os.path.join(outdir, "ref.json"), "w") as f:
 """
 
 
-def check_reference(reference, work):
-    """Raises ReferenceUnavailable unless the reference renders a node."""
-    if not reference or not os.access(reference, os.X_OK):
+def run_script(script, text, log, timeout):
+    """Writes text to the file script and runs it in the reference.
+
+    Returns:
+        The exit status of refhost.run().
+
+    Raises:
+        ReferenceUnavailable: $REFHOST_RUN is not set.
+        CaseError: the wrapper ignored SIGTERM after the timeout.
+    """
+    if not os.environ.get("REFHOST_RUN"):
         raise ReferenceUnavailable(
-            "no reference host: use --reference or $REFERENCE_HOST")
-    script = os.path.join(work, "check_reference.py")
-    result = os.path.join(work, "check_reference.json")
+            "no reference host: set $REFHOST_RUN (SupportExt's"
+            " parity/refhost.py)")
     with open(script, "w") as f:
-        f.write("import json\nimport nuke\n"
-                "c = nuke.nodes.Constant(color=0.5)\n"
-                "with open(%r, 'w') as f:\n"
-                "    json.dump(c.sample('rgba.red', 0.5, 0.5), f)\n" % result)
+        f.write(text)
+    try:
+        return refhost.run(script, log, timeout)
+    except refhost.RefhostError as ex:
+        raise CaseError(str(ex)) from ex
+
+
+def check_reference(work):
+    """Raises ReferenceUnavailable unless the reference renders a node."""
+    result = os.path.join(work, "check_reference.json")
     if os.path.exists(result):
         os.remove(result)
     log = os.path.join(work, "check_reference.log")
-    status = run_command(wrapped([reference] + REFERENCE_ARGS + [script]),
-                         log, 120, cwd=work)
+    try:
+        status = run_script(
+            os.path.join(work, "check_reference.py"),
+            "import json\nimport nuke\n"
+            "c = nuke.nodes.Constant(color=0.5)\n"
+            "with open(%r, 'w') as f:\n"
+            "    json.dump(c.sample('rgba.red', 0.5, 0.5), f)\n" % result,
+            log, REFERENCE_TIMEOUT)
+    except CaseError as ex:
+        raise ReferenceUnavailable(str(ex)) from ex
     if status != 0 or not os.path.exists(result):
         raise ReferenceUnavailable(
-            "%s %s failed (exit status %d, see %s): sign in (Non-Commercial"
-            " is enough)" % (reference, " ".join(REFERENCE_ARGS), status,
-                             log))
+            "$REFHOST_RUN (%s) failed (exit status %d, see %s): sign in"
+            " (Non-Commercial is enough)"
+            % (os.environ["REFHOST_RUN"], status, log))
 
 
-def run_reference(reference, path, case_dir, raw=True):
+def run_reference(path, case_dir, raw=True):
     """Reads path with the reference at every scale (raw: REFERENCE_SCRIPT).
 
     Returns:
         The ref.json dict, with each render's "image" (an Image, or None).
     """
-    script = os.path.join(case_dir, "ref.py")
-    with open(script, "w") as f:
-        f.write(REFERENCE_SCRIPT)
     result_path = os.path.join(case_dir, "ref.json")
     if os.path.exists(result_path):
         os.remove(result_path)
     log = os.path.join(case_dir, "ref.log")
-    status = run_command(wrapped([reference] + REFERENCE_ARGS
-                                 + [script, path, case_dir]
-                                 + ([] if raw else ["--not-raw"])
-                                 + ["%g" % s for s in SCALES]),
-                         log, REFERENCE_TIMEOUT, cwd=case_dir)
+    args = ([path, case_dir] + ([] if raw else ["--not-raw"])
+            + ["%g" % s for s in SCALES])
+    status = run_script(os.path.join(case_dir, "ref.py"),
+                        "ARGS = %r\n%s" % (args, REFERENCE_SCRIPT), log,
+                        REFERENCE_TIMEOUT)
     if status != 0 or not os.path.exists(result_path):
         raise CaseError("the reference failed (exit status %d), see %s"
                         % (status, log))
@@ -496,7 +520,7 @@ def read_stored_level(path, scale):
     return Image(bounds, pixels[::-1])
 
 
-def run_case(reference, hostdemo, plugin_path, case, work):
+def run_case(hostdemo, plugin_path, case, work):
     """Renders a case with the reference and with ReadOIIO.
 
     Returns:
@@ -515,6 +539,5 @@ def run_case(reference, hostdemo, plugin_path, case, work):
            for s in SCALES}
     levels = ({s: read_stored_level(path, s) for s in SCALES if s != 1.}
               if case.get("stored_levels") else {})
-    ref = run_reference(reference, path, case_dir,
-                        raw=case.get("raw", True))
+    ref = run_reference(path, case_dir, raw=case.get("raw", True))
     return ref, ofx, levels

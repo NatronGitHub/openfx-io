@@ -11,7 +11,7 @@ MAX_REFERENCE_SESSIONS = 2  # a Non-Commercial licence allows two at once
 
 
 def pytest_addoption(parser):
-    """Adds --io-plugin-path, --hostdemo, --reference and --keep."""
+    """Adds --io-plugin-path, --hostdemo and --keep."""
     group = parser.getgroup("reference", "parity tests (tests/nuke)")
     group.addoption("--io-plugin-path",
                     default=os.environ.get("IO_PLUGIN_PATH"),
@@ -19,9 +19,6 @@ def pytest_addoption(parser):
                     "$IO_PLUGIN_PATH)")
     group.addoption("--hostdemo", default=os.environ.get("HOSTDEMO_BIN"),
                     help="openfx's hostDemo (default: $HOSTDEMO_BIN)")
-    group.addoption("--reference", default=os.environ.get("REFERENCE_HOST"),
-                    help="the reference host's executable (default: "
-                    "$REFERENCE_HOST; there is no default path)")
     group.addoption("--keep", default=None,
                     help="keep the work files in this directory")
 
@@ -39,8 +36,7 @@ def pytest_configure(config):
 class Renderer:
     """Runs the cases of one session (or of one pytest-xdist worker)."""
 
-    def __init__(self, reference, hostdemo, plugin_path, work):
-        self.reference = reference
+    def __init__(self, hostdemo, plugin_path, work):
         self.hostdemo = hostdemo
         self.plugin_path = plugin_path
         self.work = work
@@ -59,8 +55,7 @@ class Renderer:
         if name not in self._results:
             try:
                 self._results[name] = harness.run_case(
-                    self.reference, self.hostdemo, self.plugin_path, case,
-                    self.work)
+                    self.hostdemo, self.plugin_path, case, self.work)
             except harness.CaseError as ex:
                 self._results[name] = ex
         result = self._results[name]
@@ -98,15 +93,17 @@ def _host_and_work(config, tmp_path_factory, keep_prefix, tmp_prefix):
 @pytest.fixture(scope="session")
 def renderer(request, tmp_path_factory):
     """The session's Renderer; skips every test if it cannot run."""
+    if not os.environ.get("REFHOST_RUN"):
+        pytest.skip("no reference host: set $REFHOST_RUN (SupportExt's "
+                    "parity/refhost.py)")
     import harness  # pylint: disable=import-outside-toplevel
     plugin_path, hostdemo, work = _host_and_work(
         request.config, tmp_path_factory, "", "parity-")
-    reference = request.config.getoption("--reference")
     try:
-        harness.check_reference(reference, work)
+        harness.check_reference(work)
     except harness.ReferenceUnavailable as ex:
         pytest.skip(str(ex))
-    return Renderer(reference, hostdemo, plugin_path, work)
+    return Renderer(hostdemo, plugin_path, work)
 
 
 @pytest.fixture(scope="session")
