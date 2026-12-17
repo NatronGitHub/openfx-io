@@ -299,10 +299,12 @@ enum EParamTileSize {
 #define kParamTileWidthLabel "Tile Width"
 #define kParamTileHeight "tileHeight"
 #define kParamTileHeightLabel "Tile Height"
-#define kParamTileCustomHint                                                                                             \
-    "The width and the height of a tile, in pixels, for Tile Size Custom (it may be larger than the image). TIFF tiles " \
-    "are multiples of 16 pixels. In EXR, OpenImageIO writes a single-channel image with the dwaa or dwab compression "   \
-    "as zip if a tile size is not a power of two, or if both are less than 16."
+#define kParamTileCustomHint                                                                                           \
+    "The width and the height of a tile, in pixels, for Tile Size Custom. A tile may be larger than the image, up to " \
+    "the image size rounded up to a multiple of 16, or, for a power of two, up to the smallest power of two that "     \
+    "holds the image: a larger one is reduced to it, so that a single-channel DWA EXR keeps its compression. TIFF "    \
+    "tiles are multiples of 16 pixels. In EXR, OpenImageIO writes a single-channel image with the dwaa or dwab "       \
+    "compression as zip if a tile size is not a power of two, or if both are less than 16."
 #define kParamTileCustomDefault 64
 
 // #619: the ACES container of SMPTE ST 2065-4, which OpenImageIO 3.1.7 and later write and check with
@@ -2003,7 +2005,23 @@ WriteOIIOPlugin::setPartWindows(const ImageOutput& output,
         const EParamTileSize tileSizeE = ofxsChoiceToEnum(_tileSize->getValue(), eParamTileSizeCustom).value_or(eParamTileSizeScanLineBased);
         // (a tile may be larger than the image: OpenEXR stores the edge tiles cropped, and a TIFF smaller than its
         // tiles stores one padded tile. The tiles are not shrunk to the image, which made the TIFF tiles of a narrow
-        // image a size that is not a multiple of 16, which libtiff refuses, OpenImageIO 3.1.17 tiffoutput.cpp:482-488)
+        // image a size that is not a multiple of 16, which libtiff refuses, OpenImageIO 3.1.17 tiffoutput.cpp:482-488;
+        // but a Custom size is at most the image size rounded up to a multiple of 16, so that a typo such as 100000
+        // does not ask the writer for huge tile buffers. A power of two stays one: it is at most the smallest power of
+        // two that is at least the image size and 16, since OpenImageIO writes a single-channel dwaa or dwab EXR as zip
+        // if a tile size is not a power of two, OpenImageIO 3.2.3 exroutput.cpp:1045-1052)
+        auto customTileSize = [](int value, int imageSize) {
+            const std::int64_t v = (std::max)(1, value);
+            const std::int64_t size = (std::max)(imageSize, 1);
+            std::int64_t bound = (size + 15) / 16 * 16; // (in 64 bits: no int overflow)
+            if ((v & (v - 1)) == 0) {
+                bound = 16;
+                while (bound < size) {
+                    bound *= 2;
+                }
+            }
+            return (int)(std::min)(v, bound);
+        };
         switch (tileSizeE) {
         case eParamTileSize64:
             spec.tile_width = spec.tile_height = 64;
@@ -2018,8 +2036,8 @@ WriteOIIOPlugin::setPartWindows(const ImageOutput& output,
             spec.tile_width = spec.tile_height = 512;
             break;
         case eParamTileSizeCustom:
-            spec.tile_width = (std::max)(1, _tileWidth->getValue());
-            spec.tile_height = (std::max)(1, _tileHeight->getValue());
+            spec.tile_width = customTileSize(_tileWidth->getValue(), spec.width);
+            spec.tile_height = customTileSize(_tileHeight->getValue(), spec.height);
             break;
         case eParamTileSizeScanLineBased:
         default:
@@ -2748,12 +2766,14 @@ writeTileRows(ImageOutput& output,
 // make_texture() creates it by its format name, kTextureOutputFormat (declared once, by declareTextureOutput()), and
 // the creator takes no argument: it takes the name of the format to wrap from the TextureOutput::Format that the
 // make_texture() call holds.
-// (The format can't be undeclared: OpenImageIO keeps its creator after this plug-in is unloaded, and keeps the first
-// creator of a name (imageioplugin.cpp:98-99), so that a plug-in that is unloaded and reloaded while OpenImageIO stays
-// loaded would leave the creator of the unloaded one: Natron keeps plug-in binaries loaded. The format has no
-// extension, so only its name creates it. make_texture() also reads the name to resize a LatLong Environment for
-// OpenEXR (maketexture.cpp:1801-1806), which it then does only for a .exr file name, as before this format, when the
-// name was not set.)
+// Known limitation: the creator points into this plug-in's binary, and it can't be removed. OpenImageIO has no call
+// that undeclares a format (imageio.h declares only declare_imageio_format()), and it keeps the first creator of a
+// name (OpenImageIO 3.2.3 imageioplugin.cpp:100-101), so a host that unloads this binary while libOpenImageIO stays
+// loaded leaves a dangling creator, which a reloaded binary does not replace, and the next texture write calls it.
+// Natron never unloads plug-in binaries, so only such other hosts are concerned.
+// (The format has no extension, so only its name creates it. make_texture() also reads the name to resize a LatLong
+// Environment for OpenEXR (OpenImageIO 3.2.3 maketexture.cpp:1803-1810), which it then does only for a .exr file
+// name, as before this format, when the name was not set.)
 #define kTextureOutputFormat "openfxiotexture" // (no '.': ImageOutput::create() takes what follows one for an extension)
 
 class TextureOutput FINAL
@@ -2905,6 +2925,8 @@ declareTextureOutput()
         // (after OpenImageIO has catalogued its own formats, which it does on the first query if it has no formats:
         // imageioplugin.cpp:171-176)
         (void)OIIO::get_string_attribute("format_list");
+        // (never undeclared: see the limitation above kTextureOutputFormat, a host that unloads and reloads this
+        // binary while libOpenImageIO stays loaded keeps the first, dangling, creator)
         OIIO::declare_imageio_format(kTextureOutputFormat, nullptr, nullptr, &TextureOutput::create, nullptr, nullptr);
     });
 }
@@ -3218,6 +3240,15 @@ WriteOIIOPluginFactory::load()
         "gif", // animated GIFs are only supported by FFmpeg
         "null", "nul", // OIIO's null output (discards the image)
         "term", // OIIO's terminal output
+        // .jph (HTJ2K in a JPH file): OpenImageIO 3.2.3 lists it for its JPEG 2000 writer when built with OpenJPH, but
+        // writes with OpenJPH only a .j2c file name or a compression that starts with "htj2k" (and then a raw J2C
+        // codestream, not a JPH file), jpeg2000output.cpp:217-238; any other .jph goes to OpenJPEG: create() and
+        // open() succeed, but OpenJPEG has no codec for .jph (create_compressor(), jpeg2000output.cpp:529-540, called
+        // by save_image(), :412), and write_scanline() drops that failure (:331-334), so the file is left empty
+        // (Natron's OpenImageIO patch reports it as "Cannot create a JPEG 2000 encoder"). A format-specific case:
+        // OpenImageIO has no generic way to tell before the pixels are written. HTJ2K is written as .j2c; reading .jph
+        // is not concerned. Until OpenImageIO writes JPH files; upstream draft openfx-io#733.
+        "jph",
         NULL
     };
     for (const char* const* e = extensions_denylist; *e != NULL; ++e) {

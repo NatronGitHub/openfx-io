@@ -324,9 +324,10 @@ main()
             std::printf("  WriteOIIO: %zu extensions, %d not writable\n", exts.size(), notWritable);
             if (exts.empty() || notWritable) { ++failures; }
             // and independently of OIIO's answers: formats that OIIO only reads, or that are not files, must be
-            // absent; common writable formats must be present
+            // absent (jph, #732: OpenImageIO creates and opens its writer, but can't write a .jph file); common
+            // writable formats must be present
             auto has = [&exts](const char* e) { return std::find(exts.begin(), exts.end(), std::string(e)) != exts.end(); };
-            for (const char* e : { "cin", "psd", "dds", "cr2", "dib", "null", "term" }) {
+            for (const char* e : { "cin", "psd", "dds", "cr2", "dib", "null", "term", "jph" }) {
                 if (has(e)) { std::printf("  FAIL: WriteOIIO declares extension \"%s\"\n", e); ++failures; }
             }
             for (const char* e : { "exr", "png", "tif", "jpg", "dpx", "bmp" }) {

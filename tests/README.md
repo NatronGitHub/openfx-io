@@ -120,7 +120,7 @@ test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be writte
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
 test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; Clip To RoD shown in a format with a display window, any Format Type (#593)
-test-writeoiio-exr-features # WriteOIIO: Tile Size Custom, ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619); a layer that a view lacks, with each Parts option (#680)
+test-writeoiio-exr-features # WriteOIIO: Tile Size Custom (#682), ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619); a layer that a view lacks, with each Parts option (#680)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the PixelAspectRatio of the output format (Input, Project, Fixed) in EXR, TIFF and DPX, and with Clip To RoD the display window in the source's pixels; the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
 test-writeoiio-views-hidden # WriteOIIO: Views, hidden by the host for a %V view pattern, stays hidden after getClipPreferences, a change of the project's views and a compression change, and each view asks for its own input view; an EXR file name shows it, a TIFF one hides it
@@ -618,9 +618,12 @@ It then checks that Clip To RoD is shown in a format that holds a display window
 also after the Format Type or the file changes, and in a node created with an empty file name and then given an EXR
 file name: the instance creation showed it only with the project format.
 
-`test-writeoiio-exr-features` (issue #619) runs `ofx_render_test OUT --writeoiio-exr-features`: WriteOIIO's EXR
-features of the reference host's Write node, each read back with OpenImageIO. Tile Size Custom writes 64x32 tiles in
-EXR and TIFF, and tiles of 64 are kept for a 40x24 image in EXR, TIFF and IFF. ACES Compliant (OpenImageIO
+`test-writeoiio-exr-features` (issues #619, #682) runs `ofx_render_test OUT --writeoiio-exr-features`: WriteOIIO's
+EXR features of the reference host's Write node, each read back with OpenImageIO. Tile Size Custom writes 64x32 tiles
+in EXR and TIFF, at most the image size rounded up to a multiple of 16, or for a power of two the smallest power of
+two that is at least the image size and 16 (for a 40x24 image, 1000x500 is written as 48x32, 32xINT_MAX as 32x32, and
+1024x1024 as 64x32, which keeps a single-channel dwaa EXR dwaa), and tiles of 64 are kept for a 40x24 image in EXR,
+TIFF and IFF. ACES Compliant (OpenImageIO
 3.1.7 and later; else the param must be hidden) writes a single-part, scan-line file of half floats without
 compression, with `acesImageContainerFlag` 1 and the AP0 chromaticities, whatever Bit Depth, Compression, Tile Size and
 Parts say, and refuses a texture. With an OCIO config written by the test, an ACEScg image, with ACEScg as the disabled
@@ -1795,7 +1798,7 @@ buffer, which it then premultiplies (UnPreMultiplied files):
   128x128 Bayer one, and a 512x512 X-Trans one (the X-Pro1's 6x6 CFA and a Make of FUJIFILM, for which OpenImageIO
   reports an X-Trans `raw:FilterPattern`; LibRaw demosaics X-Trans files of at least 512x512 only). The
   `raw:FilterPattern` that OpenImageIO reports must be the file's (`RGGB`, or the 6 rows of the X-Trans CFA), with
-  OpenImageIO 3.2 or later (older ones report other strings, and make no RAW level: a `NOTE:` line gives it). Each
+  OpenImageIO 3.1 or later (older ones report other strings, and make no RAW level: a `NOTE:` line gives it). Each
   channel is normalised from 0 on the dark flat to 1 on the bright flat; the fringe is the largest difference between
   the channels near the edge, relative to the edge contrast, and the edge position of R and B is measured from that of
   G. LibRaw's half-size image (`raw:half_size`) is either a stock LibRaw's, whose colours are off the middle of the 2x2
