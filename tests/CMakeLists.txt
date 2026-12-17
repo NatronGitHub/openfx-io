@@ -407,10 +407,11 @@ if(TARGET io_tests_ofx)
   # that compression, and LJ2K Quality is shown only for EXR + lj2k; a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
   # lossless; EXR and TIFF textures with their Wrap Mode (#81); a Display P3 PNG has its cICP chunk (#82)
   io_render_test(test-writeoiio-files --writeoiio-files OUT "${B}/.render_out.i362")
-  # test-writeoiio-exr-features (#619): WriteOIIO, Tile Size Custom (64x32 tiles in EXR and TIFF), ACES Compliant (the
-  # container's header, a texture refused), Autocrop (EXR, TIFF, the parts of a 2-view EXR, an image of zeros), and the
-  # channel names of a 2-view EXR with a depth layer (Standard Layer Names, Hero View, Truncate Channel Names, First Part
-  # Layer), read back with OpenImageIO
+  # test-writeoiio-exr-features (#619, #682): WriteOIIO, Tile Size Custom (64x32 tiles in EXR and TIFF, at most the
+  # image size rounded up to a multiple of 16, or for a power of two the smallest power of two that holds the image,
+  # so that a single-channel dwaa EXR stays dwaa), ACES Compliant (the container's header, a texture refused), Autocrop
+  # (EXR, TIFF, the parts of a 2-view EXR, an image of zeros), and the channel names of a 2-view EXR with a depth layer
+  # (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer), read back with OpenImageIO
   io_render_test(test-writeoiio-exr-features --writeoiio-exr-features OUT "${B}/.render_out.i619")
   # test-writeoiio-views-rod (#593): WriteOIIO, a 2-view EXR whose views have different RoDs, with Views "All": each
   # part of a view has the RoD of its view as its data window, a single part their union, and every part one display

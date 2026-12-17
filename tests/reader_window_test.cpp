@@ -2966,7 +2966,7 @@ readRaw(const std::string& path,
 //     of each block: R and B within 0.2 pixel of G (Bayer 0.102, X-Trans 0.046 measured), and fringes of at most 0.3
 //     of the edge contrast for Bayer (0.23 measured), 0.5 for X-Trans (0.34 measured).
 //   Anything between fails, and a stock LibRaw fails with $READER_WINDOW_REQUIRE_CENTRED=1 (linux-natron). The
-//   raw:FilterPattern that OpenImageIO 3.2 or later reports must be the file's ("RGGB", or the 6 rows of the X-Trans
+//   raw:FilterPattern that OpenImageIO 3.1 or later reports must be the file's ("RGGB", or the 6 rows of the X-Trans
 //   CFA), as ReadOIIO's check reads it. ReadOIIO at scale 1/2 is level 1 with the hint (Natron's OpenImageIO), else
 //   level 0 halved, with fringes of at most 0.1 and R and B within 0.05 pixel of G (Bayer 0.016 and 0.009, X-Trans
 //   0.002 and 0.001 measured; the log has them for level 0 halved in every case).
@@ -3024,18 +3024,20 @@ testRawHalfSizeFringes(OfxPlugin* p,
         }
         {
             // the CFA that LibRaw and OpenImageIO read, as ReadOIIO's check (rawFileHasBayerOrXTransCfa()) reads it,
-            // with an OpenImageIO 3.2 or later, whose raw:FilterPattern that check parses (3.2.3 rawinput.cpp:272-292
-            // and :796-813; Natron's patch, which makes the RAW levels, is on 3.2.3). Older ones report something else
-            // (OpenImageIO 2.5.19 of Ubuntu 26.04: "GMCY" for the Bayer file, "unknown" for the X-Trans one), but they
-            // make no RAW level either, so the check is not reached there: a NOTE gives the pattern.
+            // with an OpenImageIO 3.1 or later, whose raw:FilterPattern that check parses (3.2.3 rawinput.cpp:260-292
+            // and :795-813; Natron's patch, which makes the RAW levels, is on 3.2.3). 3.1 sets the same strings with the
+            // same code (3.1.17 rawinput.cpp:259-291 and :778-796, unchanged since 3.1.4). Older ones report something
+            // else (OpenImageIO 2.5.19 of Ubuntu 26.04, libraw_filter_to_str(): "GMCY" for the Bayer file, "unknown"
+            // for the X-Trans one), but they make no RAW level either, so the check is not reached there: a NOTE gives
+            // the pattern.
             OIIO::ImageSpec config;
             config.attribute("raw:Demosaic", "none");
             std::unique_ptr<OIIO::ImageInput> in(OIIO::ImageInput::open(path, &config));
             const std::string pattern = in ? std::string(in->spec().get_string_attribute("raw:FilterPattern")) : std::string();
-#if OIIO_VERSION >= OIIO_MAKE_VERSION(3, 2, 0)
+#if OIIO_VERSION >= OIIO_MAKE_VERSION(3, 1, 0)
             check(pattern == c.filterPattern, "%s: raw:FilterPattern \"%s\" (expected \"%s\")", c.name, pattern.c_str(), c.filterPattern);
 #else
-            std::printf("  NOTE: %s: raw:FilterPattern \"%s\" (OpenImageIO %s, before 3.2: not checked)\n", c.name, pattern.c_str(),
+            std::printf("  NOTE: %s: raw:FilterPattern \"%s\" (OpenImageIO %s, before 3.1: not checked)\n", c.name, pattern.c_str(),
                         OIIO_VERSION_STRING);
 #endif
             (void)OIIO::geterror();

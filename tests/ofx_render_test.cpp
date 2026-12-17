@@ -400,6 +400,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -4342,8 +4343,10 @@ static bool paramIsEnabled(WriterSession& s, const char* name)
 
 // #619: WriteOIIO's EXR features of the reference host's Write node. Each part is checked in the header of the file,
 // read back with OpenImageIO:
-// - Tile Size Custom: tiles of Tile Width x Tile Height, not square (64x32), in EXR and TIFF; tiles larger than the
-//   image are kept, in each format that writes tiles;
+// - Tile Size Custom: tiles of Tile Width x Tile Height, not square (64x32), in EXR and TIFF, at most the image size
+//   rounded up to a multiple of 16, or for a power of two the smallest power of two that is at least the image size
+//   and 16, so that a single-channel dwaa EXR stays dwaa (#682); tiles of 64, larger than the image, are kept, in
+//   each format that writes tiles;
 // - ACES Compliant (OpenImageIO 3.1.7 and later, else hidden): a scan-line file of half floats without compression,
 //   whatever Bit Depth, Compression, Tile Size and Parts say, with acesImageContainerFlag 1 and the AP0 chromaticities;
 //   ACEScg pixels converted to ACES2065-1 whatever Output Colorspace says (disabled), and a config without ACES2065-1
@@ -4404,6 +4407,71 @@ int testWriteOIIOEXRFeatures(const std::string& outFile)
         auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
         check(in && (in->spec().tile_width == 64) && (in->spec().tile_height == 32),
               std::string(ext) + ": tiles of 64x32 " + (in ? ("(the file: " + std::to_string(in->spec().tile_width) + "x" + std::to_string(in->spec().tile_height) + ")") : error));
+    }
+
+    // Tile Size Custom larger than the image (#682): at most the image size rounded up to a multiple of 16 (a 40x24
+    // image: 48x32 tiles for 1000x500), a smaller tile width kept (32 of the 40 columns), and a power of two at most
+    // the smallest power of two that is at least the image size and 16 (64x32 for 1024x1024)
+    for (const char* ext : { "exr", "tif" }) {
+        const int w = 40, h = 24;
+        for (const auto& t : { std::array<int, 4> { 1000, 500, 48, 32 }, std::array<int, 4> { 32, INT_MAX, 32, 32 },
+                               std::array<int, 4> { 1024, 1024, 64, 32 } }) {
+            const std::string file = outFile + ".i682tiles." + ext;
+            const ScopedRemove removeFile { file };
+            WriterSession s;
+            if (s.create(file, w, h, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+            if (!s.setChoice("tileSize", "Custom")) { ++failures; continue; }
+            s.instanceChanged(kOfxTypeParameter, "tileSize");
+            s.setInt("tileWidth", t[0]);
+            s.setInt("tileHeight", t[1]);
+            const std::string error = render(s);
+            auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
+            check(in && (in->spec().tile_width == t[2]) && (in->spec().tile_height == t[3]),
+                  std::string(ext) + ": a 40x24 image, Custom tiles of " + std::to_string(t[0]) + "x" + std::to_string(t[1]) + " written as "
+                      + std::to_string(t[2]) + "x" + std::to_string(t[3]) + " "
+                      + (in ? ("(the file: " + std::to_string(in->spec().tile_width) + "x" + std::to_string(in->spec().tile_height) + ")")
+                            : (error + " " + OIIO::geterror())));
+        }
+    }
+    // a single-channel dwaa EXR keeps its compression with Custom 1024x1024 tiles on a 40x24 image (#682: OpenImageIO
+    // writes it as zip if a tile size is not a power of two, OpenImageIO 3.2.3 exroutput.cpp:1045-1052)
+    {
+        const int w = 40, h = 24;
+        const std::string file = outFile + ".i682dwaa.exr";
+        const ScopedRemove removeFile { file };
+        WriterSession s;
+        // the instance, with an Alpha Source clip written as Alpha, its A checkbox only (one channel), dwaa and Custom
+        // tiles; false if it failed
+        auto setUp = [&]() {
+            if (s.create(file, w, h, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) {
+                return false;
+            }
+            setupClipImage(&s.source(), w, h, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+            (void)s.clipPreferences();
+            for (const char* name : { kNatronOfxParamProcessR, kNatronOfxParamProcessG, kNatronOfxParamProcessB }) {
+                s.setInt(name, 0);
+            }
+            s.setInt(kNatronOfxParamProcessA, 1);
+            return s.setChoice("outputComponents", "Alpha") && s.setChoice("compression", "dwaa") && s.setChoice("tileSize", "Custom");
+        };
+        if (setUp()) {
+            s.instanceChanged(kOfxTypeParameter, "outputComponents");
+            s.instanceChanged(kOfxTypeParameter, "compression");
+            s.instanceChanged(kOfxTypeParameter, "tileSize");
+            s.setInt("tileWidth", 1024);
+            s.setInt("tileHeight", 1024);
+            const std::string error = render(s);
+            auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
+            const std::string compression = in ? std::string(in->spec().get_string_attribute("compression")) : std::string();
+            check(in && (in->spec().nchannels == 1) && (in->spec().tile_width == 64) && (in->spec().tile_height == 32)
+                      && (compression.compare(0, 4, "dwaa") == 0),
+                  "exr: a single-channel dwaa image with Custom tiles of 1024x1024 written as 64x32 dwaa "
+                      + (in ? ("(the file: " + std::to_string(in->spec().nchannels) + " channel(s), " + std::to_string(in->spec().tile_width) + "x"
+                               + std::to_string(in->spec().tile_height) + ", " + compression + ")")
+                            : (error + " " + OIIO::geterror())));
+        } else {
+            ++failures;
+        }
     }
 
     // tiles larger than a narrow image (40x24, tiles of 64): not shrunk to the image, which gave TIFF tiles of 40x24,
