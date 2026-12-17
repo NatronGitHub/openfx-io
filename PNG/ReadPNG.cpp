@@ -1430,8 +1430,9 @@ ReadPNGPlugin::guessParamsFromFilename(const string& filename,
 
     switch (nChannels) {
     case 1:
+        // (unreachable: readPNGHeader() expands grey to RGB) a grey file is RGB, as in the other readers (#740)
         assert(false);
-        *components = ePixelComponentAlpha;
+        *components = ePixelComponentRGB;
         break;
     case 2:
         assert(false);

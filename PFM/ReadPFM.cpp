@@ -170,7 +170,7 @@ copyLine(PIX* image,
 
     for (int x = x1; x < x2; ++x) {
         if (srcC == 1) {
-            // alpha/grayscale image
+            // grey image: R = G = B (and the grey in an Alpha output)
             for (int c = 0; c < (std::min)(dstC, 3); ++c) {
                 dstPix[c] = srcPix[0];
             }
@@ -497,26 +497,17 @@ ReadPFMPlugin::guessParamsFromFilename(const string& newFile,
         return false;
     }
 
-    // set the components of _outputClip
-    *components = ePixelComponentNone;
-    *componentCount = 0;
-    if (pfm_type == 'F') {
-        *components = ePixelComponentRGB;
-        *componentCount = 3;
-    } else if (pfm_type == 'f') {
-        *components = ePixelComponentAlpha;
-        *componentCount = 1;
-    } else {
-        *filePremult = eImageOpaque;
+    // set the components of _outputClip: RGB for a color ("PF") and a grey ("Pf") file, whose channel is luminance
+    // (R = G = B), as in the other readers (#740: a grey file was Alpha). PFM files have no alpha and no channel names.
+    *filePremult = eImageOpaque;
+    if ((pfm_type != 'F') && (pfm_type != 'f')) {
+        *components = ePixelComponentNone;
+        *componentCount = 0;
 
         return false;
     }
-    if ((*components != ePixelComponentRGBA) && (*components != ePixelComponentAlpha)) {
-        *filePremult = eImageOpaque;
-    } else {
-        // output is always premultiplied
-        *filePremult = eImagePreMultiplied;
-    }
+    *components = ePixelComponentRGB;
+    *componentCount = 3;
 
     return true;
 } // ReadPFMPlugin::guessParamsFromFilename

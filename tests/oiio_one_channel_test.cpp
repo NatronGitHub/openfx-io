@@ -36,7 +36,8 @@
  * next to another layer (Y and Z, R and Z) is read as its layer, in both hosts. In a Natron-like host (`--multiplane`:
  * dynamic choices and the plane suite), also the first option of the Output Layer menu, a layer picked in that menu
  * (depth.Z of an RGBA and Z file: RGB, grey), and a Read restored from a Natron 2.5.0 project (Output Layer
- * "Color.Alpha" and Output Components Alpha: RGB for a Y file, unchanged for an alpha file or after a file change).
+ * "Color.Alpha" and Output Components Alpha: RGB for a Y file, unchanged for an alpha file or after a file change),
+ * and a layer of two channels without alpha (uv) read into Alpha: 1, as every layer without alpha (#741).
  *
  * Usage: oiio_one_channel_test <scratch dir> [--multiplane]   (needs $OCIO, see tests/CMakeLists.txt)
  * Exit status: 0 = all checks passed.
@@ -465,6 +466,54 @@ testLayerPick(OfxPlugin* p, const std::string& dir)
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
 }
 
+// --multiplane: a file of R, G, B, A and a layer of two channels without alpha (uv.u and uv.v): the user picks the uv
+// layer in the Output Layer menu and renders it as RGBA, (u, v, 0, 1), then sets Output Components to Alpha. A layer
+// without alpha is opaque: alpha 1, as for an RGB layer and in the RGBA render (#741: it was its first channel).
+void
+testTwoChannelLayerAlpha(OfxPlugin* p, const std::string& dir)
+{
+    std::printf("==== Output Layer uv picked, Output Components Alpha (RGBAuv.exr) ====\n");
+    const std::string path = dir + "/RGBAuv.exr";
+    const ScopedRemove remove({ path });
+    // (R is kColor, G, B, uv.u and uv.v kOther)
+    if (!writeFile(path, { "R", "G", "B", "A", "uv.u", "uv.v" }, OIIO::TypeDesc::HALF, 3, false)) {
+        check(false, "write the file");
+
+        return;
+    }
+    Effect ctx, inst;
+    if (!describeReader(p, ctx) || !createReader(p, path, ctx, inst)) {
+        return;
+    }
+    Clip* out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
+    if (out && ok(instanceChanged(p, inst, kOfxImageEffectFileParamName))) {
+        out->connected = true;
+        setupClipImage(out, kW, kH, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        setOverrideInt(&ctx, "filePremult", 1);
+        setOverrideInt(&ctx, "outputPremult", 1);
+        const int uv = optionIndex(ctx, "outputLayer", "uv.uv");
+        check(uv >= 0, "Output Layer has uv.uv");
+        const int alphaOption = optionIndex(ctx, "outputComponents", "Alpha");
+        check(alphaOption >= 0, "Output Components has Alpha");
+        if ((uv >= 0) && (alphaOption >= 0)) {
+            setOverrideInt(&ctx, "outputLayer", uv);
+            check(ok(instanceChanged(p, inst, "outputLayer")), "pick uv.uv");
+            float px[4] = { 0.f, 0.f, 0.f, 0.f };
+            // the same layer as RGBA: (u, v, 0, 1)
+            setOverrideInt(&ctx, "outputComponents", 0);
+            const float want[4] = { kOther, kOther, 0.f, 1.f };
+            const bool renderedRGBA = renderPixel(p, inst, out, kOfxImageComponentRGBA, px);
+            check(renderedRGBA && samePixel(px, want, 1e-3f), "RGBA render: (%g, %g, %g, %g) (expected (%g, %g, 0, 1))", px[0], px[1], px[2], px[3], kOther, kOther);
+            setOverrideInt(&ctx, "outputComponents", alphaOption);
+            const bool rendered = renderPixel(p, inst, out, kOfxImageComponentAlpha, px);
+            check(rendered && (std::fabs(px[3] - 1.f) <= 1e-3f), "Alpha render: %g (expected 1)", px[3]);
+        }
+    } else {
+        check(false, "set the file: %s", persistentError().c_str());
+    }
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+}
+
 // --multiplane: a Read restored from a Natron 2.5.0 project, which saved Output Components Alpha and Output Layer
 // "Color.Alpha" for a file of one channel (the file is not set by the user: nothing is guessed). For a Y file, the
 // saved layer, no longer an option, is replaced by Color.Y, and the Output Components by RGB, as a new Read guesses.
@@ -690,6 +739,7 @@ main(int argc,
     testMinIsWhiteJpeg(p, dir);
     if (multiplane) {
         testLayerPick(p, dir);
+        testTwoChannelLayerAlpha(p, dir);
         testRestoreOldProject(p, dir, "one_Y.exr", { "Y" }, -1, kOfxImageComponentRGB, "Color.Y", nullptr);
         testRestoreOldProject(p, dir, "one_A.exr", { "A" }, 0, kOfxImageComponentAlpha, "Color.Alpha", nullptr);
         testRestoreOldProject(p, dir, "one_A.exr", { "A" }, 0, kOfxImageComponentAlpha, "Color.Y", "one_Y.exr");

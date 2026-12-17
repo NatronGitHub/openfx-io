@@ -2103,8 +2103,8 @@ GenericReaderPlugin::render(const RenderArguments& args)
             // Components, also when the host gives it other components (it chooses them in the generator context,
             // ofxImageEffectContexts.rst): Output Components RGB (or XY) on an RGBA plane is Opaque (the colours are
             // the file's, not premultiplied, and alpha is 1, as on an RGB plane). Output Components Alpha on an RGBA
-            // plane is PreMultiplied, and the plane is read as RGBA: a grey file (guessed as Alpha) gives grey RGB
-            // and alpha 1, not its value in alpha.
+            // plane is PreMultiplied, and the plane is read as RGBA: a grey file with Output Components Alpha gives
+            // grey RGB and alpha 1, not its value in alpha.
             const PixelComponentEnum declaredComponents = isCustom ? remappedComponents : getOutputComponents();
             PreMultiplicationEnum filePremult = eImageUnPreMultiplied;
             PreMultiplicationEnum outputPremult = eImageUnPreMultiplied;

@@ -49,11 +49,13 @@
  *  - files without alpha (RGB and grey PFM and TIFF, RGB PNG), read as RGBA with each filePremult, without and with
  *    an OCIO conversion (x2 to x1 of swap.ocio, next to $OCIO): the file's colours (times 2) and alpha 1 (#234); the
  *    same in the generator context, where the host chooses the output components (RGBA) whatever Output Components
- *    (guessed from the file: RGB or Alpha) asks (#692: the render failed); an RGBA TIFF and PNG with Output Components
+ *    (guessed from the file: RGB) asks (#692: the render failed); an RGBA TIFF and PNG with Output Components
  *    RGB into an RGBA output (Opaque, as declared: the file's colours, not premultiplied, and alpha 1), and Output
  *    Components RGBA into an RGB output; RGB, RGBA and grey files into an Alpha output that the host chooses (#694:
  *    one rule for every reader): 1 with Output Components RGB (Opaque), else the file's alpha, the grey of a grey
  *    file, and 1 for an RGB file
+ *  - the Output Components guessed when the file is set: RGB for a grey file in ReadPFM, ReadOIIO (TIFF) and ReadPNG
+ *    (#740: ReadPFM guessed Alpha)
  *  - ReadPNG files with an offset (oFFs) near the limits of an int, at scales 1/2 and 1/4: the render of the file
  *    without an offset, translated (#371)
  *  - ReadOIIO, tiled data windows that end near INT_MAX, in a synthetic OpenImageIO format: the windows are the ones
@@ -1800,8 +1802,7 @@ testAlphaOutput(OfxPlugin* p,
 
             continue;
         }
-        // (else the test checks nothing that a host which follows getClipPreferences does not; Output Components from
-        // a grey file may be Alpha)
+        // (else the test checks nothing that a host which follows getClipPreferences does not)
         if (userAlpha) {
             check((r.preferredComponents == kOfxImageComponentAlpha) && (r.preferredPremult == kOfxImagePreMultiplied),
                   "getClipPreferences asks for %s, %s (expected Alpha, PreMultiplied)", r.preferredComponents.c_str(), r.preferredPremult.c_str());
@@ -1836,6 +1837,39 @@ testAlphaOutput(OfxPlugin* p,
         }
         check(bad == 0, "alpha is %s (%d wrong)", (opaque || (f.nchannels == 3)) ? "1" : ((f.nchannels == 1) ? "the grey" : "the file's"), bad);
     }
+}
+
+// The Output Components guessed when the user sets the file (#740): a grey file (one channel, luminance) is RGB in
+// ReadPFM, ReadOIIO and ReadPNG, R = G = B (ReadPFM guessed Alpha, so that the same request gave the grey in a ReadPFM
+// alpha and 1 in a ReadOIIO one). Only a file that names its channel alpha is Alpha (oiio_one_channel_test checks
+// ReadOIIO's names).
+void
+testGuessedComponents(OfxPlugin* p,
+                      const std::string& dir,
+                      const char* name,
+                      const File& f,
+                      const char* expected)
+{
+    const std::string title = strprintf("%s %s, Output Components guessed from the file", f.plugin + 16, name);
+    if (!selected(title)) {
+        return;
+    }
+    std::printf("==== %s ====\n", title.c_str());
+    const std::string path = dir + "/" + name + "-guess" + extension(f.kind);
+    if (!writeFile(path, f)) {
+        check(false, "%s: write the file", name);
+
+        return;
+    }
+    Reader r;
+    r.outputComponents = -1; // (as guessed)
+    r.outComps = expected;
+    if (!r.create(p, path, 0)) {
+        check(false, "create");
+
+        return;
+    }
+    check(r.preferredComponents == expected, "getClipPreferences asks for %s (expected %s)", r.preferredComponents.c_str(), expected);
 }
 
 // The file is replaced by a smaller or a larger one after the host got the RoD: the renders with the old RoD only
@@ -3349,6 +3383,9 @@ main(int argc,
     testAlphaOutput(oiio, dir, "grey", tiffGrey);
     testAlphaOutput(pfm, dir, "rgb", pfmRGB, /*alphaOption=*/2); // (RGBA, RGB, Alpha)
     testAlphaOutput(pfm, dir, "grey", pfmGrey);
+    // a grey file is RGB in ReadPFM, ReadOIIO and ReadPNG (#740)
+    testGuessedComponents(pfm, dir, "grey", pfmGrey, kOfxImageComponentRGB);
+    testGuessedComponents(oiio, dir, "grey", tiffGrey, kOfxImageComponentRGB);
 #ifdef HAVE_PNG
     OfxPlugin* png = findPlugin("fr.inria.openfx.ReadPNG");
     const File pngRGB = { "fr.inria.openfx.ReadPNG", ePNG, 61, 47, 3, 0, 0, 0, 0 };
@@ -3365,6 +3402,7 @@ main(int argc,
     const File pngInterlaced = { "fr.inria.openfx.ReadPNG", ePNG, 61, 47, 3, 0, 0, 0, 0, 8, true };
     const File pngInterlaced16 = { "fr.inria.openfx.ReadPNG", ePNG, 61, 47, 4, 0, 0, 0, 0, 16, true };
     testFile(png, dir, "grey16", pngGrey16);
+    testGuessedComponents(png, dir, "grey16", pngGrey16, kOfxImageComponentRGB);
     testFile(png, dir, "rgba16", pngRGBA16);
     testFile(png, dir, "interlaced", pngInterlaced);
     testFile(png, dir, "interlaced16", pngInterlaced16);
