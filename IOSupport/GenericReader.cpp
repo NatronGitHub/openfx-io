@@ -1652,9 +1652,10 @@ GenericReaderPlugin::clipToFile(const OfxRectI& renderWindow,
     return inFile;
 }
 
-// Set the alpha channel of an RGBA float buffer to the white point (1) over renderWindow.
-// Used for files whose premultiplication state is Opaque: the OpenFX spec defines kOfxImageOpaque as "the image is
-// opaque and so has no premultiplication state, but the alpha component in all pixels is set to the white point".
+// Set the alpha channel of an RGBA or Alpha float buffer (its last component) to the white point (1) over
+// renderWindow. Used for files whose premultiplication state is Opaque: the OpenFX spec defines kOfxImageOpaque as
+// "the image is opaque and so has no premultiplication state, but the alpha component in all pixels is set to the
+// white point".
 static void
 setOpaqueAlpha(const OfxRectI& renderWindow,
                float* pixelData,
@@ -1662,14 +1663,14 @@ setOpaqueAlpha(const OfxRectI& renderWindow,
                int pixelComponentCount,
                int rowBytes)
 {
-    assert(pixelComponentCount == 4);
+    assert(pixelComponentCount == 4 || pixelComponentCount == 1);
     OfxRectI w;
     if (!intersectWindow(renderWindow, bounds, &w)) {
         return;
     }
     for (int y = w.y1; y < w.y2; ++y) {
         // rowBytes may be negative (OFX images may be stored top-down): use signed offsets
-        float* pix = (float*)((char*)pixelData + (ptrdiff_t)(y - bounds.y1) * (ptrdiff_t)rowBytes) + (ptrdiff_t)(w.x1 - bounds.x1) * pixelComponentCount + 3;
+        float* pix = (float*)((char*)pixelData + (ptrdiff_t)(y - bounds.y1) * (ptrdiff_t)rowBytes) + (ptrdiff_t)(w.x1 - bounds.x1) * pixelComponentCount + (pixelComponentCount - 1);
         for (int x = w.x1; x < w.x2; ++x, pix += pixelComponentCount) {
             *pix = 1.f;
         }
@@ -2127,7 +2128,10 @@ GenericReaderPlugin::render(const RenderArguments& args)
             // An Opaque color plane has alpha = 1 everywhere (see setOpaqueAlpha()): there is nothing to premultiply by.
             // Opaque (alpha = 1) applies to the color plane only (it is forced for an RGB one): it says nothing about the
             // alpha of the other RGBA planes of a multi-planar file, which keep the decoded alpha (NatronGitHub/Natron#1632).
-            const bool opaqueAlpha = !isCustom && (filePremult == eImageOpaque) && (remappedComponents == ePixelComponentRGBA) && (it->numChans == 4);
+            // An Alpha color plane is Opaque when Output Components is RGB (or XY) and the host gives Alpha (in the
+            // generator context): it is 1, whatever the file's alpha, as on an RGBA plane (#694).
+            const bool opaqueAlpha = !isCustom && (filePremult == eImageOpaque)
+                                     && (((remappedComponents == ePixelComponentRGBA) && (it->numChans == 4)) || ((remappedComponents == ePixelComponentAlpha) && (it->numChans == 1)));
             if (opaqueAlpha) {
                 mustPremult = false;
             }
@@ -3178,7 +3182,8 @@ public:
                     // XY
                     switch (nDstComp) {
                     case 1:
-                        dst_pixels[dstCol + 0] = 0.;
+                        // (no alpha: opaque, as into RGBA)
+                        dst_pixels[dstCol + 0] = 1.f;
                         break;
                     case 2:
                         dst_pixels[dstCol + 0] = src_pixels[srcCol + 0] * (1.f / srcMaxValue);
@@ -3208,7 +3213,8 @@ public:
                     // RGB
                     switch (nDstComp) {
                     case 1: {
-                        dst_pixels[dstCol + 0] = 0.;
+                        // an image without alpha is opaque: its alpha is 1, as into RGBA (#694)
+                        dst_pixels[dstCol + 0] = 1.f;
                         break;
                     }
                     case 2:

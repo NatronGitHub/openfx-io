@@ -174,8 +174,12 @@ copyLine(PIX* image,
             for (int c = 0; c < (std::min)(dstC, 3); ++c) {
                 dstPix[c] = srcPix[0];
             }
+        } else if (dstC == 1) {
+            // color image into Alpha: PFM files have no alpha, they are opaque (alpha 1), as in ReadOIIO and
+            // GenericReader's conversion (#694: it was the red channel)
+            dstPix[0] = 1.f;
         } else {
-            // color image (if dstC == 1, only the red channel is extracted)
+            // color image
             for (int c = 0; c < (std::min)(dstC, 3); ++c) {
                 dstPix[c] = srcPix[c];
             }

@@ -421,6 +421,19 @@ getPixelsComponentsCount(const string& rawComponents,
     return (int)plane.getNumComponents();
 }
 
+// The label of a plane (an OFX plane string) for the messages; the colour plane's is that of colourComponentCount
+// components
+static string
+planeLabel(const string& plane,
+           int colourComponentCount)
+{
+    if (plane == kFnOfxImagePlaneColour) {
+        return MultiPlane::ImagePlaneDesc::mapNCompsToColorPlane(colourComponentCount).getPlaneLabel();
+    }
+
+    return MultiPlane::ImagePlaneDesc::mapOFXPlaneStringToPlane(plane).getPlaneLabel();
+}
+
 void
 GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                                               bool failIfNoSrcImg,
@@ -461,15 +474,7 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
     if (!srcImg) {
         if (failIfNoSrcImg) {
             stringstream ss;
-            ss << "Input layer ";
-            MultiPlane::ImagePlaneDesc planeToFetch;
-            if (plane == kFnOfxImagePlaneColour) {
-                planeToFetch = MultiPlane::ImagePlaneDesc::mapNCompsToColorPlane(_inputClip->getPixelComponentCount());
-            } else {
-                planeToFetch = MultiPlane::ImagePlaneDesc::mapOFXPlaneStringToPlane(plane);
-            }
-            ss << planeToFetch.getPlaneLabel();
-            ss << " could not be fetched";
+            ss << "Input layer " << planeLabel(plane, _inputClip->getPixelComponentCount()) << " could not be fetched";
 
             persistentErrorAndThrow(*this, ss.str());
         }
@@ -772,7 +777,37 @@ struct ImageData {
     OfxRectI bounds;
     PixelComponentEnum pixelComponents;
     int pixelComponentsCount;
+    string plane; // (the multi-part paths)
 };
+
+// A plane of the first view of a multi-part file, from which beginEncodeParts() declares the parts and channels
+struct PlaneLayout {
+    string plane;
+    PixelComponentEnum components;
+    int componentCount;
+};
+
+static vector<PlaneLayout>
+planeLayouts(const vector<ImageData>& datas)
+{
+    vector<PlaneLayout> layouts;
+    for (const ImageData& data : datas) {
+        layouts.push_back(PlaneLayout { data.plane, data.pixelComponents, data.pixelComponentsCount });
+    }
+
+    return layouts;
+}
+
+static std::list<string>
+planeNames(const vector<PlaneLayout>& layouts)
+{
+    std::list<string> names;
+    for (const PlaneLayout& layout : layouts) {
+        names.push_back(layout.plane);
+    }
+
+    return names;
+}
 
 void
 GenericWriterPlugin::getPackingOptions(bool* allCheckboxHidden,
@@ -1246,6 +1281,60 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
         assert(gHostIsMultiPlanar);
         EncodePlanesLocalData_RAII encodeData(this);
 
+        // The planes of a view (in the multi-part paths). For the first view (firstViewLayouts null), those of args.planes
+        // that the host gives: beginEncodeParts() declares the parts and channels of the file from them
+        // (planeLayouts()). A later view fetches the same planes (firstViewLayouts): one that it lacks (the host gives no
+        // image of it) is black, with the components it had in the first view, so that the planes after it keep
+        // their parts and channels (#680: it was skipped, and the next plane was written into its part, past the end
+        // of its buffer if the part had more channels, and the last part was not written); one that has other
+        // components fails the render. A plane that the view of the render lacks is black in the output too, as in
+        // the single-part path. When the render is aborted, it returns the planes fetched so far: the caller checks
+        // abort().
+        const auto fetchViewPlanes = [&](int view, const OfxRectI& viewWindow, InputImagesHolder* dataHolder, const vector<PlaneLayout>* firstViewLayouts) {
+            vector<ImageData> datas;
+            const std::list<string> planesToFetch = firstViewLayouts ? planeNames(*firstViewLayouts) : args.planes;
+            for (std::list<string>::const_iterator plane = planesToFetch.begin(); plane != planesToFetch.end(); ++plane) {
+                const Image* srcImg = nullptr; // owned by dataHolder, no need to delete
+                ImageData data {};
+                data.plane = *plane;
+                fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view, args.renderView, time, viewWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
+                if (!data.srcPixelData) {
+                    if (abort()) { // (no image because the host is aborting the render)
+                        return datas;
+                    }
+                    if ((view == args.renderView) && _outputClip && _outputClip->isConnected()) {
+                        std::unique_ptr<Image> dstImg(_outputClip->fetchImagePlane(time, args.renderView, plane->c_str()));
+                        if (!dstImg.get()) {
+                            if (abort()) {
+                                return datas;
+                            }
+                            persistentErrorAndThrow(*this, "Output image could not be fetched");
+                        }
+                        fillBlack(*this, args.renderWindow, args.renderScale, dstImg.get());
+                    }
+                    if (!firstViewLayouts) {
+                        continue;
+                    }
+                    const PlaneLayout& layout = (*firstViewLayouts)[datas.size()];
+                    data.pixelComponents = layout.components;
+                    data.pixelComponentsCount = layout.componentCount;
+                    data.bounds = viewWindow;
+                    data.rowBytes = packedRowBytes(viewWindow, data.pixelComponentsCount);
+                    data.srcPixelData = allocatePacked(dataHolder, viewWindow, data.rowBytes);
+                    std::memset(data.srcPixelData, 0, (size_t)(viewWindow.y2 - viewWindow.y1) * (size_t)data.rowBytes);
+                } else if (firstViewLayouts && (data.pixelComponentsCount != (*firstViewLayouts)[datas.size()].componentCount)) {
+                    stringstream ss;
+                    ss << "The layer " << planeLabel(*plane, _inputClip->getPixelComponentCount()) << " of the view " << viewNames.at(view) << " has " << data.pixelComponentsCount
+                       << " channels, and " << (*firstViewLayouts)[datas.size()].componentCount << " in the view " << viewNames.begin()->second;
+                    persistentErrorAndThrow(*this, ss.str());
+                }
+                assert(data.pixelComponentsCount != 0 && data.pixelComponents != ePixelComponentNone);
+                datas.push_back(data);
+            }
+
+            return datas;
+        };
+
         if ((partsSplit == eLayerViewsSplitViews) && (args.planes.size() == 1)) {
             /*
                Splitting views but only a single layer per view is equivalent to split views/layers: code path is shorter in later case
@@ -1261,34 +1350,18 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
             int nChannels = 0;
             InputImagesHolder dataHolder; // owns all srcImg and the temporary buffers
             std::list<ImageData> planesData;
-
-            // The list of actual planes that could be fetched
-            std::list<string> actualPlanes;
+            vector<PlaneLayout> layouts; // (the planes of the first view)
 
             for (map<int, string>::const_iterator view = viewNames.begin(); view != viewNames.end(); ++view) {
-                const OfxRectI& viewWindow = viewWindows.at(view->first);
-                // The first view determines the planes that could be fetched. Other views just attempt to fetch the exact same planes.
-                const std::list<string>* planesToFetch = 0;
-                if (view == viewNames.begin()) {
-                    planesToFetch = &args.planes;
-                } else {
-                    planesToFetch = &actualPlanes;
+                const bool firstView = (view == viewNames.begin());
+                const vector<ImageData> datas = fetchViewPlanes(view->first, viewWindows.at(view->first), &dataHolder, firstView ? nullptr : &layouts);
+                if (abort()) { // not an error: the host is aborting the render
+                    return;
                 }
-
-                for (std::list<string>::const_iterator plane = planesToFetch->begin(); plane != planesToFetch->end(); ++plane) {
-                    const Image* srcImg; // owned by dataHolder, no need to delete
-                    ImageData data;
-                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, viewWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
-                    if (!data.srcPixelData) {
-                        continue;
-                    }
-
-                    if (view == viewNames.begin()) {
-                        actualPlanes.push_back(*plane);
-                    }
-
-                    assert(data.pixelComponentsCount != 0 && data.pixelComponents != ePixelComponentNone);
-
+                if (firstView) {
+                    layouts = planeLayouts(datas);
+                }
+                for (const ImageData& data : datas) {
                     planesData.push_back(data);
                     int dstNComps = doAnyPacking ? packingMapping.size() : data.pixelComponentsCount;
                     nChannels += dstNComps;
@@ -1343,7 +1416,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
             for (map<int, string>::const_iterator view = viewNames.begin(); view != viewNames.end(); ++view) {
                 allViewsWindows[view->first] = allViewsWindow;
             }
-            beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, actualPlanes, packingRequired, packingMapping, allViewsWindows);
+            beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, planeNames(layouts), packingRequired, packingMapping, allViewsWindows);
             encodePart(encodeData.getData(), filename, tmpMemPtr, nChannels, 0, tmpRowBytes);
 
             break;
@@ -1352,38 +1425,23 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
             /*
                Write each view into a single part but aggregate all layers for each view
              */
-            // The list of actual planes that could be fetched
-            std::list<string> actualPlanes;
-
+            vector<PlaneLayout> layouts; // (the planes of the first view)
             int partIndex = 0;
             for (map<int, string>::const_iterator view = viewNames.begin(); view != viewNames.end(); ++view) {
                 const OfxRectI& viewWindow = viewWindows.at(view->first);
-                // The first view determines the planes that could be fetched. Other views just attempt to fetch the exact same planes.
-                const std::list<string>* planesToFetch = 0;
-                if (view == viewNames.begin()) {
-                    planesToFetch = &args.planes;
-                } else {
-                    planesToFetch = &actualPlanes;
-                }
-
                 int nChannels = 0;
                 InputImagesHolder dataHolder; // owns all srcImg and the temporary buffers
 
+                const bool firstView = (view == viewNames.begin());
+                const vector<ImageData> datas = fetchViewPlanes(view->first, viewWindow, &dataHolder, firstView ? nullptr : &layouts);
+                if (abort()) { // not an error: the host is aborting the render
+                    return;
+                }
+                if (firstView) {
+                    layouts = planeLayouts(datas);
+                }
                 std::list<ImageData> planesData;
-                for (std::list<string>::const_iterator plane = planesToFetch->begin(); plane != planesToFetch->end(); ++plane) {
-                    const Image* srcImg; // owned by dataHolder, no need to delete
-                    ImageData data;
-                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, viewWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
-                    if (!data.srcPixelData) {
-                        continue;
-                    }
-
-                    if (view == viewNames.begin()) {
-                        actualPlanes.push_back(*plane);
-                    }
-
-                    assert(data.pixelComponentsCount != 0 && data.pixelComponents != ePixelComponentNone);
-
+                for (const ImageData& data : datas) {
                     planesData.push_back(data);
 
                     int dstNComps = doAnyPacking ? packingMapping.size() : data.pixelComponentsCount;
@@ -1430,11 +1488,11 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                     interleaveIndex += dstNComps;
                 }
 
-                if (view == viewNames.begin()) {
-                    if (abort()) { // don't write over the file if the render was aborted
-                        return;
-                    }
-                    beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, actualPlanes, packingRequired, packingMapping, viewWindows);
+                if (abort()) { // don't write over the file if the render was aborted
+                    return;
+                }
+                if (firstView) {
+                    beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, planeNames(layouts), packingRequired, packingMapping, viewWindows);
                 }
 
                 encodePart(encodeData.getData(), filename, tmpMemPtr, nChannels, partIndex, tmpRowBytes);
@@ -1448,43 +1506,26 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
             /*
                Write each layer of each view in an independent part
              */
-            // The list of actual planes that could be fetched
-            std::list<string> actualPlanes;
-
+            vector<PlaneLayout> layouts; // (the planes of the first view)
+            // (part viewIndex * layouts.size() + planeIndex, in the order of beginEncodeParts())
             int partIndex = 0;
             for (map<int, string>::const_iterator view = viewNames.begin(); view != viewNames.end(); ++view) {
                 const OfxRectI& viewWindow = viewWindows.at(view->first);
                 InputImagesHolder dataHolder; // owns all srcImg and the temporary buffers
-                vector<ImageData> datas;
+                const bool firstView = (view == viewNames.begin());
+                const vector<ImageData> datas = fetchViewPlanes(view->first, viewWindow, &dataHolder, firstView ? nullptr : &layouts);
 
-                // The first view determines the planes that could be fetched. Other views just attempt to fetch the exact same planes.
-                const std::list<string>* planesToFetch = 0;
-                if (view == viewNames.begin()) {
-                    planesToFetch = &args.planes;
-                } else {
-                    planesToFetch = &actualPlanes;
+                if (abort()) { // don't write over the file if the render was aborted
+                    return;
                 }
-
-                for (std::list<string>::const_iterator plane = planesToFetch->begin(); plane != planesToFetch->end(); ++plane) {
-                    const Image* srcImg; // owned by dataHolder, no need to delete
-                    ImageData data;
-                    fetchPlaneConvertAndCopy(*plane, /*failIfNoSrcImg=*/false, view->first, args.renderView, time, viewWindow, args.renderScale, args.fieldToRender, pluginExpectedPremult, userPremult, isOCIOIdentity, doAnyPacking, packingContiguous, packingMapping, alphaOK, &dataHolder, &data.bounds, &srcImg, &data.srcPixelData, &data.rowBytes, &data.pixelComponents, &data.pixelComponentsCount);
-                    if (!data.srcPixelData) {
-                        continue;
-                    }
-                    datas.push_back(data);
-                    if (view == viewNames.begin()) {
-                        actualPlanes.push_back(*plane);
-                    }
-                } // for each plane
-
-                if (view == viewNames.begin()) {
-                    if (abort()) { // don't write over the file if the render was aborted
+                if (firstView) {
+                    layouts = planeLayouts(datas);
+                    beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, planeNames(layouts), packingRequired, packingMapping, viewWindows);
+                }
+                for (vector<ImageData>::const_iterator it = datas.begin(); it != datas.end(); ++it) {
+                    if (abort()) {
                         return;
                     }
-                    beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, actualPlanes, packingRequired, packingMapping, viewWindows);
-                }
-                for (vector<ImageData>::iterator it = datas.begin(); it != datas.end(); ++it) {
                     encodePart(encodeData.getData(), filename, it->srcPixelData, it->pixelComponentsCount, partIndex, it->rowBytes);
                     ++partIndex;
                 }

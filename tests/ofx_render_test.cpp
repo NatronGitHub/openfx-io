@@ -3248,6 +3248,8 @@ public:
 
     // the source clip, e.g. to change its premultiplication or frame rate before instanceChanged(kOfxTypeClip, ...)
     Clip& source() { return *_src; }
+    // the output clip (not connected unless a test connects it), or nullptr
+    Clip* output() { return _ctx.clips.count(kOfxImageEffectOutputClipName) ? _ctx.clips[kOfxImageEffectOutputClipName] : nullptr; }
 
     // kOfxPropIsInteractive in the next begin() and end() (default 0)
     void setInteractive(bool interactive) { _interactive = interactive; }
@@ -4354,7 +4356,10 @@ static bool paramIsEnabled(WriterSession& s, const char* name)
 //   layer.view.channel with Standard Layer Names; Hero View right (no view name, first in multiView); Truncate Channel
 //   Names (31 bytes, and the names that become the same are refused); First Part Layer depth with Split Views,Layers,
 //   and rgba with a third layer (the others in alphanumeric order); where Hero View, Standard Layer Names and First
-//   Part Layer are shown.
+//   Part Layer are shown;
+// - a layer that the second view lacks (#680), with each Parts option: black in its part or channels, the other
+//   layers in theirs; a layer that the rendered view lacks is black in the writer's output; a layer that the second
+//   view has with other channels fails the render.
 int testWriteOIIOEXRFeatures(const std::string& outFile)
 {
     std::printf("==== WriteOIIO: custom tiles, ACES container, autocrop, EXR channel names (issue #619) ====\n");
@@ -4682,6 +4687,155 @@ int testWriteOIIOEXRFeatures(const std::string& outFile)
         if (c.parts == 0) std::sort(expected[0].begin(), expected[0].end());
         for (size_t i = 0; i < multiView.size(); ++i) got += (i ? "," : ", multiView ") + multiView[i];
         check((channels == expected) && (partViews == c.partViews) && (multiView == c.multiView), std::string(c.label) + ": " + got);
+    }
+    // #680: a plane that the second view lacks (the host gives no image of it) is black in its part, or in its
+    // channels, with Parts Split Views,Layers, Split Views and Single Part, and the other planes keep their parts and
+    // channels. With Split Views,Layers, the plane after it was written into its part (a 1-channel depth into the
+    // 4-channel part of the colour), and the last part was not written.
+    {
+        // the values of the colour and depth planes of each view: left 0.25 and 0.75, right 0.5 and 1
+        const auto fill = [W, H](Clip& c, int nComps, float value) {
+            float* px = reinterpret_cast<float*>(c.buffer.data());
+            std::fill(px, px + (size_t)W * H * nComps, value);
+        };
+        for (int parts : { 2, 1, 0 }) {
+            for (bool colourMissing : { false, true }) {
+                const std::string label = std::string(parts == 2 ? "Split Views,Layers" : (parts == 1 ? "Split Views" : "Single Part")) + ", the right view without its "
+                    + (colourMissing ? "colour" : "depth") + " layer";
+                const std::string file = outFile + ".i680.exr";
+                const ScopedRemove removeFile { file };
+                WriterParams wp;
+                wp.ints.emplace_back("partSplitting", parts);
+                WriterSession s;
+                if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+                setupClipImage(&s.source(), W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                setupClipImage(&view1, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                fill(s.source(), 4, 0.25f);
+                fill(view1, 4, 0.5f);
+                s.source().views[1] = &view1;
+                for (int v = 0; v < 2; ++v) {
+                    Clip& d = depth[v];
+                    setupClipImage(&d, W, H, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+                    for (PropSet* p : { &d.image, &d.props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, depthPlane.c_str());
+                    fill(d, 1, v ? 1.f : 0.75f);
+                }
+                s.source().planes = { { depthPlane, &depth[0] } };
+                if (colourMissing) {
+                    view1.planes = { { depthPlane, &depth[1] }, { kFnOfxImagePlaneColour, nullptr } };
+                } else {
+                    view1.planes = { { depthPlane, nullptr } };
+                }
+                (void)s.clipPreferences();
+                const std::string error = render(s, { kFnOfxImagePlaneColour, depthPlane }, 2);
+                auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
+                if (!in) { check(false, label + ": the file " + error); continue; }
+                // every channel of every part: its name (with the part's view, if any) and whether all its pixels
+                // have the value of its view and layer (0 for the missing layer of the right view)
+                std::string got;
+                bool values = true;
+                int nParts = 0;
+                for (; in->seek_subimage(nParts, 0); ++nParts) {
+                    const OIIO::ImageSpec spec = in->spec();
+                    const std::string partView = spec.get_string_attribute("view");
+                    std::vector<float> px((size_t)spec.width * spec.height * spec.nchannels);
+                    if (!in->read_image(nParts, 0, 0, spec.nchannels, OIIO::TypeDesc::FLOAT, px.data())) { values = false; continue; }
+                    got += (nParts ? " | " : "") + partView + ":";
+                    for (int ch = 0; ch < spec.nchannels; ++ch) {
+                        const std::string& name = spec.channelnames[ch];
+                        got += " " + name;
+                        const bool right = (partView == "right") || (name.compare(0, 6, "right.") == 0);
+                        const bool isDepth = (name.find("depth.") != std::string::npos);
+                        const bool missing = right && (isDepth != colourMissing);
+                        const float v = missing ? 0.f : (isDepth ? (right ? 1.f : 0.75f) : (right ? 0.5f : 0.25f));
+                        for (size_t i = ch; i < px.size(); i += spec.nchannels) {
+                            if (px[i] != v) {
+                                if (values) std::printf("  %s: part %d channel %s: %g, expected %g\n", label.c_str(), nParts, name.c_str(), px[i], v);
+                                values = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                const char* expected = (parts == 2) ? "left: R G B A | left: depth.Z | right: R G B A | right: depth.Z"
+                                                    : (parts == 1 ? "left: R G B A depth.Z | right: R G B A depth.Z"
+                                                                  : ": R G B A depth.Z right.R right.G right.B right.A right.depth.Z");
+                check(got == expected, label + ": the parts and channels (" + got + ")");
+                check(values, label + ": the pixels of each layer, 0 for the missing one");
+            }
+        }
+        // the output (the writer passes its input through) of the view that it renders: a layer that this view lacks
+        // is black, as in the single-layer path, and the other is its input. (With Views "All", the render of view 0
+        // writes every view: here, the left view lacks its depth layer.) With Split Views,Layers.
+        {
+            const std::string file = outFile + ".i680out.exr";
+            const ScopedRemove removeFile { file };
+            WriterParams wp;
+            wp.ints.emplace_back("partSplitting", 2);
+            WriterSession s;
+            Clip outDepth;
+            if (!s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO") && s.output()) {
+                setupClipImage(&s.source(), W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                setupClipImage(&view1, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                fill(s.source(), 4, 0.25f);
+                fill(view1, 4, 0.5f);
+                s.source().views[1] = &view1;
+                setupClipImage(&depth[1], W, H, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+                for (PropSet* p : { &depth[1].image, &depth[1].props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, depthPlane.c_str());
+                fill(depth[1], 1, 1.f);
+                s.source().planes = { { depthPlane, nullptr } };
+                view1.planes = { { depthPlane, &depth[1] } };
+                Clip& out = *s.output();
+                out.connected = true;
+                setupClipImage(&out, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                fill(out, 4, 9.f); // (unwritten)
+                outDepth.name = out.name;
+                outDepth.connected = true;
+                setupClipImage(&outDepth, W, H, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+                for (PropSet* p : { &outDepth.image, &outDepth.props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, depthPlane.c_str());
+                fill(outDepth, 1, 9.f);
+                out.planes = { { depthPlane, &outDepth } };
+                (void)s.clipPreferences();
+                const std::string error = render(s, { kFnOfxImagePlaneColour, depthPlane }, 2);
+                const float* colour = reinterpret_cast<const float*>(out.buffer.data());
+                const float* black = reinterpret_cast<const float*>(outDepth.buffer.data());
+                check(error.empty(), "Split Views,Layers, the left view without its depth layer: the render " + (error.empty() ? std::string("succeeds") : error));
+                check(std::all_of(colour, colour + (size_t)W * H * 4, [](float v) { return v == 0.25f; }),
+                      "the output of the left view's colour layer is its input (" + std::to_string(colour[0]) + ", expected 0.25)");
+                check(std::all_of(black, black + (size_t)W * H, [](float v) { return v == 0.f; }),
+                      "the output of the left view's missing depth layer is black (" + std::to_string(black[0]) + ")");
+                out.connected = false;
+                setupClipImage(&out, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+                out.planes.clear();
+            } else {
+                ++failures;
+            }
+        }
+        // a layer that the right view has with other channels than the left one (RGB, not RGBA): the render fails,
+        // with each Parts option (the parts and channels were declared from the left view)
+        for (int parts : { 2, 1, 0 }) {
+            const std::string file = outFile + ".i680comps.exr";
+            const ScopedRemove removeFile { file };
+            WriterParams wp;
+            wp.ints.emplace_back("partSplitting", parts);
+            WriterSession s;
+            if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+            setupClipImage(&s.source(), W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+            setupClipImage(&view1, W, H, kOfxImageComponentRGB, kOfxBitDepthFloat, false);
+            s.source().views[1] = &view1;
+            for (int v = 0; v < 2; ++v) {
+                Clip& d = depth[v];
+                setupClipImage(&d, W, H, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+                for (PropSet* p : { &d.image, &d.props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, depthPlane.c_str());
+            }
+            s.source().planes = { { depthPlane, &depth[0] } };
+            view1.planes = { { depthPlane, &depth[1] } };
+            (void)s.clipPreferences();
+            const std::string error = render(s, { kFnOfxImagePlaneColour, depthPlane }, 2);
+            check(error.find("of the view right has 3 channels, and 4 in the view left") != std::string::npos, "Parts " + std::to_string(parts) + ", the right view's colour layer RGB, the left one RGBA: the render fails (" + error + ")");
+        }
+        view1.planes.clear();
+        // (the next tests use an RGBA right view)
+        setupClipImage(&view1, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
     }
     {
         // two channels that become the same name
