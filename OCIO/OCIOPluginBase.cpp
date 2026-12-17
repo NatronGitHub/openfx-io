@@ -19,7 +19,9 @@
 
 #include "OCIOPluginBase.h"
 
+#include <algorithm> // std::max, std::min
 #include <cstdio> // printf
+#include <cstring> // std::memcpy
 #include <memory> // std::unique_ptr
 
 #include "IOUtility.h"
@@ -49,7 +51,8 @@ NAMESPACE_OFX_IO_ENTER
 
 OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle,
                                bool maskMix,
-                               MaskClampEnum maskClamp)
+                               MaskClampEnum maskClamp,
+                               OCIOAlphaEnum alpha)
     : ImageEffect(handle)
     , _dstClip(nullptr)
     , _srcClip(nullptr)
@@ -58,17 +61,19 @@ OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle,
     , _maskApply(nullptr)
     , _maskInvert(nullptr)
     , _maskClamp(maskClamp)
+    , _alpha(alpha)
     , _premult(fetchBooleanParam(kParamPremult))
     , _premultSet(fetchBooleanParam(kParamPremultSet))
     , _premultChannel(fetchChoiceParam(kParamPremultChannel))
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
-    , _enableGPU(fetchBooleanParam(kParamEnableGPU))
+    // (eAlphaKept: the plug-in has no OpenGL render, and no enableGPU param)
+    , _enableGPU((alpha == OCIOAlphaEnum::eAlphaProcessed) ? fetchBooleanParam(kParamEnableGPU) : nullptr)
     , _openGLContextData(nullptr)
 #endif
 {
     assert(_premult && _premultSet && _premultChannel);
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
-    assert(_enableGPU);
+    assert(_enableGPU || (alpha == OCIOAlphaEnum::eAlphaKept));
 #endif
     _dstClip = fetchClip(kOfxImageEffectOutputClipName);
     assert(_dstClip && (!_dstClip->isConnected() || _dstClip->getPixelComponents() == ePixelComponentRGBA || _dstClip->getPixelComponents() == ePixelComponentRGB));
@@ -85,6 +90,34 @@ OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle,
 }
 
 OCIOPluginBase::~OCIOPluginBase() { }
+
+// Copies the alpha of the float RGBA image src to the float RGBA image dst over window (in dst's bounds), bit for bit
+// (memcpy: a NaN keeps its bits); 0 where src has no pixel (outside its bounds, as copyPixels() renders it). One
+// address per row and image (the pixels of a row are contiguous, whatever the sign of the row bytes).
+static void
+copyAlpha(const Image& src,
+          Image& dst,
+          const OfxRectI& window)
+{
+    const OfxRectI& sb = src.getBounds();
+    const int sx1 = std::max(window.x1, sb.x1);
+    const int sx2 = std::min(window.x2, sb.x2);
+    for (int y = window.y1; y < window.y2; ++y) {
+        float* d = static_cast<float*>(dst.getPixelAddress(window.x1, y));
+        if (!d) {
+            continue;
+        }
+        const bool srcRow = (sb.y1 <= y) && (y < sb.y2) && (sx1 < sx2);
+        const float* s = srcRow ? static_cast<const float*>(src.getPixelAddress(sx1, y)) : nullptr;
+        for (int x = window.x1; x < window.x2; ++x, d += 4) {
+            if (s && (sx1 <= x) && (x < sx2)) {
+                std::memcpy(&d[3], &s[4 * (x - sx1) + 3], sizeof(float));
+            } else {
+                d[3] = 0.f;
+            }
+        }
+    }
+}
 
 static std::string
 imageDescription(BitDepthEnum bitDepth,
@@ -267,6 +300,9 @@ OCIOPluginBase::paramEffectsOpenGLAndTileSupport(const std::string& paramName)
 void
 OCIOPluginBase::setSupportsOpenGLAndTileInfo()
 {
+    if (!_enableGPU) {
+        return; // (eAlphaKept: no OpenGL render, the descriptor's tiles)
+    }
     // (an animated (Un)premult may be checked at another time: the CPU renders then, as for Mix and Apply Mask)
     setSupportsOpenGLAndTileInfo_internal(_premult->getValue() || (_premult->getNumKeys() > 0), _enableGPU->getValue(), maskMixActive(std::nullopt, /*keyed=*/true));
 }
@@ -274,6 +310,9 @@ OCIOPluginBase::setSupportsOpenGLAndTileInfo()
 void
 OCIOPluginBase::setSupportsOpenGLAndTileInfoAtTime(double time)
 {
+    if (!_enableGPU) {
+        return; // (eAlphaKept: no OpenGL render, the descriptor's tiles)
+    }
     setSupportsOpenGLAndTileInfo_internal(_premult->getValueAtTime(time) || (_premult->getNumKeys() > 0), _enableGPU->getValueAtTime(time), maskMixActive(time, /*keyed=*/true));
 }
 
@@ -497,6 +536,7 @@ OCIOPluginBase::apply(double time,
     processor.setDstImg(pixelData, bounds, pixelComponents, pixelComponentCount, eBitDepthFloat, rowBytes);
 
     processor.setProcessor(proc);
+    processor.setKeepAlpha(_alpha == OCIOAlphaEnum::eAlphaKept);
 
     // set the render window
     processor.setRenderWindow(renderWindow, renderScale);
@@ -571,6 +611,10 @@ OCIOPluginBase::contextDetached(void* contextData)
 void
 OCIOPluginBase::renderGPU(const RenderArguments& args)
 {
+    if (_alpha == OCIOAlphaEnum::eAlphaKept) {
+        // (the descriptor never claims OpenGL support: a host that calls it anyway; first, with no side effect)
+        persistentErrorAndThrow(*this, "This plug-in has no GPU render.");
+    }
     std::unique_ptr<Texture> srcImg(_srcClip->loadTexture(args.time));
     if (!srcImg.get()) {
         throwSuiteStatusException(kOfxStatFailed);
@@ -716,6 +760,12 @@ OCIOPluginBase::render(const RenderArguments& args)
 
     // copy the color-converted window, and apply the mask and the mix (if the plug-in has them)
     copyPixelData(false, premult, _mix ? srcImg.get() : nullptr, args.time, args.renderWindow, args.renderScale, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, bitDepth, tmpRowBytes, dstPixelData, dstImgBounds, dstPixelComponents, dstPixelComponentCount, dstPixelDepth, dstRowBytes);
+
+    if ((_alpha == OCIOAlphaEnum::eAlphaKept) && (dstPixelComponents == ePixelComponentRGBA)) {
+        // the source's alpha, bit for bit: the mix and the (un)premultiplication may round it, and the mix makes a NaN
+        // alpha 0 (ofxsMixValue). (The images are float RGBA: checkRenderImages().)
+        copyAlpha(*srcImg, *dstImg, args.renderWindow);
+    }
 } // OCIOPluginBase::render
 
 NAMESPACE_OFX_IO_EXIT

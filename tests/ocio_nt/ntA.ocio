@@ -1,0 +1,29 @@
+ocio_profile_version: 2.1
+search_path: "."
+strictparsing: true
+roles: {default: lin, reference: lin, scene_linear: lin, data: raw}
+displays:
+  d1:
+    - !<View> {name: v1, colorspace: lin}
+active_displays: []
+active_views: []
+colorspaces:
+  - !<ColorSpace> {name: lin, family: a, bitdepth: 32f}
+  - !<ColorSpace> {name: raw, family: a, bitdepth: 32f, isdata: true}
+  - !<ColorSpace> {name: ctxcs, family: a, bitdepth: 32f, from_scene_reference: !<FileTransform> {src: "${SHOT}.cube", interpolation: linear}}
+
+environment: {SHOT: a}
+inactive_colorspaces: [inactive_nt]
+named_transforms:
+  - !<NamedTransform> {name: zeta_fwd, family: Fam1, categories: [foo], transform: !<ExponentTransform> {value: [2, 2, 2, 1]}}
+  - !<NamedTransform> {name: alpha_inv, family: Fam1, inverse_transform: !<ExponentTransform> {value: [2, 2, 2, 1]}}
+  - !<NamedTransform> {name: both, family: Fam2/Sub, transform: !<MatrixTransform> {matrix: [2,0,0,0, 0,2,0,0, 0,0,2,0, 0,0,0,1]}, inverse_transform: !<MatrixTransform> {matrix: [0.25,0,0,0, 0,0.25,0,0, 0,0,0.25,0, 0,0,0,1]}}
+  - !<NamedTransform> {name: nofam, transform: !<MatrixTransform> {offset: [0.1, 0.1, 0.1, 0]}}
+  - !<NamedTransform> {name: inactive_nt, family: Fam1, transform: !<MatrixTransform> {offset: [0.2, 0.2, 0.2, 0]}}
+  - !<NamedTransform> {name: aliased, aliases: [al_one, al_two], family: Fam1, transform: !<MatrixTransform> {matrix: [3,0,0,0, 0,3,0,0, 0,0,3,0, 0,0,0,1]}}
+  - !<NamedTransform> {name: slash_alias, aliases: [x/y], family: F, transform: !<MatrixTransform> {matrix: [4,0,0,0, 0,4,0,0, 0,0,4,0, 0,0,0,1]}}
+  - !<NamedTransform> {name: ctx_nt, family: Ctx, transform: !<FileTransform> {src: "${SHOT}.cube", interpolation: linear}}
+  - !<NamedTransform> {name: noop, family: Fam1, transform: !<MatrixTransform> {}}
+  - !<NamedTransform> {name: missfile, family: Bad, transform: !<FileTransform> {src: nosuch.cube}}
+  - !<NamedTransform> {name: missfwd_okinv, family: Bad, transform: !<FileTransform> {src: nosuch.cube}, inverse_transform: !<MatrixTransform> {matrix: [0.5,0,0,0, 0,0.5,0,0, 0,0,0.5,0, 0,0,0,1]}}
+  - !<NamedTransform> {name: mixer, family: Fam2, transform: !<MatrixTransform> {matrix: [0,1,0,0, 0,0,1,0, 1,0,0,0, 0,0,0,1]}}

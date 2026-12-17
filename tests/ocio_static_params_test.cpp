@@ -1,6 +1,9 @@
 /*
  * ocio_static_params_test — the colorspace params of GenericOCIO (IOSupport/GenericOCIO.cpp) and the like don't
- * animate (#544), in OCIOColorSpace, OCIODisplay, OCIOLookTransform, ReadOIIO, WriteOIIO, ReadFFmpeg and WriteFFmpeg.
+ * animate (#544), in OCIOColorSpace, OCIODisplay, OCIOLookTransform, ReadOIIO, WriteOIIO, ReadFFmpeg and WriteFFmpeg;
+ * and OCIONamedTransform's named transform string param (its descriptor, and an expression that the plug-in doesn't
+ * rewrite, on an edit of the string param or of its menu, nor fill when its value is empty and the user changes the
+ * config file).
  *
  * The colorspace string params (ocioInputSpace, ocioOutputSpace) are rendered and saved; the choice params
  * (ocioInputSpaceIndex, ocioOutputSpaceIndex) are their menus, which are not saved. Checks:
@@ -67,6 +70,8 @@ const char* const kViewChoice = "viewIndex";
 const char* const kGain = "gain";
 const char* const kLookChoice = "lookChoice";
 const char* const kLookCombination = "lookCombination";
+const char* const kNamedTransform = "namedTransform";
+const char* const kNamedTransformChoice = "namedTransformIndex";
 
 const int W = 4;
 const int H = 2;
@@ -602,7 +607,9 @@ newInstance(Plug& plug,
     for (const auto& kv : restored.choiceKeys) {
         gAnim[P(kv.first.c_str())].i = kv.second;
     }
-    gAnim[P(kIS)].expr = restored.inputExpr;
+    if (restored.inputExpr) {
+        gAnim[P(kIS)].expr = restored.inputExpr;
+    }
     for (size_t i = 0; i < restored.ints.size(); ++i) {
         setOverrideInt(&plug.ctx, restored.ints[i].first.c_str(), restored.ints[i].second);
     }
@@ -664,6 +671,7 @@ Plug gWriter = { "fr.inria.openfx.WriteOIIO", kOfxImageEffectContextWriter };
 Plug gReader = { "fr.inria.openfx.ReadOIIO", kOfxImageEffectContextReader };
 Plug gFFmpegWriter = { "fr.inria.openfx.WriteFFmpeg", kOfxImageEffectContextWriter };
 Plug gFFmpegReader = { "fr.inria.openfx.ReadFFmpeg", kOfxImageEffectContextReader };
+Plug gNamedTransform = { "fr.inria.openfx.OCIONamedTransform", kOfxImageEffectContextFilter };
 std::string gTmpDir;
 
 // ------------------------------------------------------------------ the tests (menu entries: x1=0 ... x4=3)
@@ -671,8 +679,8 @@ void
 testDescriptors()
 {
     std::printf("==== The descriptors: these params don't animate ====\n");
-    const char* const names[] = { kIS, kIC, kOS, kOC, kConfigFile, "key1", "value1", "key2", "value2", "key3", "value3", "key4", "value4", kDisplay, kDisplayChoice, kView, kViewChoice, kLookChoice, kLookCombination };
-    Plug* const plugs[] = { &gColorSpace, &gDisplay, &gLook, &gWriter, &gReader, &gFFmpegWriter, &gFFmpegReader };
+    const char* const names[] = { kIS, kIC, kOS, kOC, kConfigFile, "key1", "value1", "key2", "value2", "key3", "value3", "key4", "value4", kDisplay, kDisplayChoice, kView, kViewChoice, kLookChoice, kLookCombination, kNamedTransform, kNamedTransformChoice };
+    Plug* const plugs[] = { &gColorSpace, &gDisplay, &gLook, &gWriter, &gReader, &gFFmpegWriter, &gFFmpegReader, &gNamedTransform };
     for (Plug* plug : plugs) {
         int n = 0;
         for (const char* name : names) {
@@ -789,6 +797,63 @@ testExpression()
     // the string gets the menu's colorspace at that time
     checkAnim(kIS, "=2");
     gAnim[P(kIC)].iexpr = nullptr;
+}
+
+void
+testNamedTransform()
+{
+    // (as GenericOCIO: the plug-in doesn't set a string param that has an expression or a link)
+    std::printf("==== OCIONamedTransform: a name with an expression is not rewritten ====\n");
+    const std::string config = gTmpDir + "/nt.ocio";
+    {
+        FILE* f = std::fopen(config.c_str(), "w");
+        check(f != nullptr, "write %s", config.c_str());
+        if (!f) {
+            return;
+        }
+        std::fputs("ocio_profile_version: 2.1\n"
+                   "roles: {default: lin, reference: lin, scene_linear: lin, data: lin}\n"
+                   "displays:\n"
+                   "  d1:\n"
+                   "    - !<View> {name: v1, colorspace: lin}\n"
+                   "colorspaces:\n"
+                   "  - !<ColorSpace> {name: lin, bitdepth: 32f}\n"
+                   "named_transforms:\n"
+                   "  - !<NamedTransform> {name: nt_x2, aliases: [two], transform: !<MatrixTransform> {matrix: [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1]}}\n"
+                   "  - !<NamedTransform> {name: nt_x3, transform: !<MatrixTransform> {matrix: [3, 0, 0, 0, 0, 3, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1]}}\n",
+                   f);
+        std::fclose(f);
+    }
+    Restored restored;
+    restored.strings = { { kConfigFile, config }, { kNamedTransform, "nt_x3" } };
+    newInstance(gNamedTransform, restored);
+    checkString(kNamedTransform, "nt_x3");
+    checkRender(0., 3, 1);
+    // the expression (restored after createInstance) gives an alias in another case before t = 5, then nt_x3
+    gAnim[P(kNamedTransform)].expr = [](double t) { return std::string(t < 5. ? "TWO" : "nt_x3"); };
+    gCurrentTime = 2.;
+    userAction(kNamedTransform);
+    ParamRec* r = P(kNamedTransform);
+    check(paramString(r) == std::string("nt_x3"), "the plug-in doesn't set the string param that has an expression (\"%s\")", paramString(r));
+    checkRender(2., 2, 1);
+    checkRender(7., 3, 1);
+    // (at t = 7, the expression gives nt_x3; the menu's nt_x2 would set the string param)
+    gCurrentTime = 7.;
+    userSet(kNamedTransformChoice, 0);
+    check(paramString(r) == std::string("nt_x3"), "a menu edit doesn't set the string param that has an expression (\"%s\")", paramString(r));
+    checkRender(7., 3, 1);
+    // an expression that gives an empty name before t = 5: the user's change of the config file doesn't fill it with
+    // the first named transform (selectFirstIfEmpty() is skipped for a string param with an expression)
+    const std::string config2 = gTmpDir + "/nt2.ocio";
+    std::error_code ec;
+    std::filesystem::copy_file(config, config2, std::filesystem::copy_options::overwrite_existing, ec);
+    check(!ec, "write %s", config2.c_str());
+    gAnim[r].expr = [](double t) { return std::string(t < 5. ? "" : "nt_x3"); };
+    gCurrentTime = 2.;
+    userSetString(kConfigFile, config2);
+    check(paramString(r) == std::string("nt_x3"), "a config file edit doesn't fill the string param that has an expression with an empty value (\"%s\")", paramString(r));
+    checkRender(7., 3, 1);
+    gAnim[r].expr = nullptr;
 }
 
 int gDeleteAllKeysRefused = 0; // the calls of refuseDeleteAllKeys() on a param that has keys
@@ -988,7 +1053,7 @@ main(int, char**)
     }
     std::printf("Natron: %s\n", natron ? "yes" : "no");
     installParamSuite();
-    Plug* const plugs[] = { &gColorSpace, &gDisplay, &gLook, &gWriter, &gReader, &gFFmpegWriter, &gFFmpegReader };
+    Plug* const plugs[] = { &gColorSpace, &gDisplay, &gLook, &gWriter, &gReader, &gFFmpegWriter, &gFFmpegReader, &gNamedTransform };
     for (Plug* plug : plugs) {
         load(*plug);
     }
@@ -1011,6 +1076,7 @@ main(int, char**)
     testProjectLoad();
     testSwap();
     testExpression();
+    testNamedTransform();
     testDisplay();
     testLook();
     testDeleteAllKeysRefused();

@@ -167,6 +167,9 @@ test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: con
 test-ocio-processor-cache-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-ocio-v2 # OCIO 2 features (tests/v2.ocio): OCIODisplay's View menu follows the viewing rules, a view transform renders, named transforms in OCIOColorSpace's menus; the Display menu follows a new config (#354)
 test-ocio-v2-cascading # the same program, in a host with cascading menus: the named transforms' entries are family/name (#354)
+test-ocio-named-transform # OCIONamedTransform (tests/ocio_nt): menu, renders, name lookup, errors, context, mask/mix/premult, alpha kept bit for bit, config changes and loaded projects
+test-ocio-named-transform-not-natron # the same in a host that is not Natron, without cascading menus
+test-ocio-named-transform-builtin # OCIONamedTransform with a built-in OCIO config (OpenColorIO 2.4 and later, else skipped)
 test-ocio-static-params # the OCIO colorspace params and the like don't animate: descriptors, keys of an old project, menus, Swap (#544)
 test-runscript # RunScript: stderr line splitting (all systems); on MS Windows, quoting, program/batch/shebang launch, abort, a sorted environment block, WSL's bash.exe skipped or rejected, also through an alias of the system directory, which a Unix-style name skips in the PATH too, stderr that is not UTF-8 read in the OEM code page, the private directory removed with what the script wrote in it (not a junction's target), stale private directories of dead processes removed (only those), and the Windows PowerShell 5.1 option allowlist checked with the real powershell.exe (#131); on POSIX, an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), InstanceChanged and getRegionsOfInterest at scales 0.75 and 0.5 succeed (#194), and a script that can only be written in part (RLIMIT_FSIZE of 64 bytes) fails the render instead of running
 test-oiio-threads # OIIO's thread pool is stopped by the last OIIO instance's destruction and the last OIIO plug-in's unload
@@ -1246,6 +1249,10 @@ It writes its own OCIO configs and CDL files in its directory, and sets `$OCIO` 
   OCIOLookTransform, each with a transform that doubles its input, render with Premult off, Mix 0.5 and a mask of 2,
   4, -1 and 0.5. Version 2 clamps the weight of the effect, Mix times the mask, to [0, 1], as the reference host;
   version 1, kept for old projects, doesn't (a mask of 4 gives a weight of 2).
+- OCIONamedTransform, which has its own config and processor cache, goes through the same checks: concurrent renders
+  of one processor, config changes during renders, a context param, another config, the purge of a LUT file (also
+  during renders) and the mask clamp (its version 1 clamps). The configs have the named transforms `nt_x2`, `nt_ctx`
+  and `nt_lut`, the transforms of `x2`, `ctx` and `lut`.
 
 ### 1d4. `test-ocio-v2` — the OpenColorIO 2 features of the OCIO plug-ins (#354)
 
@@ -1273,10 +1280,48 @@ shared views and named transforms, whose transforms are scales.
 - `test-ocio-v2-cascading` runs the named-transform menu check in a host with cascading menus
   (`kNatronOfxParamPropChoiceCascading`): an entry is `family/name`.
 
+### 1d5. `test-ocio-named-transform` — OCIONamedTransform
+
+`ocio_named_transform_test.cpp` drives OCIONamedTransform in a Natron-like host with cascading menus, with the
+OpenColorIO 2 configs of [`ocio_nt/`](ocio_nt) (`ntA.ocio` to `ntG.ocio`, `ntR1.ocio`, and the 1D LUTs `a.cube`,
+x2, and `b.cube`, x0.5), hand-written for this test (`OCIO=ocio_nt/ntA.ocio`). The input is 24x1, pixel x
+(0.04 x, 0.3, 1 - 0.04 x, 0.5); the tolerance is relative, 1e-5 (5e-5 for an ExponentTransform, whose power function
+OCIO approximates; for +inf, +inf or at least 1e19). It checks:
+- the menu: the active named transforms in the config's order, as family/name (a family with `/` gives more
+  levels, none puts the entry at the top level), without the inactive ones; a new instance gets the first one, set by
+  the plug-in (the default is empty, so that the host always saves the name); a config without an active named
+  transform gives an empty menu, an empty name and a render error; a user's change of the config file then gives an
+  empty name the first named transform of the new config (a plug-in edit, as in a project load, doesn't: "No named
+  transform selected."; nor does a user's change to a config without an active named transform: the name stays
+  empty, with that config's error); an empty name (also without a config, or with one that doesn't load) gives that error at
+  creation too, as a persistent message, which stays after a change of another param (Help) and is cleared once a
+  name is set;
+- the renders: the forward transform, or the inverse of the inverse transform when there is no forward one; a
+  cross-channel matrix; a LUT named with a context variable of the config; values outside [0, 1], inf and NaN, not
+  clamped; an RGB source; a no-op is an identity;
+- the name: a name or an alias, in any case, is rewritten to the name on every path (a new instance, a loaded
+  project, an edit); `/` in a name or an alias works; a prefix, a menu label or an unknown name fails the render and
+  is kept, and so is an inactive name (the lookup of the menu, among the active named transforms only);
+- the errors: a transform that can't be built (a missing LUT, also when an inverse transform exists) fails the
+  render with the name and OCIO's message, and so does a config file that doesn't load;
+- the context params set the variables of the context, and the processor cache follows them;
+- Mix, the mask, premult, and the output alpha, which is the source's bit for bit (also 2, inf, NaN, -1, with Mix
+  and premult): OCIO sees an alpha of 1, which is then restored (`OCIOAlphaEnum::eAlphaKept`,
+  `OCIO/OCIOPluginBase.h`). With `ntG.ocio`, whose transforms change or read alpha, premult multiplies RGB by the
+  source's alpha, and a transform sees alpha as 1, also in an RGB image, whatever the version of OpenColorIO. A render window of two rows inside a 24x3 image with top-down padded rows writes only the window;
+- `isIdentity` fails, as the render does, for an unknown name or a transform that can't be built;
+- a change of config, and a project loaded with another config: the name always wins (found again at its new index,
+  or kept with an error, and working again when the config comes back).
+
+`test-ocio-named-transform-not-natron` runs it in a host that is not Natron, without cascading menus: the entries are
+the names, and with a config other than `$OCIO` the menu (built from `$OCIO`) is hidden and the string param shown.
+`test-ocio-named-transform-builtin` renders the named transform `sRGB - Curve` of the built-in config
+`ocio://cg-config-v2.2.0_aces-v1.3_ocio-v2.4`; it needs OpenColorIO 2.4 (else exit status 77, a ctest skip).
+
 ### 1e. `test-ocio-static-params` — the OCIO colorspace params don't animate (#544)
 
-`ocio_static_params_test.cpp` drives `OCIOColorSpace`, `OCIODisplay`, `OCIOLookTransform`, `WriteOIIO`, `ReadOIIO`,
-`WriteFFmpeg` and `ReadFFmpeg` (linked with the reader/writer plug-ins of the tests and the OpenGL sources of
+`ocio_static_params_test.cpp` drives `OCIOColorSpace`, `OCIODisplay`, `OCIOLookTransform`, `OCIONamedTransform`,
+`WriteOIIO`, `ReadOIIO`, `WriteFFmpeg` and `ReadFFmpeg` (linked with the reader/writer plug-ins of the tests and the OpenGL sources of
 `ocio_cdl_test`) with `ofx_test_host.h`, whose parameter suite it replaces with one that animates string and choice
 params like Natron, and declares `kNatronOfxHostIsNatron`:
 
@@ -1305,6 +1350,9 @@ colorspaces apart. The test checks:
 * a string param with an expression (as in a duplicated node; during a Natron project load, expressions are restored
   after `kOfxActionCreateInstance`) keeps its keys, the menu shows the expression's value, and neither a menu edit
   nor Swap Colorspaces sets it; a menu with an expression (e.g. that of Link to) sets the string param;
+* OCIONamedTransform: its string param and menu don't animate, and a string param with an expression (an alias, in
+  another case) is not rewritten to the name, neither on its own change nor on a menu edit, and still renders; nor
+  is one whose value is empty filled with the first named transform when the user changes the config file;
 * a host that doesn't animate strings (like hostDemo), and an instance without a config;
 * the plug-ins never set a key.
 

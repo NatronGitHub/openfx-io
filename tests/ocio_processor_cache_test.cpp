@@ -31,6 +31,10 @@
  *    writers) cleared OCIO's file caches but not the processor caches of its config and its instance. Then the main
  *    thread purges the caches while 3 threads render (ctest test-ocio-processor-cache-tsan checks the data races).
  *
+ * OCIONamedTransform, which has its own config and processor cache, is also run through parts 1 (concurrent renders
+ * of one processor, and config changes during renders), 2 (the named transform nt_ctx and a context param, then
+ * another config), 4 (the named transform nt_lut) and 5 (its version 1 clamps).
+ *
  * 5. The mask clamp follows the version (OCIOPluginBase): OCIOCDLTransform, OCIOColorSpace, OCIOFileTransform,
  *    OCIOLogConvert and OCIOLookTransform, each with a transform that doubles the input, render with Premult off, Mix
  *    0.5 and a mask of 2, 4, -1 and 0.5: version 2 clamps the weight of the effect, Mix times the mask, to [0, 1] (as
@@ -85,7 +89,8 @@ writeFile(const std::string& path,
 }
 
 // xN is N times the reference x1 (x2: kX2 times); "ctx" is the file scale${S}.cc, S = 2 by default (a context
-// variable); "lut" is the file purge.cc; the look "double" multiplies by 2
+// variable); "lut" is the file purge.cc; the look "double" multiplies by 2; the named transforms nt_x2, nt_ctx and
+// nt_lut are the transforms of x2, ctx and lut (for OCIONamedTransform)
 std::string
 configText(int kX2)
 {
@@ -108,7 +113,12 @@ configText(int kX2)
            "  - !<ColorSpace> {name: x2, family: scale, bitdepth: 32f, isdata: false, to_scene_reference: !<MatrixTransform> {matrix: ["
         + x2 + ", 0, 0, 0, 0, " + x2 + ", 0, 0, 0, 0, " + x2 + ", 0, 0, 0, 0, 1]}}\n"
            "  - !<ColorSpace> {name: ctx, family: scale, bitdepth: 32f, isdata: false, to_scene_reference: !<FileTransform> {src: \"scale${S}.cc\"}}\n"
-           "  - !<ColorSpace> {name: lut, family: scale, bitdepth: 32f, isdata: false, to_scene_reference: !<FileTransform> {src: \"purge.cc\"}}\n";
+           "  - !<ColorSpace> {name: lut, family: scale, bitdepth: 32f, isdata: false, to_scene_reference: !<FileTransform> {src: \"purge.cc\"}}\n"
+           "named_transforms:\n"
+           "  - !<NamedTransform> {name: nt_x2, transform: !<MatrixTransform> {matrix: ["
+        + x2 + ", 0, 0, 0, 0, " + x2 + ", 0, 0, 0, 0, " + x2 + ", 0, 0, 0, 0, 1]}}\n"
+           "  - !<NamedTransform> {name: nt_ctx, transform: !<FileTransform> {src: \"scale${S}.cc\"}}\n"
+           "  - !<NamedTransform> {name: nt_lut, transform: !<FileTransform> {src: \"purge.cc\"}}\n";
 }
 
 std::string
@@ -615,6 +625,15 @@ main(int argc,
             testConcurrentRenders("OCIOColorSpace (inverse)", in, 2., 0.5);
         }
     }
+    {
+        Instance in;
+        if (in.load("fr.inria.openfx.OCIONamedTransform")) {
+            // (its params don't animate: one processor, shared by the threads)
+            setString(in.ctx, "namedTransform", "nt_x2");
+            check(in.create(), "OCIONamedTransform: create instance");
+            testConcurrentRenders("OCIONamedTransform (nt_x2)", in, 2., 2.);
+        }
+    }
 
     {
         Instance in;
@@ -644,6 +663,15 @@ main(int argc,
             check(in.create(), "OCIODisplay: create instance");
             // (x2 to the view Raw, x1: 2 with a.ocio, 3 with b.ocio)
             testConfigChangeDuringRenders("OCIODisplay", in, configA, configB, 2., 3.);
+        }
+    }
+    {
+        Instance in;
+        if (in.load("fr.inria.openfx.OCIONamedTransform")) {
+            setString(in.ctx, "namedTransform", "nt_x2");
+            check(in.create(), "OCIONamedTransform: create instance");
+            // (nt_x2: 2 with a.ocio, 3 with b.ocio)
+            testConfigChangeDuringRenders("OCIONamedTransform", in, configA, configB, 2., 3.);
         }
     }
     std::printf("==== OCIOProcessorCache: hits, misses, a failed build ====\n");
@@ -698,6 +726,27 @@ main(int argc,
             check(v == 1.5f, "OCIOLookTransform, context param S = 3: 0.25 * 3 * 2 = 1.5 (got " + str(v) + ")");
         }
     }
+    {
+        Instance in;
+        if (in.load("fr.inria.openfx.OCIONamedTransform")) {
+            setString(in.ctx, "namedTransform", "nt_ctx");
+            check(in.create(), "OCIONamedTransform: create instance");
+            float v = in.render1();
+            check(v == 0.5f, "OCIONamedTransform, nt_ctx, S = 2: 0.25 * 2 = 0.5 (got " + str(v) + ")");
+            setString(in.ctx, "key1", "S");
+            in.changed("key1");
+            setString(in.ctx, "value1", "3");
+            in.changed("value1");
+            v = in.render1();
+            check(v == 0.75f, "OCIONamedTransform, context param S = 3: 0.25 * 3 = 0.75 (got " + str(v) + ")");
+            setString(in.ctx, "ocioConfigFile", configB);
+            in.changed("ocioConfigFile");
+            setString(in.ctx, "namedTransform", "nt_x2");
+            in.changed("namedTransform");
+            v = in.render1();
+            check(v == 0.75f, "OCIONamedTransform, nt_x2 of b.ocio: 0.25 * 3 = 0.75 (got " + str(v) + ")");
+        }
+    }
 
     std::printf("==== 3. Reload re-reads a modified LUT file (#361) ====\n");
     {
@@ -717,20 +766,25 @@ main(int argc,
     }
 
     std::printf("==== 4. purging the caches re-reads a modified LUT file of a colorspace (#402) ====\n");
-    for (const char* id : { "fr.inria.openfx.OCIOColorSpace", "fr.inria.openfx.OCIODisplay", "fr.inria.openfx.OCIOLookTransform" }) {
+    for (const char* id : { "fr.inria.openfx.OCIOColorSpace", "fr.inria.openfx.OCIODisplay", "fr.inria.openfx.OCIOLookTransform",
+                            "fr.inria.openfx.OCIONamedTransform" }) {
         const std::string name(id);
         const std::string lut = dir + "/purge.cc";
         check(writeFile(lut, ccText(2)), "write purge.cc with a slope of 2");
         OCIO_NAMESPACE::ClearAllCaches(); // (OCIO's file cache has the slope of 3 of the previous plug-in)
         Instance in;
         if (in.load(id)) {
-            setString(in.ctx, "ocioInputSpace", "lut");
             double look = 1.; // (OCIOLookTransform: the look "double")
-            if (name == "fr.inria.openfx.OCIODisplay") {
-                setString(in.ctx, "display", "none");
-                setString(in.ctx, "view", "Raw");
+            if (name == "fr.inria.openfx.OCIONamedTransform") {
+                setString(in.ctx, "namedTransform", "nt_lut");
             } else {
-                setString(in.ctx, "ocioOutputSpace", "x1");
+                setString(in.ctx, "ocioInputSpace", "lut");
+                if (name == "fr.inria.openfx.OCIODisplay") {
+                    setString(in.ctx, "display", "none");
+                    setString(in.ctx, "view", "Raw");
+                } else {
+                    setString(in.ctx, "ocioOutputSpace", "x1");
+                }
             }
             if (name == "fr.inria.openfx.OCIOLookTransform") {
                 setInt(in.ctx, "singleLook", 1);
@@ -794,6 +848,14 @@ main(int argc,
                 setString(in.ctx, "ocioOutputSpace", "x1");
                 testMaskClamp("OCIOLookTransform" + v, in, clamp);
             }
+        }
+    }
+    {
+        // (a new plug-in: its version 1 clamps)
+        Instance in;
+        if (in.load("fr.inria.openfx.OCIONamedTransform", 1)) {
+            setString(in.ctx, "namedTransform", "nt_x2");
+            testMaskClamp("OCIONamedTransform 1 (clamped)", in, true);
         }
     }
 

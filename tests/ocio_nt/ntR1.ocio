@@ -1,0 +1,17 @@
+ocio_profile_version: 2.1
+search_path: "."
+strictparsing: true
+roles: {default: lin, reference: lin, scene_linear: lin, data: raw}
+displays:
+  d1:
+    - !<View> {name: v1, colorspace: lin}
+active_displays: []
+active_views: []
+colorspaces:
+  - !<ColorSpace> {name: lin, family: a, bitdepth: 32f}
+  - !<ColorSpace> {name: raw, family: a, bitdepth: 32f, isdata: true}
+named_transforms:
+  - !<NamedTransform> {name: both, family: G, transform: !<MatrixTransform> {matrix: [2,0,0,0, 0,2,0,0, 0,0,2,0, 0,0,0,1]}}
+  - !<NamedTransform> {name: slashy, aliases: [foo/both], family: G, transform: !<MatrixTransform> {matrix: [5,0,0,0, 0,5,0,0, 0,0,5,0, 0,0,0,1]}}
+  - !<NamedTransform> {name: q, family: G, transform: !<MatrixTransform> {offset: [0.1, 0.1, 0.1, 0]}}
+  - !<NamedTransform> {name: p/q, family: G, transform: !<MatrixTransform> {offset: [0.5, 0.5, 0.5, 0]}}

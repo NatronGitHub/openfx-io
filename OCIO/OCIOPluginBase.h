@@ -32,14 +32,22 @@
 NAMESPACE_OFX_ENTER
 NAMESPACE_OFX_IO_ENTER
 
+// What the render of an OCIO plug-in does with alpha (#723)
+enum class OCIOAlphaEnum {
+    eAlphaProcessed, // OCIO processes the RGBA pixels (a transform may change alpha), also in the OpenGL render
+    eAlphaKept, // OCIO sees an alpha of 1 (GenericOCIO's OCIOProcessor::setKeepAlpha()), and the output alpha is the
+                // source's, bit for bit; no OpenGL render
+                // (GenericOCIO::applyGL() hands alpha to OCIO)
+};
+
 // The base of the OCIO plug-ins (OCIOCDLTransform, OCIOColorSpace, OCIODisplay, OCIOFileTransform, OCIOLogConvert,
-// OCIOLookTransform). It owns their clips, the premult, mix and mask params, and their render: the source is
-// unpremultiplied (if premult is checked) into a temporary image, the processor of getProcessor() is applied there, and
-// the result is premultiplied, masked and mixed with the source into the output; or, with OpenGL, the processor is
-// applied by GenericOCIO::applyGL().
+// OCIOLookTransform, OCIONamedTransform). It owns their clips, the premult, mix and mask params, and their render: the
+// source is unpremultiplied (if premult is checked) into a temporary image, the processor of getProcessor() is applied
+// there, and the result is premultiplied, masked and mixed with the source into the output (with eAlphaKept, the
+// output alpha is then the source's); or, with OpenGL, the processor is applied by GenericOCIO::applyGL().
 class OCIOPluginBase : public ImageEffect {
 public:
-    // Defines enableGPU param in |desc| and adds it as a child of |page|.
+    // Defines enableGPU param in |desc| and adds it as a child of |page| (not with eAlphaKept: no OpenGL render).
     static void defineEnableGPUParam(ImageEffectDescriptor& desc, PageParamDescriptor* page);
 
     // Defines the secret premultSet param (was the premult checkbox set by the user?, see changedSrcClip()) in |desc|
@@ -55,7 +63,9 @@ protected:
     // maskMix: the plug-in has a Mask clip (Brush in the paint context) and the params of ofxsMaskMixDescribeParams().
     // maskClamp: the clamp of the mask weight (ofxsMaskMix.h): eMaskClampWeight in the versions that clamp it, the
     // released versions keep eMaskClampNone, so that old projects render as before (eMaskClampNone without maskMix).
-    OCIOPluginBase(OfxImageEffectHandle handle, bool maskMix, MaskClampEnum maskClamp);
+    // alpha: see OCIOAlphaEnum (with eAlphaKept, describeInContext() doesn't call defineEnableGPUParam()).
+    OCIOPluginBase(OfxImageEffectHandle handle, bool maskMix, MaskClampEnum maskClamp,
+                   OCIOAlphaEnum alpha = OCIOAlphaEnum::eAlphaProcessed);
     virtual ~OCIOPluginBase() override;
 
     // The processor that render() applies at time, or a null pointer if the transform is the identity there (the
@@ -126,6 +136,7 @@ protected:
     BooleanParam* _maskApply; // (nullptr without maskMix, or if the host has no kParamMaskApply)
     BooleanParam* _maskInvert; // (nullptr without maskMix)
     const MaskClampEnum _maskClamp;
+    const OCIOAlphaEnum _alpha;
 
 private:
     void setSupportsOpenGLAndTileInfo_internal(bool premult, bool enableGPU, bool maskMix);
@@ -216,7 +227,7 @@ private:
     ChoiceParam* _premultChannel;
 
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
-    BooleanParam* _enableGPU;
+    BooleanParam* _enableGPU; // (nullptr with eAlphaKept)
     OCIOOpenGLContextData* _openGLContextData; // (OpenGL-only) - the single openGL context, in case the host does not support kNatronOfxImageEffectPropOpenGLContextData
 #endif
 };
