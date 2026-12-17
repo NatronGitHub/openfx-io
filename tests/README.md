@@ -194,7 +194,7 @@ test-ofx14-scan # the same after a plug-in scan (Load, Describe, then Unload of 
 test-ofx14-scan-asan # the same, built with AddressSanitizer
 test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow and enum checks (#456)
 test-ofx14-choices # every Choice param of every plug-in out of its range (-1, its number of options, INT_MAX), with ASan and UBSan's enum check: no crash; the render fails with an error where the option selects what is rendered or written (WritePNG's Bit Depth crashed, #299)
-test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, SeGrain 1's output unchanged (#653)
+test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, SeGrain 1's output unchanged (#653); SeNoise 2's X Rotate, Y Rotate and sample position as NoiseOFX's, SeNoise 1's kept (#731); SeNoise's Reset Center at a scale near DBL_MAX (#714)
 test-time-domain # the time domain of SeExpr, SeExprSimple, SeNoise and RunScript (all non-mask inputs optional): the union of the connected non-mask inputs in the general context (an infinite start or end stays infinite), not trapped without inputs or in the other contexts (Natron#3010)
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
@@ -1984,10 +1984,18 @@ with the SeExpr of the CMake build), in the Filter context:
   wrote the window without checking it, out of the image's buffer); a window in the image renders.
 * **SeNoise** with a noise size of 0, a denormal size (1e-310) or a render scale of 0, and **SeGrain** with a render
   scale of 0: no output value may be NaN or infinite. A positive noise size below 0.001 (0.0005) is used as is.
+* **SeNoise X Rotate and Y Rotate** ([#731](https://github.com/NatronGitHub/openfx-io/issues/731)): SeNoise 2, with
+  the Noise type, samples the noise of the pixel (x, y) at Rx(-xRotate) Ry(-yRotate) (u, v, z), (u, v) = (x, y) / size,
+  NoiseOFX's plane (SupportExt's `noisePlane()`), against a model written in the test; SeNoise 1 (obsolete) keeps
+  rotY * rotX, rotY a rotation about Y with permuted axes, at (u, v) = (x + 1, y + 1) / size. Each version differs
+  from the model with the other's rotation, and from the model with the other's sample position.
 * **SeNoise Reset Center**: after the user moves the center (which sets the hidden `transformCenterChanged` flag),
   Reset Center sets the center and the translation, and clears the flag, all inside one
   `paramEditBegin`/`paramEditEnd` block, so that undo restores the flag too
-  ([#351](https://github.com/NatronGitHub/openfx-io/issues/351)).
+  ([#351](https://github.com/NatronGitHub/openfx-io/issues/351)). Its Translate is the old one plus M d - d (M the
+  rotation, skew and scale, d the move of the center) at Scale 2, and stays as it was at Scale DBL_MAX / 2, where M d
+  would overflow to infinity and the noise would be NaN
+  ([#714](https://github.com/NatronGitHub/openfx-io/issues/714)).
 * **mask clamp**: SeExpr and SeExprSimple 3, SeGrain and SeNoise 2, with Mix 0.5 and a mask of 1, 2, 0.5, 4, 0.25,
   0, -1 and 0.75, give the source plus the effect (the output with Mix 1 and no mask, minus the source) times Mix
   times the mask clamped to [0, 1], as the reference host; SeExpr and SeExprSimple 2, SeGrain and SeNoise 1, kept for
@@ -2693,12 +2701,14 @@ REFHOST_RUN=... IO_TEST_WRAPPER=/tmp/ff9/natron-lldb.sh timeout -s TERM 1800 /tm
 
 Grain is random, so this local pytest ([`nuke/test_grain_parity.py`](nuke/test_grain_parity.py)) compares the
 statistics of the grain, never its pixels. The cases ([`nuke/grain_cases.py`](nuke/grain_cases.py)) are SeGrain's 11
-presets, a large grain, irregularities 0 and 2, Black and Minimum. Each case renders flat grey 720x576 images of a
-few brightness levels through SeGrain in openfx's hostDemo and through the reference host's Grain node, at four seeds
-on each side: the reference with the case's params, SeGrain with their mapping to its noise
-(`tools/segrain_presets.py`, which also maps SeGrain's presets). [`nuke/grain.py`](nuke/grain.py) takes the grain (the
-output minus the input) of each channel and level and compares two statistics, measured and compared by SupportExt's
-[`parity/grainstats.py`](../SupportExt/parity/grainstats.py):
+presets, a large grain, irregularities 0 and 2, Black, Minimum, and the alpha mask (Apply Only Through Alpha, without
+and with Invert Alpha, on an input whose alpha goes from -0.5 to 1.5 across the image). Each case renders flat grey
+720x576 images of a few brightness levels through SeGrain in openfx's hostDemo and through the reference host's Grain
+node, at four seeds on each side: the reference with the case's params, SeGrain with the values that
+`tools/segrain_presets.py` fits to the reference's renders of those params (with SupportExt's grain fit,
+[`parity/grainfit.py`](../SupportExt/parity/grainfit.py); the same script fits SeGrain's presets).
+[`nuke/grain.py`](nuke/grain.py) takes the grain (the output minus the input) of each channel and level and compares
+two statistics, measured and compared by SupportExt's [`parity/grainstats.py`](../SupportExt/parity/grainstats.py):
 
 - the histogram (the `histogram` tests): the mean in standard deviations, the standard deviation (the intensity) and
   the shape, the quantiles minus the mean, divided by the standard deviation;
@@ -2710,26 +2720,37 @@ Both sides scale one grain pattern by the level, so the levels check that scalin
 twice its sampling spread, the largest difference between two seeds of one side. A known difference is a strict expected
 failure, and its twin, `<case>/<check>, bound`, must pass at a tolerance set just above the measured difference, so that
 a difference that grows still fails (a change that brings SeGrain closer passes it). Measured with the reference host's
-current release ([`nuke/grain_cases.py`](nuke/grain_cases.py) has the numbers): with the mapped params, SeGrain's grain
-has the reference's intensity (within 1.3 %, but up to 4 % where Minimum clamps it, and with it the mean in standard
-deviations) and size (within 1.1 %, and 2.2 % for the large grain, within its sampling spread, but for the sizes near 1
-pixel or less, which are not mapped, up to 2.8 %, and for Black at level 0, where the output is clamped), at every
-irregularity. Its histogram is symmetric where
-the reference's is skewed (a longer tail above the mean), and the shape of its spectrum differs for every preset but
-Kodak 5248. These differences come from SeExpr's noise, which SeGrain keeps: they are accepted under option (c) of
-[#653](https://github.com/NatronGitHub/openfx-io/issues/653), where SeGrain keeps SeExpr's noise, its presets are mapped
-to match the reference's standard deviation and size, and the other shape (the skew) is accepted. SeGrain's Correlation
-has no knob in the reference, so no case changes it, and no case covers Apply Only Through Alpha (the inputs are
-opaque).
+current release ([`nuke/grain_cases.py`](nuke/grain_cases.py) has the numbers): with the fitted params, SeGrain's
+grain has the reference's intensity (within 1.4 %, but up to 4.5 % where Minimum clamps it, and with it the mean in
+standard deviations) at every irregularity, and its size, the centroid of the spectrum, within 1.1 % for Kodak 5248,
+5279 and irregularity 0 (2.5 % for the large grain, within its sampling spread), but 1.2 to 3.6 % off for the other
+presets, 6.8 % at irregularity 2 and 2.8 % for Black at level 0, where the output is clamped: the fit matches the
+reference's correlations between neighbouring pixels, not the centroid. Its histogram is symmetric where the
+reference's is skewed (a longer tail above the mean), and the shape of its spectrum differs for every preset but Kodak
+5248. These differences come from SeExpr's noise, which SeGrain keeps: they are accepted under option (c) of
+[#653](https://github.com/NatronGitHub/openfx-io/issues/653), where SeGrain keeps SeExpr's noise, its presets are fitted
+to the reference's grain, and the other shape (the skew) is accepted. Through the alpha mask, the grain fades in the
+same way on both sides, and the alpha-mask cases differ only by that skew. SeGrain's Correlation has no knob in the
+reference, so no case changes it.
 
 [`nuke/grain_probe.py`](nuke/grain_probe.py), not a test, measures on the reference's renders what SeGrain 2 takes
 from its Grain beyond the knob values of its Grain2.gizmo: the weight of its alpha mask, the sampling at the pixel
 (the grain is 0 at the lattice points), and the order of the rotations (a lattice period along the rotated z axis is
-a whole-pixel shift for Rx(-a) Ry(-a) only). It runs on its own, with `$REFHOST_RUN` set, and ends with `PASS` when each measurement is as expected. Give it a new
-work directory under `/tmp/ff9` (as the other local tests' work directories, so that the reference host and the
-EXR files stay out of `~/Documents`):
+a whole-pixel shift for Rx(-a) Ry(-a) only, measured by grainstats' pair correlation). It runs on its own, with
+`$REFHOST_RUN` set, and ends with `PASS` when each measurement is as expected. Give it a new work directory under
+`/tmp/ff9` (as the other local tests' work directories, so that the reference host and the EXR files stay out of
+`~/Documents`):
 `python3 tests/nuke/grain_probe.py "$(mktemp -d /tmp/ff9/grain_probe.XXXXXX)"`. What the reference does with an RGB
 input and the mask on is printed for information only.
+
+SeGrain's presets (`gPresets` in `SeExpr/SeGrain.cpp`) and the cases' params (`_FITTED` in
+[`nuke/grain_cases.py`](nuke/grain_cases.py)) come from one command, not a test, which renders the reference's Grain at
+the original values (1024x1024, three levels, three seeds) and fits SeGrain's sizes and intensities to its grain on
+SeGrain's noise, with no blur and no mix (the fit reports a blur and its flags, and the sizes along x and y), in about
+10 minutes:
+`REFHOST_RUN=... python3 tools/segrain_presets.py --work "$(mktemp -d /tmp/ff9/segrain_fit.XXXXXX)" --cases` (a
+`$REFHOST_RUN` with a timeout of its own must allow the 10 minutes). It prints the rows of `gPresets` and the lines of
+`_FITTED`, and writes the whole fit to `fit.json` in the work directory.
 
 Requirements: as section 4b, with the reference host through `$REFHOST_RUN` (all the cases in one process). Without
 `$REFHOST_RUN`, the bundle or hostDemo, every test is skipped; with `$REFHOST_RUN` set, a reference host that fails

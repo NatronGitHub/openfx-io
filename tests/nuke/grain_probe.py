@@ -46,7 +46,8 @@ import harness
 sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
         __file__)))), "SupportExt", "parity"))
-import refhost  # noqa: E402  pylint: disable=wrong-import-position
+import grainstats  # noqa: E402  pylint: disable=wrong-import-position  # pyright: ignore[reportMissingImports]
+import refhost  # noqa: E402  pylint: disable=wrong-import-position  # pyright: ignore[reportMissingImports]
 
 ALPHAS = (0., .25, 1., 1.5, -.5)
 ANGLE = 27.  # degrees, the rotations of the order probe
@@ -148,7 +149,10 @@ def candidates():
                     ("Ry(-a) Rx(-a)", _ry(-a) @ _rx(-a)),
                     ("Rx(a) Ry(a)", _rx(a) @ _ry(a)),
                     ("Ry(a) Rx(a)", _ry(a) @ _rx(a))):
-        r = m[2]  # the rotated z axis in (x / size x, y / size y, z)
+        # the rotated z axis in (x / size x, y / size y, z), as floats: the
+        # config is written into the reference's script by repr(), and
+        # numpy 2 writes its scalars as np.float64(...)
+        r = [float(v) for v in m[2]]
         size = (SHIFT / (16. * abs(r[0])), SHIFT / (16. * abs(r[1])))
         result.append({
             "name": name.replace(" ", "").replace("(", "").replace(")", ""),
@@ -167,11 +171,12 @@ def _read(out, name):
 
 
 def _correlation(a, b, dx, dy):
-    """The correlation of b(x, y) and a(x + dx, y + dy) where both exist."""
+    """The correlation of b(x, y) and a(x + dx, y + dy) where both exist
+    (grainstats.pair_correlation() of the overlapping parts)."""
     h, w = a.shape
-    aa = a[max(0, dy):h + min(0, dy), max(0, dx):w + min(0, dx)]
-    bb = b[max(0, -dy):h + min(0, -dy), max(0, -dx):w + min(0, -dx)]
-    return float(np.corrcoef(aa.ravel(), bb.ravel())[0, 1])
+    return grainstats.pair_correlation(
+        a[max(0, dy):h + min(0, dy), max(0, dx):w + min(0, dx)],
+        b[max(0, -dy):h + min(0, -dy), max(0, -dx):w + min(0, -dx)])
 
 
 def analyse(out, log_text, cands):

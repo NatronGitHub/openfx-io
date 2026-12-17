@@ -74,6 +74,7 @@ typedef SeVec3d Vec3d;
 #include "ofxsCoords.h"
 #include "ofxsMaskMix.h"
 #include "ofxsMatrix2D.h"
+#include "ofxsNoise.h" // Noise::noisePlane()
 #include "ofxsProcessing.H"
 #include "ofxsThreadSuite.h"
 
@@ -99,12 +100,13 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "times the channel number (1 to 3) plus half the irregularity (the frame is left out with Static Seed). The grain " \
     "is added as max(Minimum, v + noise * (v * Intensity + Black)), and, with Apply Only Through Alpha, weighted by " \
     "the Source's alpha (clamped to [0, 1]).\n" \
-    "The presets are mapped to SeGrain's noise, which is weaker and finer for the same values: each channel's grain " \
-    "has the standard deviation and the size (the centroid of its power spectrum) that the original values give in " \
-    "the Grain node whose presets menu the first six come from (the other five, added later, are taken in the same " \
-    "units). The shape of its histogram is not matched: SeGrain's grain is symmetric about its mean, where that " \
-    "node's is slightly skewed (its tail is longer above the mean). At even irregularities (0, 2...), the plane is " \
-    "parallel to the planes of the noise lattice, which shows the lattice; avoid these values.\n"
+    "The presets are fitted to SeGrain's noise, which is weaker and finer for the same values: each channel's size and " \
+    "intensity are fitted to the grain that the original values give in the Grain node whose presets menu the first " \
+    "six come from (the other five, added later, are taken in the same units), from its standard deviation and its " \
+    "correlations between neighbouring pixels. The shape of its histogram is not matched: SeGrain's grain is " \
+    "symmetric about its mean, where that node's is slightly skewed (its tail is longer above the mean). At even " \
+    "irregularities (0, 2...), the plane is parallel to the planes of the noise lattice, which shows the lattice; " \
+    "avoid these values.\n"
 #define kPluginDescriptionSeeAlso "See also https://web.archive.org/web/20210728000722/opticalenquiry.com/nuke/index.php?title=Integration"
 #define kPluginDescription kPluginDescriptionCommon kPluginDescriptionGrain kPluginDescriptionSeeAlso
 #define kPluginDescriptionV1 kPluginDescriptionCommon kPluginDescriptionSeeAlso
@@ -117,8 +119,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //              sampled at Rx(-a) Ry(-a) (x / width, y / height, z), as the reference's Grain (the development builds
 //              applied a permuted rotation, in the other order, at the pixel centres), the size is 2-D (width and
 //              height), the grain is masked by the Source's alpha (Apply Only Through Alpha, on by default), and the
-//              presets are mapped to SeGrain's noise (tools/segrain_presets.py); projects of those development
-//              builds render differently
+//              presets are fitted to the reference's renders on SeGrain's noise (tools/segrain_presets.py); projects
+//              of those development builds render differently
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
 #define kPluginVersionMinorV1 0 // the minor version of version 1
@@ -184,26 +186,27 @@ static const PresetStruct gReferenceGrainPresets[NUMPRESETS] = {
     { /*red_size*/ 1.70, /*green_size*/ 1.70, /*blue_size*/ 1.70, /*red_i*/ 0.30, /*green_i*/ 0.30, /*blue_i*/ 0.30, /*red_m*/ 0.15, /*green_m*/ 0.15, /*blue_m*/ 0.15, /*label*/ "Digital Noise", /* hint*/ nullptr },
 };
 
-// SeGrain's presets (version 2): the original presets mapped to SeGrain's noise by tools/segrain_presets.py (#653),
-// so that the grain of each channel has the standard deviation and the size (the spectrum centroid) of the original's
-// in the reference's Grain (for the last 5, taken in its units too): SeGrain's noise is weaker and finer for the same
-// values. The intensities are about 1.21 times the original ones above 2 pixels and 1.08 times below (where that node
-// computes one octave), and the mapped sizes 1 to 9 % larger. Sizes below 0.7 pixel are not mapped (their grain is
-// finer than the pixel grid, which sets its spectrum), nor are the sizes near 1 pixel whose spectrum can't be matched
-// (Kodak GT5274's blue, 5219's red, 5201's green and blue, 5213's green and blue, 5245's green): only their
-// intensities are mapped. The irregularities are not mapped. Re-run the script if the noise changes.
+// SeGrain's presets (version 2): the sizes and intensities fitted by tools/segrain_presets.py (#653) to the reference's
+// Grain rendering each original preset (the last 5 taken in its units too), with SupportExt's grain fit
+// (parity/grainfit.py), on SeGrain's noise on its planes: SeGrain's noise is weaker and finer for the same values. The
+// intensities are about 1.21 times the original ones above 2 pixels and 1.08 times below (where that node computes one
+// octave), and the fitted sizes up to 15 % larger (the geometric mean of the sizes fitted along x and y, which differ by
+// about 10 %, the other way at irregularity 2: an anisotropy of the reference's noise lattice, not copied). No preset's
+// grain is blurred (the fit identifies no blur). The sizes finer than the fit's limit (about 1.2 pixels: Kodak GT5274's,
+// 5217's red and green, 5218's red, 5219's red, 5201's, 5213's, 5245's green and blue) keep their original values, and
+// only their intensities are fitted. The irregularities are not fitted. Re-run the script if the noise changes.
 static const PresetStruct gPresets[NUMPRESETS] = {
-    { /*red_size*/ 3.39, /*green_size*/ 2.98, /*blue_size*/ 2.57, /*red_i*/ 0.60, /*green_i*/ 0.60, /*blue_i*/ 0.60, /*red_m*/ 0.510, /*green_m*/ 0.557, /*blue_m*/ 1.033, /*label*/ "Kodak 5248", /* hint*/ nullptr },
-    { /*red_size*/ 2.73, /*green_size*/ 2.66, /*blue_size*/ 2.47, /*red_i*/ 1.00, /*green_i*/ 0.76, /*blue_i*/ 0.65, /*red_m*/ 0.449, /*green_m*/ 0.728, /*blue_m*/ 1.998, /*label*/ "Kodak 5279", /* hint*/ nullptr },
-    { /*red_size*/ 1.99, /*green_size*/ 2.66, /*blue_size*/ 2.49, /*red_i*/ 1.00, /*green_i*/ 0.76, /*blue_i*/ 0.79, /*red_m*/ 0.445, /*green_m*/ 0.728, /*blue_m*/ 2.181, /*label*/ "Kodak FX214", /* hint*/ nullptr },
-    { /*red_size*/ 0.04, /*green_size*/ 0.10, /*blue_size*/ 0.90, /*red_i*/ 0.90, /*green_i*/ 0.76, /*blue_i*/ 0.81, /*red_m*/ 0.532, /*green_m*/ 0.542, /*blue_m*/ 1.679, /*label*/ "Kodak GT5274", /* hint*/ nullptr },
-    { /*red_size*/ 0.23, /*green_size*/ 1.24, /*blue_size*/ 1.46, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.60, /*red_m*/ 0.521, /*green_m*/ 0.456, /*blue_m*/ 0.944, /*label*/ "Kodak 5217", /* hint*/ nullptr },
-    { /*red_size*/ 0.10, /*green_size*/ 1.68, /*blue_size*/ 2.08, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.73, /*red_m*/ 0.412, /*green_m*/ 0.184, /*blue_m*/ 0.944, /*label*/ "Kodak 5218", /* hint*/ nullptr },
-    { /*red_size*/ 1.20, /*green_size*/ 1.46, /*blue_size*/ 1.34, /*red_i*/ 1.20, /*green_i*/ 0.60, /*blue_i*/ 0.90, /*red_m*/ 0.401, /*green_m*/ 0.336, /*blue_m*/ 0.921, /*label*/ "Kodak 5219", /* hint*/ nullptr },
-    { /*red_size*/ 0.10, /*green_size*/ 1.00, /*blue_size*/ 1.00, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.73, /*red_m*/ 0.217, /*green_m*/ 0.260, /*blue_m*/ 0.509, /*label*/ "Kodak 5201", /* hint*/ nullptr },
-    { /*red_size*/ 0.60, /*green_size*/ 0.80, /*blue_size*/ 1.00, /*red_i*/ 0.70, /*green_i*/ 1.00, /*blue_i*/ 0.30, /*red_m*/ 0.368, /*green_m*/ 0.412, /*blue_m*/ 0.922, /*label*/ "Kodak 5213", /* hint*/ "Combine with Blur(R,size=1), Blur(G,size=1), Blur(B,size=1.1)" },
-    { /*red_size*/ 1.57, /*green_size*/ 1.00, /*blue_size*/ 1.31, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 3.43, /*red_m*/ 0.087, /*green_m*/ 0.130, /*blue_m*/ 0.348, /*label*/ "Kodak 5245", /* hint*/ "Combine with Blur(G,size=1.2), Blur(B,size=1.15)" },
-    { /*red_size*/ 1.83, /*green_size*/ 1.83, /*blue_size*/ 1.83, /*red_i*/ 0.30, /*green_i*/ 0.30, /*blue_i*/ 0.30, /*red_m*/ 0.163, /*green_m*/ 0.162, /*blue_m*/ 0.163, /*label*/ "Digital Noise", /* hint*/ nullptr },
+    { /*red_size*/ 3.38, /*green_size*/ 2.97, /*blue_size*/ 2.57, /*red_i*/ 0.60, /*green_i*/ 0.60, /*blue_i*/ 0.60, /*red_m*/ 0.507, /*green_m*/ 0.555, /*blue_m*/ 1.029, /*label*/ "Kodak 5248", /* hint*/ nullptr },
+    { /*red_size*/ 2.73, /*green_size*/ 2.65, /*blue_size*/ 2.47, /*red_i*/ 1.00, /*green_i*/ 0.76, /*blue_i*/ 0.65, /*red_m*/ 0.449, /*green_m*/ 0.727, /*blue_m*/ 1.995, /*label*/ "Kodak 5279", /* hint*/ nullptr },
+    { /*red_size*/ 2.09, /*green_size*/ 2.65, /*blue_size*/ 2.49, /*red_i*/ 1.00, /*green_i*/ 0.76, /*blue_i*/ 0.79, /*red_m*/ 0.445, /*green_m*/ 0.727, /*blue_m*/ 2.180, /*label*/ "Kodak FX214", /* hint*/ nullptr },
+    { /*red_size*/ 0.04, /*green_size*/ 0.10, /*blue_size*/ 0.90, /*red_i*/ 0.90, /*green_i*/ 0.76, /*blue_i*/ 0.81, /*red_m*/ 0.530, /*green_m*/ 0.542, /*blue_m*/ 1.675, /*label*/ "Kodak GT5274", /* hint*/ nullptr },
+    { /*red_size*/ 0.23, /*green_size*/ 1.20, /*blue_size*/ 1.49, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.60, /*red_m*/ 0.518, /*green_m*/ 0.452, /*blue_m*/ 0.942, /*label*/ "Kodak 5217", /* hint*/ nullptr },
+    { /*red_size*/ 0.10, /*green_size*/ 1.75, /*blue_size*/ 2.19, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.73, /*red_m*/ 0.410, /*green_m*/ 0.183, /*blue_m*/ 0.941, /*label*/ "Kodak 5218", /* hint*/ nullptr },
+    { /*red_size*/ 1.20, /*green_size*/ 1.49, /*blue_size*/ 1.33, /*red_i*/ 1.20, /*green_i*/ 0.60, /*blue_i*/ 0.90, /*red_m*/ 0.399, /*green_m*/ 0.334, /*blue_m*/ 0.919, /*label*/ "Kodak 5219", /* hint*/ nullptr },
+    { /*red_size*/ 0.10, /*green_size*/ 1.00, /*blue_size*/ 1.00, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.73, /*red_m*/ 0.216, /*green_m*/ 0.259, /*blue_m*/ 0.509, /*label*/ "Kodak 5201", /* hint*/ nullptr },
+    { /*red_size*/ 0.60, /*green_size*/ 0.80, /*blue_size*/ 1.00, /*red_i*/ 0.70, /*green_i*/ 1.00, /*blue_i*/ 0.30, /*red_m*/ 0.367, /*green_m*/ 0.413, /*blue_m*/ 0.920, /*label*/ "Kodak 5213", /* hint*/ "Combine with Blur(R,size=1), Blur(G,size=1), Blur(B,size=1.1)" },
+    { /*red_size*/ 1.63, /*green_size*/ 1.00, /*blue_size*/ 1.30, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 3.43, /*red_m*/ 0.086, /*green_m*/ 0.129, /*blue_m*/ 0.347, /*label*/ "Kodak 5245", /* hint*/ "Combine with Blur(G,size=1.2), Blur(B,size=1.15)" },
+    { /*red_size*/ 1.92, /*green_size*/ 1.93, /*blue_size*/ 1.94, /*red_i*/ 0.30, /*green_i*/ 0.30, /*blue_i*/ 0.30, /*red_m*/ 0.162, /*green_m*/ 0.162, /*blue_m*/ 0.162, /*label*/ "Digital Noise", /* hint*/ nullptr },
 };
 
 #define kParamGroupSize "grainSize"
@@ -390,28 +393,31 @@ public:
             _minimum[c] = minimum[c];
 
             // the y axis is scaled by the y render scale (it was the x render scale)
+            const double z = (staticSeed ? 0. : _time) + (1 + c) * seed + irregularity[c] / 2.;
             Matrix3x3 sizeMat(1. / _renderScale.x / (std::max)(size[c][0], kSizeMin), 0., 0.,
                               0., 1. / _renderScale.y / (std::max)(size[c][1], kSizeMin), 0.,
-                              0., 0., (staticSeed ? 0. : _time) + (1 + c) * seed + irregularity[c] / 2.);
-            double rads = irregularity[c] * 45. * OFXS_PI / 180.;
-            double ca = std::cos(rads);
-            double sa = std::sin(rads);
-            // Rx(-a)
-            Matrix3x3 rotX(1, 0, 0,
-                           0, ca, sa,
-                           0, -sa, ca);
+                              0., 0., z); // (noisePlane() ignores the last row, and takes z on its own)
             if (legacy) {
+                double rads = irregularity[c] * 45. * OFXS_PI / 180.;
+                double ca = std::cos(rads);
+                double sa = std::sin(rads);
+                // Rx(-a)
+                Matrix3x3 rotX(1, 0, 0,
+                               0, ca, sa,
+                               0, -sa, ca);
                 // Pi Ry(-a) (version 1)
                 Matrix3x3 rotY(0, 1, 0,
                                sa, 0, ca,
                                ca, 0, -sa);
                 _invtransform[c] = rotY * rotX * sizeMat;
             } else {
-                // Ry(-a)
-                Matrix3x3 rotY(ca, 0, -sa,
-                               0, 1, 0,
-                               sa, 0, ca);
-                _invtransform[c] = rotX * rotY * sizeMat;
+                // Rx(-a) Ry(-a) (x / width, y / height, z): NoiseOFX's plane (SupportExt's noisePlane()), with both
+                // angles 45 times the irregularity
+                const OFX::Noise::NoisePlane plane = OFX::Noise::noisePlane(sizeMat, z, irregularity[c] * 45., irregularity[c] * 45.);
+                // (the columns dx, dy, origin; SupportExt's coming NoisePlane::matrix() in ofxsNoise.h will replace this)
+                _invtransform[c] = Matrix3x3(Point3D(plane.dx[0], plane.dx[1], plane.dx[2]),
+                                             Point3D(plane.dy[0], plane.dy[1], plane.dy[2]),
+                                             Point3D(plane.origin[0], plane.origin[1], plane.origin[2]));
             }
         }
     }
@@ -946,7 +952,7 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
         }
     }
 
-    // version 1 has the original presets and ranges, version 2 the mapped presets, whose intensities and
+    // version 1 has the original presets and ranges, version 2 the fitted presets, whose intensities and
     // irregularities may be above 1 (as some of the original presets): the ranges are only display ranges
     const bool legacy = (majorVersion < 2);
     const PresetStruct* const presets = legacy ? gReferenceGrainPresets : gPresets;

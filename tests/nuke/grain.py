@@ -17,7 +17,9 @@ Each case (grain_cases.py) renders, for each of its brightness levels, a
 flat grey image of that level through SeGrain in openfx's hostDemo and
 through the reference's Grain node (one reference process for all the
 cases), with the same parameters, at each seed of SEEDS on each side. The
-seeds of one side differ only by the sampling of the grain: their largest
+image is opaque, except in the alpha-mask cases, whose alpha is
+alpha_ramp() (read from the same float values on both sides). The seeds
+of one side differ only by the sampling of the grain: their largest
 difference is the case's sampling spread, which sets its standard
 tolerances (grain_cases.py). Both sides scale one grain pattern by the
 level, so the levels check that scaling, and the normalised statistics of
@@ -35,6 +37,7 @@ import json
 import os
 
 import numpy as np
+import OpenImageIO as oiio
 
 import grain_cases
 import harness  # (puts SupportExt/parity on sys.path)
@@ -61,12 +64,76 @@ SPREAD = grainstats.SPREAD_TOLERANCES._replace(
     floors=dict.fromkeys(grainstats.STATISTICS, 0.), standard_errors=2.)
 
 
-def write_pfm(path, rgb):
-    """Writes a colour PFM file of an array of rows from the bottom."""
-    height, width, _ = rgb.shape
+def write_pfm(path, pixels):
+    """Writes a PFM file of an array of rows from the bottom.
+
+    Args:
+        path: the file.
+        pixels: (h, w, 3) for a colour file ("PF"), (h, w) for a grey one
+            ("Pf").
+    """
+    height, width = pixels.shape[:2]
     with open(path, "wb") as f:
-        f.write(b"PF\n%d %d\n-1\n" % (width, height))
-        f.write(np.ascontiguousarray(rgb, "<f4").tobytes())
+        f.write(b"%s\n%d %d\n-1\n"
+                % (b"PF" if pixels.ndim == 3 else b"Pf", width, height))
+        f.write(np.ascontiguousarray(pixels, "<f4").tobytes())
+
+
+def write_exr(path, rgba):
+    """Writes a 32-bit float RGBA OpenEXR file of an array of rows.
+
+    Args:
+        path: the file (an input of the reference).
+        rgba: the pixels, (h, w, 4), rows from the bottom.
+    """
+    height, width = rgba.shape[:2]
+    out = oiio.ImageOutput.create(path)
+    if out is None:
+        raise harness.CaseError("cannot write %s: %s"
+                                % (path, oiio.geterror()))
+    try:
+        if not (out.open(path, oiio.ImageSpec(width, height, 4, oiio.FLOAT))
+                and out.write_image(np.ascontiguousarray(rgba[::-1],
+                                                         np.float32))):
+            raise harness.CaseError("cannot write %s: %s"
+                                    % (path, out.geterror()))
+    finally:
+        out.close()
+
+
+def alpha_ramp():
+    """The alpha of the alpha-mask cases' inputs, (HEIGHT, WIDTH) float32.
+
+    It goes from -0.5 to 1.5 along x (at the pixel centres), the same in
+    every row, so that the mask, the alpha clamped to [0, 1], is 0 on the
+    first quarter of the image, a ramp on the middle half, and 1 on the
+    last quarter.
+    """
+    x = (np.arange(WIDTH) + .5) / WIDTH
+    return np.broadcast_to((2. * x - .5).astype(np.float32),
+                           (HEIGHT, WIDTH)).copy()
+
+
+def _sources(case, case_dir, level):
+    """The input files of a level of a case, written if needed.
+
+    Returns:
+        (the PFM input of hostDemo's Source, file:...; the OpenEXR input of
+        the reference, or None for a flat opaque image, its Constant).
+    """
+    source = os.path.join(case_dir, "in_%g.pfm" % level)
+    if not os.path.exists(source):
+        write_pfm(source, np.full((HEIGHT, WIDTH, 3), level, np.float32))
+    if not case.get("alpha"):
+        return source, None
+    alpha = os.path.join(case_dir, "in_alpha.pfm")
+    if not os.path.exists(alpha):
+        write_pfm(alpha, alpha_ramp())
+    reference = os.path.join(case_dir, "in_%g.exr" % level)
+    if not os.path.exists(reference):
+        write_exr(reference, np.dstack(
+            [np.full((HEIGHT, WIDTH, 3), level, np.float32), alpha_ramp()]))
+    return "%s+%s" % (source, alpha), reference
 
 
 def statistics(output, level):
@@ -111,9 +178,7 @@ def run_segrain(hostdemo, plugin_path, case, level, seed, case_dir):
     Raises:
         harness.CaseError: hostDemo failed, or rendered another size.
     """
-    source = os.path.join(case_dir, "in_%g.pfm" % level)
-    if not os.path.exists(source):
-        write_pfm(source, np.full((HEIGHT, WIDTH, 3), level, np.float32))
+    source, _ = _sources(case, case_dir, level)
     params = dict(case["ofx"], grainSeed="%g" % seed)
     args = ["-p", PLUGIN, "-c", "filter", "--views=main",
             "-i", "Source=file:%s" % source, "-i", "Mask=none"]
@@ -132,12 +197,13 @@ def run_segrain(hostdemo, plugin_path, case, level, seed, case_dir):
 
 
 # The script of the reference: for each case, the Grain node with the case's
-# knobs, on a Constant of each level, at each seed, written by a Write node
-# (32-bit float OpenEXR). Its config is written into the script, so that it
-# takes no argument, and every case runs in the same three nodes: a
-# Non-Commercial session allows only 10 node objects, and a deleted node
-# still counts. Every case sets the same knobs (grain_cases._case()), so
-# none keeps the value of the case before.
+# knobs, on a Constant of each level (or, in the alpha-mask cases, a Read
+# node of its input file), at each seed, written by a Write node (32-bit
+# float OpenEXR). Its config is written into the script, so that it takes
+# no argument, and every case runs in the same four nodes: a Non-Commercial
+# session allows only 10 node objects, and a deleted node still counts.
+# Every case sets the same knobs (grain_cases._case()), so none keeps the
+# value of the case before.
 REFERENCE_SCRIPT = """\
 import nuke
 
@@ -145,14 +211,22 @@ cfg = %r
 nuke.addFormat("%%d %%d 1 GRAIN" %% (cfg["w"], cfg["h"]))
 nuke.root()["format"].setValue("GRAIN")
 constant = nuke.nodes.Constant(format="GRAIN")
+read = None
 grain = nuke.nodes.Grain2(inputs=[constant])
 write = nuke.nodes.Write(file_type="exr", datatype="32 bit float", raw=True,
                          channels="rgba", inputs=[grain])
 for case in cfg["cases"]:
     for knob, value in sorted(case["knobs"].items()):
         grain[knob].setValue(value)
-    for level in case["levels"]:
-        constant["color"].setValue([level, level, level, 1.])
+    for level, source in zip(case["levels"], case["sources"]):
+        if source:
+            if read is None:
+                read = nuke.nodes.Read(raw=True)
+            read["file"].setValue(source)
+            grain.setInput(0, read)
+        else:
+            constant["color"].setValue([level, level, level, 1.])
+            grain.setInput(0, constant)
         for seed in cfg["seeds"]:
             grain["seed"].setValue(seed)
             write["file"].setValue(case["files"] %% (level, seed))
@@ -189,13 +263,17 @@ def run_reference(cases, work):
                          " Grain node, which they share")
     config = []
     for case in cases:
-        files = os.path.join(_case_dir(case, work), "ref_%g_%g.exr")
+        case_dir = _case_dir(case, work)
+        files = os.path.join(case_dir, "ref_%g_%g.exr")
+        # the reference's input file of each level, or None (a Constant)
+        sources = []
         for level in case["levels"]:
+            sources.append(_sources(case, case_dir, level)[1])
             for seed in SEEDS:
                 if os.path.exists(files % (level, seed)):
                     os.remove(files % (level, seed))
         config.append({"knobs": case["ref"], "levels": list(case["levels"]),
-                       "files": files})
+                       "files": files, "sources": sources})
     script = os.path.join(work, "ref_grain.py")
     with open(script, "w") as f:
         f.write(REFERENCE_SCRIPT % {"w": WIDTH, "h": HEIGHT,
