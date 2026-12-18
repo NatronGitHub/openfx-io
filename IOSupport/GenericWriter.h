@@ -252,7 +252,9 @@ namespace IO {
          * @brief Should return the view index needed to render.
          * Possible return values:
          * -2 or kGenericWriterViewDefault: Indicates that we want to render what the host request via the render action (the default)
-         * -1 or kGenericWriterViewAll: Indicates that we want to render all views in a single file. In this case, rendering view 0 requires all views.
+         * -1 or kGenericWriterViewAll: Indicates that we want to render all views in a single file. In this case, rendering view 0 requires all views
+         *   and writes them, and rendering another view requires that view only and writes nothing (its output is its input,
+         *   as in the Default mode).
          * >= 0: Indicates the view index to render
          **/
         virtual int getViewToRender() const { return -2; }
@@ -482,6 +484,20 @@ namespace IO {
                                       int* rowBytes,
                                       OFX::PixelComponentEnum* mappedComponents,
                                       int* mappedComponentsCount);
+
+        /**
+         * @brief Copies the input image srcImg of plane (nullptr: none) to the output image of view in renderWindow
+         * (the writer passes its input through), black where srcImg has no pixel or channel. Does nothing if the
+         * output clip is not connected. Returns false if the render was aborted before the output image could be
+         * fetched (nothing was written); fails the render if it could not be fetched otherwise, or if srcImg is not
+         * 32-bit float.
+         **/
+        bool copyInputToOutput(const OFX::Image* srcImg,
+                               const std::string& plane,
+                               int view,
+                               double time,
+                               const OfxRectI& renderWindow,
+                               const OfxPointD& renderScale);
 
         /**
          * @brief Checks if the extension is supported.

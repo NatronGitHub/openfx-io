@@ -187,6 +187,10 @@
  *       "Split Views,Layers", "Split Views" and "Single Part", with Clip To RoD, and with Format "Input": each part of
  *       a view has the RoD of its view as its data window, a single part the union of the RoDs, every part the same
  *       display window, and each view its pixels
+ *     - a 2-view EXR, Views "All": the output of the render of each view is its input view, black where that view
+ *       has no input image (also with an RGB output; an RGB input is opaque in an RGBA output, an Alpha input in its
+ *       alpha channel), with a depth plane too; an aborted render of view 1 reports no error, one without an output
+ *       image fails (issue #742)
  *     - Clip To RoD is shown in a format that holds a display window, with any format type, also after the format
  *       type or the file changes, and in an instance created with an empty file name, then given an EXR file name
  *
@@ -241,7 +245,8 @@
  *   (only this test; a multi-planar host), with 2 views:
  *     - after the host hides Views, the first getClipPreferences (which fills the Views menu), a change of the
  *       project's views and a change of the compression keep it hidden, and each view asks for its own input view; a
- *       new EXR file name shows it (Views All: view 0 asks for every view), and a TIFF file name hides it
+ *       new EXR file name shows it (Views All: view 0 asks for every view, view 1 for its own), and a TIFF file name
+ *       hides it
  *
  *   The ICC profiles of WriteOIIO and WritePNG (issue #82), with the option --icc-profile (only this test; the OCIO
  *   config tests/icc.ocio in $ICC_TEST_OCIO):
@@ -2152,8 +2157,15 @@ int testWriteOIIOChannelSelection(const std::string& outFile, int W, int H, cons
 // black output image over the render window.
 // outputMissing: the host gives no output image: the render fails, and nothing is written (the previous file is
 // kept). aborted: same, while the host is aborting the render (no error, nothing written).
-int testWriteOIIODisjointInputImage(const std::string& outFile, int W, int H, bool aborted = false, bool outputMissing = false)
+// sourceBounds (with aborted or outputMissing only): the source image is disjoint from the render window (above), or
+// overlaps it (the copy and conversion path of fetchPlaneConvertAndCopy()), or is the render window (the path that
+// uses the input image as it is). An aborted render failed with "Output image could not be fetched" in those two
+// (#742).
+enum class SourceBounds { eDisjoint, eOverlapping, eRenderWindow };
+int testWriteOIIODisjointInputImage(const std::string& outFile, int W, int H, bool aborted = false, bool outputMissing = false,
+                                    SourceBounds sourceBounds = SourceBounds::eDisjoint)
 {
+    assert((sourceBounds == SourceBounds::eDisjoint) || aborted || outputMissing);
     OfxPlugin* p = findPlugin("fr.inria.openfx.WriteOIIO");
     if (!p) { std::printf("  FAIL: WriteOIIO not found\n"); return 1; }
     std::remove(outFile.c_str());
@@ -2176,11 +2188,14 @@ int testWriteOIIODisjointInputImage(const std::string& outFile, int W, int H, bo
     Clip* src = ctx.clips.count(kOfxImageEffectSimpleSourceClipName) ? ctx.clips[kOfxImageEffectSimpleSourceClipName] : nullptr;
     if (!src) { std::printf("  FAIL: no Source clip\n"); return 1; }
     src->connected = true;
-    // A gray RGB source image whose bounds are entirely to the right of the render window.
-    const int sw = W / 2, sh = H / 2;
+    // A gray RGB source image whose bounds are entirely to the right of the render window (or see sourceBounds).
+    const bool whole = (sourceBounds == SourceBounds::eRenderWindow);
+    const int sw = whole ? W : W / 2, sh = whole ? H : H / 2;
     setupClipImage(src, sw, sh, kOfxImageComponentRGB, kOfxBitDepthFloat, true);
     std::fill((float*)src->buffer.data(), (float*)src->buffer.data() + (size_t)sw * sh * 3, 0.5f);
-    const int sb[4] = { W + 7, 19, W + 7 + sw, 19 + sh };
+    const int sx = (sourceBounds == SourceBounds::eDisjoint) ? W + 7 : (whole ? 0 : W / 4);
+    const int sy = (sourceBounds == SourceBounds::eDisjoint) ? 19 : (whole ? 0 : H / 4);
+    const int sb[4] = { sx, sy, sx + sw, sy + sh };
     pSetIntN(PH(&src->image), kOfxImagePropBounds, 4, sb);
     pSetIntN(PH(&src->image), kOfxImagePropRegionOfDefinition, 4, sb);
     const double rod[4] = { (double)sb[0], (double)sb[1], (double)sb[2], (double)sb[3] };
@@ -2200,9 +2215,11 @@ int testWriteOIIODisjointInputImage(const std::string& outFile, int W, int H, bo
     { PropSet outArgs; p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs)); }
 
     PropSet a = makeRenderInArgs(1., W, H);
+    msgClear(nullptr);
     gAbort = aborted ? 1 : 0;
     OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
     gAbort = 0;
+    const std::string error = persistentError();
 
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
@@ -2212,9 +2229,10 @@ int testWriteOIIODisjointInputImage(const std::string& outFile, int W, int H, bo
         char buf[16] = { 0 };
         const bool kept = f && std::fread(buf, 1, 8, f) == 8 && std::strncmp(buf, "previous", 8) == 0;
         if (f) std::fclose(f);
-        std::printf("  render = %d, previous file %s\n", st, kept ? "kept" : "REPLACED");
+        std::printf("  render = %d, previous file %s, error \"%s\"\n", st, kept ? "kept" : "REPLACED", error.c_str());
         if (!kept) { std::printf("  FAIL (expected the previous file kept)\n"); return 1; }
         if (!aborted && ok(st)) { std::printf("  FAIL (expected a failed render: no output image)\n"); return 1; }
+        if (aborted && (!ok(st) || !error.empty())) { std::printf("  FAIL (expected no error: the render was aborted)\n"); return 1; }
         std::printf("  PASS\n");
         return 0;
     }
@@ -4838,14 +4856,15 @@ int testWriteOIIOEXRFeatures(const std::string& outFile)
         }
         // the output (the writer passes its input through) of the view that it renders: a layer that this view lacks
         // is black, as in the single-layer path, and the other is its input. (With Views "All", the render of view 0
-        // writes every view: here, the left view lacks its depth layer.) With Split Views,Layers.
+        // writes every view: here, the left view lacks its depth layer; the render of the right view outputs its own
+        // layers, #742.) With Split Views,Layers.
         {
             const std::string file = outFile + ".i680out.exr";
             const ScopedRemove removeFile { file };
             WriterParams wp;
             wp.ints.emplace_back("partSplitting", 2);
+            Clip outDepth, outRight, outRightDepth; // (declared before the session, which points to them)
             WriterSession s;
-            Clip outDepth;
             if (!s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO") && s.output()) {
                 setupClipImage(&s.source(), W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
                 setupClipImage(&view1, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
@@ -4867,18 +4886,34 @@ int testWriteOIIOEXRFeatures(const std::string& outFile)
                 for (PropSet* p : { &outDepth.image, &outDepth.props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, depthPlane.c_str());
                 fill(outDepth, 1, 9.f);
                 out.planes = { { depthPlane, &outDepth } };
+                outRight.name = outRightDepth.name = out.name;
+                outRight.connected = outRightDepth.connected = true;
+                setupClipImage(&outRight, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                fill(outRight, 4, 9.f);
+                setupClipImage(&outRightDepth, W, H, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+                for (PropSet* p : { &outRightDepth.image, &outRightDepth.props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, depthPlane.c_str());
+                fill(outRightDepth, 1, 9.f);
+                outRight.planes = { { depthPlane, &outRightDepth } };
+                out.views[1] = &outRight;
                 (void)s.clipPreferences();
                 const std::string error = render(s, { kFnOfxImagePlaneColour, depthPlane }, 2);
                 const float* colour = reinterpret_cast<const float*>(out.buffer.data());
                 const float* black = reinterpret_cast<const float*>(outDepth.buffer.data());
+                const float* rightColour = reinterpret_cast<const float*>(outRight.buffer.data());
+                const float* rightDepth = reinterpret_cast<const float*>(outRightDepth.buffer.data());
                 check(error.empty(), "Split Views,Layers, the left view without its depth layer: the render " + (error.empty() ? std::string("succeeds") : error));
                 check(std::all_of(colour, colour + (size_t)W * H * 4, [](float v) { return v == 0.25f; }),
                       "the output of the left view's colour layer is its input (" + std::to_string(colour[0]) + ", expected 0.25)");
                 check(std::all_of(black, black + (size_t)W * H, [](float v) { return v == 0.f; }),
                       "the output of the left view's missing depth layer is black (" + std::to_string(black[0]) + ")");
+                check(std::all_of(rightColour, rightColour + (size_t)W * H * 4, [](float v) { return v == 0.5f; })
+                          && std::all_of(rightDepth, rightDepth + (size_t)W * H, [](float v) { return v == 1.f; }),
+                      "the outputs of the right view's layers are its inputs (" + std::to_string(rightColour[0]) + " and " + std::to_string(rightDepth[0])
+                          + ", expected 0.5 and 1)");
                 out.connected = false;
                 setupClipImage(&out, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
                 out.planes.clear();
+                out.views.clear();
             } else {
                 ++failures;
             }
@@ -5281,6 +5316,182 @@ int testWriteOIIOViewsRoD(const std::string& outFile)
         }
         (void)in->geterror(); // seek_subimage() past the last one sets an error
         if (n != (int)parts.size()) { std::printf("  FAIL: %s: %d subimages instead of %d\n", c.label, n, (int)parts.size()); ++failures; }
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #742: WriteOIIO, an EXR file of two views, with Views "All" (the default): the render of view 0 writes both views,
+// and the render of each view outputs its own input view (the writer passes its input through), black where that view
+// has no input image. The render of view 1 returned at once, and its output image was left unwritten (here 9). Cases
+// of view 1 (W x H, RGBA, unless said otherwise):
+// - an input image, and no input image (black output);
+// - an input image smaller than the render window and an RGB output (other channel counts): black around it; an RGB
+//   input image in an RGBA output: opaque in the input image (as a host converts RGB to RGBA); an Alpha input image in
+//   an RGBA output: in its alpha channel, RGB black;
+// - the colour and a depth plane: each output plane is its input plane;
+// - the render aborted: no error (the render returns after fetching the input image, before the output image is
+//   fetched; it also passes without the fix, where the render returned at once); the output image can not be fetched
+//   without an abort: the render fails.
+int testWriteOIIOViewsAllOutput(const std::string& outFile)
+{
+    std::printf("==== WriteOIIO EXR, Views All: the output of each view is its input view (issue #742) ====\n");
+    setMultiPlanarHost();
+    const ViewCountGuard viewCount(2);
+    const int W = 8, H = 4;
+    const OfxRectI win = { 0, 0, W, H };
+    const OfxRectI inside = { 2, 1, 6, 3 }; // the input image of view 1 in the "smaller" case
+    const std::string depthPlane = std::string(kNatronOfxImageComponentsPlaneName) + "depth" + kNatronOfxImageComponentsPlaneLabel + "depth"
+        + kNatronOfxImageComponentsPlaneChannel + "Z";
+    const auto fill = [](Clip& c, float value) {
+        float* px = reinterpret_cast<float*>(c.buffer.data());
+        std::fill(px, px + c.buffer.size() / sizeof(float), value);
+    };
+    const auto setDepth = [&](Clip* c) {
+        setupClipImage(c, W, H, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+        for (PropSet* p : { &c->image, &c->props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, depthPlane.c_str());
+    };
+    // the output image c of W x H pixels of nComps channels, as a string: "ok" if each channel k of each pixel (x, y)
+    // is expected(x, y, k), else the first value that differs
+    const auto outputIs = [W, H](const Clip& c, int nComps, const std::function<float(int, int, int)>& expected) {
+        const float* px = reinterpret_cast<const float*>(c.buffer.data());
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                for (int k = 0; k < nComps; ++k) {
+                    const float got = px[((size_t)y * W + x) * nComps + k];
+                    if (got != expected(x, y, k)) return std::to_string(got) + " at (" + std::to_string(x) + "," + std::to_string(y) + ") channel " + std::to_string(k);
+                }
+            }
+        }
+        return std::string("ok");
+    };
+    // the same, with the value v where in(x, y), elsewhere 0, in every channel
+    const auto output = [&outputIs](const Clip& c, int nComps, float v, const std::function<bool(int, int)>& in) {
+        return outputIs(c, nComps, [&](int x, int y, int) { return in(x, y) ? v : 0.f; });
+    };
+    const auto everywhere = [](int, int) { return true; };
+    const auto inInside = [&inside](int x, int y) { return (x >= inside.x1) && (x < inside.x2) && (y >= inside.y1) && (y < inside.y2); };
+    enum class Case { eImage, eNoImage, eSmallerRGB, eSmallerRGBInRGBA, eAlphaInRGBA, eDepth, eAborted, eNoOutput };
+    const std::pair<Case, const char*> cases[] = {
+        { Case::eImage, "view 1 with an input image" },
+        { Case::eNoImage, "view 1 without an input image" },
+        { Case::eSmallerRGB, "view 1 with an input image smaller than the render window, RGB output" },
+        { Case::eSmallerRGBInRGBA, "view 1 with an RGB input image smaller than the render window, RGBA output" },
+        { Case::eAlphaInRGBA, "view 1 with an Alpha input image, RGBA output" },
+        { Case::eDepth, "the colour and depth planes" },
+        { Case::eAborted, "view 1 aborted" },
+        { Case::eNoOutput, "view 1 without an output image" },
+    };
+    int failures = 0;
+    const Expect expect { failures };
+    for (const auto& c : cases) {
+        const std::string label = c.second;
+        const std::string file = outFile + ".i742.exr";
+        const ScopedRemove removeFile { file };
+        // the images of view 1 and of the depth planes (declared before the session, which points to them)
+        Clip in1, out1, inDepth[2], outDepth[2];
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO") || !s.output()) { ++failures; continue; }
+        Clip& out0 = *s.output();
+        in1.name = s.source().name;
+        out1.name = out0.name;
+        in1.connected = out0.connected = out1.connected = true;
+        for (Clip* clip : { &s.source(), &in1, &out0, &out1 }) {
+            setupClipImage(clip, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        }
+        if ((c.first == Case::eSmallerRGB) || (c.first == Case::eSmallerRGBInRGBA)) {
+            setupClipImage(&in1, inside.x2 - inside.x1, inside.y2 - inside.y1, (c.first == Case::eSmallerRGB) ? kOfxImageComponentRGBA : kOfxImageComponentRGB,
+                           kOfxBitDepthFloat, false);
+            const int bounds[4] = { inside.x1, inside.y1, inside.x2, inside.y2 };
+            pSetIntN(PH(&in1.image), kOfxImagePropBounds, 4, bounds);
+            pSetIntN(PH(&in1.image), kOfxImagePropRegionOfDefinition, 4, bounds);
+            const double rod[4] = { (double)inside.x1, (double)inside.y1, (double)inside.x2, (double)inside.y2 };
+            pSetDoubleN(PH(&in1.props), kOfxImageEffectPropRegionOfDefinition, 4, rod);
+            if (c.first == Case::eSmallerRGB) {
+                setupClipImage(&out1, W, H, kOfxImageComponentRGB, kOfxBitDepthFloat, false);
+            }
+        } else if (c.first == Case::eAlphaInRGBA) {
+            setupClipImage(&in1, W, H, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+        }
+        in1.noImage = (c.first == Case::eNoImage);
+        out1.noImage = (c.first == Case::eNoOutput);
+        fill(s.source(), 0.25f);
+        fill(in1, 0.75f);
+        s.source().views[1] = &in1;
+        fill(out0, 9.f); // (unwritten)
+        fill(out1, 9.f);
+        out0.views[1] = &out1;
+        std::vector<std::string> planes;
+        if (c.first == Case::eDepth) {
+            for (int v = 0; v < 2; ++v) {
+                for (Clip* d : { &inDepth[v], &outDepth[v] }) {
+                    d->name = (d == &inDepth[v]) ? in1.name : out1.name;
+                    d->connected = true;
+                    setDepth(d);
+                }
+                fill(inDepth[v], v ? 1.f : 0.5f);
+                fill(outDepth[v], 9.f);
+            }
+            s.source().planes = { { depthPlane, &inDepth[0] } };
+            in1.planes = { { depthPlane, &inDepth[1] } };
+            out0.planes = { { depthPlane, &outDepth[0] } };
+            out1.planes = { { depthPlane, &outDepth[1] } };
+            planes = { kFnOfxImagePlaneColour, depthPlane };
+        }
+        (void)s.clipPreferences();
+        // as Natron renders: view 0 first (it writes the file), then view 1
+        msgClear(nullptr);
+        const OfxStatus st = s.begin(1);
+        const OfxStatus r0 = ok(st) ? s.render(1., win, 0, planes) : st;
+        const std::string error0 = persistentError();
+        gAbort = (c.first == Case::eAborted) ? 1 : 0;
+        const OfxStatus r1 = ok(r0) ? s.render(1., win, 1, planes) : r0;
+        gAbort = 0;
+        const std::string error1 = persistentError();
+        const OfxStatus est = ok(st) ? s.end(1) : st;
+        expect(ok(st) && ok(r0) && ok(est), label + ": the render of view 0 succeeds (\"" + error0 + "\")");
+        expect(output(out0, 4, 0.25f, everywhere) == "ok", label + ": the output of view 0 is its input (" + output(out0, 4, 0.25f, everywhere) + ", expected 0.25)");
+        switch (c.first) {
+        case Case::eImage:
+        case Case::eNoImage:
+        case Case::eDepth: {
+            const float v1 = (c.first == Case::eNoImage) ? 0.f : 0.75f;
+            expect(ok(r1), label + ": the render of view 1 succeeds (\"" + error1 + "\")");
+            expect(output(out1, 4, v1, everywhere) == "ok",
+                   label + ": the output of view 1 is its input (" + output(out1, 4, v1, everywhere) + ", expected " + std::to_string(v1) + ")");
+            if (c.first == Case::eDepth) {
+                for (int v = 0; v < 2; ++v) {
+                    const float d = v ? 1.f : 0.5f;
+                    expect(output(outDepth[v], 1, d, everywhere) == "ok", label + ": the depth output of view " + std::to_string(v) + " is its input ("
+                               + output(outDepth[v], 1, d, everywhere) + ", expected " + std::to_string(d) + ")");
+                }
+            }
+            break;
+        }
+        case Case::eSmallerRGB:
+            expect(ok(r1), label + ": the render of view 1 succeeds (\"" + error1 + "\")");
+            expect(output(out1, 3, 0.75f, inInside) == "ok", label + ": the output of view 1 is its input, black around it (" + output(out1, 3, 0.75f, inInside) + ")");
+            break;
+        case Case::eSmallerRGBInRGBA: {
+            const auto expected = [&](int x, int y, int k) { return inInside(x, y) ? ((k == 3) ? 1.f : 0.75f) : 0.f; };
+            expect(ok(r1), label + ": the render of view 1 succeeds (\"" + error1 + "\")");
+            expect(outputIs(out1, 4, expected) == "ok", label + ": the output of view 1 is its input, opaque, black around it (" + outputIs(out1, 4, expected) + ")");
+            break;
+        }
+        case Case::eAlphaInRGBA: {
+            const auto expected = [](int, int, int k) { return (k == 3) ? 0.75f : 0.f; };
+            expect(ok(r1), label + ": the render of view 1 succeeds (\"" + error1 + "\")");
+            expect(outputIs(out1, 4, expected) == "ok", label + ": the output of view 1 has its input in alpha, RGB black (" + outputIs(out1, 4, expected) + ")");
+            break;
+        }
+        case Case::eAborted:
+            expect(ok(r1) && error1.empty(), label + ": the render of view 1 returns without an error (" + std::to_string(r1) + ", \"" + error1 + "\")");
+            break;
+        case Case::eNoOutput:
+            expect(!ok(r1) && (error1.find("Output image could not be fetched") != std::string::npos),
+                   label + ": the render of view 1 fails (" + std::to_string(r1) + ", \"" + error1 + "\")");
+            break;
+        }
     }
     if (!failures) std::printf("  PASS\n");
     return failures;
@@ -11759,7 +11970,7 @@ int testWriteOIIOClipPreferencesAfterPlaneFound(const std::string& outFile, cons
 // pattern in the file name after the instance is created (also by a project load) and after each change of the file
 // name (Node::refreshViewsSelectorVisibility()); the plug-in cannot see the pattern, because Natron replaces it in
 // the file name that the plug-in gets (KnobOutputFile::generateFileNameAtTime()). While Views is shown, at its default
-// All, view 0 asks for every view and the other views ask for nothing (GenericWriterPlugin::getFrameViewsNeeded()), but
+// All, view 0 asks for every view and the other views for their own (GenericWriterPlugin::getFrameViewsNeeded()), but
 // Natron renders each view of a %V file name separately: every view went into the file of view 0. Since #633, the first
 // getClipPreferences of an instance, whose view list always counts as changed, showed Views again for an EXR file
 // (Natron's WriteNodeViewsTest.LoadProjectWithViewPattern), and so did a change of the compression before.
@@ -11768,7 +11979,7 @@ int testWriteOIIOClipPreferencesAfterPlaneFound(const std::string& outFile, cons
 //   menus with the views, a change of the project's views (to 3), and a change of the compression keep it hidden,
 //   and each view asks for its own input view;
 // - a new EXR file name (without a view pattern: the host does not hide it again) shows it, a later getClipPreferences
-//   keeps it shown (Views All: view 1 asks for nothing), and a TIFF file name hides it (TIFF holds one view per file).
+//   keeps it shown (Views All: view 1 asks for its own input view, #742), and a TIFF file name hides it (TIFF holds one view per file).
 int testWriteOIIOViewsHiddenByHost(const std::string& outFile)
 {
     std::printf("==== WriteOIIO EXR: Views stays hidden by the host (a %%V view pattern) after getClipPreferences ====\n");
@@ -11855,7 +12066,7 @@ int testWriteOIIOViewsHiddenByHost(const std::string& outFile)
     expect(!viewsSecret(), "getClipPreferences keeps Views shown");
     needed0 = viewsNeeded(0);
     needed1 = viewsNeeded(1);
-    expect((needed0 == "0 1") && needed1.empty(), "Views All: view 0 asks for both views, view 1 for none (view 0: \"" + needed0 + "\", view 1: \"" + needed1 + "\")");
+    expect((needed0 == "0 1") && (needed1 == "1"), "Views All: view 0 asks for both views, view 1 for its own (view 0: \"" + needed0 + "\", view 1: \"" + needed1 + "\")");
     expect(setFile(outFile + ".views.tif") && viewsSecret(), "a TIFF file name hides Views");
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
@@ -13254,7 +13465,7 @@ main(int argc, char** argv)
         } else if (mode == "--writeoiio-exr-features") {
             failures = testWriteOIIOEXRFeatures(outFile);
         } else if (mode == "--writeoiio-views-rod") {
-            failures = testWriteOIIOViewsRoD(outFile) + testWriterClipToRoDVisibility(outFile);
+            failures = testWriteOIIOViewsRoD(outFile) + testWriteOIIOViewsAllOutput(outFile) + testWriterClipToRoDVisibility(outFile);
         } else if (mode == "--writeoiio-files") {
             failures = testWriteOIIOFiles(outFile) + testWriteOIIOParamVisibility(outFile) + testWriteOIIOTiledPixels(outFile)
                 + testWriteOIIOEXRZipFallback(outFile, "zstd") + testWriteOIIOEXRZipFallback(outFile, "lj2k") + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
@@ -13589,6 +13800,13 @@ main(int argc, char** argv)
     failures += testWriteOIIODisjointInputImage(outFile + ".i79.png", 72, 128, /*aborted=*/true);
     std::printf("==== same, no output image: the render fails, nothing written ====\n");
     failures += testWriteOIIODisjointInputImage(outFile + ".i79.png", 72, 128, /*aborted=*/false, /*outputMissing=*/true);
+    for (const SourceBounds sb : { SourceBounds::eOverlapping, SourceBounds::eRenderWindow }) {
+        const char* where = (sb == SourceBounds::eOverlapping) ? "overlapping" : "the size of";
+        std::printf("==== WriteOIIO PNG, input image %s the render window, render aborted (no output image): no error, nothing written (issue #742) ====\n", where);
+        failures += testWriteOIIODisjointInputImage(outFile + ".i79.png", 72, 128, /*aborted=*/true, /*outputMissing=*/false, sb);
+        std::printf("==== WriteOIIO PNG, input image %s the render window, no output image: the render fails, nothing written ====\n", where);
+        failures += testWriteOIIODisjointInputImage(outFile + ".i79.png", 72, 128, /*aborted=*/false, /*outputMissing=*/true, sb);
+    }
     std::printf("==== WriteOIIO, no input image, output clip connected (#79) ====\n");
     failures += testWriteOIIONoInputImage(outFile + ".i79.jpg", 72, 128, /*channelCheckboxes=*/true, /*overlappingRoD=*/false, /*outputConnected=*/true);
     std::printf("==== WriteOIIO, no input image although its RoD overlaps: black, per the spec ====\n");
