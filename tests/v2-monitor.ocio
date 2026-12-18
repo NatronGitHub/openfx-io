@@ -1,0 +1,18 @@
+# OpenColorIO 2 config of test-ocio-v2-not-natron (ocio_v2_test.cpp): it has v2.ocio's display, monitor, but not its
+# view Film, so that OCIODisplay keeps the display and falls back to the display's default view, Raw (identity).
+ocio_profile_version: 2
+search_path: ""
+roles:
+  default: linear
+  reference: linear
+  scene_linear: linear
+displays:
+  monitor:
+    - !<View> {name: Raw, colorspace: raw}
+    - !<View> {name: Video, colorspace: video}
+active_displays: []
+active_views: []
+colorspaces:
+  - !<ColorSpace> {name: linear, family: scene, encoding: scene-linear, bitdepth: 32f}
+  - !<ColorSpace> {name: video, family: display, encoding: sdr-video, bitdepth: 32f}
+  - !<ColorSpace> {name: raw, family: data, encoding: data, bitdepth: 32f, isdata: true}

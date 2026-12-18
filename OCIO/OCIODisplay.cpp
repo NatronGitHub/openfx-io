@@ -236,6 +236,12 @@ private:
     // the host purges its caches: read the LUT files of the config again (#402)
     virtual void purgeCaches() OVERRIDE FINAL { _ocio->purgeCaches(); }
 
+    // the error of the config of _ocio (#728)
+    virtual PersistentMessage configMessage() const OVERRIDE FINAL
+    {
+        return { Message::eMessageError, _ocio ? _ocio->configError() : std::string() };
+    }
+
     // override the rod call
     // virtual bool getRegionOfDefinition(const RegionOfDefinitionArguments &args, OfxRectD &rod) OVERRIDE FINAL;
 
@@ -468,7 +474,7 @@ OCIODisplayPlugin::getProcessor(OfxTime time)
     AutoSetAndRestoreThreadLocale locale;
     const OCIO::ConstConfigRcPtr config = _ocio->getConfig();
     if (!config) {
-        persistentErrorAndThrow(*this, "No OCIO config");
+        persistentErrorAndThrow(*this, _ocio->configFileError()); // (the text of configMessage())
     }
 
     return processorOrFail([&] {
@@ -575,8 +581,8 @@ OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
         return;
     }
 
-    // must clear persistent message, or render() is not called by Nuke after an error
-    clearPersistentMessage();
+    // clears the persistent message, and sets the config error again at the end (#728)
+    const ChangedParamMessages messages(*this);
     changedPremultParam(args, paramName); // (#457)
 
     AutoSetAndRestoreThreadLocale locale;
@@ -584,13 +590,15 @@ OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
 
     if (!config || (paramName == kOCIOParamConfigFile)) {
         _ocio->changedParam(args, paramName);
-        if ((paramName == kOCIOParamConfigFile) && (args.reason != eChangeTime) && _displayChoice) {
-            // the menus of the new config (GenericOCIO only rebuilds the colorspace menus); as GenericOCIO does for
-            // the colorspaces, a display that is not in the new config gets its default display, and then a view
-            // that is not a view of the display the default view (a view that the viewing rules only leave out of
-            // the menu is kept, as after any change that is not a user edit)
+        if ((paramName == kOCIOParamConfigFile) && (args.reason != eChangeTime)) {
+            // as GenericOCIO does for the colorspaces, in every host: a display that is not in the new config gets
+            // its default display, and then a view that is not a view of the display the default view (a view that
+            // the viewing rules only leave out of the menu is kept, as after any change that is not a user edit);
+            // and, in Natron, the menus of the new config (GenericOCIO only rebuilds the colorspace menus)
             const OCIO::ConstConfigRcPtr newConfig = _ocio->getConfig();
-            buildDisplayMenu(newConfig, _displayChoice);
+            if (_displayChoice) {
+                buildDisplayMenu(newConfig, _displayChoice);
+            }
             if (!newConfig) {
                 refreshViewMenu(args.time, false); // (shows the string params)
 
@@ -604,8 +612,17 @@ OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
             }
             string view;
             _view->getValueAtTime(args.time, view);
-            displayCheck(args.time);
-            refreshViewMenu(args.time, !hasView(newConfig, display, view));
+            const bool viewIsValid = hasView(newConfig, display, view);
+            if (_viewChoice) {
+                displayCheck(args.time);
+                refreshViewMenu(args.time, !viewIsValid);
+            } else if (!viewIsValid) {
+                // (no menu: the default view of the display for the input colorspace, as viewCheck() gives it)
+                const string defaultView = viewsAtTime(newConfig, args.time).defaultView;
+                if (!defaultView.empty()) {
+                    _view->setValue(defaultView);
+                }
+            }
         }
 
         return;

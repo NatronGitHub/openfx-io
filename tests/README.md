@@ -167,7 +167,9 @@ test-ocio-filetransform # OCIOFileTransform's CCC Id param, with AddressSanitize
 test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402); the mask clamp of each masked OCIO plug-in, in both versions
 test-ocio-processor-cache-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-ocio-v2 # OCIO 2 features (tests/v2.ocio): OCIODisplay's View menu follows the viewing rules, a view transform renders, named transforms in OCIOColorSpace's menus; the Display menu follows a new config (#354)
-test-ocio-v2-cascading # the same program, in a host with cascading menus: the named transforms' entries are family/name (#354)
+test-ocio-v2-cascading # the same program, in a host with cascading menus: the named transforms' entries are family/name (#354); a "/" in a name is not a submenu (#724)
+test-ocio-v2-not-natron # the same program, in a host that is not Natron: OCIODisplay's display and view follow a new config (#718)
+test-ocio-plugin-base # the OCIO plug-ins' shared render and messages (tests/v1.ocio): version 2 keeps alpha bit for bit, version 1 hands it to OCIO (#723); a param change keeps a config's error (#728)
 test-ocio-named-transform # OCIONamedTransform (tests/ocio_nt): menu, renders, name lookup, errors, context, mask/mix/premult, alpha kept bit for bit, config changes and loaded projects
 test-ocio-named-transform-not-natron # the same in a host that is not Natron, without cascading menus
 test-ocio-named-transform-builtin # OCIONamedTransform with a built-in OCIO config (OpenColorIO 2.4 and later, else skipped)
@@ -1286,7 +1288,14 @@ shared views and named transforms, whose transforms are scales.
   config (`test.ocio`, the program's argument), and a display that the new config lacks gets its default display;
   before, the Display menu kept the displays of the old config. With no valid config, the string params are shown.
 - `test-ocio-v2-cascading` runs the named-transform menu check in a host with cascading menus
-  (`kNatronOfxParamPropChoiceCascading`): an entry is `family/name`.
+  (`kNatronOfxParamPropChoiceCascading`): an entry is `family/name`, where a `/` of the family makes a submenu and a
+  `/` of the name (the colorspace `log/alt` and the named transform `1/4` of v2.ocio) shows as U+2215 DIVISION
+  SLASH, so that it doesn't; the entry still sets the name (#724).
+- `test-ocio-v2-not-natron` runs, in a host that is not Natron (no Display and View menus), the regression check of
+  a change of the OCIO config file param: to `v2-monitor.ocio`, which has the display but not the view, the display
+  stays and the view gets the display's default view; to `test.ocio`, the display gets the new config's default
+  display and the view its default view; and it renders. Before, the display and view were kept and the render failed
+  (#718).
 
 ### 1d5. `test-ocio-named-transform` — OCIONamedTransform
 
@@ -1296,7 +1305,8 @@ x2, and `b.cube`, x0.5), hand-written for this test (`OCIO=ocio_nt/ntA.ocio`). T
 (0.04 x, 0.3, 1 - 0.04 x, 0.5); the tolerance is relative, 1e-5 (5e-5 for an ExponentTransform, whose power function
 OCIO approximates; for +inf, +inf or at least 1e19). It checks:
 - the menu: the active named transforms in the config's order, as family/name (a family with `/` gives more
-  levels, none puts the entry at the top level), without the inactive ones; a new instance gets the first one, set by
+  levels, none puts the entry at the top level; a `/` of the name shows as U+2215 DIVISION SLASH, #724), without the
+  inactive ones; a new instance gets the first one, set by
   the plug-in (the default is empty, so that the host always saves the name); a config without an active named
   transform gives an empty menu, an empty name and a render error; a user's change of the config file then gives an
   empty name the first named transform of the new config (a plug-in edit, as in a project load, doesn't: "No named
@@ -1325,6 +1335,23 @@ OCIO approximates; for +inf, +inf or at least 1e19). It checks:
 the names, and with a config other than `$OCIO` the menu (built from `$OCIO`) is hidden and the string param shown.
 `test-ocio-named-transform-builtin` renders the named transform `sRGB - Curve` of the built-in config
 `ocio://cg-config-v2.2.0_aces-v1.3_ocio-v2.4`; it needs OpenColorIO 2.4 (else exit status 77, a ctest skip).
+
+### 1d6. `test-ocio-plugin-base` — the render and the messages that the OCIO plug-ins share (#723, #728)
+
+`ocio_plugin_base_test.cpp` drives the OCIO plug-ins in a Natron-like host, with `OCIO=v1.ocio`, a version 1
+config whose transforms are the cross-channel matrix R' = R + 0.5 G (a diagonal matrix is applied as a scale, which
+leaves alpha alone). The input is 6x1, with the alphas 0.7 (on a pixel whose R is +inf), 2, +inf, NaN, -1 and 1.
+- Alpha (regression, #723): version 2 of OCIOColorSpace, OCIOCDLTransform (a power of 2), OCIOFileTransform (the
+  matrix file `skew.spimtx`), OCIOLogConvert and OCIOLookTransform applies the transform and gives the source's
+  alpha, bit for bit: OCIO sees an alpha of 1. Version 1, kept for old projects, hands alpha to OCIO, as the released
+  version: the matrix makes the alpha of the infinite pixel NaN, and the CDL, with a version 1 config, clamps the
+  alphas NaN and -1 to 0. (OCIONamedTransform's alpha is checked by `test-ocio-named-transform`; OCIODisplay
+  processes alpha.)
+- The config error (regression, #728): in OCIOColorSpace, OCIODisplay, OCIOLookTransform, OCIOLogConvert and
+  OCIONamedTransform (with `v2.ocio`, so that it has a named transform), a config file that doesn't load gives a
+  persistent error (OCIOLogConvert, which then uses the current config: a persistent warning that says so), which
+  the Help button, a param change that doesn't render, no longer clears; once the config file loads again, the
+  message is gone. OCIOCDLTransform and OCIOFileTransform use the current config, which always loads.
 
 ### 1e. `test-ocio-static-params` — the OCIO colorspace params don't animate (#544)
 
@@ -2828,6 +2855,9 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (ctest `io-reader-window`, or `test-reader-window-host` without `IO_HOSTDEMO_TESTS`). |
 | `oiio_edge_test.cpp`        | OIIOResize and OIIOText with degenerate inputs and images they can't render, OIIOResize's size set before the Source is connected (`test-oiio-edge`). |
 | `oiio_threadpool_test.cpp`  | OpenImageIO's thread pool, started and stopped by the OIIO plug-ins' instances, loads and unloads, also from several threads (`test-oiio-threads`, `test-oiio-threads-tsan`, #118, #250, #256). |
+| `ocio_plugin_base_test.cpp` | The OCIO plug-ins' shared render and messages: the alpha of versions 1 and 2 (#723), a config error kept after a param change (#728) (`test-ocio-plugin-base`). |
+| `v2-monitor.ocio`           | OpenColorIO 2 config with `v2.ocio`'s display, monitor, but not its view Film (`test-ocio-v2-not-natron`). |
+| `v1.ocio`, `skew.spimtx`    | OpenColorIO version 1 config whose transforms are a cross-channel matrix, and the same matrix as a file (`test-ocio-plugin-base`). |
 | `ocio_static_params_test.cpp` | The OCIO colorspace params and the like don't animate (#544): descriptors, keys of an old project, menus, Swap Colorspaces, with a Natron-like param suite (`test-ocio-static-params`). |
 | `ofx14_host_test.cpp`       | Every plug-in in an OFX 1.4-only host, and in the full host (`test-ofx14`, `test-ofx14-rowbytes`, `test-ofx14-choices`). |
 | `runscript_output_test.cpp` | RunScript's stderr line splitting (`test-runscript`, all systems). |

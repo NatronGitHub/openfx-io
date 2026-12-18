@@ -1,6 +1,6 @@
 # OpenColorIO 2 config of the OCIO plug-in tests (test-ocio-v2, ocio_v2_test.cpp, #354): viewing rules, shared views
 # (one with a view transform), and named transforms. The transforms are scales, so that a rendered value shows which
-# ones were applied.
+# ones were applied. A colorspace and a named transform have a "/" in their name (test-ocio-v2-cascading, #724).
 # There is no default, color_timing, texture_paint or matte_paint role: GenericOCIO must not take a named transform
 # for one of these missing roles (canonicalizeColorSpace()).
 ocio_profile_version: 2.1
@@ -46,6 +46,8 @@ colorspaces:
   - !<ColorSpace> {name: log, family: scene, encoding: log, bitdepth: 32f}
   - !<ColorSpace> {name: video, family: display, encoding: sdr-video, bitdepth: 32f}
   - !<ColorSpace> {name: raw, family: data, encoding: data, bitdepth: 32f, isdata: true}
+  # (a "/" in a name is not a menu level, #724; one in a family is)
+  - !<ColorSpace> {name: log/alt, family: scene/alt, encoding: log, bitdepth: 32f}
 named_transforms:
   - !<NamedTransform>
     name: double
@@ -57,3 +59,8 @@ named_transforms:
     family: utility
     description: Multiplies by 3.
     transform: !<MatrixTransform> {matrix: [3, 0, 0, 0, 0, 3, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1]}
+  - !<NamedTransform>
+    name: 1/4
+    family: utility
+    description: Divides by 4.
+    transform: !<MatrixTransform> {matrix: [0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 1]}

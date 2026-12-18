@@ -70,11 +70,13 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginIdentifier "fr.inria.openfx.OCIOFileTransform"
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
-// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete, kept
-// so that old projects render as before) doesn't.
+// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight) and leaves alpha as it is
+// (OCIOAlphaEnum::eAlphaKept); version 1 (obsolete, kept so that old projects render as before) does neither.
 #define kPluginVersionMinorV1 2 // the minor version of version 1
 #define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
+#define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
+static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -116,7 +118,7 @@ static bool gHostIsNatron = false; // TODO: generate a CCCId choice param kParam
 class OCIOFileTransformPlugin
     : public OCIOPluginBase {
 public:
-    OCIOFileTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp);
+    OCIOFileTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha);
 
     virtual ~OCIOFileTransformPlugin();
 
@@ -163,8 +165,9 @@ private:
 };
 
 OCIOFileTransformPlugin::OCIOFileTransformPlugin(OfxImageEffectHandle handle,
-                                                 MaskClampEnum maskClamp)
-    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp)
+                                                 MaskClampEnum maskClamp,
+                                                 OCIOAlphaEnum alpha)
+    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha)
     , _file(NULL)
     , _version(NULL)
     , _cccid(NULL)
@@ -288,8 +291,8 @@ void
 OCIOFileTransformPlugin::changedParam(const InstanceChangedArgs& args,
                                       const string& paramName)
 {
-    // must clear persistent message, or render() is not called by Nuke after an error
-    clearPersistentMessage();
+    // clears the persistent message, and sets the config error again at the end (#728)
+    const ChangedParamMessages messages(*this);
     changedPremultParam(args, paramName); // (#457)
     // Only show the cccid knob when loading a .cdl/.cc/.ccc file. Set
     // hidden state when the src is changed, or the node properties
@@ -332,7 +335,7 @@ OCIOFileTransformPluginFactory<majorVersion>::describe(ImageEffectDescriptor& de
     // basic labels
     desc.setLabel(kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
-    desc.setPluginDescription(string(kPluginDescription) + "\n\n" + supportedFormats());
+    desc.setPluginDescription(string(kPluginDescription) + ((majorVersion >= kPluginVersionMajorAlphaKept) ? kOCIOPluginDescriptionAlphaKept : "") + "\n\n" + supportedFormats());
 
     // add the supported contexts
     desc.addSupportedContext(eContextGeneral);
@@ -460,7 +463,8 @@ ImageEffect*
 OCIOFileTransformPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
                                                              ContextEnum /*context*/)
 {
-    return new OCIOFileTransformPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp));
+    return new OCIOFileTransformPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
+                                       ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept));
 }
 
 static OCIOFileTransformPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);

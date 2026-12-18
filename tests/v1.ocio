@@ -1,0 +1,30 @@
+# OpenColorIO version 1 config of test-ocio-plugin-base (ocio_plugin_base_test.cpp): every transform is the
+# cross-channel matrix "skew" (R' = R + 0.5 G), which OCIO applies to the four channels, so that an infinite R makes
+# alpha NaN (0 x inf) when OCIO sees the source's alpha. (A diagonal matrix is applied as a scale, which leaves alpha
+# alone.) With a version 1 config, OCIO also clamps the four channels of a CDL with a power other than 1.
+ocio_profile_version: 1
+search_path: ""
+strictparsing: true
+roles:
+  default: linear
+  reference: linear
+  scene_linear: linear
+  compositing_log: skewed
+  color_picking: linear
+  data: linear
+displays:
+  default:
+    - !<View> {name: Raw, colorspace: linear}
+    - !<View> {name: Skewed, colorspace: skewed}
+active_displays: [default]
+active_views: [Raw, Skewed]
+looks:
+  - !<Look> {name: skew, process_space: linear, transform: !<MatrixTransform> {matrix: [1, 0.5, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]}}
+colorspaces:
+  - !<ColorSpace> {name: linear, family: scene, bitdepth: 32f, isdata: false}
+  - !<ColorSpace>
+    name: skewed
+    family: scene
+    bitdepth: 32f
+    isdata: false
+    to_reference: !<MatrixTransform> {matrix: [1, 0.5, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]}

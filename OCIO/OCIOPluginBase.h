@@ -35,10 +35,22 @@ NAMESPACE_OFX_IO_ENTER
 // What the render of an OCIO plug-in does with alpha (#723)
 enum class OCIOAlphaEnum {
     eAlphaProcessed, // OCIO processes the RGBA pixels (a transform may change alpha), also in the OpenGL render
-    eAlphaKept, // OCIO sees an alpha of 1 (GenericOCIO's OCIOProcessor::setKeepAlpha()), and the output alpha is the
-                // source's, bit for bit; no OpenGL render
-                // (GenericOCIO::applyGL() hands alpha to OCIO)
+    eAlphaKept, // OCIO sees an alpha of 1 (GenericOCIO's OCIOProcessor::setKeepAlpha(), and the keepAlpha shader of
+                // GenericOCIO::applyGL()), and the output alpha is the source's (bit for bit on the CPU)
 };
+
+// The alpha of an instance whose major version is major, for a plug-in whose first major version that keeps alpha is
+// firstKeptMajor: eAlphaKept from that major version on, eAlphaProcessed before it (the released versions, so that old
+// projects render as before; the rules of ofxsMaskClampFromMajor(), ofxsMaskMix.h).
+constexpr OCIOAlphaEnum
+ocioAlphaFromMajor(unsigned int major,
+                   unsigned int firstKeptMajor)
+{
+    return (major >= firstKeptMajor) ? OCIOAlphaEnum::eAlphaKept : OCIOAlphaEnum::eAlphaProcessed;
+}
+
+// The sentence that the description of a version with eAlphaKept ends with
+#define kOCIOPluginDescriptionAlphaKept "\n\nThe alpha channel is left unchanged: the transform sees an alpha of 1."
 
 // The base of the OCIO plug-ins (OCIOCDLTransform, OCIOColorSpace, OCIODisplay, OCIOFileTransform, OCIOLogConvert,
 // OCIOLookTransform, OCIONamedTransform). It owns their clips, the premult, mix and mask params, and their render: the
@@ -47,7 +59,7 @@ enum class OCIOAlphaEnum {
 // output alpha is then the source's); or, with OpenGL, the processor is applied by GenericOCIO::applyGL().
 class OCIOPluginBase : public ImageEffect {
 public:
-    // Defines enableGPU param in |desc| and adds it as a child of |page| (not with eAlphaKept: no OpenGL render).
+    // Defines enableGPU param in |desc| and adds it as a child of |page| (a plug-in without it has no OpenGL render).
     static void defineEnableGPUParam(ImageEffectDescriptor& desc, PageParamDescriptor* page);
 
     // Defines the secret premultSet param (was the premult checkbox set by the user?, see changedSrcClip()) in |desc|
@@ -63,7 +75,7 @@ protected:
     // maskMix: the plug-in has a Mask clip (Brush in the paint context) and the params of ofxsMaskMixDescribeParams().
     // maskClamp: the clamp of the mask weight (ofxsMaskMix.h): eMaskClampWeight in the versions that clamp it, the
     // released versions keep eMaskClampNone, so that old projects render as before (eMaskClampNone without maskMix).
-    // alpha: see OCIOAlphaEnum (with eAlphaKept, describeInContext() doesn't call defineEnableGPUParam()).
+    // alpha: see OCIOAlphaEnum.
     OCIOPluginBase(OfxImageEffectHandle handle, bool maskMix, MaskClampEnum maskClamp,
                    OCIOAlphaEnum alpha = OCIOAlphaEnum::eAlphaProcessed);
     virtual ~OCIOPluginBase() override;
@@ -93,6 +105,31 @@ protected:
 
     // To call from changedParam(): records that the user set the premult checkbox.
     void changedPremultParam(const InstanceChangedArgs& args, const std::string& paramName);
+
+    // A persistent message: its type, and its text ("": none)
+    struct PersistentMessage {
+        Message::MessageTypeEnum type = Message::eMessageError;
+        std::string text;
+    };
+
+    // The message of an OCIO config that doesn't load: an error, or a warning if the plug-in renders with another
+    // config; none (the default) if it loaded, or for the plug-ins that use the current config, which always loads.
+    // Called on the main thread.
+    virtual PersistentMessage configMessage() const { return PersistentMessage(); }
+
+    // The first statement of changedParam(): clears the persistent message (else Nuke doesn't call render() after an
+    // error), and sets the message of configMessage() again when it goes out of scope, after any param change (also
+    // one that doesn't make the host render again, such as a Help button, #728).
+    class ChangedParamMessages {
+    public:
+        explicit ChangedParamMessages(OCIOPluginBase& effect);
+        ~ChangedParamMessages();
+        ChangedParamMessages(const ChangedParamMessages&) = delete;
+        ChangedParamMessages& operator=(const ChangedParamMessages&) = delete;
+
+    private:
+        OCIOPluginBase& _effect;
+    };
 
     // The checks of the images of the plug-ins (#494). Each fails the render with persistentErrorAndThrow():
     // kOfxStatFailed and a message, "something wrong, but no error code appropriate, plugin to post message", the code
@@ -227,7 +264,7 @@ private:
     ChoiceParam* _premultChannel;
 
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
-    BooleanParam* _enableGPU; // (nullptr with eAlphaKept)
+    BooleanParam* _enableGPU; // (nullptr in a plug-in without OpenGL render: no enableGPU param)
     OCIOOpenGLContextData* _openGLContextData; // (OpenGL-only) - the single openGL context, in case the host does not support kNatronOfxImageEffectPropOpenGLContextData
 #endif
 };

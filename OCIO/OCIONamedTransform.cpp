@@ -108,9 +108,10 @@ unknownNamedTransformMessage(const OCIO::ConstConfigRcPtr& config,
     return "Named transform \"" + name + "\" is not in the OCIO config, or is inactive.";
 }
 
-// The menu of the active named transforms of config, in the config's order: "family/name" in a host with cascading
-// menus (a family with "/" gives more levels; an empty family puts the entry at the top level), else "name"; the
-// option hint is the description. ChoiceParamType may be ChoiceParamDescriptor or ChoiceParam.
+// The menu of the active named transforms of config, in the config's order, labelled by GenericOCIO::menuLabel(): in a
+// host with cascading menus, "family/name" (a family with "/" gives more levels; an empty family puts the entry at the
+// top level; a "/" of the name doesn't), else "name"; the option hint is the description. ChoiceParamType may be
+// ChoiceParamDescriptor or ChoiceParam.
 template <typename ChoiceParamType>
 void
 buildNamedTransformMenu(const OCIO::ConstConfigRcPtr& config,
@@ -124,11 +125,7 @@ buildNamedTransformMenu(const OCIO::ConstConfigRcPtr& config,
     for (int i = 0; i < config->getNumNamedTransforms(); ++i) {
         const char* name = config->getNamedTransformNameByIndex(i);
         const OCIO::ConstNamedTransformRcPtr nt = config->getNamedTransform(name);
-        string label = name;
-        if (cascading && nt && *nt->getFamily()) {
-            label = string(nt->getFamily()) + '/' + label;
-        }
-        choice->appendOption(label, nt ? GenericOCIO::oneLine(nt->getDescription()) : string());
+        choice->appendOption(GenericOCIO::menuLabel(nt ? nt->getFamily() : "", name, cascading), nt ? GenericOCIO::oneLine(nt->getDescription()) : string());
     }
 }
 
@@ -172,6 +169,8 @@ private:
     void changedMenu(double time);
     // the error of the last config load ("" if it loaded)
     string configError() const;
+    // the error of the last config load (#728)
+    virtual PersistentMessage configMessage() const OVERRIDE FINAL { return { Message::eMessageError, configError() }; }
 
     // do not need to delete these, the ImageEffect is managing them for us
     StringParam* _ocioConfigFile; //< filepath of the OCIO config file
@@ -449,8 +448,8 @@ void
 OCIONamedTransformPlugin::changedParam(const InstanceChangedArgs& args,
                                        const string& paramName)
 {
-    // must clear persistent message, or render() is not called by Nuke after an error
-    clearPersistentMessage();
+    // clears the persistent message, and sets the config error again at the end (#728)
+    const ChangedParamMessages messages(*this);
     changedPremultParam(args, paramName); // (#457)
     if (paramName == kOCIOParamConfigFile) {
         loadConfig(); // re-load the new OCIO config, and rebuild the menu
@@ -626,7 +625,7 @@ OCIONamedTransformPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         }
     }
 
-    // (no enableGPU param: no OpenGL render, which would hand alpha to OCIO, see OCIOAlphaEnum)
+    // (no enableGPU param: no OpenGL render)
 
     GenericOCIO::describeInContextContext(desc, context, page);
 

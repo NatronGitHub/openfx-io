@@ -627,15 +627,24 @@ if(TARGET io_tests_ofx)
                     "${B}/.ocio_processor_cache_renders_tsan")
   endif()
 
+  # test-ocio-plugin-base: what the OCIO plug-ins share through OCIOPluginBase, with the version 1 config v1.ocio:
+  # version 2 of ColorSpace, CDLTransform, FileTransform, LogConvert and LookTransform leaves alpha as it is (#723),
+  # and a param change keeps the error of a config that doesn't load (#728)
+  io_test_program(ocio_plugin_base_test OFX SOURCES ${T}/ocio_plugin_base_test.cpp ${_io_ocio_pc_srcs}
+                  DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
+  io_test(test-ocio-plugin-base ENV "OCIO=${T}/v1.ocio" COMMAND ocio_plugin_base_test "${T}")
+
   # test-ocio-v2: the OpenColorIO 2 features of OCIODisplay and OCIOColorSpace (#354) with the OCIO 2 config v2.ocio:
   # viewing rules, a shared view with a view transform, named transforms in the colorspace menus (-cascading: their
-  # entries in a host with cascading menus)
+  # entries in a host with cascading menus, where a "/" in a name is not a submenu, #724)
   set(_io_ocio_v2_srcs ${_io_ocio_cdl_srcs})
   list(REMOVE_ITEM _io_ocio_v2_srcs ${S}/OCIO/OCIOCDLTransform.cpp)
   io_test_program(ocio_v2_test OFX SOURCES ${T}/ocio_v2_test.cpp ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp
                   ${_io_ocio_v2_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
   io_test(test-ocio-v2 ENV "OCIO=${T}/v2.ocio" COMMAND ocio_v2_test "${T}/test.ocio")
   io_test(test-ocio-v2-cascading ENV "OCIO=${T}/v2.ocio" COMMAND ocio_v2_test "${T}/test.ocio" --cascading)
+  # -not-natron: OCIODisplay's display and view after a change of config, in a host without their menus (#718)
+  io_test(test-ocio-v2-not-natron ENV "OCIO=${T}/v2.ocio" COMMAND ocio_v2_test "${T}/test.ocio" --not-natron)
 
   # test-ocio-named-transform: OCIONamedTransform (functional), with the hand-written configs of tests/ocio_nt: its
   # menu, renders, name lookup (aliases, case, an inactive name), errors, context params, mask, mix and premult, the

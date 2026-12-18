@@ -32,15 +32,21 @@
  *    no valid config, the Display and View string params are shown. A view of the display that the viewing rules
  *    only leave out of the menu is kept.
  *
+ * 5. (Regression, #718) In a host that is not Natron, a change of the OCIO config file param to a config without
+ *    the display gives the display and the view the defaults of the new config, as part 4 in Natron.
+ *
  * The plug-ins are linked directly and driven through the OFX actions by the in-process host of ofx_test_host.h.
- * Usage: ocio_v2_test <test.ocio> [--cascading]   ($OCIO: tests/v2.ocio, see tests/CMakeLists.txt)
- * --cascading: the host has cascading menus (kNatronOfxParamPropChoiceCascading); only the menus of part 3.
+ * Usage: ocio_v2_test <test.ocio> [--cascading | --not-natron]   ($OCIO: tests/v2.ocio, see tests/CMakeLists.txt)
+ * --cascading: the host has cascading menus (kNatronOfxParamPropChoiceCascading); only the menus of part 3, where a
+ * "/" in a name shows as U+2215 DIVISION SLASH, so that it is not a submenu (#724; the entry still sets the name).
+ * --not-natron: a host that is not Natron; only part 5.
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
 
 #include <OpenColorIO/OpenColorIO.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -378,19 +384,32 @@ testColorSpace(const OCIO::ConstConfigRcPtr& config,
     std::vector<std::string> expected = colorspaces(config);
     expected.push_back("double");
     expected.push_back("triple");
-    std::vector<std::string> labels = expected; // (with cascading menus: family/name)
+    expected.push_back("1/4");
+    std::vector<std::string> labels = expected; // (with cascading menus: family/name, with no "/" in the name, #724)
     if (cascading) {
         for (int i = 0; i < config->getNumColorSpaces(); ++i) {
             const char* family = config->getColorSpace(labels[i].c_str())->getFamily();
             labels[i] = *family ? std::string(family) + "/" + labels[i] : labels[i];
         }
-        labels[labels.size() - 2] = "utility/double";
-        labels[labels.size() - 1] = "utility/triple";
+        labels[labels.size() - 3] = "utility/double";
+        labels[labels.size() - 2] = "utility/triple";
+        const std::string divisionSlash = "\xE2\x88\x95"; // (U+2215 DIVISION SLASH, in UTF-8)
+        labels[labels.size() - 1] = "utility/1" + divisionSlash + "4";
+        const auto it = std::find(labels.begin(), labels.end(), "scene/alt/log/alt");
+        check(it != labels.end(), "OCIOColorSpace: v2.ocio has the colorspace log/alt, of the family scene/alt");
+        if (it != labels.end()) {
+            *it = "scene/alt/log" + divisionSlash + "alt";
+        }
     }
     for (const char* menu : { kInputSpaceChoice, kOutputSpaceChoice }) {
         check(options(in.ctx, menu) == labels, "OCIOColorSpace: the %s menu is %s (expected %s: the colorspaces, then the named transforms)", menu, join(options(in.ctx, menu)).c_str(), join(labels).c_str());
     }
     if (cascading) {
+        // (only the label changes: the entry sets the name)
+        check(ok(in.editChoice(kInputSpaceChoice, labels.back())), "OCIOColorSpace: choose the input 1/4 in the menu");
+        check(stringValue(in.ctx, kInputSpace) == "1/4", "OCIOColorSpace: the input colorspace is 1/4 (%s)", stringValue(in.ctx, kInputSpace).c_str());
+        check(in.renders(0.25), "OCIOColorSpace: 1/4 -> scene_linear renders x1/4");
+
         return;
     }
     check(stringValue(in.ctx, kOutputSpace) == "scene_linear", "OCIOColorSpace: the default output colorspace is scene_linear (%s)", stringValue(in.ctx, kOutputSpace).c_str());
@@ -402,10 +421,40 @@ testColorSpace(const OCIO::ConstConfigRcPtr& config,
     check(ok(in.editString(kOutputSpace, "triple")), "OCIOColorSpace: type the output triple");
     check(stringValue(in.ctx, kOutputSpace) == "triple", "OCIOColorSpace: the typed output triple stays (%s)", stringValue(in.ctx, kOutputSpace).c_str());
     const int index = intValue(in.ctx, kOutputSpaceChoice);
-    check(!isSecret(in.ctx, kOutputSpaceChoice) && (index == (int)expected.size() - 1), "OCIOColorSpace: the output menu is shown, at triple (%d)", index);
+    check(!isSecret(in.ctx, kOutputSpaceChoice) && (index == (int)expected.size() - 2), "OCIOColorSpace: the output menu is shown, at triple (%d)", index);
     check(in.renders(2. / 3.), "OCIOColorSpace: double -> triple renders x2/3");
     check(ok(in.editString(kInputSpace, "linear")), "OCIOColorSpace: type the input linear");
     check(in.renders(1. / 3.), "OCIOColorSpace: linear -> triple renders x1/3 (the inverse of triple)");
+}
+
+// 5. (Regression, #718) In a host that is not Natron (no Display and View menus), a change of the OCIO config file
+// param to a config without the display gives the display the default display of the new config, and the view its
+// default view, so that it renders. Before, only Natron's menus did it, and the render failed with "Display 'monitor'
+// not found".
+void
+testDisplayConfigChangeNotNatron(const char* testConfig)
+{
+    Instance in;
+    if (!in.load("fr.inria.openfx.OCIODisplay")) {
+        return;
+    }
+    check(in.create(), "OCIODisplay, not Natron: create instance");
+    if (!in.created) {
+        return;
+    }
+    check((stringValue(in.ctx, kDisplay) == "monitor") && (stringValue(in.ctx, kView) == "Film"), "OCIODisplay, not Natron: the display is monitor and the view Film (%s, %s)", stringValue(in.ctx, kDisplay).c_str(), stringValue(in.ctx, kView).c_str());
+    check(in.renders(4.), "OCIODisplay, not Natron: the view Film renders x4");
+    // a config with the display monitor but not the view Film: the display stays, the view falls back to Raw
+    const std::string testDir = std::string(testConfig).substr(0, std::string(testConfig).find_last_of('/') + 1);
+    const std::string monitorConfig = testDir + "v2-monitor.ocio";
+    check(ok(in.editString(kConfigFile, monitorConfig.c_str())), "OCIODisplay, not Natron: set the OCIO config file param to v2-monitor.ocio");
+    check(stringValue(in.ctx, kDisplay) == "monitor", "OCIODisplay, not Natron, v2-monitor.ocio: the display stays monitor (%s)", stringValue(in.ctx, kDisplay).c_str());
+    check(stringValue(in.ctx, kView) == "Raw", "OCIODisplay, not Natron, v2-monitor.ocio: the view is the display's default one, Raw (%s)", stringValue(in.ctx, kView).c_str());
+    check(in.renders(1.), "OCIODisplay, not Natron, v2-monitor.ocio: the view Raw renders x1");
+    check(ok(in.editString(kConfigFile, testConfig)), "OCIODisplay, not Natron: set the OCIO config file param to test.ocio");
+    check(stringValue(in.ctx, kDisplay) == "none", "OCIODisplay, not Natron, test.ocio: the display is the default one, none (%s)", stringValue(in.ctx, kDisplay).c_str());
+    check(stringValue(in.ctx, kView) == "Raw", "OCIODisplay, not Natron, test.ocio: the view is the default one, Raw (%s)", stringValue(in.ctx, kView).c_str());
+    check(in.renders(1.), "OCIODisplay, not Natron, test.ocio: the view Raw renders x1");
 }
 
 } // namespace
@@ -415,8 +464,9 @@ main(int argc,
      char** argv)
 {
     const bool cascading = (argc == 3) && (std::string(argv[2]) == "--cascading");
-    if (!std::getenv("OCIO") || ((argc != 2) && !cascading)) {
-        std::printf("FAIL: usage: ocio_v2_test <test.ocio> [--cascading], with $OCIO set to v2.ocio (see tests/CMakeLists.txt)\n");
+    const bool notNatron = (argc == 3) && (std::string(argv[2]) == "--not-natron");
+    if (!std::getenv("OCIO") || ((argc != 2) && !cascading && !notNatron)) {
+        std::printf("FAIL: usage: ocio_v2_test <test.ocio> [--cascading | --not-natron], with $OCIO set to v2.ocio (see tests/CMakeLists.txt)\n");
 
         return 1;
     }
@@ -430,12 +480,15 @@ main(int argc,
         return 1;
     }
     initHost();
-    pSetInt(PH(&gHostProps), kNatronOfxHostIsNatron, 0, 1);
     gInstanceChangedOnSetValue = 1;
-    if (cascading) {
+    if (notNatron) {
+        testDisplayConfigChangeNotNatron(argv[1]);
+    } else if (cascading) {
+        pSetInt(PH(&gHostProps), kNatronOfxHostIsNatron, 0, 1);
         pSetInt(PH(&gHostProps), kNatronOfxParamPropChoiceCascading, 0, 1);
         testColorSpace(config, true);
     } else {
+        pSetInt(PH(&gHostProps), kNatronOfxHostIsNatron, 0, 1);
         testDisplay(config, argv[1]);
         testDisplayUnknownInput();
         testColorSpace(config, false);
