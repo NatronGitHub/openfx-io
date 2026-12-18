@@ -3121,7 +3121,7 @@ WriteFFmpegPlugin::getColorInfo(AVColorPrimaries* color_primaries,
     // D65" in natron, "Linear Rec.709 (sRGB)" and lin_rec709_srgb in the OCIO 2 configs), which the other tests below
     // would take for a transfer function. The primaries are only those that the name gives, else unspecified: ITU-T
     // H.273 has no code for ACES AP0 and AP1, and no tag is better than a wrong one. The exceptions are "linear"
-    // (nuke-default) and "Linear" (blender, Natron's default config), whose primaries are those of the config's
+    // (nuke-default) and "Linear" (blender, Natron 2.5's default config), whose primaries are those of the config's
     // sRGB and rec709.
     const bool isLinear = (selection.find("linear") != string::npos) || (selection.find("Linear") != string::npos) || // natron, blender, OCIO 2
                           (selection.compare(0, 4, "lin_") == 0) || // lin_rec709_srgb, lin_ap0, ... in the OCIO 2 configs

@@ -53,7 +53,7 @@ using std::string;
 #define kPluginDescription                                                         \
     "OpenColorIO LookTransform\n\n"                                                \
     "A 'look' is a named color transform, intended to modify the look of an "      \
-    "image in a 'creative' manner (as opposed to a colorspace definion which "     \
+    "image in a 'creative' manner (as opposed to a colorspace definition which "   \
     "tends to be technically/mathematically defined).\n\n"                         \
     "Examples of looks may be a neutral grade, to be applied to film scans "       \
     "prior to VFX work, or a per-shot DI grade decided on by the director, "       \
@@ -61,6 +61,22 @@ using std::string;
     "OCIOLooks must be predefined in the OpenColorIO configuration before usage, " \
     "and often reference per-shot/sequence LUTs/CCs.\n\n"                          \
     "See the \'Look Combination\' parameter for further syntax details.\n\n"       \
+    "In Natron, the bundled configurations (natron, the default, and "             \
+    "nuke-default) have no looks. The Filmic contrast looks and the film and "     \
+    "camera response looks (Agfa, Kodak, Fujifilm, Eastman, Canon) are in the "    \
+    "blender configuration, in the OpenColorIO-Configs-blender zip file at "       \
+    "https://github.com/NatronGitHub/OpenColorIO-Configs/releases. To use "        \
+    "them in one node, unzip that file and set this node's 'OCIO Config File' "    \
+    "to its blender/config.ocio (the node keeps that path: on another "            \
+    "machine, the file must be at the same path), then check the node's input "    \
+    "and output colorspaces: those that blender doesn't have are reset to its "    \
+    "first colorspace, Linear. The other nodes keep their configuration. "         \
+    "Using the blender configuration for all nodes instead (Natron's "             \
+    "preferences, Color Management, with Custom config set to "                    \
+    "blender/config.ocio, or the OCIO environment variable: both apply to "        \
+    "every project) makes most colorspaces saved with the natron "                 \
+    "configuration unknown, so do it only for projects that use blender "          \
+    "throughout.\n\n"                                                              \
     "See opencolorio.org for look configuration customization examples."
 
 #define kPluginIdentifier "fr.inria.openfx.OCIOLookTransform"
