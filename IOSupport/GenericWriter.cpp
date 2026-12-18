@@ -876,36 +876,6 @@ GenericWriterPlugin::getPackingOptions(bool* allCheckboxHidden,
 }
 
 namespace {
-FileStamp
-fileStamp(const string& filename)
-{
-#ifdef _WIN32
-    struct _stat64 sb;
-    if (::_wstat64(utf8_to_utf16(filename).c_str(), &sb) != 0) {
-        return FileStamp();
-    }
-#else
-    struct stat sb;
-    if (::stat(filename.c_str(), &sb) != 0) {
-        return FileStamp();
-    }
-#endif
-    FileStamp stamp;
-    stamp.exists = true;
-    stamp.device = static_cast<uint64_t>(sb.st_dev);
-    stamp.inode = static_cast<uint64_t>(sb.st_ino);
-    stamp.size = static_cast<int64_t>(sb.st_size);
-    stamp.mtime = static_cast<int64_t>(sb.st_mtime);
-#if defined(__APPLE__)
-    stamp.mtimeNsec = static_cast<int64_t>(sb.st_mtimespec.tv_nsec);
-#elif !defined(_WIN32)
-    stamp.mtimeNsec = static_cast<int64_t>(sb.st_mtim.tv_nsec); // POSIX.1-2008
-#endif
-    stamp.ctime = static_cast<int64_t>(sb.st_ctime);
-
-    return stamp;
-}
-
 // #458: removes the write permission of the group and the others from filename, if this render wrote it with a umask
 // of 000 (see removeWritePermissionOfAllFromNewFile()): if its stamp changed since before, the same test as render()'s
 // for a file to remove after a failure. Not only a new inode: a writer may truncate the file in place, and a file

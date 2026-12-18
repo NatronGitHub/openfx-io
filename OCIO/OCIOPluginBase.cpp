@@ -359,8 +359,8 @@ OCIOPluginBase::ChangedParamMessages::~ChangedParamMessages()
     // (a destructor must not throw, C.36: the message is best effort, e.g. if the param suite fails)
     try {
         const PersistentMessage message = _effect.configMessage();
-        if (!message.text.empty()) {
-            _effect.setPersistentMessage(message.type, "", message.text);
+        if (!message.text.empty() && (_effect.setPersistentMessage(message.type, "", message.text) == Message::eMessageReplyFailed) && _send) {
+            _effect.sendMessage(message.type, "", message.text);
         }
     } catch (...) {
     }

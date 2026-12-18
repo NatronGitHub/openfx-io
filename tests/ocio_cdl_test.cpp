@@ -20,7 +20,9 @@
  * persistent error message. The file is loaded into the params by kOfxActionInstanceChanged.
  * Also: turning "Read from file" off copies the file's grade into the params; Export exports the
  * file's grade; the CCC Id selects a grade of a .ccc file (and a wrong one is an error); a missing
- * file that appears is read by the next render, without Reload (failures are not cached).
+ * file that appears is read by the next render, without Reload (failures are not cached). The error of a file that
+ * can't be read stays after a param change that doesn't render, until "Read from file" is turned off or the file is
+ * created or changed; the render that then reads it clears the error (#755).
  *
  * Also the render path that the six OCIO plug-ins share (OCIOPluginBase): premult, a source with alpha < 1, Mix 0.5
  * and a Mask, checked pixel by pixel; and, in a host with OpenGL render (test-ocio-cdl-gl), that the OpenGL render is
@@ -516,6 +518,9 @@ testMissingFile(OfxPlugin* p, const std::string& dir)
     check(!ok(st), "render fails (status %d)", st);
     check(gPersistentError.find("grade.cc") != std::string::npos, "render sets a persistent error (\"%s\")", gPersistentError.c_str());
     check(setValueCount(ctx) == before, "render sets no param (%d paramSetValue calls)", setValueCount(ctx) - before);
+    // (#755) a param change after which the host doesn't render (this host never does) keeps the error of the file
+    st = instanceChanged(p, inst, "mix");
+    check(ok(st) && (gPersistentError.find("grade.cc") != std::string::npos), "after the render, instanceChanged(mix) keeps the persistent error (status %d, \"%s\")", st, gPersistentError.c_str());
 
     // the user opens the node's UI, then presses Reload: the error is reported, the grade params are unchanged
     before = setValueCount(ctx);
@@ -528,6 +533,8 @@ testMissingFile(OfxPlugin* p, const std::string& dir)
     check(gPersistentError.find("grade.cc") != std::string::npos, "instanceChanged(reload) sets a persistent error (\"%s\")", gPersistentError.c_str());
     // gMessages records both the persistent and the sent messages: the persistent one only, no modal dialog
     check(occurrences(gMessages, "Cannot open the CDL file") == 1, "instanceChanged(reload) doesn't also send the error (messages: \"%s\")", gMessages.c_str());
+    st = instanceChanged(p, inst, "mix");
+    check(ok(st) && (gPersistentError.find("grade.cc") != std::string::npos), "after Reload, instanceChanged(mix) keeps the persistent error (status %d, \"%s\")", st, gPersistentError.c_str());
     // a host without the persistent message (OFX 1.4 without OfxMessageSuiteV2): the error is sent instead
     {
         const auto setPersistent = gMsgSuiteV2.setPersistentMessage;
@@ -542,6 +549,10 @@ testMissingFile(OfxPlugin* p, const std::string& dir)
     }
     check(ctx.params["slope"].nSet == 0 && ctx.params["offset"].nSet == 0 && ctx.params["power"].nSet == 0 && ctx.params["saturation"].nSet == 0,
           "instanceChanged(reload) leaves the grade params unchanged");
+    // the file is no longer used: no error
+    setOverrideInt(&ctx, "readFromFile", 0);
+    st = instanceChanged(p, inst, "readFromFile");
+    check(ok(st) && gPersistentError.empty(), "readFromFile off: no persistent error (status %d, \"%s\")", st, gPersistentError.c_str());
     p->mainEntry(kOfxActionEndInstanceEdit, EH(inst), nullptr, nullptr);
 
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
@@ -694,10 +705,27 @@ testFileAppears(OfxPlugin* p, const std::string& dir)
     gPersistentError.clear();
     st = render(p, ctx, inst);
     check(!ok(st), "the file is missing: render fails (status %d)", st);
+    st = instanceChanged(p, inst, "mix");
+    check(ok(st) && !gPersistentError.empty(), "the file is still missing: after a change of Mix, the error stays (\"%s\")", gPersistentError.c_str());
     writeCC(filename, kGrade2);
+    // (#755) the render that reads the file clears the error of the failed read (the host doesn't clear it first)
+    st = render(p, ctx, inst);
+    check(ok(st) && gPersistentError.empty(), "the file was created: render returns OK (status %d) and clears the error (\"%s\")", st, gPersistentError.c_str());
     checkRenderApplies(p, ctx, inst, kGrade2, "the file was created");
+
+    // (#755) the error of a failed read goes with a param change once the file is created, without a render (Nuke
+    // doesn't render while a persistent error is set): the render that follows reads it
+    const std::string filename2 = dir + "/later2.cc";
+    setOverrideString(&ctx, "file", filename2);
+    st = instanceChanged(p, inst, "file");
+    check(ok(st) && (gPersistentError.find("later2.cc") != std::string::npos), "File later2.cc, missing: a persistent error (\"%s\")", gPersistentError.c_str());
+    writeCC(filename2, kGrade);
+    st = instanceChanged(p, inst, "mix");
+    check(ok(st) && gPersistentError.empty(), "later2.cc was created: after a change of Mix, no error (\"%s\")", gPersistentError.c_str());
+    checkRenderApplies(p, ctx, inst, kGrade, "later2.cc was created");
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
     std::remove(filename.c_str());
+    std::remove(filename2.c_str());
 }
 
 // #457: the premult checkbox (OCIOPluginBase, shared by the six OCIO plug-ins) follows the premultiplication of the
