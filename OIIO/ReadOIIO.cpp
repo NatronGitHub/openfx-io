@@ -1866,7 +1866,9 @@ ReadOIIOPlugin::getOIIOChannelIndexesFromLayerName(const string& filename,
         if (layerChannels.size() == 1) {
             channels[0] = layerChannels[0] + kXChannelFirst;
         } else if (layerChannels.size() == 2) {
-            channels[0] = layerChannels[(alphaIndex >= 0) ? alphaIndex : 0] + kXChannelFirst;
+            // its alpha if exactly one of its channels is alpha, else 1 (e.g. uv), as for 3 channels and in RGBA: a
+            // layer without alpha is opaque (#741: it was its first channel)
+            channels[0] = singleAlpha;
         } else if (layerChannels.size() == 3) {
             channels[0] = 1;
         } else if (layerChannels.size() == 4) {

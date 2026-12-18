@@ -36,10 +36,13 @@ def pytest_configure(config):
 class Renderer:
     """Runs the cases of one session (or of one pytest-xdist worker)."""
 
-    def __init__(self, hostdemo, plugin_path, work):
+    def __init__(self, hostdemo, plugin_path, work, unavailable=None):
         self.hostdemo = hostdemo
         self.plugin_path = plugin_path
         self.work = work
+        # the harness.ReferenceUnavailable of a reference that can't render,
+        # which every case raises, or None
+        self._unavailable = unavailable
         # case name -> harness.run_case()'s result, or its CaseError
         self._results = {}
 
@@ -48,9 +51,14 @@ class Renderer:
 
         Raises:
             harness.CaseError: the case could not be run (also for the next
-                tests of the case, without running it again).
+                tests of the case, without running it again), or the
+                reference can't render (harness.ReferenceUnavailable).
         """
         import harness  # pylint: disable=import-outside-toplevel
+        if self._unavailable is not None:
+            # (a new exception per test: one instance raised again would
+            # carry the frames of every earlier test)
+            raise harness.ReferenceUnavailable(str(self._unavailable))
         name = case["name"]
         if name not in self._results:
             try:
@@ -92,18 +100,24 @@ def _host_and_work(config, tmp_path_factory, keep_prefix, tmp_prefix):
 
 @pytest.fixture(scope="session")
 def renderer(request, tmp_path_factory):
-    """The session's Renderer; skips every test if it cannot run."""
+    """The session's Renderer.
+
+    Skips every test without $REFHOST_RUN, the bundle or hostDemo. With
+    $REFHOST_RUN set, a reference host that can't render makes every test
+    fail, as in test_grain_parity.py: a broken reference setup is not a pass.
+    """
     if not os.environ.get("REFHOST_RUN"):
         pytest.skip("no reference host: set $REFHOST_RUN (SupportExt's "
                     "parity/refhost.py)")
     import harness  # pylint: disable=import-outside-toplevel
     plugin_path, hostdemo, work = _host_and_work(
         request.config, tmp_path_factory, "", "parity-")
+    unavailable = None
     try:
         harness.check_reference(work)
     except harness.ReferenceUnavailable as ex:
-        pytest.skip(str(ex))
-    return Renderer(hostdemo, plugin_path, work)
+        unavailable = ex
+    return Renderer(hostdemo, plugin_path, work, unavailable)
 
 
 @pytest.fixture(scope="session")
