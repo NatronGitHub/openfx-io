@@ -33,6 +33,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <ofxsImageEffect.h>
@@ -234,7 +235,9 @@ namespace IO {
          * -1 or kGenericWriterViewAll: Indicates that we want to render all views in a single file. In this case, rendering view 0 requires all views
          *   and writes them, and rendering another view requires that view only and writes nothing (its output is its input,
          *   as in the Default mode).
-         * >= 0: Indicates the view index to render
+         * >= 0: Indicates the view index to render. Rendering that view requires it and writes it, and rendering
+         *   another view requires that view too and writes nothing (its output is the selected view's input, and its RoD
+         *   the selected view's, as in the reference host).
          **/
         virtual int getViewToRender() const { return -2; }
 
@@ -477,6 +480,13 @@ namespace IO {
                                double time,
                                const OfxRectI& renderWindow,
                                const OfxPointD& renderScale);
+
+        /**
+         * @brief The input view whose image the render of renderView outputs without writing a file (the writer passes
+         * it through), or nothing if that render writes the file: with Views "All", renderView itself for a view other
+         * than 0 (#742); with one view selected, that view for any other view (#757).
+         **/
+        std::optional<int> passThroughView(int renderView) const;
 
         /**
          * @brief Checks if the extension is supported.

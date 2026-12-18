@@ -523,6 +523,24 @@ GenericWriterPlugin::copyInputToOutput(const Image* srcImg,
     return true;
 }
 
+std::optional<int>
+GenericWriterPlugin::passThroughView(int renderView) const
+{
+    const int viewToRender = getViewToRender();
+    if (viewToRender == kGenericWriterViewAll) {
+        // the render of view 0 writes every view, that of another view outputs its own input view (#742)
+        if (renderView != 0) {
+            return renderView;
+        }
+    } else if ((viewToRender >= 0) && (viewToRender != renderView)) {
+        // the render of the selected view writes it, that of another view outputs the selected view's input, without
+        // an error, as the reference host does (#757)
+        return viewToRender;
+    }
+
+    return std::nullopt;
+}
+
 void
 GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                                               bool failIfNoSrcImg,
@@ -951,6 +969,21 @@ GenericWriterPlugin::render(const RenderArguments& args)
     // in the writers, which remove and create it; if one fails, it may then remove the file of the other one.
     string filename;
     _fileParam->getValueAtTime(args.time, filename);
+    // A render that writes no file (it passes an input view through, renderFile()) leaves the file as it is: it does
+    // not remove it after a failure or an abort, nor change its mode, since the render of the view that writes it may
+    // run at the same time, with the same file name (#757).
+    if (passThroughView(args.renderView)) {
+        try {
+            renderFile(args, filename);
+        } catch (const OFX::Exception::Suite& e) {
+            if (hasPersistentError(e.status())) {
+                _errorPending = true;
+            }
+            throw;
+        }
+
+        return;
+    }
     const bool movie = !isImageFile(extension(filename));
     FileStamp before;
     if (movie) {
@@ -1143,48 +1176,33 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
 
     bool doDefaultView = false;
     map<int, string> viewNames;
-    int viewToRender = getViewToRender();
+    const int viewToRender = getViewToRender();
+
+    // The renders that write no file pass an input view through (getFrameViewsNeeded() asks for it)
+    if (const std::optional<int> inputView = passThroughView(args.renderView)) {
+        OfxRectD inputBounds;
+        Coords::toCanonical(args.renderWindow, args.renderScale, _inputClip->getPixelAspectRatio(), &inputBounds);
+        for (const string& plane : args.planes) {
+            const std::unique_ptr<const Image> srcImg(_inputClip->fetchImagePlane(time, *inputView, plane.c_str(), inputBounds));
+            if (abort() || !copyInputToOutput(srcImg.get(), plane, args.renderView, time, args.renderWindow, args.renderScale)) {
+                return;
+            }
+        }
+
+        return;
+    }
 
     if (viewToRender == kGenericWriterViewAll) {
-        if (args.renderView != 0) {
-            // The render of view 0 writes every view. That of another view writes nothing, but its output is its
-            // input view, as in the Default mode (#742).
-            OfxRectD inputBounds;
-            Coords::toCanonical(args.renderWindow, args.renderScale, _inputClip->getPixelAspectRatio(), &inputBounds);
-            for (const string& plane : args.planes) {
-                const std::unique_ptr<const Image> srcImg(_inputClip->fetchImagePlane(time, args.renderView, plane.c_str(), inputBounds));
-                if (abort() || !copyInputToOutput(srcImg.get(), plane, args.renderView, time, args.renderWindow, args.renderScale)) {
-                    return;
-                }
-            }
-
-            return;
-        }
         int nViews = getViewCount();
         for (int v = 0; v < nViews; ++v) {
             string view = getViewName(v);
             viewNames[v] = view;
         }
+    } else if (viewToRender == kGenericWriterViewDefault) {
+        doDefaultView = true;
     } else {
-        int viewToRender = getViewToRender();
-        if ((viewToRender >= 0) && (viewToRender != args.renderView)) {
-            persistentErrorAndThrow(*this, "Inconsistent view to render requested");
-        }
-
-        if (viewToRender == kGenericWriterViewAll) {
-            /*
-               We might be in this situation if the user requested %V or %v in the filename, so the host didn't request -1 as render view.
-               We might also be here if the host never requests -1 as render view
-               Just fallback to the default view
-             */
-            doDefaultView = true;
-        } else if (viewToRender == kGenericWriterViewDefault) {
-            doDefaultView = true;
-        } else {
-            string view;
-            view = getViewName(viewToRender);
-            viewNames[viewToRender] = view;
-        }
+        // (the selected view, which is being rendered)
+        viewNames[viewToRender] = getViewName(viewToRender);
     }
 
     if (viewNames.empty() || doDefaultView) {
@@ -2252,7 +2270,10 @@ GenericWriterPlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& ar
 
         return false;
     }
-    getOutputRoD(args.time, args.view, &rod, 0);
+    // with one view selected, the other views output its image (renderFile()), and have its RoD, as in the reference
+    // host (#757)
+    const int viewToRender = getViewToRender();
+    getOutputRoD(args.time, (gHostIsMultiView && (viewToRender >= 0)) ? viewToRender : args.view, &rod, 0);
 
     return true;
 }
@@ -2830,7 +2851,8 @@ GenericWriterPlugin::getFrameViewsNeeded(const FrameViewsNeededArguments& args,
                 frameViews.addFrameViewsNeeded(*_inputClip, r, i);
             }
         } else {
-            // default behavior
+            // default behavior; with one view selected, every view requires it (the other views output it, renderFile(),
+            // #757)
             if (viewsToRender == kGenericWriterViewDefault) {
                 viewsToRender = args.view;
             }
