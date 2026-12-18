@@ -3240,15 +3240,20 @@ WriteOIIOPluginFactory::load()
         "gif", // animated GIFs are only supported by FFmpeg
         "null", "nul", // OIIO's null output (discards the image)
         "term", // OIIO's terminal output
-        // .jph (HTJ2K in a JPH file): OpenImageIO 3.2.3 lists it for its JPEG 2000 writer when built with OpenJPH, but
-        // writes with OpenJPH only a .j2c file name or a compression that starts with "htj2k" (and then a raw J2C
-        // codestream, not a JPH file), jpeg2000output.cpp:217-238; any other .jph goes to OpenJPEG: create() and
-        // open() succeed, but OpenJPEG has no codec for .jph (create_compressor(), jpeg2000output.cpp:529-540, called
-        // by save_image(), :412), and write_scanline() drops that failure (:331-334), so the file is left empty
-        // (Natron's OpenImageIO patch reports it as "Cannot create a JPEG 2000 encoder"). A format-specific case:
-        // OpenImageIO has no generic way to tell before the pixels are written. HTJ2K is written as .j2c; reading .jph
-        // is not concerned. Until OpenImageIO writes JPH files; upstream draft openfx-io#733.
+#ifndef OFX_IO_OIIO_JPH_OUTPUT_OK
+        // .jph (HTJ2K in a JPH file), unless the configure-time check (cmake/IOCheckOIIOJphOutput.cmake) found that
+        // this OpenImageIO writes JPH files correctly: OpenImageIO 3.2.3 lists it for its JPEG 2000 writer when built
+        // with OpenJPH, but writes with OpenJPH only a .j2c file name or a compression that starts with "htj2k" (and
+        // then a raw J2C codestream, not a JPH file), jpeg2000output.cpp:217-238; any other .jph goes to OpenJPEG:
+        // create() and open() succeed, but OpenJPEG has no codec for .jph (create_compressor(),
+        // jpeg2000output.cpp:529-540, called by save_image(), :412), and write_scanline() drops that failure
+        // (:331-334), so the file is left empty (Natron's oiio-3.2.3-jpeg2000-small-write.patch reports it as "Cannot
+        // create a JPEG 2000 encoder"; its oiio-3.2.3-jpeg2000-jph-output.patch writes JPH files, and the check then
+        // passes). A format-specific case: OpenImageIO has no generic way to tell before the pixels are written, so
+        // the check writes .jph files at configure time. Without it, HTJ2K is written as .j2c; reading .jph is not
+        // concerned. The other bugs that the check looks for: openfx-io#733.
         "jph",
+#endif
         NULL
     };
     for (const char* const* e = extensions_denylist; *e != NULL; ++e) {

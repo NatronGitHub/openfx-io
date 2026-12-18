@@ -118,7 +118,7 @@ test-writeffmpeg-alpha-follow-ups # WriteFFmpeg: alpha-dropped warning, persiste
 test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while other threads wait (#288)
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
-test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
+test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); JPH files, when OpenImageIO passed the .jph check (#732, #733); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
 test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; the output of each view is its input view (#742); Clip To RoD shown in a format with a display window, any Format Type (#593)
 test-writeoiio-exr-features # WriteOIIO: Tile Size Custom (#682), ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619); a layer that a view lacks, with each Parts option (#680)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the PixelAspectRatio of the output format (Input, Project, Fixed) in EXR, TIFF and DPX, and with Clip To RoD the display window in the source's pixels; the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
@@ -232,6 +232,25 @@ No `.ofx` bundle, no `dlopen`, no external host.
   asserting each returns `kOfxStatOK`/`kOfxStatReplyDefault`.
 
 Current result: all five plugins pass Load/Describe/DescribeInContext/Unload.
+
+`test-ofx-actions` also checks WriteOIIO's extensions: only those that OpenImageIO can write, without the formats
+that it only reads or that are not files, and with the common ones. `jph` must be absent, unless the configure-time
+check of OpenImageIO's `.jph` output passed, and then it must be present (issues #732, #733). That check
+(`cmake/IOCheckOIIOJphOutput.cmake`, which builds and runs `cmake/oiio_jph_output_check.cpp` with the OpenImageIO
+of the build) writes `.jph` files as WriteOIIO does: RGBA in uint8, uint16 and float, with no compression and with
+htj2k256 and htj2k32, a greyscale file (htj2k256), and a file through an IOProxy. Each must be a JPH file (the
+JPEG 2000 signature box, then a valid File Type box with the `jph ` brand) and read back with its pixels. An OpenJPH
+error (an invalid code block size) must be reported, by a call that returns false with an error message, not thrown.
+A scan line written after the image, and a tile written after `close()` or after a failed `open()`, must not crash,
+abort or throw. The configure prints its result, `OpenImageIO .jph output: ON`, or
+`OFF` with the checks that failed (and the check that was running if the program stopped); its output is in
+`<build>/CMakeFiles/io_oiio_jph_check/run.log`. It is the compile definition `OFX_IO_OIIO_JPH_OUTPUT_OK` of the
+bundle and of these tests: OpenImageIO 3.2.3 fails it, Natron's patched OpenImageIO passes it. The CMake cache
+variable `OFX_IO_OIIO_JPH_OUTPUT` sets how the result is used: `AUTO` (the default) as above, `ON` makes a failed
+check, or one that can't be built or run, a configure error that names the failing check (and a build without
+WriteOIIO an error), and `OFF` never offers
+`.jph` and doesn't run the check.
+
 RAW support (LibRaw, which may need OpenMP) is only built when the bundle has it (`IO_TESTS_WITH_LIBRAW`); it is not needed to exercise the entry points.
 
 `kOfxActionCreateInstance` + the render action are covered by `test-render`
@@ -591,7 +610,11 @@ by OpenImageIO, with its parts, channels and views, and Output Components must b
 multi-planar host, the Source clip has its Color plane, `kFnOfxImageEffectPropComponentsPresent`, as in Natron, so
 the output plane is found; these renders used to go through the hidden path). One more multi-part EXR case gives
 the Source clip no planes, as a multi-planar host may: Output Components stays hidden, and the file is still
-written. Without OpenJPH, the JPEG 2000 case prints a `SKIP:` line, and the result is "PASS (1 case skipped)".
+written. Without OpenJPH, the JPEG 2000 cases with the htj2k256 compression print a `SKIP:` line, and the result
+is "PASS (N cases skipped)". Two JPH files (`.jph`, HTJ2K in the JPH file format, also with Tile Size 64; issues
+#732, #733) are written and read back as well, and must start with the JPH boxes (the JPEG 2000 signature box and a
+file type box with the `jph ` brand), but only when the configure-time check of OpenImageIO's `.jph` output passed
+(section 1); otherwise WriteOIIO does not offer `.jph`, and these cases print a `SKIP:` line.
 It then checks that LJ2K Quality is shown only for an EXR file with the lj2k compression (not for TIFF, nor for
 another EXR compression), and writes EXR files with the zstd and lj2k (lossy HTJ2K) compressions (issue #171).
 OpenImageIO < 3.2.1, or one built with OpenEXR < 3.5, writes zip instead without an error: if the file read back

@@ -199,7 +199,9 @@
  *     - a 2-view EXR, with Parts "Split Views" and "Split Views,Layers" (multi-part: OpenImageIO's multi-part EXR
  *       writer ignores the oiio:ioproxy attribute) and "Single Part"; a JPEG 2000 file with the htj2k256 compression
  *       (OpenJPH, which writes the file by name; skipped without OpenJPH), and JPEG 2000 files with Tile Size 64
- *       (issue #378: the writer wrote only their headers): each file must be read back, with its views,
+ *       (issue #378: the writer wrote only their headers), and JPH files (.jph, also with Tile Size 64; issues #732,
+ *       #733: only if the configure-time check of OpenImageIO's .jph output passed, else skipped; they must start
+ *       with the JPH boxes): each file must be read back, with its views,
  *       and Output Components must be shown (issue #540: the Source clip has its Color plane), and hidden in a case
  *       whose Source clip has no planes
  *     - EXR files with the zstd and lj2k compressions (issue #171): if the file read back does not have that
@@ -3989,6 +3991,25 @@ bool hasOpenJPH()
     return libs.find("openjph") != std::string::npos;
 }
 
+// true if the file starts with the boxes of a JPH file: the 12-byte JPEG 2000 signature box, then a File Type box
+// (ISO/IEC 15444-1 Annex I, I.5.1 and I.5.2, which ISO/IEC 15444-15 uses for the JPH file format: LBox, TBox "ftyp",
+// BR, MinV, CL[n], so LBox is 16 + 4n with n >= 1, within the file) whose brand BR is "jph " (ISO/IEC 15444-15)
+// (#733: OpenImageIO 3.2.3 wrote a raw codestream). The same test as cmake/oiio_jph_output_check.cpp.
+bool isJphFile(const std::string& file)
+{
+    static const unsigned char sig[12] = { 0, 0, 0, 12, 'j', 'P', ' ', ' ', 0x0d, 0x0a, 0x87, 0x0a };
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(file, ec);
+    unsigned char b[24] = {};
+    std::ifstream f(file, std::ios::binary);
+    if (ec || !f.read(reinterpret_cast<char*>(b), sizeof(b)) || std::memcmp(b, sig, 12) != 0) {
+        return false;
+    }
+    const uint32_t lbox = (uint32_t(b[12]) << 24) | (uint32_t(b[13]) << 16) | (uint32_t(b[14]) << 8) | uint32_t(b[15]);
+    return !std::memcmp(b + 16, "ftyp", 4) && lbox >= 20 && (lbox - 16) % 4 == 0 && 12 + uintmax_t(lbox) <= size
+        && !std::memcmp(b + 20, "jph ", 4);
+}
+
 // #362: WriteOIIO, files that OpenImageIO writes by name although the plug-in gives it a proxy: a 2-view EXR in
 // several parts (OpenImageIO 3.1's multi-part EXR writer ignores the oiio:ioproxy attribute), and a JPEG 2000 file
 // with the htj2k256 compression (OpenJPH, which ignores the proxy). Each file must be written and read back, with its
@@ -4024,18 +4045,30 @@ int testWriteOIIOFiles(const std::string& outFile)
         // hidden for JPEG 2000, may have been set in an older project)
         { "JPEG 2000, Tile Size 64", "jp2", nullptr, -1, 1, { 4 }, false, 1 },
         { "JPEG 2000, compression htj2k256 (OpenJPH), Tile Size 64", "jp2", "htj2k256", -1, 1, { 4 }, false, 1 },
+        // #732, #733: a JPH file (HTJ2K, ISO/IEC 15444-15), offered only if the configure-time check of OpenImageIO's
+        // .jph output passed (OFX_IO_OIIO_JPH_OUTPUT_OK); the file must start with the JPH boxes
+        { "JPH (.jph) (issues #732, #733)", "jph", nullptr, -1, 1, { 4 } },
+        { "JPH (.jph), Tile Size 64 (issues #732, #733)", "jph", nullptr, -1, 1, { 4 }, false, 1 },
         // #378: the IFF writer of OpenImageIO 3.1 makes 64x64 tiles whatever the spec says, and can't write scan
         // lines: WriteOIIO writes the tiles of the opened file
         { "IFF, Scan-Line Based", "iff", nullptr, -1, 1, { 4 } },
     };
     for (const Case& c : cases) {
         const std::string file = outFile + "." + c.ext;
-        std::printf("==== WriteOIIO %s (issue #362) ====\n", c.label);
+        std::printf(std::strstr(c.label, "(issue") ? "==== WriteOIIO %s ====\n" : "==== WriteOIIO %s (issue #362) ====\n", c.label);
         if (c.compression && !std::strncmp(c.compression, "htj2k", 5) && !hasOpenJPH()) {
             std::printf("  SKIP: OpenImageIO was built without OpenJPH\n");
             ++skipped;
             continue;
         }
+        const bool jph = !std::strcmp(c.ext, "jph");
+#ifndef OFX_IO_OIIO_JPH_OUTPUT_OK
+        if (jph) {
+            std::printf("  SKIP: OpenImageIO failed the configure-time check of its .jph output (WriteOIIO does not offer .jph)\n");
+            ++skipped;
+            continue;
+        }
+#endif
         std::remove(file.c_str());
         WriterParams wp;
         if (c.parts >= 0) wp.ints.emplace_back("partSplitting", c.parts);
@@ -4046,6 +4079,7 @@ int testWriteOIIOFiles(const std::string& outFile)
         else if (c.noPlanes && ((s.source().props.props.erase(kFnOfxImageEffectPropComponentsPresent) != 1) || !ok(s.clipPreferences()))) { std::printf("  FAIL: the Source clip had no Color plane to remove (setupClipImage()), or getClipPreferences failed\n"); ++failures; }
         else if (s.renderAll(1)) { std::printf("  FAIL: the render: \"%s\"\n", persistentError().c_str()); ++failures; }
         else if (!readBackOIIO(file, W, H, c.nChannels, (c.nViews > 1) ? std::vector<std::string> { "main", "right" } : std::vector<std::string> {})) { ++failures; }
+        else if (jph && !isJphFile(file)) { std::printf("  FAIL: not a JPH file (no JPEG 2000 signature box, or no valid File Type box with the \"jph \" brand)\n"); ++failures; }
         else {
             // #540: the Source clip has its Color plane (setupClipImage()), as in Natron: the output plane is found,
             // and Output Components is shown (these renders went through the hidden path); without planes, it is hidden
