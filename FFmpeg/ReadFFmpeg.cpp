@@ -115,20 +115,26 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 
 #define kParamApplyFilmGrain "applyFilmGrain"
 #define kParamApplyFilmGrainLabel "Apply Film Grain"
+// (FFmpeg n9.1: H.274 synthesis only for model 0 on 8-bit 4:2:0, libavcodec/h274.h:39-42; the HEVC and VVC decoders
+// skip a set that av_film_grain_params_select() does not match to the frame, its bit depth, range and colour
+// description among others, libavutil/film_grain_params.c:53-80, libavcodec/hevc/hevcdec.c:3554-3558,
+// vvc/dec.c:777-785; H.264 does not match its set, h264_slice.c:527-541)
 #define kParamApplyFilmGrainHint                                                                                          \
     "Adds the film grain that the stream carries (AV1 film grain, or H.274 film grain characteristics in H.264, HEVC or " \
-    "VVC), as the decoder synthesizes it (FFmpeg synthesizes H.274 film grain only for model 0 on 8-bit 4:2:0 video). "   \
-    "When unchecked, the frames are decoded without the grain, if the decoder can export it instead (one that can't, "    \
-    "e.g. libaom-av1, still adds it), e.g. to add it back after compositing. File Info says whether the first frame has " \
-    "film grain; Probe Film Grain scans the whole stream."
+    "VVC), as the decoder synthesizes it (FFmpeg synthesizes H.274 film grain only for model 0 on 8-bit 4:2:0 video, "    \
+    "and its HEVC and VVC decoders skip a film grain set whose colour description doesn't match the frame's). When "      \
+    "unchecked, the frames are decoded without the grain, if the decoder can export it instead (one that can't, e.g. "    \
+    "libaom-av1, still adds it), e.g. to add it back after compositing. File Info says whether the first frame has film " \
+    "grain, and whether it is applied; Probe Film Grain scans the whole stream."
 
 #define kParamProbeFilmGrain "probeFilmGrain"
 #define kParamProbeFilmGrainLabel "Probe Film Grain"
 #define kParamProbeFilmGrainHint                                                                                          \
-    "Decodes every frame of the stream (without synthesizing the grain, with a decoder of its own: renders are not "      \
-    "affected) and shows in File Info which frames carry film grain, and its model (AV1 or H.274). The film grain may "   \
-    "start after the first frame, e.g. after a title. This may take as long as decoding the whole file, and can only be " \
-    "cancelled from the host's progress window: a host without one can't cancel it."
+    "Decodes every frame of the stream twice, without and with the grain (with decoders of their own: renders are not "  \
+    "affected), and shows in File Info which frames carry film grain, its model (AV1 or H.274), and whether the decoder " \
+    "synthesizes it. The film grain may start after the first frame, e.g. after a title. This may take twice as long as " \
+    "decoding the whole file, and can only be cancelled from the host's progress window: a host without one can't "      \
+    "cancel it."
 
 #define kParamTimecode "timecode"
 #define kParamTimecodeLabel "Start Timecode"

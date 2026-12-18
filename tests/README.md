@@ -142,6 +142,7 @@ test-writeffmpeg-videotoolbox # WriteFFmpeg: VideoToolbox round trips, PSNR boun
 test-writeffmpeg-format-from-filename # WriteFFmpeg: the Format menu entry chosen from the output filename (#382)
 test-readffmpeg-timecode # ReadFFmpeg: the Start Timecode param shows the timecode of the file (#206)
 test-readffmpeg-info # ReadFFmpeg: the File Info and Frame Info buttons (#520)
+test-readffmpeg-film-grain-h274 # ReadFFmpeg: H.274 film grain in H.264 (also with B-frames) and HEVC: File Info and Probe Film Grain say whether it is applied (#706)
 test-readffmpeg-destroy-closes-file # ReadFFmpeg: DestroyInstance closes the movie, before Unload (#290)
 test-pfm-write-errors # WritePFM fails the render on a full disk (#294; not on MS Windows)
 test-pfm-read-errors # ReadPFM's RoD fails on a header with an invalid size (#296)
