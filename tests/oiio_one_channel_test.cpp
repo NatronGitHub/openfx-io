@@ -574,6 +574,56 @@ testRestoreOldProject(OfxPlugin* p, const std::string& dir, const char* file, co
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
 }
 
+// --multiplane: a Read restored from a Natron 2.5.0 project whose Output Layer was a layer of more than 4 channels.
+// ReadOIIO 2.0 named its option after all its channels ("depth.RGBAZ", OIIO/ReadOIIO.cpp:1280-1285 at tag
+// Natron-2.5.0) and read its first 4 (:2105-2135); the layer is now split ("depth" for R, G, B, A, and "depth.2" for
+// Z), and the saved option selects depth.RGBA, which renders the same 4 channels, not the first option (Color.RGBA).
+void
+testRestoreWideLayer(OfxPlugin* p, const std::string& dir)
+{
+    std::printf("==== restored from a Natron 2.5.0 project: depth.RGBAZ ====\n");
+    const std::string path = dir + "/wide_depth.exr";
+    const ScopedRemove remove({ path });
+    // depth.R is kColor, A is kAlpha, the others kOther: the color layer renders (kOther, kOther, kOther, kAlpha), depth
+    // (kColor, kOther, kOther, kOther)
+    if (!writeFile(path, { "depth.R", "depth.G", "depth.B", "depth.A", "depth.Z", "R", "G", "B", "A" }, OIIO::TypeDesc::HALF, 8, false)) {
+        check(false, "write the file");
+
+        return;
+    }
+    Effect ctx, inst;
+    if (!describeReader(p, ctx)) {
+        return;
+    }
+    const int rgbaOption = optionIndex(ctx, "outputComponents", "RGBA");
+    check(rgbaOption >= 0, "Output Components has RGBA");
+    setOverrideInt(&ctx, "outputComponents", (rgbaOption >= 0) ? rgbaOption : 0);
+    setOverrideString(&ctx, "outputLayerChoice", "depth.RGBAZ");
+    setOverrideInt(&ctx, "ParamExistingInstance", 1);
+    setOverrideInt(&ctx, "filePremult", 1);
+    setOverrideInt(&ctx, "outputPremult", 1);
+    if (!createReader(p, path, ctx, inst)) {
+        return;
+    }
+    Clip* out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
+    if (out) {
+        out->connected = true;
+        setupClipImage(out, kW, kH, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        const std::string layer = stringValue(ctx, "outputLayerChoice");
+        check(layer == "depth.RGBA", "Output Layer %s (expected depth.RGBA)", layer.c_str());
+        const std::string comps = clipPreferences(p, inst);
+        check(comps == kOfxImageComponentRGBA, "output components %s (expected RGBA)", compsName(comps));
+        float px[4] = { 0.f, 0.f, 0.f, 0.f };
+        const float want[4] = { kColor, kOther, kOther, kOther };
+        const bool rendered = renderPixel(p, inst, out, kOfxImageComponentRGBA, px);
+        check(rendered && samePixel(px, want, 1e-3f), "RGBA render: (%g, %g, %g, %g) (expected (%g, %g, %g, %g): depth.R, G, B, A)", px[0], px[1], px[2], px[3],
+              want[0], want[1], want[2], want[3]);
+    } else {
+        check(false, "no output clip");
+    }
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+}
+
 } // namespace
 
 // A MinIsWhite grey and alpha TIFF file, JPEG-compressed, 8x4 (kW x kH), grey stored 0.8 (kMinIsWhiteGrey) and alpha
@@ -743,6 +793,7 @@ main(int argc,
         testRestoreOldProject(p, dir, "one_Y.exr", { "Y" }, -1, kOfxImageComponentRGB, "Color.Y", nullptr);
         testRestoreOldProject(p, dir, "one_A.exr", { "A" }, 0, kOfxImageComponentAlpha, "Color.Alpha", nullptr);
         testRestoreOldProject(p, dir, "one_A.exr", { "A" }, 0, kOfxImageComponentAlpha, "Color.Y", "one_Y.exr");
+        testRestoreWideLayer(p, dir);
     }
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     std::printf("%s (%d failure%s)\n", gFailures ? "FAIL" : "PASS", gFailures, gFailures == 1 ? "" : "s");

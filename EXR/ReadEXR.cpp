@@ -24,9 +24,12 @@
 
 #include <algorithm>
 #include <cctype> // std::isdigit, std::isalnum
+#include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <set>
+#include <stdexcept>
 #ifdef DEBUG
 #include <iostream>
 #endif
@@ -50,6 +53,7 @@ GCC_DIAG_OFF(deprecated)
 #include <ImfHeader.h>
 #include <ImfInputFile.h>
 #include <ImfPixelType.h>
+#include <ImfRgbaFile.h> // Imf::RgbaInputFile: luminance/chroma files
 #include <ImfStandardAttributes.h> // Imf::hasMultiView(), Imf::multiView()
 GCC_DIAG_ON(deprecated)
 
@@ -79,8 +83,9 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginDescription "Read images using OpenEXR."
 #define kPluginIdentifier "fr.inria.openfx.ReadEXR"
 // 1.1: multi-planar (the layers of the file), and view-aware (the views of a multi-view file); 1.0 projects still load
+// 1.2: luminance/chroma channels converted to RGB, luminance alone read as grey (#641)
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 1 // Increment this when you have fixed a bug, made it faster, or added a compatible feature.
+#define kPluginVersionMinor 2 // Increment this when you have fixed a bug, made it faster, or added a compatible feature.
 #define kPluginEvaluation 10
 
 #ifndef OPENEXR_IMF_NAMESPACE
@@ -473,13 +478,92 @@ oiioChannelOrder(const Imf_::ChannelList& imfchannels)
     return names;
 }
 
+// Luminance/chroma channels (#641), as OpenEXR's RgbaInputFile reads them (OpenEXR 3.5.5 ImfRgbaFile.cpp:69-89
+// rgbaChannels(), :827-881 FromYca::setFrameBuffer()): the luminance prefix + "Y", and the chroma prefix + "RY" and
+// prefix + "BY", subsampled 2x2 (a missing one is 0). RgbaInputFile reconstructs the chroma and converts them, with A,
+// to RGBA (ImfRgbaYca.h), as OpenImageIO's reader on OpenEXR's C++ API does (exrinput.cpp:913-931, :1149-1157).
+// OpenEXR has no subsampled channels in tiled files, so these are scanline files.
+
+// Whether the channel of this name is chroma subsampled 2x2
+static bool
+isSubsampledChroma(const Imf_::Header& header,
+                   const string& name)
+{
+    const Imf_::Channel* chan = header.channels().findChannel(name);
+
+    return chan && (chan->xSampling == 2) && (chan->ySampling == 2);
+}
+
+// If yName is the luminance of luminance/chroma channels that RgbaInputFile converts: their prefix, "" for Y,
+// "diffuse." for diffuse.Y (the layer name and a dot, as RgbaInputFile's layerName adds it). Not if the prefix also has
+// R, G or B (a color group, which mapChannels() reads instead), nor for a layer named as the default view of a
+// multi-view file (left.Y when left is the first view): RgbaInputFile reads the channels without a prefix for it
+// (ImfRgbaFile.cpp:91-102 prefixFromLayerName()), so its channels are read as they are (Y as R, RY as G, BY as B).
+static std::optional<string>
+lumaChromaPrefix(const Imf_::Header& header,
+                 const string& yName)
+{
+    const size_t n = yName.size();
+    if ((n == 0) || (yName[n - 1] != 'Y') || ((n > 1) && (yName[n - 2] != '.')) || !header.channels().findChannel(yName)) {
+        return std::nullopt;
+    }
+    const string prefix = yName.substr(0, n - 1);
+    const string ry = prefix + "RY";
+    const string by = prefix + "BY";
+    const bool hasRY = header.channels().findChannel(ry) != nullptr;
+    const bool hasBY = header.channels().findChannel(by) != nullptr;
+    // chroma, each subsampled 2x2 (RgbaInputFile reads them so, and fails on another sampling)
+    if ((!hasRY && !hasBY) || (hasRY && !isSubsampledChroma(header, ry)) || (hasBY && !isSubsampledChroma(header, by))) {
+        return std::nullopt;
+    }
+    for (const char* c : { "R", "G", "B" }) {
+        if (header.channels().findChannel(prefix + c)) {
+            return std::nullopt;
+        }
+    }
+    if (!prefix.empty() && Imf_::hasMultiView(header)) {
+        const Imf_::StringVector views = Imf_::multiView(header);
+        if (!views.empty() && (views[0] + '.' == prefix)) {
+            return std::nullopt;
+        }
+    }
+
+    return prefix;
+}
+
+// Whether the channel of this name is the chroma (RY or BY) of luminance/chroma channels that RgbaInputFile converts
+static bool
+isConvertedChroma(const Imf_::Header& header,
+                  const string& name)
+{
+    const size_t n = name.size();
+
+    return (n >= 2) && ((name.compare(n - 2, 2, "RY") == 0) || (name.compare(n - 2, 2, "BY") == 0))
+        && lumaChromaPrefix(header, name.substr(0, n - 2) + "Y").has_value();
+}
+
 // The channels, views and name of the file, as ReadOIIO gets them (a multi-part file: its first part, the one
-// that Imf::InputFile reads).
-static ImagePartChannels
+// that Imf::InputFile reads), and its luminance channels that are converted to RGB with their chroma. The chroma is
+// not a channel of its own: it is in the color of its luminance (a file of Y, RY and BY has only the color layer, as
+// with OpenImageIO's reader on OpenEXR's C++ API).
+struct Part
+    : ImagePartChannels {
+    std::set<string> lumas; // the converted luminance channels (Y, diffuse.Y)
+};
+
+static Part
 partChannels(const Imf_::Header& header)
 {
-    ImagePartChannels part;
+    Part part;
     part.channelNames = oiioChannelOrder(header.channels());
+    part.channelNames.erase(std::remove_if(part.channelNames.begin(), part.channelNames.end(),
+                                           [&header](const string& name) { return isConvertedChroma(header, name); }),
+                            part.channelNames.end());
+    for (const string& name : part.channelNames) {
+        if (lumaChromaPrefix(header, name)) {
+            part.lumas.insert(name);
+        }
+    }
     if (Imf_::hasMultiView(header)) {
         part.multiView = Imf_::multiView(header); // (ImfStandardAttributes.h:728)
     }
@@ -490,16 +574,58 @@ partChannels(const Imf_::Header& header)
     return part;
 }
 
-// The layers of the file, by view, and of all its views, as ReadOIIO gets them (see getImageLayers()). A
-// luminance/chroma file (Y, RY, BY) has the layers Color (Y), RY and BY, as with OpenImageIO's OpenEXR core library
-// reader (exrinput_c.cpp), its default with OpenEXR >= 3.1.10 (src/libOpenImageIO/CMakeLists.txt:100-109); its
-// other reader converts it to RGB, a color layer only (exrinput.cpp:851-871, :926-951).
+// A layer of luminance/chroma channels (its converted Y, and the A of its prefix if any): an RGB(A) layer, whose
+// channels R, G and B are the Y channel (decodeView() reads them converted, see readLumaChroma())
 static void
-getLayers(const ImagePartChannels& part,
+lumaLayerToRgb(const Part& part,
+               LayerChannelIndexes* layer)
+{
+    const vector<int>& idx = layer->channelIndexes;
+    if (idx.empty() || (idx.size() > 2)) {
+        return;
+    }
+    for (int i : idx) {
+        if ((i < 0) || (i >= (int)part.channelNames.size())) {
+            return;
+        }
+    }
+    // the luminance, and the alpha of its prefix if the layer has it (in any order)
+    const int yPos = part.lumas.count(part.channelNames[idx[0]]) ? 0 : 1;
+    if ((yPos >= (int)idx.size()) || !part.lumas.count(part.channelNames[idx[yPos]])) {
+        return;
+    }
+    const string& y = part.channelNames[idx[yPos]];
+    if ((idx.size() == 2) && (part.channelNames[idx[1 - yPos]] != y.substr(0, y.size() - 1) + "A")) {
+        return; // (another channel: not converted)
+    }
+    vector<int> rgb(3, idx[yPos]);
+    vector<string> names = { "R", "G", "B" };
+    if (idx.size() == 2) {
+        rgb.push_back(idx[1 - yPos]);
+        names.push_back("A");
+    }
+    layer->channelIndexes = rgb;
+    layer->channelNames = names;
+}
+
+// The layers of the file, by view, and of all its views, as ReadOIIO gets them (see getImageLayers()). The converted
+// chroma is not a layer (see partChannels()), and a layer of converted luminance is RGB(A) (lumaLayerToRgb()).
+static void
+getLayers(const Part& part,
           ViewsLayersMap* layersMap,
           LayersUnionVect* layersUnion)
 {
     getImageLayers(vector<ImagePartChannels>(1, part), layersMap, layersUnion);
+    for (ViewsLayersMap::iterator view = layersMap->begin(); view != layersMap->end(); ++view) {
+        for (LayersMap::iterator layer = view->second.begin(); layer != view->second.end(); ++layer) {
+            lumaLayerToRgb(part, &layer->second);
+        }
+    }
+    if (layersUnion) {
+        for (LayersUnionVect::iterator layer = layersUnion->begin(); layer != layersUnion->end(); ++layer) {
+            lumaLayerToRgb(part, &layer->second.layer);
+        }
+    }
 }
 
 // The channels of the file in the layers of a view (all of them, in a file without views)
@@ -603,61 +729,41 @@ s2ws(const string& s)
 }
 #endif
 
-// An Imf::InputFile, open for a single use: reading the header, or one render. An Imf::InputFile can not be shared
-// by concurrent renders (the plug-in is kOfxImageEffectRenderFullySafe): setFrameBuffer() and readPixels() are two
-// calls, and OpenEXR does not support concurrent calls on one InputFile. Opening the file only reads its header and
-// its offset table, which is cheap compared to decoding the pixels.
-class InputFile {
+// An OpenEXR file (Imf::InputFile, or Imf::RgbaInputFile for luminance/chroma channels), open for a single use:
+// reading the header, or one render. An Imf::InputFile can not be shared by concurrent renders (the plug-in is
+// kOfxImageEffectRenderFullySafe): setFrameBuffer() and readPixels() are two calls, and OpenEXR does not support
+// concurrent calls on one InputFile. Opening the file only reads its header and its offset table, which is cheap
+// compared to decoding the pixels. args are the arguments of F's constructor after the file (RgbaInputFile: the layer).
+template <class F>
+class OpenFile {
 public:
-    explicit InputFile(const string& filename);
+    template <class... Args>
+    explicit OpenFile(const string& filename, const Args&... args)
+    {
+#if (defined(_WIN32) || defined(__WIN32__) || defined(WIN32)) && !defined(__MINGW32__)
+        _inputStr.reset(new std::ifstream(s2ws(filename), std::ios_base::binary));
+        _inputStdStream.reset(new Imf_::StdIFStream(*_inputStr, filename.c_str()));
+        _file.reset(new F(*_inputStdStream, args...));
+#else
+        _file.reset(new F(filename.c_str(), args...));
+#endif
+    }
 
-    ~InputFile();
+    OpenFile(const OpenFile&) = delete;
+    OpenFile& operator=(const OpenFile&) = delete;
 
-    Imf_::InputFile& get() { return *_file; }
+    F& get() { return *_file; }
 
 private:
-    InputFile(const InputFile&); // noncopyable
-    InputFile& operator=(const InputFile&);
-
+    // (declared in this order, destroyed in the reverse order: the file before its streams)
 #if (defined(_WIN32) || defined(__WIN32__) || defined(WIN32)) && !defined(__MINGW32__)
-    std::ifstream* _inputStr;
-    Imf_::StdIFStream* _inputStdStream;
+    std::unique_ptr<std::ifstream> _inputStr;
+    std::unique_ptr<Imf_::StdIFStream> _inputStdStream;
 #endif
-    Imf_::InputFile* _file;
+    std::unique_ptr<F> _file;
 };
 
-InputFile::InputFile(const string& filename)
-    :
-#if (defined(_WIN32) || defined(__WIN32__) || defined(WIN32)) && !defined(__MINGW32__)
-    _inputStr(NULL)
-    , _inputStdStream(NULL)
-    ,
-#endif
-    _file(NULL)
-{
-#if (defined(_WIN32) || defined(__WIN32__) || defined(WIN32)) && !defined(__MINGW32__)
-    try {
-        _inputStr = new std::ifstream(s2ws(filename), std::ios_base::binary);
-        _inputStdStream = new Imf_::StdIFStream(*_inputStr, filename.c_str());
-        _file = new Imf_::InputFile(*_inputStdStream);
-    } catch (...) {
-        delete _inputStdStream;
-        delete _inputStr;
-        throw;
-    }
-#else
-    _file = new Imf_::InputFile(filename.c_str());
-#endif
-}
-
-InputFile::~InputFile()
-{
-    delete _file;
-#if (defined(_WIN32) || defined(__WIN32__) || defined(WIN32)) && !defined(__MINGW32__)
-    delete _inputStdStream;
-    delete _inputStr;
-#endif
-}
+typedef OpenFile<Imf_::InputFile> InputFile;
 
 // What getFrameBounds(), guessParamsFromFilename() and restoreStateFromParams() need to know about a file, read from
 // its header. The file is not kept open: decode() opens it again (see InputFile).
@@ -676,14 +782,14 @@ struct File {
     bool operator==(const File& other) const
     {
         return channel_map == other.channel_map && part.channelNames == other.part.channelNames && part.multiView == other.part.multiView
-            && part.name == other.part.name && sameRect(displayWindow, other.displayWindow) && sameRect(dataWindow, other.dataWindow)
+            && part.name == other.part.name && part.lumas == other.part.lumas && sameRect(displayWindow, other.displayWindow) && sameRect(dataWindow, other.dataWindow)
             && pixelAspectRatio == other.pixelAspectRatio;
     }
 
     bool operator!=(const File& other) const { return !(*this == other); }
 
     ChannelsMap channel_map; // the color plane of the default view
-    ImagePartChannels part; // the channels, views and name (see partChannels())
+    Part part; // the channels, views, name and converted luminances (see partChannels())
     OfxRectI displayWindow;
     OfxRectI dataWindow;
     float pixelAspectRatio;
@@ -801,6 +907,85 @@ openEXRErrorMessage(const string& filename,
                     const string& what)
 {
     return filename + ": OpenEXR error: " + what;
+}
+
+// The OFX pixels that a render writes: pixelData holds the image of the given bounds, nComps floats per pixel, with
+// rowBytes bytes per line
+struct ImageView {
+    float* pixelData;
+    OfxRectI bounds;
+    int nComps;
+    int rowBytes;
+};
+
+// The number of lines that a reader decodes at once, at most: the largest OpenEXR chunk (DWAB), so that a chunk is
+// decompressed once when the blocks are aligned on the top of the data window
+constexpr int kBlockLines = 256;
+
+// Reads luminance/chroma channels of this prefix (lumaChromaPrefix()) as RGB(A), converted by RgbaInputFile, into the
+// OFX pixels `read` of the data window of `header` (the header that the render read) in the image (the first 3 or 4 of
+// its components; there are 3 at least). RgbaInputFile's RGBA are half; A is 1 if the prefix has none. A UINT A
+// (which RgbaInputFile reads as a number, not normalized) is read separately and normalized, as in decodeView().
+static void
+readLumaChroma(const string& filename,
+               const Imf_::Header& header,
+               const string& prefix,
+               const OfxRectI& read,
+               const ImageView& image)
+{
+    assert(image.nComps >= 3);
+    // (the layer name is the prefix without its dot)
+    OpenFile<Imf_::RgbaInputFile> in(filename, prefix.empty() ? prefix : prefix.substr(0, prefix.size() - 1));
+    Imf_::RgbaInputFile& file = in.get();
+    const Imath::Box2i& dispwin = header.displayWindow();
+    const Imath::Box2i& datawin = header.dataWindow();
+    if ((file.displayWindow() != dispwin) || (file.dataWindow() != datawin)) {
+        throw std::runtime_error("the file changed while it was read");
+    }
+    const string alphaName = prefix + "A";
+    const Imf_::Channel* alphaChan = header.channels().findChannel(alphaName);
+    const bool uintAlpha = (image.nComps == 4) && alphaChan && (alphaChan->type == Imf_::UINT);
+    std::unique_ptr<InputFile> alphaIn;
+    if (uintAlpha) {
+        alphaIn.reset(new InputFile(filename));
+    }
+    // the EXR lines of the OFX lines read.y2 - 1..read.y1, in blocks of kBlockLines lines aligned on the top of the
+    // data window (RgbaInputFile also decodes the lines around a block that its chroma filter needs)
+    const int exrY1 = dispwin.max.y - (read.y2 - 1);
+    const int exrY2 = dispwin.max.y - read.y1;
+    const int dataWidth = datawin.max.x - datawin.min.x + 1;
+    const ptrdiff_t pixelBytes = (ptrdiff_t)image.nComps * sizeof(float);
+    vector<Imf_::Rgba> buffer((size_t)dataWidth * (std::min)(kBlockLines, exrY2 - exrY1 + 1));
+    vector<float> alpha(uintAlpha ? buffer.size() : 0);
+    for (int blockY1 = exrY1; blockY1 <= exrY2;) {
+        const int blockY2 = (std::min)(exrY2, datawin.min.y + ((blockY1 - datawin.min.y) / kBlockLines + 1) * kBlockLines - 1);
+        // EXR pixel (x, y) is buffer[(y - blockY1) * dataWidth + x - datawin.min.x]
+        const ptrdiff_t origin = -(ptrdiff_t)datawin.min.x - (ptrdiff_t)blockY1 * dataWidth;
+        file.setFrameBuffer(&buffer[0] + origin, 1, (size_t)dataWidth);
+        file.readPixels(blockY1, blockY2);
+        if (uintAlpha) {
+            Imf_::FrameBuffer fbuf;
+            fbuf.insert(alphaName.c_str(), Imf_::Slice(Imf_::FLOAT, (char*)(&alpha[0] + origin), sizeof(float), (size_t)dataWidth * sizeof(float)));
+            alphaIn->get().setFrameBuffer(fbuf);
+            alphaIn->get().readPixels(blockY1, blockY2);
+        }
+        for (int y = blockY1; y <= blockY2; ++y) {
+            // (OFX x is EXR x - dispwin.min.x, OFX y is dispwin.max.y - EXR y)
+            const size_t first = (size_t)(y - blockY1) * dataWidth + (read.x1 + dispwin.min.x - datawin.min.x);
+            const Imf_::Rgba* src = &buffer[first];
+            float* dst = (float*)((char*)image.pixelData + (ptrdiff_t)(dispwin.max.y - y - image.bounds.y1) * image.rowBytes + (ptrdiff_t)(read.x1 - image.bounds.x1) * pixelBytes);
+            for (int x = read.x1; x < read.x2; ++x, ++src, dst += image.nComps) {
+                dst[0] = src->r;
+                dst[1] = src->g;
+                dst[2] = src->b;
+                if (image.nComps == 4) {
+                    // UINT: 0..2^32-1 -> 0..1
+                    dst[3] = uintAlpha ? (float)(alpha[first + (x - read.x1)] * (1. / 4294967295.)) : (float)src->a;
+                }
+            }
+        }
+        blockY1 = blockY2 + 1;
+    }
 }
 } // namespace Exr
 
@@ -967,7 +1152,7 @@ ReadEXRPlugin::decodeView(const string& filename,
         Exr::FileManager::s_readerManager.update(filename, Exr::File(header));
 
         // the layers of the view (see Exr::getLayers())
-        const ImagePartChannels part = Exr::partChannels(header);
+        const Exr::Part part = Exr::partChannels(header);
         ViewsLayersMap layersMap;
         Exr::getLayers(part, &layersMap, nullptr);
         const ViewsLayersMap::const_iterator foundView = findImageView(layersMap, viewName, view);
@@ -1028,6 +1213,25 @@ ReadEXRPlugin::decodeView(const string& filename,
         const int readY1 = read.y1;
         const int readY2 = read.y2;
 
+        // Luminance/chroma channels: converted to RGB(A) by RgbaInputFile (lumaChromaPrefix()), with the A of the same
+        // prefix: in the color plane (R is the luminance), and in the RGB(A) plane of a luminance layer (its components
+        // R, G and B are the luminance, see lumaLayerToRgb()). A layer that has other channels too (diffuse.Y, A and Z)
+        // is not converted: its plane has the luminance as it is in the file, and the other channels.
+        if ((nComps >= 3) && !names[0].empty() && part.lumas.count(names[0])
+            && (!plane || ((names[1] == names[0]) && (names[2] == names[0])))) {
+            if (hasData) {
+                const Exr::ImageView image = { pixelData, bounds, nComps, rowBytes };
+                Exr::readLumaChroma(filename, header, names[0].substr(0, names[0].size() - 1), read, image);
+            }
+
+            return;
+        }
+        // Luminance without chroma in the color plane (no other color channel): grey, R = G = B = Y, as in ReadOIIO
+        // (test-oiio-one-channel) and OpenEXR's RgbaInputFile (ImfRgbaFile.cpp:1358-1380). (A layer of luminance
+        // alone, e.g. diffuse.Y, is a one-channel plane.)
+        const bool grey = !plane && names[Exr::Channel_green].empty() && names[Exr::Channel_blue].empty()
+            && !names[Exr::Channel_red].empty() && (Exr::ChannelExtractor(names[Exr::Channel_red], part.multiView)._chan == "Y");
+
         // Does the file write every component at every pixel (no channel missing, none subsampled)? UINT channels
         // are normalized, as in ReadOIIO.
         bool complete = true;
@@ -1070,7 +1274,7 @@ ReadEXRPlugin::decodeView(const string& filename,
             // - else into a buffer of kBlockLines lines of the data window at most (32 MB for an 8K-wide RGBA image),
             //   in blocks aligned on the chunks (a multiple of 256 lines from the top of the data window: each chunk
             //   is decompressed once), from which the part in the render window is copied.
-            const int kBlockLines = 256;
+            using Exr::kBlockLines;
             const int exrY1 = dispwin.max.y - (readY2 - 1);
             const int exrY2 = dispwin.max.y - readY1;
             const bool direct = (readX1 == dataX1) && (readX2 == dataX2);
@@ -1098,9 +1302,10 @@ ReadEXRPlugin::decodeView(const string& filename,
                     const int xs = chan ? chan->xSampling : 1;
                     const int ys = chan ? chan->ySampling : 1;
                     // The sample of a Slice at (x, y) is at base + (x / xs) * xStride + (y / ys) * yStride. A
-                    // subsampled channel (RY, BY: not converted) is written as before #123: its samples side by
-                    // side from the left of the data window, on the lines that have samples (datawin.min.x, and the
-                    // x and y of the samples, are multiples of the sampling rates; so are blockY1 - datawin.min.y).
+                    // subsampled channel (not converted chroma: e.g. RY and BY without Y) is written as before #123:
+                    // its samples side by side from the left of the data window, on the lines that have samples
+                    // (datawin.min.x, and the x and y of the samples, are multiples of the sampling rates; so are
+                    // blockY1 - datawin.min.y).
                     char* chanBase = base + (ptrdiff_t)c * sizeof(float) + (ptrdiff_t)(datawin.min.x - datawin.min.x / xs) * pixelBytes;
                     fbuf.insert(names[c].c_str(), Imf_::Slice(Imf_::FLOAT, chanBase, pixelBytes, ys * yStride, xs, ys));
                 }
@@ -1118,6 +1323,11 @@ ReadEXRPlugin::decodeView(const string& filename,
                     for (size_t k = 0; k < uintChannels.size(); ++k) {
                         for (float* p = dst + uintChannels[k]; p < dst + (size_t)(readX2 - readX1) * nComps; p += nComps) {
                             *p = (float)(*p * (1. / 4294967295.));
+                        }
+                    }
+                    if (grey) {
+                        for (float* p = dst; p < dst + (size_t)(readX2 - readX1) * nComps; p += nComps) {
+                            p[Exr::Channel_green] = p[Exr::Channel_blue] = p[Exr::Channel_red];
                         }
                     }
                 }
@@ -1321,7 +1531,10 @@ ReadEXRPluginFactory::describe(ImageEffectDescriptor& desc)
     GenericReaderDescribe(desc, _extensions, kPluginEvaluation, kSupportsTiles, true);
     // basic labels
     desc.setLabel("ReadEXROFX");
-    desc.setPluginDescription("Read EXR images using OpenEXR. Only the first part of a multi-part file is read: use ReadOIIO to read all of them.");
+    desc.setPluginDescription("Read EXR images using OpenEXR. Only the first part of a multi-part file is read: use ReadOIIO to read all of them. "
+                              "Luminance/chroma images (Y, RY, BY) are converted to RGB as OpenEXR's RGBA interface converts them, and luminance alone (Y) "
+                              "is read as grey. A layer of luminance/chroma channels (e.g. diffuse.Y, diffuse.RY, diffuse.BY) is an RGB layer, converted "
+                              "the same way.");
     // (GenericReaderDescribe() declares eRenderFullySafe: see Exr::FileManager and Exr::InputFile)
 
     desc.setIsObsolete(true); // This plugin was superseded by ReadOIIO
