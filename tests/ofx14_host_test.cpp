@@ -86,30 +86,16 @@
 
 #include <IlmThreadPool.h>
 
+// OFX14_GLCTX: an offscreen OpenGL context for the overlay draws (#201, #575), from offscreen_gl_context.h (CGL on
+// macOS, EGL on Mesa's llvmpipe elsewhere)
+#include "offscreen_gl_context.h"
 #if defined(__APPLE__)
-// OFX14_GLCTX: an offscreen OpenGL context for the overlay draws (#201). OpenGL is deprecated on macOS, where it is
-// still the only API of the V1 overlays: as in openfx's Support/tests/functional/DrawContextOpenGLTest.cpp
-#define IO_OFX14_GL_CONTEXT 1
 #ifndef GL_SILENCE_DEPRECATION
 #define GL_SILENCE_DEPRECATION
 #endif
-#include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
 #include <OpenGL/glext.h>
-#elif defined(IO_OFX14_EGL)
-// Linux and the other ELF systems (tests/CMakeLists.txt defines IO_OFX14_EGL when it links OpenGL::EGL, #575): an EGL
-// context on Mesa's software renderer, llvmpipe (deterministic), with a pbuffer surface, on Mesa's surfaceless
-// platform (no display server)
-#define IO_OFX14_GL_CONTEXT 1
-// (no X11 types in eglplatform.h: Xlib.h's macros, such as None and Status, could clash with this file's names)
-#ifndef EGL_NO_X11
-#define EGL_NO_X11
-#endif
-#ifndef MESA_EGL_NO_X11_HEADERS
-#define MESA_EGL_NO_X11_HEADERS
-#endif
-#include <EGL/egl.h>
-#include <EGL/eglext.h>
+#elif defined(IO_TESTS_EGL)
 #include <GL/gl.h>
 #endif
 
@@ -366,40 +352,18 @@ errorMessages(std::string* what)
     return err;
 }
 
-#ifdef IO_OFX14_GL_CONTEXT
-// OFX14_GLCTX (#201, #575): an offscreen OpenGL context with a kW x kH RGBA framebuffer, current during the overlay
-// actions, with a projection where canonical coordinates are pixels (the overlays draw in canonical coordinates, "The
-// GL_PROJECTION matrix will be set up so that it maps openGL coordinates to canonical image coordinates",
-// ofxInteracts.rst), as openfx's Support/tests/functional/DrawContextOpenGLTest.cpp does. A software renderer, so that
-// the pixels don't depend on the GPU: on macOS, CGL's generic float renderer and a framebuffer object; elsewhere, EGL
-// on llvmpipe with a pbuffer.
-#if defined(__APPLE__)
-CGLContextObj gGLContext = nullptr;
-
-// Makes the context current (or none)
-void
-setGLCurrent(bool current)
-{
-    CGLSetCurrentContext(current ? gGLContext : nullptr);
-}
-
+#ifdef IO_TESTS_GL_CONTEXT
+// OFX14_GLCTX (#201, #575): the offscreen OpenGL context of offscreen_gl_context.h with a kW x kH RGBA framebuffer (on
+// macOS, a framebuffer object; with EGL, its pbuffer), current during the overlay actions, with a projection where
+// canonical coordinates are pixels (the overlays draw in canonical coordinates, "The GL_PROJECTION matrix will be set
+// up so that it maps openGL coordinates to canonical image coordinates", ofxInteracts.rst), as openfx's
+// Support/tests/functional/DrawContextOpenGLTest.cpp does.
 // Creates the context and its framebuffer, and makes it current
 bool
 createGLContext()
 {
-    CGLPixelFormatAttribute attribs[] = {
-        kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_Legacy,
-        kCGLPFARendererID, (CGLPixelFormatAttribute)kCGLRendererGenericFloatID,
-        kCGLPFAColorSize, (CGLPixelFormatAttribute)24,
-        kCGLPFAAlphaSize, (CGLPixelFormatAttribute)8,
-        (CGLPixelFormatAttribute)0
-    };
-    CGLPixelFormatObj pix = nullptr;
-    GLint npix = 0;
-    if ((CGLChoosePixelFormat(attribs, &pix, &npix) != kCGLNoError) || !pix) return false;
-    const CGLError err = CGLCreateContext(pix, nullptr, &gGLContext);
-    CGLDestroyPixelFormat(pix);
-    if ((err != kCGLNoError) || !gGLContext || (CGLSetCurrentContext(gGLContext) != kCGLNoError)) return false;
+    if (!createOffscreenGLContext(kW, kH)) return false;
+#if defined(__APPLE__)
     GLuint fbo = 0, rb = 0;
     glGenFramebuffersEXT(1, &fbo);
     glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo);
@@ -409,77 +373,10 @@ createGLContext()
     glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_RENDERBUFFER_EXT, rb);
 
     return glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) == GL_FRAMEBUFFER_COMPLETE_EXT;
-}
-#else // IO_OFX14_EGL
-#ifndef EGL_PLATFORM_SURFACELESS_MESA
-#define EGL_PLATFORM_SURFACELESS_MESA 0x31DD // (EGL_MESA_platform_surfaceless, eglext.h)
-#endif
-EGLDisplay gEGLDisplay = EGL_NO_DISPLAY;
-EGLSurface gEGLSurface = EGL_NO_SURFACE;
-EGLContext gGLContext = EGL_NO_CONTEXT;
-
-// A string of EGL or OpenGL, or "?" if there is none (printf("%s") of NULL is undefined)
-const char*
-orUnknown(const void* s)
-{
-    return s ? static_cast<const char*>(s) : "?";
-}
-
-// Makes the context current (or none). A failure is printed once: it shows as a V1 draw without pixels.
-void
-setGLCurrent(bool current)
-{
-    if (gEGLDisplay == EGL_NO_DISPLAY) return;
-    const EGLBoolean done = current ? eglMakeCurrent(gEGLDisplay, gEGLSurface, gEGLSurface, gGLContext)
-                                    : eglMakeCurrent(gEGLDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    static bool failureShown = false;
-    if (!done && !failureShown) {
-        std::printf("  EGL: eglMakeCurrent(%s) failed (error 0x%x)\n", current ? "context" : "none", (unsigned)eglGetError());
-        failureShown = true;
-    }
-}
-
-// Creates the context and its framebuffer (a pbuffer), and makes it current. The display: Mesa's surfaceless platform
-// if libEGL has it, which needs no display server, else the default one. (main() sets LIBGL_ALWAYS_SOFTWARE first.)
-bool
-createGLContext()
-{
-    const char* clientExtensions = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS); // (EGL_EXT_client_extensions)
-    const auto getPlatformDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
-    if (getPlatformDisplay && clientExtensions && std::strstr(clientExtensions, "EGL_MESA_platform_surfaceless")) {
-        gEGLDisplay = getPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
-    }
-    if (gEGLDisplay == EGL_NO_DISPLAY) gEGLDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    EGLint major = 0, minor = 0;
-    if ((gEGLDisplay == EGL_NO_DISPLAY) || !eglInitialize(gEGLDisplay, &major, &minor)) {
-        std::printf("  EGL: no display (error 0x%x)\n", (unsigned)eglGetError());
-        gEGLDisplay = EGL_NO_DISPLAY;
-
-        return false;
-    }
-    std::printf("  EGL %d.%d, %s\n", (int)major, (int)minor, orUnknown(eglQueryString(gEGLDisplay, EGL_VENDOR)));
-    // desktop OpenGL (the compatibility profile, the default: the V1 overlays use the fixed-function pipeline)
-    const EGLint configAttribs[] = {
-        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
-        EGL_NONE
-    };
-    EGLConfig config = nullptr;
-    EGLint nConfigs = 0;
-    const EGLint pbufferAttribs[] = { EGL_WIDTH, kW, EGL_HEIGHT, kH, EGL_NONE };
-    if (!eglBindAPI(EGL_OPENGL_API) || !eglChooseConfig(gEGLDisplay, configAttribs, &config, 1, &nConfigs) || (nConfigs < 1)
-        || ((gEGLSurface = eglCreatePbufferSurface(gEGLDisplay, config, pbufferAttribs)) == EGL_NO_SURFACE)
-        || ((gGLContext = eglCreateContext(gEGLDisplay, config, EGL_NO_CONTEXT, nullptr)) == EGL_NO_CONTEXT)
-        || !eglMakeCurrent(gEGLDisplay, gEGLSurface, gEGLSurface, gGLContext)) {
-        std::printf("  EGL: no OpenGL context with a %dx%d RGBA pbuffer (%d configs, error 0x%x)\n", kW, kH, (int)nConfigs, (unsigned)eglGetError());
-
-        return false;
-    }
-    std::printf("  OpenGL %s, %s\n", orUnknown(glGetString(GL_VERSION)), orUnknown(glGetString(GL_RENDERER)));
-
+#else
     return true;
-}
 #endif
+}
 
 bool
 initGLContext()
@@ -491,7 +388,7 @@ initGLContext()
     glOrtho(0, kW, 0, kH, -1, 1);
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
-    setGLCurrent(false); // (current only during the overlay actions)
+    setOffscreenGLContextCurrent(false); // (current only during the overlay actions)
 
     return true;
 }
@@ -499,8 +396,8 @@ initGLContext()
 // Makes the context current (or none) for its lifetime
 class GLContextScope {
 public:
-    explicit GLContextScope(bool current) { setGLCurrent(current); }
-    ~GLContextScope() { setGLCurrent(false); }
+    explicit GLContextScope(bool current) { setOffscreenGLContextCurrent(current); }
+    ~GLContextScope() { setOffscreenGLContextCurrent(false); }
     GLContextScope(const GLContextScope&) = delete;
     GLContextScope& operator=(const GLContextScope&) = delete;
 };
@@ -525,7 +422,7 @@ drawnPixels()
     }
     return n;
 }
-#endif // IO_OFX14_GL_CONTEXT
+#endif // IO_TESTS_GL_CONTEXT
 
 bool gGLCtx = false; // OFX14_GLCTX, and the context was created
 
@@ -639,7 +536,7 @@ testOverlay(OfxPluginEntryPoint* entry,
         gDrawSuiteCalls = gDrawSuiteBadCalls = 0;
         int pixels = 0;
         bool drawn = false;
-#ifdef IO_OFX14_GL_CONTEXT
+#ifdef IO_TESTS_GL_CONTEXT
         {
             const GLContextScope current(gGLCtx);
             if (gGLCtx) clearGL();
@@ -666,7 +563,7 @@ testOverlay(OfxPluginEntryPoint* entry,
     }
     {
         // the pens and keys (with the OpenGL context, as a host would: the plug-in may draw or redraw)
-#ifdef IO_OFX14_GL_CONTEXT
+#ifdef IO_TESTS_GL_CONTEXT
         const GLContextScope current(gGLCtx);
 #endif
         const double centre[2] = { kW / 2., kH / 2. };
@@ -1749,14 +1646,14 @@ main(int argc,
     std::printf("host: %s\n", gOfx14Only ? "OFX 1.4 only (no newer suite or property, no extension)" : "full");
     gHonourNormalisedDefaults = true; // as Natron and Nuke do (kOfxParamPropDefaultCoordinateSystem)
     gVariant = readVariant();
-#ifdef IO_OFX14_EGL
+#ifdef IO_TESTS_EGL
     // Mesa's software renderer, llvmpipe, even with a GPU (unless the environment chose; other EGL vendors ignore it),
     // set before initHost() starts any library thread that could read the environment
     if (std::getenv("OFX14_GLCTX")) setenv("LIBGL_ALWAYS_SOFTWARE", "1", 0);
 #endif
     initHost();
     if (std::getenv("OFX14_GLCTX")) {
-#ifdef IO_OFX14_GL_CONTEXT
+#ifdef IO_TESTS_GL_CONTEXT
         gGLCtx = initGLContext();
         if (!gGLCtx) {
             std::printf("FAIL: OFX14_GLCTX: no offscreen OpenGL context\n");

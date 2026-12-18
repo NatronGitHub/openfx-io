@@ -292,6 +292,22 @@ if(TARGET io_tests_ofx)
   set(_io_gl_srcs ${S}/IOSupport/GenericOCIOOpenGL.cpp ${S}/IOSupport/glsl.cpp ${S}/SupportExt/glad/glad.cpp
                   ${S}/SupportExt/glad/gladegl.cpp ${S}/SupportExt/ofxsOGLUtilities.cpp)
   set(_io_gl_libs OpenGL::GL ${CMAKE_DL_LIBS})
+  # the offscreen OpenGL context of the tests that draw (offscreen_gl_context.cpp, #201, #575, #753): CGL on macOS; EGL
+  # (Mesa's llvmpipe) on the other Unix systems where OpenGL::EGL is found (Ubuntu: libegl-dev, libopengl-dev,
+  # libegl-mesa0, libgl1-mesa-dri); none on MS Windows. _io_glctx_defs and _io_glctx_libs: for the programs that create it.
+  set(_io_glctx ${APPLE})
+  set(_io_glctx_defs "")
+  set(_io_glctx_libs "")
+  if(UNIX AND NOT APPLE)
+    find_package(OpenGL OPTIONAL_COMPONENTS EGL)
+    if(TARGET OpenGL::EGL)
+      set(_io_glctx ON)
+      set(_io_glctx_defs IO_TESTS_EGL)
+      set(_io_glctx_libs OpenGL::EGL)
+    else()
+      message(STATUS "tests: no test-ofx14-overlays-glctx, test-ofx14-full-overlays-glctx, test-ocio-gl-render-glctx (they need OpenGL::EGL)")
+    endif()
+  endif()
 
   # test-ofx: OFX entry points (enumerate) and action dispatch (Load, Describe, DescribeInContext, Unload)
   io_test_program(ofx_entrypoints_test OFX SOURCES ${T}/ofx_entrypoints_test.cpp ${_io_plugin_srcs})
@@ -596,6 +612,16 @@ if(TARGET io_tests_ofx)
   io_test(test-ocio-cdl ENV "${_io_ocio_env}" COMMAND ocio_cdl_test)
   # the same in a host with OpenGL render: the OpenGL render support follows Mix and the Mask
   io_test(test-ocio-cdl-gl ENV "${_io_ocio_env}" OFX14_GL=1 COMMAND ocio_cdl_test)
+
+  # test-ocio-gl-render-glctx: the OCIO plug-ins' OpenGL render (GenericOCIOOpenGL.cpp, glsl.cpp) compared with their
+  # CPU render, in the offscreen OpenGL context (_io_glctx: macOS, and Linux with OpenGL::EGL), with OCIOCDLTransform
+  # (versions 1 and 2) and OCIOFileTransform (a 1D and a 3D LUT) (#753)
+  if(_io_glctx)
+    io_test_program(ocio_gl_render_test OFX SOURCES ${T}/ocio_gl_render_test.cpp ${T}/offscreen_gl_context.cpp
+                    ${S}/OCIO/OCIOFileTransform.cpp ${_io_ocio_cdl_srcs} DEFINITIONS ${_io_gl_defs} ${_io_glctx_defs}
+                    INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs} ${_io_glctx_libs})
+    io_test(test-ocio-gl-render-glctx ENV "${_io_ocio_env}" OFX14_GL=1 COMMAND ocio_gl_render_test)
+  endif()
 
   # test-ocio-filetransform: OCIOFileTransform's CCC Id param, with AddressSanitizer
   set(_io_srcs ${_io_ocio_cdl_srcs})
@@ -991,7 +1017,7 @@ if(TARGET io_tests_ofx)
       ${S}/SupportExt/ofxsFileOpen.cpp ${S}/SupportExt/ofxsLut.cpp ${S}/SupportExt/ofxsOGLTextRenderer.cpp
       ${S}/SupportExt/ofxsOGLFontData.cpp ${S}/SupportExt/ofxsRamp.cpp ${S}/SupportExt/ofxsGenerator.cpp
       ${S}/SupportExt/ofxsTransformInteract.cpp ${S}/SupportExt/ofxsRectangleInteract.cpp ${S}/SupportExt/ofxsOGLUtilities.cpp
-      ${S}/SupportExt/glad/glad.cpp ${S}/SupportExt/glad/gladegl.cpp)
+      ${S}/SupportExt/glad/glad.cpp ${S}/SupportExt/glad/gladegl.cpp ${T}/offscreen_gl_context.cpp)
     set(_io_ofx14_libs ${_io_gl_libs})
     if(_io_t_seexpr)
       list(APPEND _io_ofx14_srcs ${S}/SeExpr/SeExpr.cpp ${S}/SeExpr/SeGrain.cpp ${S}/SeExpr/SeNoise.cpp)
@@ -1002,24 +1028,10 @@ if(TARGET io_tests_ofx)
       list(APPEND _io_ofx14_libs io_png)
     endif()
     set(_io_ofx14_incs ${S}/EXR ${S}/OCIO ${S}/PFM ${S}/PNG ${S}/SeExpr ${S}/SupportExt/glad ${S}/openfx/Support/Plugins/include)
-    # OFX14_GLCTX's offscreen OpenGL context (#201, #575): CGL on macOS; EGL (Mesa's llvmpipe) on the other Unix systems
-    # where OpenGL::EGL is found (Ubuntu: libegl-dev, libegl-mesa0, libgl1-mesa-dri); none on MS Windows. Only
-    # ofx14_host_test links EGL (_io_ofx14_egl_libs), not the sanitizer variants, which don't use OFX14_GLCTX.
-    set(_io_ofx14_defs ${_io_gl_defs})
-    set(_io_ofx14_egl_libs "")
-    set(_io_ofx14_glctx ${APPLE})
-    if(UNIX AND NOT APPLE)
-      find_package(OpenGL OPTIONAL_COMPONENTS EGL)
-      if(TARGET OpenGL::EGL)
-        set(_io_ofx14_glctx ON)
-        list(APPEND _io_ofx14_defs IO_OFX14_EGL)
-        set(_io_ofx14_egl_libs OpenGL::EGL)
-      else()
-        message(STATUS "tests: no test-ofx14-overlays-glctx, test-ofx14-full-overlays-glctx (they need OpenGL::EGL)")
-      endif()
-    endif()
+    # OFX14_GLCTX's offscreen OpenGL context (_io_glctx): only ofx14_host_test links EGL, not the sanitizer variants,
+    # which don't use OFX14_GLCTX
     io_test_program(ofx14_host_test OFX THREADS SOURCES ${_io_ofx14_srcs}
-                    DEFINITIONS ${_io_ofx14_defs} INCLUDES ${_io_ofx14_incs} LIBS ${_io_ofx14_libs} ${_io_ofx14_egl_libs})
+                    DEFINITIONS ${_io_gl_defs} ${_io_glctx_defs} INCLUDES ${_io_ofx14_incs} LIBS ${_io_ofx14_libs} ${_io_glctx_libs})
     set(_p $<TARGET_FILE:ofx14_host_test>)
     # the OFX 1.4-only host; an OFX 1.1 host; OFX 1.4 with the optional OpenGL render suite and a sequential render
     # status of 0; the full host
@@ -1043,7 +1055,7 @@ if(TARGET io_tests_ofx)
     # the full host: V1 draws pixels, V2 none
     io_test(test-ofx14-full-overlays DIR "${B}/.ofx14full-overlays" ENV "${_io_ocio_env}" OFX14_OVERLAYS=1
             OFX14_DRAWSUITE=1 COMMAND ${_p} --full "${B}/.ofx14full-overlays")
-    if(_io_ofx14_glctx)
+    if(_io_glctx)
       io_test(test-ofx14-overlays-glctx DIR "${B}/.ofx14-overlays-glctx" ENV "${_io_ocio_env}" OFX14_GLCTX=1
               COMMAND ${_p} "${B}/.ofx14-overlays-glctx")
       io_test(test-ofx14-full-overlays-glctx DIR "${B}/.ofx14full-overlays-glctx" ENV "${_io_ocio_env}" OFX14_OVERLAYS=1

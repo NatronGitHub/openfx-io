@@ -241,9 +241,11 @@ jobs:
           # fonts-freefont-ttf: FreeMono, one of the default fonts of OpenImageIO (DroidSans, cour, Courier New, FreeMono),
           # for OIIOText (io-hostdemo); python3-dev, nanobind and NumPy: openfx's ofxh module, the host of io-hostdemo;
           # libegl-mesa0 and libgl1-mesa-dri: Mesa's EGL and llvmpipe, the offscreen OpenGL context of the V1 overlay
-          # draws (test-ofx14-overlays-glctx, test-ofx14-full-overlays-glctx, #575)
+          # draws (test-ofx14-overlays-glctx, test-ofx14-full-overlays-glctx, #575) and of the OCIO plug-ins' OpenGL
+          # render (test-ocio-gl-render-glctx, #753); libopengl-dev: GLVND's libOpenGL.so, without which CMake's
+          # FindOpenGL has no OpenGL::EGL
           sudo apt-get install -y cmake ninja-build bison flex libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
-            libgl-dev libegl-dev libegl-mesa0 libgl1-mesa-dri liblcms2-dev libraw-dev libwebp-dev libtiff-dev libopenjp2-7-dev libpng-dev \
+            libgl-dev libegl-dev libopengl-dev libegl-mesa0 libgl1-mesa-dri liblcms2-dev libraw-dev libwebp-dev libtiff-dev libopenjp2-7-dev libpng-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg patchelf libexpat1-dev fonts-freefont-ttf \
             python3-dev python3-nanobind nanobind-dev python3-numpy ccache
       - name: Configure a source archive (no .git, no submodules)
@@ -303,11 +305,12 @@ jobs:
           ccache -s
           # installs Bundle/IO.ofx.bundle
           cmake --install build
-          # the V1 overlay draws with an OpenGL context (#575): both -glctx tests must be registered (CMake drops them,
-          # with only a status line, if it doesn't find OpenGL::EGL)
+          # the tests with an offscreen OpenGL context, the V1 overlay draws (#575) and the OCIO plug-ins' OpenGL render
+          # (#753): the three -glctx tests must be registered (CMake drops them, with only a status line, if it doesn't
+          # find OpenGL::EGL)
           glctx=$(ctest --test-dir build -N -R '[-]glctx$')
-          grep -q '^Total Tests: 2$' <<< "$glctx" \
-            || { echo "$glctx"; echo "::error::test-ofx14-overlays-glctx and test-ofx14-full-overlays-glctx are not both registered (OpenGL::EGL?)"; exit 1; }
+          grep -q '^Total Tests: 3$' <<< "$glctx" \
+            || { echo "$glctx"; echo "::error::test-ofx14-overlays-glctx, test-ofx14-full-overlays-glctx and test-ocio-gl-render-glctx are not all registered (OpenGL::EGL?)"; exit 1; }
       - name: Check the installed bundle (linuxCheckBundle.sh)
         # openfx's linuxCheckBundle.sh (OFX_LINUX_CHECK_BUNDLE): no bundled system library, no GLIBC_PRIVATE, GLIBC_ABI_*,
         # DT_RELR or unnumbered version need, only $ORIGIN rpaths (or OFX_ABI_RPATH_ALLOW's). This build uses
