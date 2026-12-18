@@ -401,12 +401,7 @@ buildChoiceMenu(const OCIOMenuEntries& entries,
             def = i;
         }
         OCIO::ConstColorSpaceRcPtr cs = config->getColorSpace(csname.c_str());
-        if (cascading) {
-            string family = config->getColorSpace(csname.c_str())->getFamily();
-            if (!family.empty()) {
-                csname = family + "/" + csname;
-            }
-        }
+        const string label = GenericOCIO::menuLabel(cs ? cs->getFamily() : "", csname, cascading);
         string csdesc = cs ? cs->getDescription() : "(no colorspace)";
         csdesc = GenericOCIO::oneLine(csdesc);
         int csdesclen = csdesc.size();
@@ -474,7 +469,7 @@ buildChoiceMenu(const OCIOMenuEntries& entries,
         }
         // DBG(printf("%p->appendOption(\"%s\",\"%s\") (%d->%d options)\n", (void*)choice, csname.c_str(), msg.c_str(), i, i+1));
         assert(choice->getNOptions() == i);
-        choice->appendOption(csname, msg);
+        choice->appendOption(label, msg);
         assert(choice->getNOptions() == i + 1);
     }
     const int numColorSpaces = config->getNumColorSpaces();
@@ -486,11 +481,8 @@ buildChoiceMenu(const OCIOMenuEntries& entries,
         const OCIO::ConstNamedTransformRcPtr nt = config->getNamedTransform(ntname.c_str());
         string msg = nt ? GenericOCIO::oneLine(nt->getDescription()) : string();
         msg += msg.empty() ? "(named transform)" : " (named transform)";
-        if (cascading && nt && *nt->getFamily()) {
-            ntname = string(nt->getFamily()) + "/" + ntname;
-        }
         assert(choice->getNOptions() == numColorSpaces + i);
-        choice->appendOption(ntname, msg);
+        choice->appendOption(GenericOCIO::menuLabel(nt ? nt->getFamily() : "", ntname, cascading), msg);
     }
     if (def != -1) {
         choice->setDefault(def);
@@ -569,12 +561,56 @@ GenericOCIO::configIsDefault() const
 #endif
 }
 
+string
+GenericOCIO::configFileError() const
+{
+    string filename;
+#ifdef OFX_IO_USING_OCIO
+    _ocioConfigFile->getValue(filename);
+#endif
+
+    return "Invalid OCIO config. file \"" + filename + "\"";
+}
+
+string
+GenericOCIO::configError() const
+{
+#ifdef OFX_IO_USING_OCIO
+    if (!mainConfig()) {
+        return configFileError();
+    }
+#endif
+
+    return string();
+}
+
 #ifdef OFX_IO_USING_OCIO
 // static
 string
 GenericOCIO::oneLine(const string& text)
 {
     return whitespacify(trim(text));
+}
+
+// static
+string
+GenericOCIO::menuLabel(const string& family,
+                       const string& name,
+                       bool cascading)
+{
+    if (!cascading) {
+        return name;
+    }
+    string label = family.empty() ? string() : (family + '/');
+    for (const char c : name) {
+        if (c == '/') {
+            label += "\xE2\x88\x95"; // U+2215 DIVISION SLASH, in UTF-8 (the encoding of OFX strings)
+        } else {
+            label += c;
+        }
+    }
+
+    return label;
 }
 
 // static
@@ -645,9 +681,7 @@ GenericOCIO::isIdentity(double time) const
 #ifdef OFX_IO_USING_OCIO
     const OCIO::ConstConfigRcPtr config = getConfig(); // (may be called on a render thread)
     if (!config) {
-        string filename;
-        _ocioConfigFile->getValue(filename);
-        persistentErrorAndThrow(*_parent, "Invalid OCIO config. file \"" + filename + "\"");
+        persistentErrorAndThrow(*_parent, configFileError());
     }
     string inputSpace;
     string outputSpace;

@@ -63,25 +63,33 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 
 #define kPluginName "OCIOCDLTransformOFX"
 #define kPluginGrouping "Color/OCIO"
-#define kPluginDescription                                                                               \
-    "Use OpenColorIO to apply an ASC Color Decision List (CDL) grade.\n"                                 \
-    "The formula applied for each channel is:\nout = (in * slope + offset)^power.\n"                     \
-    "The saturation is then applied to all channel using the standard rec709 saturation coefficients:\n" \
-    "luma = 0.2126 * inR + 0.7152 * inG + 0.0722 * inB\n"                                                \
-    "outR = Clamp( luma + sat * (inR - luma) )\n"                                                        \
-    "outG = Clamp( luma + sat * (inG - luma) )\n"                                                        \
-    "outB = Clamp( luma + sat * (inB - luma) ).\n\n"                                                     \
+#define kPluginDescription                                                                                               \
+    "Use OpenColorIO to apply an ASC Color Decision List (CDL) grade.\n"                                                 \
+    "The formula applied to each of the R, G and B channels is:\nout = (in * slope + offset)^power.\n"                   \
+    "The saturation is then applied to the R, G and B channels using the standard rec709 saturation coefficients:\n"     \
+    "luma = 0.2126 * inR + 0.7152 * inG + 0.0722 * inB\n"                                                                \
+    "outR = luma + sat * (inR - luma)\n"                                                                                 \
+    "outG = luma + sat * (inG - luma)\n"                                                                                 \
+    "outB = luma + sat * (inB - luma).\n"                                                                                \
+    "How negative values are handled depends on the version of the OCIO config (the OCIO environment variable): with a " \
+    "version 1 config, they are clamped to 0 before the power, unless the three powers are 1; with a version 2 config, " \
+    "they are not clamped.\n\n"                                                                                          \
     "The grade can be loaded from an ASC .ccc (Color Correction Collection) or .cc (Color Correction) file."
+#define kPluginDescriptionLinks                                                                                                \
+    "\n\nSee the CDLTransform of OpenColorIO (https://opencolorio.readthedocs.io/en/latest/api/transforms.html#cdltransform) " \
+    "and the ASC CDL (https://en.wikipedia.org/wiki/ASC_CDL)."
 //, and saved to a .cc file."
 
 #define kPluginIdentifier "fr.inria.openfx.OCIOCDLTransform"
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
-// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete, kept
-// so that old projects render as before) doesn't.
+// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight) and leaves alpha as it is
+// (OCIOAlphaEnum::eAlphaKept); version 1 (obsolete, kept so that old projects render as before) does neither.
 #define kPluginVersionMinorV1 2 // the minor version of version 1
 #define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
+#define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
+static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -216,7 +224,7 @@ createCDLTransform(const CDLGrade& grade,
 class OCIOCDLTransformPlugin
     : public OCIOPluginBase {
 public:
-    OCIOCDLTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp);
+    OCIOCDLTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha);
 
     virtual ~OCIOCDLTransformPlugin();
 
@@ -308,8 +316,9 @@ private:
 };
 
 OCIOCDLTransformPlugin::OCIOCDLTransformPlugin(OfxImageEffectHandle handle,
-                                               MaskClampEnum maskClamp)
-    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp)
+                                               MaskClampEnum maskClamp,
+                                               OCIOAlphaEnum alpha)
+    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha)
     , _slope(NULL)
     , _offset(NULL)
     , _power(NULL)
@@ -602,8 +611,8 @@ void
 OCIOCDLTransformPlugin::changedParam(const InstanceChangedArgs& args,
                                      const string& paramName)
 {
-    // must clear persistent message, or render() is not called by Nuke after an error
-    clearPersistentMessage();
+    // clears the persistent message, and sets the config error again at the end (#728)
+    const ChangedParamMessages messages(*this);
     changedPremultParam(args, paramName); // (#457)
 
     if ((paramName == kParamReadFromFile) || (paramName == kParamFile) || (paramName == kParamCCCID) || (paramName == kParamReload)) {
@@ -653,7 +662,8 @@ OCIOCDLTransformPluginFactory<majorVersion>::describe(ImageEffectDescriptor& des
     // basic labels
     desc.setLabel(kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
-    desc.setPluginDescription(kPluginDescription);
+    desc.setPluginDescription((majorVersion >= kPluginVersionMajorAlphaKept) ? kPluginDescription kOCIOPluginDescriptionAlphaKept kPluginDescriptionLinks
+                                                                             : kPluginDescription kPluginDescriptionLinks);
 
     // add the supported contexts
     desc.addSupportedContext(eContextGeneral);
@@ -838,7 +848,8 @@ ImageEffect*
 OCIOCDLTransformPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
                                                             ContextEnum /*context*/)
 {
-    return new OCIOCDLTransformPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp));
+    return new OCIOCDLTransformPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
+                                      ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept));
 }
 
 static OCIOCDLTransformPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);

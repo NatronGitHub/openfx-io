@@ -51,11 +51,13 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginIdentifier "fr.inria.openfx.OCIOColorSpace"
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
-// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete, kept
-// so that old projects render as before) doesn't.
+// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight) and leaves alpha as it is
+// (OCIOAlphaEnum::eAlphaKept); version 1 (obsolete, kept so that old projects render as before) does neither.
 #define kPluginVersionMinorV1 4 // the minor version of version 1
 #define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
+#define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
+static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
 
 // the entries of the colorspace menus (of the GenericOCIO and of its descriptors): with the named transforms (since
 // version 1.4, #354), which the processor, a ColorSpaceTransform, applies
@@ -69,7 +71,7 @@ constexpr OCIOColorspaceMenu kColorspaceMenu = OCIOColorspaceMenu::withNamedTran
 class OCIOColorSpacePlugin
     : public OCIOPluginBase {
 public:
-    OCIOColorSpacePlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp);
+    OCIOColorSpacePlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha);
 
     virtual ~OCIOColorSpacePlugin();
 
@@ -84,6 +86,12 @@ private:
     // the host purges its caches: read the LUT files of the config again (#402)
     virtual void purgeCaches() OVERRIDE FINAL { _ocio->purgeCaches(); }
 
+    // the error of the config of _ocio (#728)
+    virtual PersistentMessage configMessage() const OVERRIDE FINAL
+    {
+        return { Message::eMessageError, _ocio ? _ocio->configError() : std::string() };
+    }
+
     // override the rod call
     // virtual bool getRegionOfDefinition(const RegionOfDefinitionArguments &args, OfxRectD &rod) OVERRIDE FINAL;
 
@@ -97,8 +105,9 @@ private:
 };
 
 OCIOColorSpacePlugin::OCIOColorSpacePlugin(OfxImageEffectHandle handle,
-                                           MaskClampEnum maskClamp)
-    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp)
+                                           MaskClampEnum maskClamp,
+                                           OCIOAlphaEnum alpha)
+    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha)
     , _ocio() // (set in the constructor body, #549)
 {
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
@@ -157,8 +166,8 @@ OCIOColorSpacePlugin::changedParam(const InstanceChangedArgs& args,
         return;
     }
 
-    // must clear persistent message, or render() is not called by Nuke after an error
-    clearPersistentMessage();
+    // clears the persistent message, and sets the config error again at the end (#728)
+    const ChangedParamMessages messages(*this);
     changedPremultParam(args, paramName); // (#457)
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     if (paramEffectsOpenGLAndTileSupport(paramName)) {
@@ -186,7 +195,7 @@ OCIOColorSpacePluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
     // basic labels
     desc.setLabel(kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
-    desc.setPluginDescription(kPluginDescription);
+    desc.setPluginDescription((majorVersion >= kPluginVersionMajorAlphaKept) ? kPluginDescription kOCIOPluginDescriptionAlphaKept : kPluginDescription);
 
     // add the supported contexts
     desc.addSupportedContext(eContextGeneral);
@@ -267,7 +276,8 @@ ImageEffect*
 OCIOColorSpacePluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
                                                           ContextEnum /*context*/)
 {
-    return new OCIOColorSpacePlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp));
+    return new OCIOColorSpacePlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
+                                    ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept));
 }
 
 static OCIOColorSpacePluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);

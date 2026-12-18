@@ -50,15 +50,21 @@ NAMESPACE_OFX_IO_ENTER
 
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
 
-static const char* g_fragShaderText = ""
-                                      "\n"
-                                      "uniform sampler2D tex1;\n"
-                                      "\n"
-                                      "void main()\n"
-                                      "{\n"
-                                      "    vec4 col = texture2D(tex1, gl_TexCoord[0].st);\n"
-                                      "    gl_FragColor = OCIODisplay(col);\n"
-                                      "}\n";
+// The fragment shader. Without keepAlpha, OCIO processes the RGBA pixels; with keepAlpha, OCIO sees an alpha of 1, and
+// the output alpha is the source's.
+static string
+fragShaderText(bool keepAlpha)
+{
+    return string("\n"
+                  "uniform sampler2D tex1;\n"
+                  "\n"
+                  "void main()\n"
+                  "{\n"
+                  "    vec4 col = texture2D(tex1, gl_TexCoord[0].st);\n")
+        + (keepAlpha ? "    gl_FragColor = vec4(OCIODisplay(vec4(col.rgb, 1.0)).rgb, col.a);\n"
+                     : "    gl_FragColor = OCIODisplay(col);\n")
+        + "}\n";
+}
 
 OCIOOpenGLContextData::OCIOOpenGLContextData()
 {
@@ -78,13 +84,15 @@ OCIOOpenGLContextData::~OCIOOpenGLContextData()
 void
 GenericOCIO::applyGL(const Texture* srcImg,
                      const OCIO::ConstProcessorRcPtr& processor,
-                     OCIOOpenGLContextData* contextData)
+                     OCIOOpenGLContextData* contextData,
+                     bool keepAlpha)
 {
     // See https://github.com/imageworks/OpenColorIO/blob/master/src/apps/ociodisplay/main.cpp
 
     // Create an OpenGL helper, this should be done only once
     OCIO::OpenGLBuilderRcPtr glBuilder;
     if (contextData) {
+        // (keepAlpha needs no key: the context data belongs to one instance, whose keepAlpha doesn't change)
         if (contextData->processorCacheID != processor->getCacheID()) {
             contextData->glBuilder.reset();
         }
@@ -122,7 +130,7 @@ GenericOCIO::applyGL(const Texture* srcImg,
         glBuilder->allocateAllTextures(1);
 
         // Step 5: Build the fragment shader program
-        glBuilder->buildProgram(g_fragShaderText, false);
+        glBuilder->buildProgram(fragShaderText(keepAlpha), false);
     }
 
     glEnable(GL_TEXTURE_2D);

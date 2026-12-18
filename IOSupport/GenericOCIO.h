@@ -178,9 +178,12 @@ public:
     bool isIdentity(double time) const;
 
 #if defined(OFX_IO_USING_OCIO) && defined(OFX_SUPPORTS_OPENGLRENDER)
+    // Draws srcImg through processor. keepAlpha: the shader gives OCIO an alpha of 1, and the output alpha is the
+    // source's (as OCIOProcessor::setKeepAlpha() on the CPU); else OCIO processes the RGBA pixels.
     static void applyGL(const OFX::Texture* srcImg,
                         const OCIO_NAMESPACE::ConstProcessorRcPtr& processor,
-                        OCIOOpenGLContextData* contextData);
+                        OCIOOpenGLContextData* contextData,
+                        bool keepAlpha);
 #endif
 
     void apply(double time, const OfxRectI& renderWindow, const OfxPointD& renderScale, float* pixelData, const OfxRectI& bounds, OFX::PixelComponentEnum pixelComponents, int pixelComponentCount, int rowBytes);
@@ -242,6 +245,10 @@ public:
     // text (e.g. a description of the config) on one line, for a menu hint or a help message: trimmed, with its tabs
     // and line breaks as spaces
     static std::string oneLine(const std::string& text);
+    // The menu label of a colorspace or named transform name: with cascading menus, "family/name" (the top level if
+    // the family is empty), where a '/' of the family makes a submenu, and a '/' of the name, which OCIO allows, shows
+    // as U+2215 DIVISION SLASH, so that it doesn't (#724); else the name. Only the label: the params keep the name.
+    static std::string menuLabel(const std::string& family, const std::string& name, bool cascading);
     // the string param has an expression or a link (Natron's two keys, see hasExpressionKeys() in GenericOCIO.cpp): its
     // value is that of the expression, and the plug-in must not set it
     static bool stringHasExpression(OFX::StringParam* str);
@@ -254,6 +261,10 @@ public:
 
 #endif
     bool configIsDefault() const;
+    // the error of a config file that doesn't load ("" if it loaded); main thread
+    std::string configError() const;
+    // the text of that error, which the renders give too (any thread)
+    std::string configFileError() const;
 
     // Each of the following functions re-reads the OCIO config: Not optimal but more clear.
     static void describeInContextInput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* inputSpaceNameDefault, const char* inputSpaceLabel = kOCIOParamInputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);

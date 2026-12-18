@@ -66,11 +66,13 @@ using std::string;
 #define kPluginIdentifier "fr.inria.openfx.OCIOLookTransform"
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
-// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete, kept
-// so that old projects render as before) doesn't.
+// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight) and leaves alpha as it is
+// (OCIOAlphaEnum::eAlphaKept); version 1 (obsolete, kept so that old projects render as before) does neither.
 #define kPluginVersionMinorV1 2 // the minor version of version 1
 #define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
+#define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
+static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -141,7 +143,7 @@ buildLookChoiceMenu(OCIO::ConstConfigRcPtr config,
 class OCIOLookTransformPlugin
     : public OCIOPluginBase {
 public:
-    OCIOLookTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp);
+    OCIOLookTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha);
 
     virtual ~OCIOLookTransformPlugin();
 
@@ -155,6 +157,12 @@ private:
 
     // the host purges its caches: read the LUT files of the config again (#402)
     virtual void purgeCaches() OVERRIDE FINAL { _ocio->purgeCaches(); }
+
+    // the error of the config of _ocio (#728)
+    virtual PersistentMessage configMessage() const OVERRIDE FINAL
+    {
+        return { Message::eMessageError, _ocio ? _ocio->configError() : std::string() };
+    }
 
     // override the rod call
     // virtual bool getRegionOfDefinition(const RegionOfDefinitionArguments &args, OfxRectD &rod) OVERRIDE FINAL;
@@ -190,8 +198,9 @@ private:
 };
 
 OCIOLookTransformPlugin::OCIOLookTransformPlugin(OfxImageEffectHandle handle,
-                                                 MaskClampEnum maskClamp)
-    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp)
+                                                 MaskClampEnum maskClamp,
+                                                 OCIOAlphaEnum alpha)
+    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha)
     , _lookChoice(NULL)
     , _lookAppend(NULL)
     , _singleLook(NULL)
@@ -262,7 +271,7 @@ OCIOLookTransformPlugin::getProcessor(OfxTime time)
     AutoSetAndRestoreThreadLocale locale;
     const OCIO::ConstConfigRcPtr config = _ocio->getConfig();
     if (!config) {
-        persistentErrorAndThrow(*this, "No OCIO config");
+        persistentErrorAndThrow(*this, _ocio->configFileError()); // (the text of configMessage())
     }
 
     string inputSpace;
@@ -344,8 +353,8 @@ OCIOLookTransformPlugin::changedParam(const InstanceChangedArgs& args,
         return;
     }
 
-    // must clear persistent message, or render() is not called by Nuke after an error
-    clearPersistentMessage();
+    // clears the persistent message, and sets the config error again at the end (#728)
+    const ChangedParamMessages messages(*this);
     changedPremultParam(args, paramName); // (#457)
     if (paramName == kParamLookAppend) {
         AutoSetAndRestoreThreadLocale locale;
@@ -412,7 +421,7 @@ OCIOLookTransformPluginFactory<majorVersion>::describe(ImageEffectDescriptor& de
     // basic labels
     desc.setLabel(kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
-    desc.setPluginDescription(kPluginDescription);
+    desc.setPluginDescription((majorVersion >= kPluginVersionMajorAlphaKept) ? kPluginDescription kOCIOPluginDescriptionAlphaKept : kPluginDescription);
 
     // add the supported contexts
     desc.addSupportedContext(eContextGeneral);
@@ -555,7 +564,8 @@ ImageEffect*
 OCIOLookTransformPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
                                                              ContextEnum /*context*/)
 {
-    return new OCIOLookTransformPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp));
+    return new OCIOLookTransformPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
+                                       ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept));
 }
 
 static OCIOLookTransformPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);

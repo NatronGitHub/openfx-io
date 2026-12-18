@@ -66,15 +66,12 @@ OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle,
     , _premultSet(fetchBooleanParam(kParamPremultSet))
     , _premultChannel(fetchChoiceParam(kParamPremultChannel))
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
-    // (eAlphaKept: the plug-in has no OpenGL render, and no enableGPU param)
-    , _enableGPU((alpha == OCIOAlphaEnum::eAlphaProcessed) ? fetchBooleanParam(kParamEnableGPU) : nullptr)
+    // (a plug-in without the enableGPU param, OCIONamedTransform, has no OpenGL render)
+    , _enableGPU(paramExists(kParamEnableGPU) ? fetchBooleanParam(kParamEnableGPU) : nullptr)
     , _openGLContextData(nullptr)
 #endif
 {
     assert(_premult && _premultSet && _premultChannel);
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    assert(_enableGPU || (alpha == OCIOAlphaEnum::eAlphaKept));
-#endif
     _dstClip = fetchClip(kOfxImageEffectOutputClipName);
     assert(_dstClip && (!_dstClip->isConnected() || _dstClip->getPixelComponents() == ePixelComponentRGBA || _dstClip->getPixelComponents() == ePixelComponentRGB));
     _srcClip = getContext() == eContextGenerator ? nullptr : fetchClip(kOfxImageEffectSimpleSourceClipName);
@@ -301,7 +298,7 @@ void
 OCIOPluginBase::setSupportsOpenGLAndTileInfo()
 {
     if (!_enableGPU) {
-        return; // (eAlphaKept: no OpenGL render, the descriptor's tiles)
+        return; // (no OpenGL render, the descriptor's tiles)
     }
     // (an animated (Un)premult may be checked at another time: the CPU renders then, as for Mix and Apply Mask)
     setSupportsOpenGLAndTileInfo_internal(_premult->getValue() || (_premult->getNumKeys() > 0), _enableGPU->getValue(), maskMixActive(std::nullopt, /*keyed=*/true));
@@ -311,7 +308,7 @@ void
 OCIOPluginBase::setSupportsOpenGLAndTileInfoAtTime(double time)
 {
     if (!_enableGPU) {
-        return; // (eAlphaKept: no OpenGL render, the descriptor's tiles)
+        return; // (no OpenGL render, the descriptor's tiles)
     }
     setSupportsOpenGLAndTileInfo_internal(_premult->getValueAtTime(time) || (_premult->getNumKeys() > 0), _enableGPU->getValueAtTime(time), maskMixActive(time, /*keyed=*/true));
 }
@@ -348,6 +345,24 @@ OCIOPluginBase::changedSrcClip(Clip* srcClip)
             _premult->setValue(false);
             break;
         }
+    }
+}
+
+OCIOPluginBase::ChangedParamMessages::ChangedParamMessages(OCIOPluginBase& effect)
+    : _effect(effect)
+{
+    _effect.clearPersistentMessage();
+}
+
+OCIOPluginBase::ChangedParamMessages::~ChangedParamMessages()
+{
+    // (a destructor must not throw, C.36: the message is best effort, e.g. if the param suite fails)
+    try {
+        const PersistentMessage message = _effect.configMessage();
+        if (!message.text.empty()) {
+            _effect.setPersistentMessage(message.type, "", message.text);
+        }
+    } catch (...) {
     }
 }
 
@@ -611,7 +626,7 @@ OCIOPluginBase::contextDetached(void* contextData)
 void
 OCIOPluginBase::renderGPU(const RenderArguments& args)
 {
-    if (_alpha == OCIOAlphaEnum::eAlphaKept) {
+    if (!_enableGPU) {
         // (the descriptor never claims OpenGL support: a host that calls it anyway; first, with no side effect)
         persistentErrorAndThrow(*this, "This plug-in has no GPU render.");
     }
@@ -682,7 +697,7 @@ OCIOPluginBase::renderGPU(const RenderArguments& args)
         });
     }
 
-    GenericOCIO::applyGL(srcImg.get(), proc, contextData);
+    GenericOCIO::applyGL(srcImg.get(), proc, contextData, _alpha == OCIOAlphaEnum::eAlphaKept);
 } // renderGPU
 
 #endif // defined(OFX_SUPPORTS_OPENGLRENDER)

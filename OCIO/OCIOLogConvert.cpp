@@ -55,11 +55,13 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginIdentifier "fr.inria.openfx.OCIOLogConvert"
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
-// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight); version 1 (obsolete, kept
-// so that old projects render as before) doesn't.
+// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight) and leaves alpha as it is
+// (OCIOAlphaEnum::eAlphaKept); version 1 (obsolete, kept so that old projects render as before) does neither.
 #define kPluginVersionMinorV1 2 // the minor version of version 1
 #define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
+#define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
+static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -77,7 +79,7 @@ static bool gWasOCIOEnvVarFound = false;
 class OCIOLogConvertPlugin
     : public OCIOPluginBase {
 public:
-    OCIOLogConvertPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp);
+    OCIOLogConvertPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha);
 
     virtual ~OCIOLogConvertPlugin();
 
@@ -99,9 +101,13 @@ private:
 
     void loadConfig(double time);
 
+    // the error of the last config load ("" if it loaded), a warning: the render then uses the current config (#728)
+    virtual PersistentMessage configMessage() const OVERRIDE FINAL { return { Message::eMessageWarning, _configError }; }
+
 private:
     // do not need to delete these, the ImageEffect is managing them for us
     string _ocioConfigFileName;
+    string _configError; // (main thread)
     StringParam* _ocioConfigFile; //< filepath of the OCIO config file
     ChoiceParam* _mode;
 
@@ -123,8 +129,9 @@ private:
 };
 
 OCIOLogConvertPlugin::OCIOLogConvertPlugin(OfxImageEffectHandle handle,
-                                           MaskClampEnum maskClamp)
-    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp)
+                                           MaskClampEnum maskClamp,
+                                           OCIOAlphaEnum alpha)
+    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha)
     , _ocioConfigFileName()
     , _ocioConfigFile(NULL)
     , _mode(NULL)
@@ -163,11 +170,15 @@ OCIOLogConvertPlugin::loadConfig(double time)
         _ocioConfigFileName = filename;
         config = OCIO::Config::CreateFromFile(_ocioConfigFileName.c_str());
         _mode->setEnabled(true);
+        _configError.clear();
         clearPersistentMessage();
     } catch (OCIO::Exception& e) {
         _ocioConfigFileName.clear();
         _mode->setEnabled(false);
-        setPersistentMessage(Message::eMessageError, "", string("OpenColorIO error: ") + e.what());
+        // (a warning, not an error: the render uses the current config, and a host such as Nuke doesn't render after
+        // an error)
+        _configError = string(e.what()) + " (using the current config)";
+        setPersistentMessage(Message::eMessageWarning, "", _configError);
         config = OCIO::GetCurrentConfig();
     }
     // the old config is released here, without the lock (its processors are not used again: the key of _procCache
@@ -223,8 +234,8 @@ void
 OCIOLogConvertPlugin::changedParam(const InstanceChangedArgs& args,
                                    const string& paramName)
 {
-    // must clear persistent message, or render() is not called by Nuke after an error
-    clearPersistentMessage();
+    // clears the persistent message, and sets the config error again at the end (#728)
+    const ChangedParamMessages messages(*this);
     changedPremultParam(args, paramName); // (#457)
     if (paramName == kOCIOParamConfigFile) {
         loadConfig(args.time); // re-load the new OCIO config
@@ -308,7 +319,7 @@ OCIOLogConvertPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
     // basic labels
     desc.setLabel(kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
-    desc.setPluginDescription(kPluginDescription);
+    desc.setPluginDescription((majorVersion >= kPluginVersionMajorAlphaKept) ? kPluginDescription kOCIOPluginDescriptionAlphaKept : kPluginDescription);
 
     // add the supported contexts
     desc.addSupportedContext(eContextGeneral);
@@ -436,7 +447,8 @@ ImageEffect*
 OCIOLogConvertPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
                                                           ContextEnum /*context*/)
 {
-    return new OCIOLogConvertPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp));
+    return new OCIOLogConvertPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
+                                    ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept));
 }
 
 static OCIOLogConvertPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);

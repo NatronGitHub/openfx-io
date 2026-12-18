@@ -9,7 +9,8 @@
  * 1e19 (OCIO's fast power function gives a finite value).
  *
  * - The menu (T1, T2, T14, T18): the active named transforms of the config, in its order (not sorted), as
- *   family/name (more levels for a family with "/", the top level without a family); an inactive one is not in it.
+ *   family/name (more levels for a family with "/", the top level without a family; a "/" in the name shows as
+ *   U+2215 DIVISION SLASH, so that it is not a level, #724); an inactive one is not in it.
  *   A new instance gets the first entry from the plug-in (the default is empty, so that the name is always saved); a
  *   config without an active named transform gives an empty menu, an empty name, and a render error; then a user's
  *   change of the config file gives the empty name the first named transform, a plug-in's doesn't ("No named
@@ -443,7 +444,8 @@ testMenu()
 
             return;
         }
-        const std::vector<std::string> labels = gNatron ? std::vector<std::string> { "F/p/q", "tail" } : std::vector<std::string> { "p/q", "tail" };
+        // (the "/" of p/q shows as U+2215 DIVISION SLASH: not a submenu, #724)
+        const std::vector<std::string> labels = gNatron ? std::vector<std::string> { "F/p\xE2\x88\x95q", "tail" } : std::vector<std::string> { "p/q", "tail" };
         check(options(in.ctx, kNameChoice) == labels, "T14: the menu of ntD is %s (expected %s: tail at the top level)",
               join(options(in.ctx, kNameChoice)).c_str(), join(labels).c_str());
     }
