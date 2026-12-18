@@ -60,6 +60,7 @@ minutes.
 """
 
 import argparse
+import dataclasses
 import json
 import math
 import os
@@ -315,16 +316,9 @@ def fit_entry(gradients, planes, work, entry):
     result = grainfit.fit(stats, model, options)
     blurred = result
     if result.blur_identified:
-        # SeGrain has no blur: its values are those of the fit without one,
-        # which no evidence identifies. (Setting grainfit's module constant
-        # is a stopgap until SupportExt's FitOptions has a switch for it, in
-        # parity/grainfit.py and its twin ofxsGrainFit.h: openfx-supportext
-        # issue 461.)
-        evidence, grainfit.BLUR_EVIDENCE = grainfit.BLUR_EVIDENCE, math.inf
-        try:
-            result = grainfit.fit(stats, model, options)
-        finally:
-            grainfit.BLUR_EVIDENCE = evidence
+        # SeGrain has no blur: its values are those of the fit without one.
+        result = grainfit.fit(stats, model, dataclasses.replace(
+            options, identify_blur=False))
     out_sizes, out_intensities = [], []
     for c in range(3):
         size = math.sqrt(result.size_x[c] * result.size_y[c])

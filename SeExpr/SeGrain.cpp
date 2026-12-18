@@ -414,10 +414,7 @@ public:
                 // Rx(-a) Ry(-a) (x / width, y / height, z): NoiseOFX's plane (SupportExt's noisePlane()), with both
                 // angles 45 times the irregularity
                 const OFX::Noise::NoisePlane plane = OFX::Noise::noisePlane(sizeMat, z, irregularity[c] * 45., irregularity[c] * 45.);
-                // (the columns dx, dy, origin; SupportExt's coming NoisePlane::matrix() in ofxsNoise.h will replace this)
-                _invtransform[c] = Matrix3x3(Point3D(plane.dx[0], plane.dx[1], plane.dx[2]),
-                                             Point3D(plane.dy[0], plane.dy[1], plane.dy[2]),
-                                             Point3D(plane.origin[0], plane.origin[1], plane.origin[2]));
+                _invtransform[c] = plane.matrix();
             }
         }
     }
