@@ -900,9 +900,12 @@ void setOverrideString(Effect* ctx, const char* name, const std::string& val)
 void setOverrideInt(Effect* ctx, const char* name, int val)
 { auto it = ctx->params.find(name); if (it != ctx->params.end()) { it->second.hasOv = true; it->second.ov.i = { val }; } }
 
-// The number of components of comps (RGBA, Alpha, else RGB), and the size of a component of depth (float, short,
+// The number of components of comps (RGBA, Alpha, XY, else RGB), and the size of a component of depth (float, short,
 // else byte)
-inline int componentCount(const char* comps) { return !std::strcmp(comps, kOfxImageComponentRGBA) ? 4 : (!std::strcmp(comps, kOfxImageComponentAlpha) ? 1 : 3); }
+inline int componentCount(const char* comps)
+{
+    return !std::strcmp(comps, kOfxImageComponentRGBA) ? 4 : (!std::strcmp(comps, kOfxImageComponentAlpha) ? 1 : (!std::strcmp(comps, kNatronOfxImageComponentXY) ? 2 : 3));
+}
 // (half float: 2 bytes; it was counted as 1, so the half float images of test-ofx14 (#494) had half their size, which
 // RunScript's copy overran: AddressSanitizer's container-overflow in test-ofx14-scan-asan)
 inline int bytesPerComponent(const char* depth) { return !std::strcmp(depth, kOfxBitDepthFloat) ? 4 : ((!std::strcmp(depth, kOfxBitDepthShort) || !std::strcmp(depth, kOfxBitDepthHalf)) ? 2 : 1); }

@@ -5367,6 +5367,8 @@ int testWriteOIIOViewsRoD(const std::string& outFile)
 // - an input image smaller than the render window and an RGB output (other channel counts): black around it; an RGB
 //   input image in an RGBA output: opaque in the input image (as a host converts RGB to RGBA); an Alpha input image in
 //   an RGBA output: in its alpha channel, RGB black;
+// - an input image of other components than the output image (#758, the table of conversions below), also in the
+//   render of view 0, whose input image is the render window with packed rows (it was refused there);
 // - the colour and a depth plane: each output plane is its input plane;
 // - the render aborted: no error (the render returns after fetching the input image, before the output image is
 //   fetched; it also passes without the fix, where the render returned at once); the output image can not be fetched
@@ -5409,21 +5411,46 @@ int testWriteOIIOViewsAllOutput(const std::string& outFile)
     };
     const auto everywhere = [](int, int) { return true; };
     const auto inInside = [&inside](int x, int y) { return (x >= inside.x1) && (x < inside.x2) && (y >= inside.y1) && (y < inside.y2); };
-    enum class Case { eImage, eNoImage, eSmallerRGB, eSmallerRGBInRGBA, eAlphaInRGBA, eDepth, eAborted, eNoOutput };
-    const std::pair<Case, const char*> cases[] = {
-        { Case::eImage, "view 1 with an input image" },
-        { Case::eNoImage, "view 1 without an input image" },
-        { Case::eSmallerRGB, "view 1 with an input image smaller than the render window, RGB output" },
-        { Case::eSmallerRGBInRGBA, "view 1 with an RGB input image smaller than the render window, RGBA output" },
-        { Case::eAlphaInRGBA, "view 1 with an Alpha input image, RGBA output" },
-        { Case::eDepth, "the colour and depth planes" },
-        { Case::eAborted, "view 1 aborted" },
-        { Case::eNoOutput, "view 1 without an output image" },
+    enum class Case { eImage, eNoImage, eSmallerRGB, eSmallerRGBInRGBA, eAlphaInRGBA, eConversion, eConversionView0, eDepth, eAborted, eNoOutput };
+    // #758: the input image of view 1 (its channels 0.125, 0.25, 0.375, 0.5, or the alpha 0.5) in an output image of
+    // other components: alpha goes to alpha and colour (or XY) to colour, as Natron converts them
+    // (Engine/ImageConvert.cpp on RB-2.6); they were mapped by position
+    struct Conversion { const char* in; const char* inLabel; const char* out; const char* outLabel; std::vector<float> expected; };
+    const Conversion conversions[] = {
+        { kOfxImageComponentRGBA, "RGBA", kOfxImageComponentAlpha, "Alpha", { 0.5f } }, // was R
+        { kOfxImageComponentRGB, "RGB", kOfxImageComponentAlpha, "Alpha", { 0.f } }, // was R
+        { kNatronOfxImageComponentXY, "XY", kOfxImageComponentAlpha, "Alpha", { 0.f } }, // was X
+        { kOfxImageComponentAlpha, "Alpha", kOfxImageComponentRGB, "RGB", { 0.f, 0.f, 0.f } }, // was (A, 0, 0)
+        { kOfxImageComponentAlpha, "Alpha", kNatronOfxImageComponentXY, "XY", { 0.f, 0.f } }, // was (A, 0)
+        { kNatronOfxImageComponentXY, "XY", kOfxImageComponentRGBA, "RGBA", { 0.125f, 0.25f, 0.f, 1.f } }, // alpha was 0
+        { kNatronOfxImageComponentXY, "XY", kOfxImageComponentRGB, "RGB", { 0.125f, 0.25f, 0.f } },
+        { kOfxImageComponentRGB, "RGB", kNatronOfxImageComponentXY, "XY", { 0.125f, 0.25f } },
+        { kOfxImageComponentRGBA, "RGBA", kOfxImageComponentRGB, "RGB", { 0.125f, 0.25f, 0.375f } },
+        { kOfxImageComponentRGBA, "RGBA", kNatronOfxImageComponentXY, "XY", { 0.125f, 0.25f } },
     };
+    struct CaseDesc { Case kind; std::string label; const Conversion* conversion; };
+    std::vector<CaseDesc> cases = {
+        { Case::eImage, "view 1 with an input image", nullptr },
+        { Case::eNoImage, "view 1 without an input image", nullptr },
+        { Case::eSmallerRGB, "view 1 with an input image smaller than the render window, RGB output", nullptr },
+        { Case::eSmallerRGBInRGBA, "view 1 with an RGB input image smaller than the render window, RGBA output", nullptr },
+        { Case::eAlphaInRGBA, "view 1 with an Alpha input image, RGBA output", nullptr },
+        { Case::eDepth, "the colour and depth planes", nullptr },
+        { Case::eAborted, "view 1 aborted", nullptr },
+        { Case::eNoOutput, "view 1 without an output image", nullptr },
+    };
+    for (const Conversion& conv : conversions) {
+        cases.push_back({ Case::eConversion, std::string("view 1 with an ") + conv.inLabel + " input image, " + conv.outLabel + " output", &conv });
+    }
+    // the same in the render of view 0, whose input image is the render window with packed rows, which the writer
+    // encodes as it is: its output was refused ("OFX Host gave image with wrong components")
+    for (const Conversion* conv : { &conversions[0], &conversions[8] }) {
+        cases.push_back({ Case::eConversionView0, std::string("view 0 with an ") + conv->inLabel + " input image as the render window, " + conv->outLabel + " output", conv });
+    }
     int failures = 0;
     const Expect expect { failures };
     for (const auto& c : cases) {
-        const std::string label = c.second;
+        const std::string& label = c.label;
         const std::string file = outFile + ".i742.exr";
         const ScopedRemove removeFile { file };
         // the images of view 1 and of the depth planes (declared before the session, which points to them)
@@ -5437,30 +5464,43 @@ int testWriteOIIOViewsAllOutput(const std::string& outFile)
         for (Clip* clip : { &s.source(), &in1, &out0, &out1 }) {
             setupClipImage(clip, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
         }
-        if ((c.first == Case::eSmallerRGB) || (c.first == Case::eSmallerRGBInRGBA)) {
-            setupClipImage(&in1, inside.x2 - inside.x1, inside.y2 - inside.y1, (c.first == Case::eSmallerRGB) ? kOfxImageComponentRGBA : kOfxImageComponentRGB,
+        if ((c.kind == Case::eSmallerRGB) || (c.kind == Case::eSmallerRGBInRGBA)) {
+            setupClipImage(&in1, inside.x2 - inside.x1, inside.y2 - inside.y1, (c.kind == Case::eSmallerRGB) ? kOfxImageComponentRGBA : kOfxImageComponentRGB,
                            kOfxBitDepthFloat, false);
             const int bounds[4] = { inside.x1, inside.y1, inside.x2, inside.y2 };
             pSetIntN(PH(&in1.image), kOfxImagePropBounds, 4, bounds);
             pSetIntN(PH(&in1.image), kOfxImagePropRegionOfDefinition, 4, bounds);
             const double rod[4] = { (double)inside.x1, (double)inside.y1, (double)inside.x2, (double)inside.y2 };
             pSetDoubleN(PH(&in1.props), kOfxImageEffectPropRegionOfDefinition, 4, rod);
-            if (c.first == Case::eSmallerRGB) {
+            if (c.kind == Case::eSmallerRGB) {
                 setupClipImage(&out1, W, H, kOfxImageComponentRGB, kOfxBitDepthFloat, false);
             }
-        } else if (c.first == Case::eAlphaInRGBA) {
+        } else if (c.kind == Case::eAlphaInRGBA) {
             setupClipImage(&in1, W, H, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+        } else if (c.kind == Case::eConversion) {
+            setupClipImage(&in1, W, H, c.conversion->in, kOfxBitDepthFloat, false);
+            setupClipImage(&out1, W, H, c.conversion->out, kOfxBitDepthFloat, false);
+        } else if (c.kind == Case::eConversionView0) {
+            setupClipImage(&out0, W, H, c.conversion->out, kOfxBitDepthFloat, false);
         }
-        in1.noImage = (c.first == Case::eNoImage);
-        out1.noImage = (c.first == Case::eNoOutput);
+        in1.noImage = (c.kind == Case::eNoImage);
+        out1.noImage = (c.kind == Case::eNoOutput);
         fill(s.source(), 0.25f);
         fill(in1, 0.75f);
+        if ((c.kind == Case::eConversion) || (c.kind == Case::eConversionView0)) {
+            Clip& in = (c.kind == Case::eConversion) ? in1 : s.source();
+            const int n = componentCount(c.conversion->in);
+            float* px = reinterpret_cast<float*>(in.buffer.data());
+            for (std::size_t i = 0; i < in.buffer.size() / sizeof(float); ++i) {
+                px[i] = (n == 1) ? 0.5f : 0.125f * (float)(i % n + 1);
+            }
+        }
         s.source().views[1] = &in1;
         fill(out0, 9.f); // (unwritten)
         fill(out1, 9.f);
         out0.views[1] = &out1;
         std::vector<std::string> planes;
-        if (c.first == Case::eDepth) {
+        if (c.kind == Case::eDepth) {
             for (int v = 0; v < 2; ++v) {
                 for (Clip* d : { &inDepth[v], &outDepth[v] }) {
                     d->name = (d == &inDepth[v]) ? in1.name : out1.name;
@@ -5482,22 +5522,47 @@ int testWriteOIIOViewsAllOutput(const std::string& outFile)
         const OfxStatus st = s.begin(1);
         const OfxStatus r0 = ok(st) ? s.render(1., win, 0, planes) : st;
         const std::string error0 = persistentError();
-        gAbort = (c.first == Case::eAborted) ? 1 : 0;
+        gAbort = (c.kind == Case::eAborted) ? 1 : 0;
         const OfxStatus r1 = ok(r0) ? s.render(1., win, 1, planes) : r0;
         gAbort = 0;
         const std::string error1 = persistentError();
         const OfxStatus est = ok(st) ? s.end(1) : st;
         expect(ok(st) && ok(r0) && ok(est), label + ": the render of view 0 succeeds (\"" + error0 + "\")");
-        expect(output(out0, 4, 0.25f, everywhere) == "ok", label + ": the output of view 0 is its input (" + output(out0, 4, 0.25f, everywhere) + ", expected 0.25)");
-        switch (c.first) {
+        if (c.kind == Case::eConversionView0) {
+            // the file holds the input of view 0 as it is (its first 4 channels): only the output is converted
+            auto in = OIIO::ImageInput::open(file);
+            std::vector<float> px;
+            if (in) {
+                const OIIO::ImageSpec& spec = in->spec();
+                px.resize((size_t)spec.width * spec.height * spec.nchannels);
+                if ((spec.nchannels < 4) || !in->read_image(0, 0, 0, spec.nchannels, OIIO::TypeDesc::FLOAT, px.data())) {
+                    px.clear();
+                }
+                for (std::size_t i = 0; i < px.size(); ++i) {
+                    const int k = (int)(i % spec.nchannels);
+                    if ((k < 4) && (px[i] != 0.125f * (float)(k + 1))) {
+                        px.clear();
+                        break;
+                    }
+                }
+            }
+            expect(!px.empty(), label + ": the file holds the input of view 0 (" + (in ? in->geterror() : OIIO::geterror()) + ")");
+            const std::vector<float>& e = c.conversion->expected;
+            const auto expected = [&e](int, int, int k) { return e[k]; };
+            expect(outputIs(out0, (int)e.size(), expected) == "ok", label + ": the output of view 0 is its input converted (" + outputIs(out0, (int)e.size(), expected) + ")");
+        } else {
+            expect(output(out0, 4, 0.25f, everywhere) == "ok", label + ": the output of view 0 is its input (" + output(out0, 4, 0.25f, everywhere) + ", expected 0.25)");
+        }
+        switch (c.kind) {
         case Case::eImage:
         case Case::eNoImage:
+        case Case::eConversionView0:
         case Case::eDepth: {
-            const float v1 = (c.first == Case::eNoImage) ? 0.f : 0.75f;
+            const float v1 = (c.kind == Case::eNoImage) ? 0.f : 0.75f;
             expect(ok(r1), label + ": the render of view 1 succeeds (\"" + error1 + "\")");
             expect(output(out1, 4, v1, everywhere) == "ok",
                    label + ": the output of view 1 is its input (" + output(out1, 4, v1, everywhere) + ", expected " + std::to_string(v1) + ")");
-            if (c.first == Case::eDepth) {
+            if (c.kind == Case::eDepth) {
                 for (int v = 0; v < 2; ++v) {
                     const float d = v ? 1.f : 0.5f;
                     expect(output(outDepth[v], 1, d, everywhere) == "ok", label + ": the depth output of view " + std::to_string(v) + " is its input ("
@@ -5520,6 +5585,13 @@ int testWriteOIIOViewsAllOutput(const std::string& outFile)
             const auto expected = [](int, int, int k) { return (k == 3) ? 0.75f : 0.f; };
             expect(ok(r1), label + ": the render of view 1 succeeds (\"" + error1 + "\")");
             expect(outputIs(out1, 4, expected) == "ok", label + ": the output of view 1 has its input in alpha, RGB black (" + outputIs(out1, 4, expected) + ")");
+            break;
+        }
+        case Case::eConversion: {
+            const std::vector<float>& e = c.conversion->expected;
+            const auto expected = [&e](int, int, int k) { return e[k]; };
+            expect(ok(r1), label + ": the render of view 1 succeeds (\"" + error1 + "\")");
+            expect(outputIs(out1, (int)e.size(), expected) == "ok", label + ": the output of view 1 is its input converted (" + outputIs(out1, (int)e.size(), expected) + ")");
             break;
         }
         case Case::eAborted:
