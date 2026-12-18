@@ -119,7 +119,7 @@ test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
-test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; Clip To RoD shown in a format with a display window, any Format Type (#593)
+test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; the output of each view is its input view (#742); Clip To RoD shown in a format with a display window, any Format Type (#593)
 test-writeoiio-exr-features # WriteOIIO: Tile Size Custom (#682), ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619); a layer that a view lacks, with each Parts option (#680)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the PixelAspectRatio of the output format (Input, Project, Fixed) in EXR, TIFF and DPX, and with Clip To RoD the display window in the source's pixels; the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
@@ -613,6 +613,11 @@ window, and "Single Part" the union of the RoDs (8 channels). With Format "Input
 each view is its own RoD (the test host has no clip format): "Split Views" and "Single Part" must keep those data
 windows, and every part must have one display window, the union (OpenEXR refuses a multi-part file whose parts have
 different display windows). In each view, R must hold one value in the image of the view and 0 everywhere else.
+With Views "All", the render of each view must also output its own input view (issue #742: the render of view 1 left
+its output image unwritten): black for a view without an input image, black around an input image smaller than the
+render window (also with an RGB output of an RGBA input; an RGB input in an RGBA output is opaque there, and an Alpha
+input in an RGBA output goes to its alpha channel), each plane of a colour and depth render, no error when the
+render is aborted, and a failed render when the output image can not be fetched otherwise.
 GenericWriter wrote every view in the RoD of view 0, and the part of view 1 was cropped.
 It then checks that Clip To RoD is shown in a format that holds a display window (EXR, not PNG), with any Format Type,
 also after the Format Type or the file changes, and in a node created with an empty file name and then given an EXR
@@ -718,11 +723,11 @@ of the input.
 views. Natron hides WriteOIIO's Views param for a `%v` or `%V` view pattern in the file name, after the instance is
 created (also by a project load) and after each change of the file name; the plug-in cannot see the pattern, which
 Natron replaces in the file name that it gets. While Views is shown, at its default All, view 0 asks for every view and
-the other views for nothing, but Natron renders each view of a `%V` file name separately, so every view went into the
+the other views for their own, but Natron renders each view of a `%V` file name separately, so every view went into the
 file of view 0. The test hides Views after CreateInstance, as Natron does: the first `getClipPreferences`, which fills
 the Views and Hero View menus with the views, a change of the project's views (to 3) and a change of the compression
 must keep it hidden, and each view must ask for its own input view (`GetFrameViewsNeeded`). A new EXR file name must
-show it (then view 0 asks for both views, view 1 for none), a later `getClipPreferences` keep it shown, and a TIFF file
+show it (then view 0 asks for both views, view 1 for its own), a later `getClipPreferences` keep it shown, and a TIFF file
 name hide it. Before the fix, that first `getClipPreferences` showed Views again (Natron's
 `WriteNodeViewsTest.LoadProjectWithViewPattern`), and so did a change of the compression.
 

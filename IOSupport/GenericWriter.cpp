@@ -434,6 +434,95 @@ planeLabel(const string& plane,
     return MultiPlane::ImagePlaneDesc::mapOFXPlaneStringToPlane(plane).getPlaneLabel();
 }
 
+bool
+GenericWriterPlugin::copyInputToOutput(const Image* srcImg,
+                                       const string& plane,
+                                       int view,
+                                       double time,
+                                       const OfxRectI& renderWindow,
+                                       const OfxPointD& renderScale)
+{
+    if (!_outputClip || !_outputClip->isConnected()) {
+        return true;
+    }
+    std::unique_ptr<Image> dstImg(_outputClip->fetchImagePlane(time, view, plane.c_str()));
+    if (!dstImg.get()) {
+        if (abort()) {
+            return false;
+        }
+        persistentErrorAndThrow(*this, "Output image could not be fetched");
+    }
+    const void* srcPixelData = nullptr;
+    OfxRectI srcBounds {};
+    PixelComponentEnum srcPixelComponents = ePixelComponentNone;
+    BitDepthEnum srcBitDepth = eBitDepthNone;
+    int srcRowBytes = 0;
+    if (srcImg) {
+        getImageData(srcImg, &srcPixelData, &srcBounds, &srcPixelComponents, &srcBitDepth, &srcRowBytes);
+    }
+    OfxRectI renderWindowClipped;
+    if (!srcImg || !intersect(renderWindow, srcBounds, &renderWindowClipped)) {
+        fillBlack(*this, renderWindow, renderScale, dstImg.get());
+
+        return true;
+    }
+    if (srcBitDepth != eBitDepthFloat) {
+        persistentErrorAndThrow(*this, "The input image is not 32-bit float");
+    }
+    PixelComponentEnum srcMappedComponents;
+    const int srcMappedComponentsCount = getPixelsComponentsCount(srcImg->getPixelComponentsProperty(), &srcMappedComponents);
+    PixelComponentEnum dstMappedComponents;
+    const int dstMappedComponentsCount = getPixelsComponentsCount(dstImg->getPixelComponentsProperty(), &dstMappedComponents);
+    if (srcMappedComponentsCount == dstMappedComponentsCount) {
+        copyPixelData(renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcMappedComponentsCount, srcBitDepth, srcRowBytes, dstImg.get());
+    } else {
+        void* dstPixelData = nullptr;
+        OfxRectI dstBounds {};
+        PixelComponentEnum dstPixelComponents = ePixelComponentNone;
+        BitDepthEnum dstBitDepth = eBitDepthNone;
+        int dstRowBytes = 0;
+
+        getImageData(dstImg.get(), &dstPixelData, &dstBounds, &dstPixelComponents, &dstBitDepth, &dstRowBytes);
+        // Be careful: src may have more components than dst (eg dst is RGB, src is RGBA).
+        // In this case, only copy the first components (thus the std::min), except for an Alpha source in an RGBA
+        // output, which goes to its alpha channel.
+        // The copy covers only the part of the render window in the input image, and only the channels of both: the
+        // rest of the output is black (it would otherwise keep the host's buffer), and an RGB source in an RGBA
+        // output is opaque, as a host converts RGB to RGBA (Natron: Engine/ImageConvert.cpp).
+        fillBlack(*this, renderWindow, renderScale, dstImg.get());
+        const bool alphaToRGBA = (srcMappedComponents == ePixelComponentAlpha) && (dstMappedComponents == ePixelComponentRGBA);
+        const int nComps = alphaToRGBA ? 1 : (std::min)(srcMappedComponentsCount, dstMappedComponentsCount);
+        const int dstStartIndex = alphaToRGBA ? 3 : 0;
+
+        assert(dstStartIndex + nComps <= dstMappedComponentsCount);
+        interleavePixelBuffers(renderWindowClipped, renderScale,
+                               srcPixelData,
+                               srcBounds,
+                               srcPixelComponents,
+                               srcMappedComponentsCount,
+                               0, // srcNCompsStartIndex
+                               nComps, // desiredSrcNComps
+                               srcBitDepth,
+                               srcRowBytes,
+                               dstBounds,
+                               dstPixelComponents,
+                               dstStartIndex, // dstPixelComponentStartIndex
+                               dstMappedComponentsCount,
+                               dstRowBytes,
+                               dstPixelData);
+        if ((srcMappedComponents == ePixelComponentRGB) && (dstMappedComponents == ePixelComponentRGBA) && (dstBitDepth == eBitDepthFloat)) {
+            for (int y = renderWindowClipped.y1; y < renderWindowClipped.y2; ++y) {
+                float* dstPix = reinterpret_cast<float*>(static_cast<char*>(dstPixelData) + (std::ptrdiff_t)(y - dstBounds.y1) * dstRowBytes) + (std::size_t)(renderWindowClipped.x1 - dstBounds.x1) * 4;
+                for (int x = renderWindowClipped.x1; x < renderWindowClipped.x2; ++x, dstPix += 4) {
+                    dstPix[3] = 1.f;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
 void
 GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                                               bool failIfNoSrcImg,
@@ -528,6 +617,12 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
         if ((renderRequestedView == view) && _outputClip && _outputClip->isConnected()) {
             std::unique_ptr<Image> dstImg(_outputClip->fetchImagePlane(time, renderRequestedView, plane.c_str()));
             if (!dstImg.get()) {
+                if (abort()) {
+                    // no data: the callers write nothing when aborted (they check abort() before encoding)
+                    *tmpMemPtr = 0;
+
+                    return;
+                }
                 persistentErrorAndThrow(*this, "Output image could not be fetched");
             }
             /*
@@ -664,71 +759,14 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                     premultPixelData(renderWindowClipped, renderScale, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
                 }
             } // if (isOCIOIdentity) {
+        } // if (overlaps)
+        // copy the source image to the output image (the writer is a no-op): black if the render window does not
+        // intersect it, as the temporary buffer (zeroed above)
+        if ((renderRequestedView == view) && !copyInputToOutput(srcImg, plane, view, time, renderWindow, renderScale)) {
+            // no data: the callers write nothing when aborted (they check abort() before encoding)
+            *tmpMemPtr = 0;
 
-            // copy to dstImg if necessary
-            if ((renderRequestedView == view) && _outputClip && _outputClip->isConnected()) {
-                std::unique_ptr<Image> dstImg(_outputClip->fetchImagePlane(time, renderRequestedView, plane.c_str()));
-                if (!dstImg.get()) {
-                    persistentErrorAndThrow(*this, "Output image could not be fetched");
-                }
-                /*
-                 // the following will break on Resolve, Fusion, and maybe others
-                if ( (dstImg->getRenderScale().x != renderScale.x) ||
-                     ( dstImg->getRenderScale().y != renderScale.y) ||
-                     ( dstImg->getField() != fieldToRender) ) {
-                    persistentErrorAndThrow(*this, "OFX Host gave image with wrong scale or field properties");
-                }
-                */
-
-                PixelComponentEnum dstMappedComponents;
-                const int dstMappedComponentsCount = getPixelsComponentsCount(dstImg->getPixelComponentsProperty(), &dstMappedComponents);
-
-                // copy the source image (the writer is a no-op)
-                if (srcMappedComponentsCount == dstMappedComponentsCount) {
-                    copyPixelData(renderWindow, renderScale, srcPixelData, *bounds, pixelComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, dstImg.get());
-                } else {
-                    void* dstPixelData;
-                    OfxRectI dstBounds;
-                    PixelComponentEnum dstPixelComponents;
-                    BitDepthEnum dstBitDetph;
-                    int dstRowBytes;
-
-                    getImageData(dstImg.get(), &dstPixelData, &dstBounds, &dstPixelComponents, &dstBitDetph, &dstRowBytes);
-                    // Be careful: src may have more components than dst (eg dst is RGB, src is RGBA).
-                    // In this case, only copy the first components (thus the std::min)
-
-                    assert((/*dstPixelComponentStartIndex=*/0 + /*desiredSrcNComps=*/(std::min)(srcMappedComponentsCount, dstMappedComponentsCount)) <= /*dstPixelComponentCount=*/dstMappedComponentsCount);
-                    interleavePixelBuffers(renderWindowClipped, renderScale,
-                                           srcPixelData,
-                                           *bounds,
-                                           pixelComponents,
-                                           srcMappedComponentsCount,
-                                           0, // srcNCompsStartIndex
-                                           (std::min)(srcMappedComponentsCount, dstMappedComponentsCount), // desiredSrcNComps
-                                           bitDepth,
-                                           srcRowBytes,
-                                           dstBounds,
-                                           dstPixelComponents,
-                                           0, // dstPixelComponentStartIndex
-                                           dstMappedComponentsCount,
-                                           dstRowBytes,
-                                           dstPixelData);
-                }
-            }
-        } else if ((renderRequestedView == view) && _outputClip && _outputClip->isConnected()) {
-            // The render window does not intersect the source image: the temporary buffer is
-            // black (it was zeroed above), and so is the output image (the writer is a no-op).
-            std::unique_ptr<Image> dstImg(_outputClip->fetchImagePlane(time, renderRequestedView, plane.c_str()));
-            if (!dstImg.get()) {
-                if (abort()) {
-                    // no data: the callers write nothing when aborted (they check abort() before encoding)
-                    *tmpMemPtr = 0;
-
-                    return;
-                }
-                persistentErrorAndThrow(*this, "Output image could not be fetched");
-            }
-            fillBlack(*this, renderWindow, renderScale, dstImg.get());
+            return;
         }
         // From now on, the data is the temporary buffer, which covers the render window,
         // and it still has to go through packing below (even if nothing was copied).
@@ -1139,7 +1177,18 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
 
     if (viewToRender == kGenericWriterViewAll) {
         if (args.renderView != 0) {
-            return; // nothing to do, except for the main view
+            // The render of view 0 writes every view. That of another view writes nothing, but its output is its
+            // input view, as in the Default mode (#742).
+            OfxRectD inputBounds;
+            Coords::toCanonical(args.renderWindow, args.renderScale, _inputClip->getPixelAspectRatio(), &inputBounds);
+            for (const string& plane : args.planes) {
+                const std::unique_ptr<const Image> srcImg(_inputClip->fetchImagePlane(time, args.renderView, plane.c_str(), inputBounds));
+                if (abort() || !copyInputToOutput(srcImg.get(), plane, args.renderView, time, args.renderWindow, args.renderScale)) {
+                    return;
+                }
+            }
+
+            return;
         }
         int nViews = getViewCount();
         for (int v = 0; v < nViews; ++v) {
@@ -1251,15 +1300,8 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
             std::memset(data.srcPixelData, 0, (size_t)(args.renderWindow.y2 - args.renderWindow.y1) * (size_t)data.rowBytes);
 
             // the writer is a no-op: the output image is black too
-            if (_outputClip && _outputClip->isConnected()) {
-                std::unique_ptr<Image> dstImg(_outputClip->fetchImagePlane(time, args.renderView, args.planes.front().c_str()));
-                if (!dstImg.get()) {
-                    if (abort()) {
-                        return;
-                    }
-                    persistentErrorAndThrow(*this, "Output image could not be fetched");
-                }
-                fillBlack(*this, args.renderWindow, args.renderScale, dstImg.get());
+            if (!copyInputToOutput(nullptr, plane, args.renderView, time, args.renderWindow, args.renderScale)) {
+                return;
             }
         }
 
@@ -1302,15 +1344,8 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                     if (abort()) { // (no image because the host is aborting the render)
                         return datas;
                     }
-                    if ((view == args.renderView) && _outputClip && _outputClip->isConnected()) {
-                        std::unique_ptr<Image> dstImg(_outputClip->fetchImagePlane(time, args.renderView, plane->c_str()));
-                        if (!dstImg.get()) {
-                            if (abort()) {
-                                return datas;
-                            }
-                            persistentErrorAndThrow(*this, "Output image could not be fetched");
-                        }
-                        fillBlack(*this, args.renderWindow, args.renderScale, dstImg.get());
+                    if ((view == args.renderView) && !copyInputToOutput(nullptr, *plane, view, time, args.renderWindow, args.renderScale)) {
+                        return datas;
                     }
                     if (!firstViewLayouts) {
                         continue;
@@ -2814,7 +2849,9 @@ GenericWriterPlugin::getFrameViewsNeeded(const FrameViewsNeededArguments& args,
         int viewsToRender = getViewToRender();
         if (viewsToRender == kGenericWriterViewAll) {
             if (args.view != 0) {
-                // any view other than view 0 does nothing and requires no input
+                // any view other than view 0 writes nothing, and its output is its input view (renderFile(), #742)
+                frameViews.addFrameViewsNeeded(*_inputClip, r, args.view);
+
                 return;
             }
             // rendering view 0 requires all views, and writes them to file
