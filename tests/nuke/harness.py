@@ -159,6 +159,32 @@ def read_exr(path):
     return Image(bounds, pixels[::-1])
 
 
+def write_exr(path, pixels, channels=("R", "G", "B", "A")):
+    """Writes a 32-bit float OpenEXR file (an input of the reference).
+
+    Args:
+        path: the file.
+        pixels: the pixels, an array of rows from the top, (h, w, channels).
+        channels: the channel names.
+
+    Raises:
+        CaseError: the file can't be written.
+    """
+    height, width = pixels.shape[:2]
+    spec = oiio.ImageSpec(width, height, len(channels), oiio.FLOAT)
+    spec.channelnames = tuple(channels)
+    out = oiio.ImageOutput.create(path)
+    if out is None:
+        raise CaseError("cannot write %s: %s" % (path, oiio.geterror()))
+    try:
+        if not (out.open(path, spec)
+                and out.write_image(np.ascontiguousarray(pixels,
+                                                         np.float32))):
+            raise CaseError("cannot write %s: %s" % (path, out.geterror()))
+    finally:
+        out.close()
+
+
 # The script of the reference, run by run_reference() after a line that sets
 # ARGS = [FILE, OUTDIR, (--not-raw,) SCALE...] (refhost.run() gives a script
 # no command-line arguments): a Read node of FILE, made as the user would
@@ -236,7 +262,7 @@ def run_script(script, text, log, timeout):
         raise ReferenceUnavailable(
             "no reference host: set $REFHOST_RUN (SupportExt's"
             " parity/refhost.py)")
-    with open(script, "w") as f:
+    with open(script, "w", encoding="utf-8") as f:
         f.write(text)
     try:
         return refhost.run(script, log, timeout)

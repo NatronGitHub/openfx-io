@@ -98,7 +98,7 @@ apart from the skips (a notice per test in CI), and they don't fail `FFMPEG_READ
 run on a platform is not registered there.
 
 `bench-exr` is not a ctest test: `cmake --build build --target bench-exr`. Nor is `tests/nuke`, a local pytest
-(sections 4b and 4c). The tests (ctest names, or the prefixes of the groups above):
+(sections 4b, 4c and 4d). The tests (ctest names, or the prefixes of the groups above):
 
 ```sh
 test-ffmpeg-read # FFmpeg reader-core: frame-accuracy + seek validation (test-ffmpeg-read-PART: one test per part of run_ffmpeg_read_test.sh)
@@ -2813,6 +2813,74 @@ REFHOST_RUN=... /opt/local/bin/python3.11 -m pytest tests/nuke/test_grain_parity
 
 `--keep DIR` keeps the reference's script, its log, the images and each case's `statistics.json`.
 
+### 4d. `tests/nuke` — the OCIO plug-ins and the reference host's OCIO nodes (local only)
+
+This local pytest ([`nuke/test_ocio_parity.py`](nuke/test_ocio_parity.py)) renders one row of pixels through each OCIO
+plug-in, at its latest major version, and through the reference host's node of the same name, with the same OCIO
+configuration and params, and compares the output pixels. The row ([`nuke/ocio.py`](nuke/ocio.py), `INPUT`) has a grey
+ramp from -1 to 16, colour patches, a large and a negative colour, alphas from -0.5 to 2, and infinite and NaN values
+in the colour and in alpha. The cases ([`nuke/ocio_cases.py`](nuke/ocio_cases.py)) cover OCIOColorSpace (conversions
+between colourspaces and roles, the inverse, (Un)premult, Mix, a mask ramp, context variables, an unknown colourspace),
+OCIODisplay (an ACES 2.0 view, gain and gamma, the R, A and Luminance channel views, an un-tone-mapped view, a context
+variable, the defaults), OCIOCDLTransform (values, the inverse, .cc and .ccc files), OCIOFileTransform (1D and 3D LUTs
+with each interpolation param value, their inverses, a .ccc file), OCIOLogConvert, OCIOLookTransform (a look, its
+inverse, look combinations with `-` and the `|` fallback, a context variable, a missing look file and an unknown look,
+the defaults) and OCIONamedTransform, with three configurations: the reference host's ACES 2.0 cg configuration and its
+nuke-default configuration (found in its installation by the reference script; our side reads the same files), and
+`ctx.ocio`, a small configuration written by the test with its LUT and CDL files, for context variables, looks and
+displays.
+OpenColorIO 2 renders a LUT's nearest interpolation as linear and a 3D LUT's best as tetrahedral, on both sides (the
+OpenColorIO v2.6.0 source, `src/OpenColorIO/ops/lut1d/Lut1DOpData.cpp:223` and
+`src/OpenColorIO/ops/lut3d/Lut3DOpData.cpp:293-301`), so those cases check that the param is accepted, not that the
+interpolation differs.
+
+Our side runs `ocio_parity_render` ([`nuke/ocio_parity_render.cpp`](nuke/ocio_parity_render.cpp), built by
+`tests/CMakeLists.txt` with the other test programs, in `build/tests`), which links the OCIO plug-in sources with the
+tests' in-process host ([`ofx_test_host.h`](ofx_test_host.h)) and gets the configuration as `$OCIO`. The reference reads
+the row with a raw Read node and samples each node at the pixel centres, in batches of 7 cases per process (a
+Non-Commercial session allows 10 nodes; the cases that must fail get batches of their own, since the reference renders
+black the nodes made after one that fails). Each case has two tests, `rgb` and `alpha`, within the standard tolerance,
+1e-5 relative above 1 (the two sides use different OpenColorIO libraries, 2.4.2 in the reference host; the cases that
+match differ by less than 4e-6); a case that must fail checks only that both sides fail (`error`). A known difference
+is a strict expected failure, and its twin, `<case>/<check>, bound`, must pass at the bound set just above the
+measured deviation (a count of values allowed past the standard tolerance, each within a looser one, and the pixels
+left out where one side is NaN or about 1e16 against 0). A NaN fails, unless the source pixel has a NaN in the compared
+channels or the case lists the pixel, with its reason, where both sides give NaN (e.g. the CDL of an infinite red).
+Measured on macOS arm64 with the reference host's current release:
+
+- (Un)premult: the reference leaves the pixels whose alpha is above 1 or not finite as they are, the plug-ins divide by
+  any alpha above 0 (SupportExt's `ofxsUnPremult`);
+- Mix: where the conversion gives a NaN, the reference keeps it, the plug-ins give 0;
+- OCIODisplay: the reference clamps its output to 0 where it is negative or NaN, and its A channel view shows 0 at the
+  first pixel of the row whatever its value (a black-box run of a row and its reverse), 0 where the alpha is negative
+  or NaN, and 0 where the red is infinite or NaN (ours NaN);
+- OCIODisplay and OCIOLookTransform at their defaults: the plug-ins default to the configuration's `reference` role,
+  which the ACES configuration lacks, so they fail to render where the reference uses `scene_linear` (a strict
+  expected failure alone: every value fails).
+
+The reference's features that the plug-ins lack (OCIODisplay's invert, saturation and Matte overlay view, the working
+space of OCIOCDLTransform and OCIOFileTransform, OCIOLookTransform's ignore errors) are cases without our side, whose
+`rgba` test is a strict expected failure alone; the plug-in that gets the feature gives its case our params. The
+plug-ins' own params that the reference lacks (the OCIO Config File param, OCIODisplay's (Un)premult) are not tested
+here.
+
+Requirements: the test programs (`ocio_parity_render`), OpenImageIO's Python module and NumPy, pytest, and the reference
+host through `$REFHOST_RUN`, as in section 4b. Without `$REFHOST_RUN` or the program, every test is skipped; with
+`$REFHOST_RUN` set, a reference host that fails to render a Constant node makes every test fail
+([`nuke/test_conftest.py`](nuke/test_conftest.py) checks both). A failure of one configuration's renders fails only
+its cases, and a case that fails in the reference makes the later cases of its batch fail as broken, never as expected
+failures. A run takes about 40 s (11 reference-host processes: the check and 10 batches).
+
+```sh
+REFHOST_RUN=... IO_TEST_WRAPPER=/tmp/ff9/natron-lldb.sh /opt/local/bin/python3.11 -m pytest \
+  tests/nuke/test_ocio_parity.py --ocio-render build/tests/ocio_parity_render [--keep DIR]
+```
+
+- `--ocio-render` defaults to `$OCIO_PARITY_RENDER`; `$IO_TEST_WRAPPER` runs it, as hostDemo in section 4b.
+- `--keep DIR` keeps the data files, the reference's scripts, logs and results (`ref_<config>_<batch>.json`) and our
+  side's case files, logs and results (`ours_<config>.json`), in `DIR/ocio-<worker>` (with a `$REFHOST_RUN` that runs
+  only the scripts under some directories, give `--keep` one of them).
+
 ### 5. FFmpeg version compile check
 
 The FFmpeg plug-ins support [FFmpeg](https://ffmpeg.org) 8.0.1 and later (libavcodec 62.11.100, libavformat 62.3.100,
@@ -2856,7 +2924,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `oiio_one_channel_test.cpp` | ReadOIIO's output components, pixels (as guessed, as RGBA and as Alpha) and Output Layer menu for files of one channel and of a channel and alpha: OpenEXR Y, R, G, B, A, alpha, Z and mask, grey TIFF, 8- and 16-bit PNG, JPEG, PGM and PBM, grey and alpha PNG and OpenEXR, R and A OpenEXR; a one-channel layer next to another layer (OpenEXR Y and Z, R and Z); grey and grey-and-alpha TIFF files whose PhotometricInterpretation is MinIsWhite, in 8, 16 and 32 bits and float; in a Natron-like host, a layer picked in the Output Layer menu (depth.Z: RGB), a two-channel layer without alpha read as RGBA and into Alpha (uv: (u, v, 0, 1) and 1) and Reads restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change) (`test-oiio-one-channel`, `test-oiio-one-channel-multiplane`). |
 | `oiio_colorspace_test.cpp` | ReadOIIO's Input Colorspace, warning and pixels for files whose oiio:ColorSpace is a Color Interop ID, in OCIO's built-in config (names and aliases), a copy of it without aliases (Color Interop IDs), the built-in studio config for OCIO 2.1 and the ACES 1.2 config (`IO_TESTS_ACES_1_2_CONFIG` or `IO_TESTS_ACES_1_2_DOWNLOAD`, else a `SKIP:` line) (IdentifyBuiltinColorSpace()), and tests/test.ocio (no equivalent: the warning; no pixel check, its colorspaces are identities); OpenEXR files written with OpenEXR (colorInteropID and oiio:ColorSpace, read by OpenImageIO 3 and 2.5), and Ultra HDR JPEG files when OpenImageIO writes them and reads their colorspace back, else a `SKIP:` line (`OIIO_COLORSPACE_REQUIRE_UHDR=1` makes it a failure, as in the linux-natron job, whose SDK's OpenImageIO has libuhdr) (`test-oiio-colorspace`, #644, #685). |
 | `png_corrupt_test.cpp`      | ReadPNG and WritePNG on libpng errors (`test-png-corrupt`): corrupt and truncated PNG files, an image too wide for libpng, an oFFs offset out of range, text chunk labels, an 8 TB image, with ASan, UBSan (signed overflow) and a leak check. |
-| `nuke/*.py`, `nuke/pytest.ini` | ReadOIIO and the reference host on multi-resolution and one-channel files: samples, cases, harness and tests (a local pytest, section 4b); SeGrain and the reference host's Grain by the statistics of the grain: `grain.py`, `grain_cases.py`, `test_grain_parity.py` (section 4c); `test_conftest.py`: with `$REFHOST_RUN` set, a reference host that can't render fails the reader parity tests (section 4b). |
+| `nuke/*.py`, `nuke/pytest.ini` | ReadOIIO and the reference host on multi-resolution and one-channel files: samples, cases, harness and tests (a local pytest, section 4b); SeGrain and the reference host's Grain by the statistics of the grain: `grain.py`, `grain_cases.py`, `test_grain_parity.py` (section 4c); the OCIO plug-ins and the reference host's OCIO nodes: `ocio.py`, `ocio_cases.py`, `test_ocio_parity.py` and the render program `ocio_parity_render.cpp` (section 4d); `test_conftest.py`: with `$REFHOST_RUN` set, a reference host that can't render fails the reader and OCIO parity tests (sections 4b and 4d). |
 | `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (ctest `io-reader-window`, or `test-reader-window-host` without `IO_HOSTDEMO_TESTS`). |
 | `oiio_edge_test.cpp`        | OIIOResize and OIIOText with degenerate inputs and images they can't render, OIIOResize's size set before the Source is connected (`test-oiio-edge`). |
 | `oiio_threadpool_test.cpp`  | OpenImageIO's thread pool, started and stopped by the OIIO plug-ins' instances, loads and unloads, also from several threads (`test-oiio-threads`, `test-oiio-threads-tsan`, #118, #250, #256). |

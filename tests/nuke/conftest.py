@@ -11,7 +11,7 @@ MAX_REFERENCE_SESSIONS = 2  # a Non-Commercial licence allows two at once
 
 
 def pytest_addoption(parser):
-    """Adds --io-plugin-path, --hostdemo and --keep."""
+    """Adds --io-plugin-path, --hostdemo, --ocio-render and --keep."""
     group = parser.getgroup("reference", "parity tests (tests/nuke)")
     group.addoption("--io-plugin-path",
                     default=os.environ.get("IO_PLUGIN_PATH"),
@@ -19,6 +19,10 @@ def pytest_addoption(parser):
                     "$IO_PLUGIN_PATH)")
     group.addoption("--hostdemo", default=os.environ.get("HOSTDEMO_BIN"),
                     help="openfx's hostDemo (default: $HOSTDEMO_BIN)")
+    group.addoption("--ocio-render",
+                    default=os.environ.get("OCIO_PARITY_RENDER"),
+                    help="ocio_parity_render, built in build/tests (default:"
+                    " $OCIO_PARITY_RENDER)")
     group.addoption("--keep", default=None,
                     help="keep the work files in this directory")
 
@@ -75,9 +79,8 @@ class Renderer:
 def _host_and_work(config, tmp_path_factory, keep_prefix, tmp_prefix):
     """The bundle's directory, hostDemo and the work directory of a session.
 
-    The work directory is <keep_prefix><worker> in the --keep directory, else
-    a new <tmp_prefix><worker> temporary directory. Skips every test without
-    the bundle or hostDemo.
+    The work directory is _work()'s. Skips every test without the bundle or
+    hostDemo.
     """
     plugin_path = config.getoption("--io-plugin-path")
     if not plugin_path or not os.path.isdir(
@@ -88,14 +91,23 @@ def _host_and_work(config, tmp_path_factory, keep_prefix, tmp_prefix):
     if not hostdemo or not os.access(hostdemo, os.X_OK):
         pytest.skip("no hostDemo: use --hostdemo or $HOSTDEMO_BIN (openfx's"
                     " BUILD_EXAMPLE_HOSTS)")
+    return plugin_path, hostdemo, _work(config, tmp_path_factory,
+                                        keep_prefix, tmp_prefix)
+
+
+def _work(config, tmp_path_factory, keep_prefix, tmp_prefix):
+    """The work directory of a session (or of a pytest-xdist worker).
+
+    It is <keep_prefix><worker> in the --keep directory, else a new
+    <tmp_prefix><worker> temporary directory.
+    """
     keep = config.getoption("--keep")
     worker = getattr(config, "workerinput", {}).get("workerid", "main")
     if keep:
         work = os.path.join(os.path.abspath(keep), keep_prefix + worker)
         os.makedirs(work, exist_ok=True)
-    else:
-        work = str(tmp_path_factory.mktemp(tmp_prefix + worker))
-    return plugin_path, hostdemo, work
+        return work
+    return str(tmp_path_factory.mktemp(tmp_prefix + worker))
 
 
 @pytest.fixture(scope="session")
@@ -133,3 +145,31 @@ def grain_renderer(request, tmp_path_factory):
     plugin_path, hostdemo, work = _host_and_work(
         request.config, tmp_path_factory, "grain-", "grain-")
     return grain.GrainRenderer(hostdemo, plugin_path, work)
+
+
+@pytest.fixture(scope="session")
+def ocio_renderer(request, tmp_path_factory):
+    """The session's OcioRenderer (test_ocio_parity.py).
+
+    Skips every test without $REFHOST_RUN or ocio_parity_render. With
+    $REFHOST_RUN set, a reference host that can't render makes every test
+    fail, as in test_grain_parity.py.
+    """
+    if not os.environ.get("REFHOST_RUN"):
+        pytest.skip("no reference host: set $REFHOST_RUN (SupportExt's "
+                    "parity/refhost.py)")
+    import harness  # pylint: disable=import-outside-toplevel
+    import ocio  # pylint: disable=import-outside-toplevel
+    import ocio_cases  # pylint: disable=import-outside-toplevel
+    program = request.config.getoption("--ocio-render")
+    if not program or not os.access(program, os.X_OK):
+        pytest.skip("no ocio_parity_render: use --ocio-render or "
+                    "$OCIO_PARITY_RENDER (build/tests/ocio_parity_render)")
+    work = _work(request.config, tmp_path_factory, "ocio-", "ocio-")
+    renderer = ocio.OcioRenderer(os.path.abspath(program), work,
+                                 ocio_cases.CASES)
+    try:
+        harness.check_reference(work)
+    except harness.ReferenceUnavailable as ex:
+        renderer.fail_all(ex)
+    return renderer

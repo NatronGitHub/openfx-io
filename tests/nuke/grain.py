@@ -37,7 +37,6 @@ import json
 import os
 
 import numpy as np
-import OpenImageIO as oiio
 
 import grain_cases
 import harness  # (puts SupportExt/parity on sys.path)
@@ -86,19 +85,7 @@ def write_exr(path, rgba):
         path: the file (an input of the reference).
         rgba: the pixels, (h, w, 4), rows from the bottom.
     """
-    height, width = rgba.shape[:2]
-    out = oiio.ImageOutput.create(path)
-    if out is None:
-        raise harness.CaseError("cannot write %s: %s"
-                                % (path, oiio.geterror()))
-    try:
-        if not (out.open(path, oiio.ImageSpec(width, height, 4, oiio.FLOAT))
-                and out.write_image(np.ascontiguousarray(rgba[::-1],
-                                                         np.float32))):
-            raise harness.CaseError("cannot write %s: %s"
-                                    % (path, out.geterror()))
-    finally:
-        out.close()
+    harness.write_exr(path, rgba[::-1])
 
 
 def alpha_ramp():
