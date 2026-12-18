@@ -47,6 +47,15 @@ import refhost  # pylint: disable=wrong-import-order
 PLUGIN = "net.sf.openfx.SeGrain"
 # hostDemo's project size (PAL SD), which clips its render window
 WIDTH, HEIGHT = 720, 576
+# hostDemo's pixel aspect ratio (PAL SD: kPalPixelAspect in openfx's
+# HostSupport/examples/hostDemoClipInstance.cpp). SeGrain 2 measures the
+# grain width in square pixels, and the reference's Grain ignores the pixel
+# aspect ratio: all the cases' renders of a 720x576 format at this PAR (this
+# script with the format "720 576 1.0667 GRAIN" and its input files written
+# at that PixelAspectRatio) were pixel for pixel those at PAR 1, measured
+# with the reference host's current release. So run_segrain() multiplies
+# SeGrain's widths by PAR: both sides then have the grain of PAR 1.
+PAR = 768. / 720.
 SEEDS = (134., 7., 31., 1000.)  # SeGrain's default seed, then others
 CHANNELS = "rgb"
 REFERENCE_TIMEOUT = 1200  # seconds, for all the cases
@@ -180,6 +189,13 @@ def run_segrain(hostdemo, plugin_path, case, level, seed, case_dir):
     """
     source, _ = _sources(case, case_dir, level)
     params = dict(case["ofx"], grainSeed="%g" % seed)
+    for name, value in list(params.items()):
+        if name.startswith("grainSize") and name != "grainSizeAll":
+            if "," not in value:
+                raise harness.CaseError("%s: %s=%s is not a width,height"
+                                        % (case["name"], name, value))
+            width, height = value.split(",")
+            params[name] = "%.17g,%s" % (float(width) * PAR, height)
     args = ["-p", PLUGIN, "-c", "filter", "--views=main",
             "-i", "Source=file:%s" % source, "-i", "Mask=none"]
     for item in sorted(params.items()):

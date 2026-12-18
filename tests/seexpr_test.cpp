@@ -46,9 +46,11 @@
  *    (a = 45 irregularity degrees, rs the render scale, (w, h) the channel's 2-D size), against a model written here,
  *    at render scales 1 and 0.5: irregularity 0 is the identity transform, and the pixel (0, 0) at an integer z is a
  *    lattice point (no grain); Apply Only Through Alpha (on by default) weights the grain by the Source's alpha
- *    clamped to [0, 1], Invert Alpha by one minus it, and an RGB Source is opaque. Version 1's output is unchanged:
- *    compared with the output of the code before #653 (seexpr_test_segrain_v1.inc, printed by
- *    SEEXPR_TEST_PRINT_SEGRAIN_V1=1 seexpr_test).
+ *    clamped to [0, 1], Invert Alpha by one minus it, and an RGB Source is opaque; the width is in square pixels (x par
+ *    / (rs w) at PAR 2, at render scales 1 and 0.5), a width or height of 0 gives no grain in that channel, also with
+ *    Correlation (red against the model), a width of 1e-9 renders as 0.001, and a seed of 1e15 (past SeExpr's int
+ *    lattice index) gives no grain and no NaN (#777). Version 1's output is unchanged: compared with the output of the
+ *    code before #653 (seexpr_test_segrain_v1.inc, printed by SEEXPR_TEST_PRINT_SEGRAIN_V1=1 seexpr_test).
  *  - render: in the filter and generator contexts, where the host chooses the Output components, SeExpr and SeExprSimple
  *    render into the components the host gives, the channels that Output Components does not select being the
  *    Source's, alpha 1 for Output Components RGB without a Source (#692: the render failed when they were not those
@@ -992,11 +994,13 @@ segrainModelNoise(int x,
                   double irregularity,
                   double seed,
                   double time,
-                  double renderScale)
+                  double renderScale,
+                  double par = 1.)
 {
     const double a = irregularity * 45. * OFXS_PI / 180.;
     const double ca = std::cos(a), sa = std::sin(a);
-    const double u = x / (renderScale * size[0]), v = y / (renderScale * size[1]);
+    // the width is in square pixels: a pixel is par square pixels wide
+    const double u = x * par / (renderScale * size[0]), v = y / (renderScale * size[1]);
     const double z = time + (1 + c) * seed + irregularity / 2.;
     // Ry(-a), then Rx(-a)
     const double u1 = ca * u - sa * z, z1 = sa * u + ca * z;
@@ -1015,8 +1019,8 @@ using GrainMask = std::function<float(int, int)>;
 
 // Render SeGrain (described, of the major of p) in the filter context: a Source of w x h pixels of src with components
 // comps (RGBA or RGB), at time t and render scale rs, with the params set by setParams and, if mask is set, a Mask of
-// it (Apply Mask on), into *pixels; without connectSource, the Source is disconnected (the output has comps). Returns
-// the render status.
+// it (Apply Mask on), into *pixels; without connectSource, the Source is disconnected (the output has comps); par is
+// the pixel aspect ratio of the clips. Returns the render status.
 OfxStatus
 renderGrain(OfxPlugin* p,
             const char* comps,
@@ -1028,7 +1032,8 @@ renderGrain(OfxPlugin* p,
             double rs,
             std::vector<float>* pixels,
             const GrainMask& mask = GrainMask(),
-            bool connectSource = true)
+            bool connectSource = true,
+            double par = 1.)
 {
     Effect ctx;
     PropSet inArgs;
@@ -1043,6 +1048,10 @@ renderGrain(OfxPlugin* p,
     out->connected = true;
     setupClipImage(srcClip, w, h, comps, kOfxBitDepthFloat, false);
     setupClipImage(out, w, h, comps, kOfxBitDepthFloat, false);
+    for (Clip* c : { srcClip, out }) {
+        pSetDouble(PH(&c->props), kOfxImagePropPixelAspectRatio, 0, par);
+        pSetDouble(PH(&c->image), kOfxImagePropPixelAspectRatio, 0, par);
+    }
     const int n = (std::strcmp(comps, kOfxImageComponentRGBA) == 0) ? 4 : 3;
     float* sp = reinterpret_cast<float*>(srcClip->buffer.data());
     for (int y = 0; y < h; ++y) {
@@ -1259,6 +1268,97 @@ testSeGrain()
         // at irregularity 0, z = 3 + 2 * 134 is an integer: the pixel (0, 0) is a lattice point, where the noise is 0
         // (sampled at the pixel centre, it was not)
         check(px[1] == flat(0, 0, 1), "the pixel (0, 0) is sampled at (0, 0), a lattice point: green %.9g, the Source's %.9g", px[1], flat(0, 0, 1));
+    }
+
+    // the pixel aspect ratio (#777): the width is in square pixels, so at PAR 2 a grain spans half as many pixels
+    // along x (as openfx-misc's Grain; the reference's Grain ignores the pixel aspect ratio), at render scales 1 and
+    // 0.5
+    for (const double rs : { 1., 0.5 }) {
+        std::printf("==== SeGrain 2, PAR 2, render scale %g: the noise at Rx(-a) Ry(-a) (x par / w, y / h, z) ====\n", rs);
+        const double par = 2.;
+        std::vector<float> px;
+        const OfxStatus st = renderGrain(p, kOfxImageComponentRGBA, W, H, flat, params, time, rs, &px, GrainMask(), true, par);
+        check(ok(st), "render = %d", st);
+        if (ok(st)) {
+            float worst = 0.f;
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    for (int c = 0; c < 3; ++c) {
+                        const double v = flat(x, y, c);
+                        const double f = segrainModelNoise(x, y, c, sizes[c], irregularity[c], seed, time, rs, par);
+                        const float expected = (float)(std::max)(0., v + f * (v * intensity[c] + black[c]));
+                        worst = (std::max)(worst, std::fabs(px[(y * W + x) * 4 + c] - expected));
+                    }
+                }
+            }
+            check(worst <= 1e-5f, "the model at PAR 2: largest difference %g (expected at most 1e-5)", worst);
+        }
+    }
+
+    // a width or a height of 0 (#777): no grain in that channel (it was clamped to 0.001, a grain smaller than a
+    // pixel), as the reference's Grain (openfx-misc's Grain parity case "green size 0"); with Correlation, a channel
+    // without grain stays without grain, and adds no grain to the luminance that the others are mixed with
+    for (const double colorCorr : { 0., 0.5 }) {
+        std::printf("==== SeGrain 2, green width 0, blue height 0, Correlation %g: no grain in green and blue ====\n", colorCorr);
+        const GrainParams zeroParams = [&](Effect& ctx) {
+            params(ctx);
+            ctx.params["grainSizeGreen"].ov.d = { 0., sizes[1][1] };
+            ctx.params["grainSizeBlue"].ov.d = { sizes[2][0], 0. };
+            ctx.params["colorCorr"].hasOv = true;
+            ctx.params["colorCorr"].ov.d = { colorCorr };
+        };
+        std::vector<float> px;
+        const OfxStatus st = renderGrain(p, kOfxImageComponentRGBA, W, H, flat, zeroParams, time, 1., &px);
+        check(ok(st), "render = %d", st);
+        if (ok(st)) {
+            bool noGrain = true;
+            float worstRed = 0.f;
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    noGrain = noGrain && (px[(y * W + x) * 4 + 1] == flat(x, y, 1)) && (px[(y * W + x) * 4 + 2] == flat(x, y, 2));
+                    // red: its noise mixed with the Rec. 709 luminance of (red's noise, 0, 0)
+                    const double v = flat(x, y, 0);
+                    const double f = segrainModelNoise(x, y, 0, sizes[0], irregularity[0], seed, time, 1.);
+                    const double r = f * (1. - colorCorr) + 0.2126 * f * colorCorr;
+                    const float expected = (float)(std::max)(0., v + r * (v * intensity[0] + black[0]));
+                    worstRed = (std::max)(worstRed, std::fabs(px[(y * W + x) * 4] - expected));
+                }
+            }
+            check(noGrain, "green and blue are the Source's");
+            check(worstRed <= 1e-5f, "red, the model: largest difference %g (expected at most 1e-5)", worstRed);
+        }
+    }
+
+    // a width of 1e-9 is clamped to 0.001, as before (a grain smaller than a pixel), and a seed of 1e15 puts the
+    // noise coordinates past the range of SeExpr's int lattice index, where the grain is 0: no NaN or infinite value
+    {
+        const auto sizeParams = [&](double width, double seedValue) {
+            return [=, &params](Effect& ctx) {
+                params(ctx);
+                ctx.params["grainSizeRed"].ov.d = { width, sizes[0][1] };
+                ctx.params["grainSeed"].ov.d = { seedValue };
+            };
+        };
+        std::vector<float> tiny, minimum, huge;
+        const OfxStatus st0 = renderGrain(p, kOfxImageComponentRGBA, W, H, flat, sizeParams(1e-9, seed), time, 1., &tiny);
+        const OfxStatus st1 = renderGrain(p, kOfxImageComponentRGBA, W, H, flat, sizeParams(0.001, seed), time, 1., &minimum);
+        const OfxStatus st2 = renderGrain(p, kOfxImageComponentRGBA, W, H, flat, sizeParams(sizes[0][0], 1e15), time, 1., &huge);
+        std::printf("==== SeGrain 2: a width of 1e-9, a seed of 1e15 ====\n");
+        check(ok(st0) && ok(st1) && ok(st2), "renders = %d, %d, %d", st0, st1, st2);
+        if (ok(st0) && ok(st1) && ok(st2)) {
+            bool source = true;
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    for (int c = 0; c < 4; ++c) {
+                        source = source && (huge[(y * W + x) * 4 + c] == flat(x, y, c));
+                    }
+                }
+            }
+            const int notFinite = countNotFinite(tiny) + countNotFinite(huge);
+            check(notFinite == 0, "%d values that are not finite (expected 0)", notFinite);
+            check(tiny == minimum, "a width of 1e-9 renders as a width of 0.001");
+            check(source, "a seed of 1e15: no grain (the Source)");
+        }
     }
 
     // the alpha mask: Apply Only Through Alpha (on by default) and Invert Alpha
