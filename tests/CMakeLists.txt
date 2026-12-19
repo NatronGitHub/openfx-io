@@ -11,7 +11,7 @@
 # IO_TESTS_TSAN_SUPPRESSIONS, IO_TEST_PAFF_DIR, IO_TESTS_ACES_1_2_CONFIG, IO_TESTS_ACES_1_2_DOWNLOAD,
 # IO_TESTS_ACES_1_2_URL and IO_TESTS_ASSETS_DIR): see tests/README.md.
 # bench-exr is not a test: cmake --build <dir> --target bench-exr.
-# tests/nuke is not a ctest test either: a local pytest (tests/README.md, section 4b).
+# tests/nuke is not a ctest test either: a local pytest (tests/README.md, sections 4b to 4d).
 
 option(IO_TESTS_WITH_LIBRAW "Build ReadOIIO's RAW support in the tests that link it, when the bundle has it" ON)
 option(IO_TESTS_SANITIZERS "Also build and run the ThreadSanitizer, UBSan and ASan variants of the tests" OFF)
@@ -665,6 +665,11 @@ if(TARGET io_tests_ofx)
   io_test(test-ocio-named-transform-builtin ENV "OCIO=${T}/ocio_nt/ntA.ocio"
           COMMAND ocio_named_transform_test "${T}/ocio_nt" --builtin)
   set_tests_properties(test-ocio-named-transform-builtin PROPERTIES SKIP_RETURN_CODE 77)
+
+  # ocio_parity_render: not a test, the render program of the OCIO parity tests with the reference host (tests/nuke,
+  # a local pytest: tests/README.md, section 4d), built here so that a change that breaks it fails the build
+  io_test_program(ocio_parity_render OFX SOURCES ${T}/nuke/ocio_parity_render.cpp ${_io_ocio_pc_srcs}
+                  DEFINITIONS ${_io_gl_defs} INCLUDES ${T} ${_io_gl_incs} LIBS ${_io_gl_libs})
 
   # test-ocio-static-params: the colorspace params of GenericOCIO and the like don't animate (#544): the descriptors,
   # the keys of a project saved when they animated, the menus, Swap Colorspaces and expressions, in a host that
