@@ -443,7 +443,8 @@ if(TARGET io_tests_ofx)
   io_render_test(test-writeoiio-exr-features --writeoiio-exr-features OUT "${B}/.render_out.i619")
   # test-writeoiio-views-rod (#593): WriteOIIO, a 2-view EXR whose views have different RoDs, with Views "All": each
   # part of a view has the RoD of its view as its data window, a single part their union, and every part one display
-  # window; the output of the render of each view is its input view (#742)
+  # window; the output of the render of each view is its input view (#742); with one view selected, the render of
+  # another view outputs the selected view's input, has its RoD, writes no file and leaves the file as it is (#757)
   io_render_test(test-writeoiio-views-rod --writeoiio-views-rod OUT "${B}/.render_out.i593")
   # test-writeoiio-windows-metadata (#81, #558): WriteOIIO, Clip To RoD writes the data and display windows in DPX
   # and RLA (not only in the tiled formats) and EXR, cropped to x >= 0, y >= 0 in DPX; a TIFF of a format at a
@@ -459,7 +460,8 @@ if(TARGET io_tests_ofx)
   io_render_test(test-writeoiio-clip-prefs --writeoiio-clip-prefs OUT "${B}/.render_out")
   # test-writeoiio-views-hidden: WriteOIIO in a multi-planar host with 2 views: Views, hidden by the host for a %V view
   # pattern in the file name (Natron), stays hidden after the first getClipPreferences, a change of the project's views
-  # and a compression change, and each view asks for its own input view (also with Views All, #742); an EXR file name
+  # and a compression change, and each view asks for its own input view (also with Views All, #742; with Views main,
+  # both views ask for view main, #757); an EXR file name
   # shows it, a TIFF one hides it
   io_render_test(test-writeoiio-views-hidden --writeoiio-views-hidden OUT "${B}/.render_out.views-hidden")
   # test-icc-profile (#82): the ICC profiles generated from OCIO colour spaces (tests/icc.ocio: sRGB, Rec.709, Display

@@ -191,6 +191,9 @@
  *       has no input image (also with an RGB output; an RGB input is opaque in an RGBA output, an Alpha input in its
  *       alpha channel), with a depth plane too; an aborted render of view 1 reports no error, one without an output
  *       image fails (issue #742)
+ *     - a 2-view EXR, Views "main" (one view selected): the render of view main writes its file (view main only) and
+ *       outputs its input, and that of view right outputs the input of view main and has its RoD (Clip To RoD), writes
+ *       no file, reports no error, and leaves the file as it is when it is aborted (also with Views "All") (issue #757)
  *     - Clip To RoD is shown in a format that holds a display window, with any format type, also after the format
  *       type or the file changes, and in an instance created with an empty file name, then given an EXR file name
  *
@@ -3327,14 +3330,15 @@ public:
         return _p->mainEntry(kOfxImageEffectActionRender, EH(_inst), PH(&a), nullptr);
     }
 
-    // kOfxImageEffectActionGetRegionOfDefinition at time 1 and the given render scale; rod: if not null, the RoD
-    OfxStatus regionOfDefinition(double renderScale, OfxRectD* rod = nullptr)
+    // kOfxImageEffectActionGetRegionOfDefinition at time 1, the given render scale, and the view; rod: if not null, the
+    // RoD
+    OfxStatus regionOfDefinition(double renderScale, OfxRectD* rod = nullptr, int view = 0)
     {
         PropSet a;
         pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
         double rs[2] = { renderScale, renderScale };
         pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
-        pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, 0);
+        pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, view);
         PropSet o;
         const OfxStatus st = _p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(_inst), PH(&a), PH(&o));
         if (rod) {
@@ -5524,6 +5528,156 @@ int testWriteOIIOViewsAllOutput(const std::string& outFile)
         case Case::eNoOutput:
             expect(!ok(r1) && (error1.find("Output image could not be fetched") != std::string::npos),
                    label + ": the render of view 1 fails (" + std::to_string(r1) + ", \"" + error1 + "\")");
+            break;
+        }
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #757: WriteOIIO, an EXR file of two views ("main" and "right"), with Views "main" (one view selected): as in the
+// reference host (measured black-box: the right view of a Write whose views select the left one shows the left image
+// and has its bounding box, without an error, and executing the Write for both views writes only the left file), the
+// render of the selected view writes its file and outputs its input, and the render of the other view outputs the
+// selected view's input, writes no file and reports no error. The render of the other view failed with "Inconsistent
+// view to render requested". Cases (the input views have different colours):
+// - the selected view rendered, then the other one (as a host renders both views): the file holds view main only (one
+//   subimage), and the render of view right leaves it as it is;
+// - the other view only: no file;
+// - Clip To RoD, with an input RoD per view: the RoD of view right is that of view main (it was its own);
+// - the render of the other view aborted while the file is written again (as by a render of view main at the same
+//   time), with Views "main" and "All" (#742): the render, which writes no file, leaves the file as it is (it removed
+//   it, taking it for its own partial file).
+int testWriteOIIOSingleViewOutput(const std::string& outFile)
+{
+    std::printf("==== WriteOIIO EXR, one view selected: the other view outputs the selected view and writes nothing (issue #757) ====\n");
+    setMultiPlanarHost();
+    const ViewCountGuard viewCount(2);
+    const int W = 8, H = 4;
+    const OfxRectI win = { 0, 0, W, H };
+    const OfxRectI inside = { 2, 1, 6, 3 }; // the input RoD of view main in the Clip To RoD case
+    const float value0 = 0.25f, value1 = 0.75f; // the input views
+    const auto fill = [](Clip& c, float value) {
+        float* px = reinterpret_cast<float*>(c.buffer.data());
+        std::fill(px, px + c.buffer.size() / sizeof(float), value);
+    };
+    // the first value of the output image c that is not value, as a string, or "ok"
+    const auto outputIs = [](const Clip& c, float value) {
+        const float* px = reinterpret_cast<const float*>(c.buffer.data());
+        const float* end = px + c.buffer.size() / sizeof(float);
+        const float* it = std::find_if(px, end, [value](float v) { return v != value; });
+        return (it == end) ? std::string("ok") : std::to_string(*it) + " at index " + std::to_string(it - px);
+    };
+    const auto bytes = [](const std::string& file) {
+        std::ifstream f(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    };
+    const auto rodString = [](const OfxRectD& r) {
+        return "(" + std::to_string((int)r.x1) + "," + std::to_string((int)r.y1) + ")-(" + std::to_string((int)r.x2) + "," + std::to_string((int)r.y2) + ")";
+    };
+    enum class Case { eSelectedThenOther, eOtherOnly, eRoD, eAbortedOther, eAbortedOtherAll };
+    const std::pair<Case, const char*> cases[] = {
+        { Case::eSelectedThenOther, "views main, then right" },
+        { Case::eOtherOnly, "view right only" },
+        { Case::eRoD, "Clip To RoD, a RoD per view" },
+        { Case::eAbortedOther, "view right aborted while the file is written again" },
+        { Case::eAbortedOtherAll, "Views All, view right aborted while the file is written again" },
+    };
+    int failures = 0;
+    const Expect expect { failures };
+    for (const auto& c : cases) {
+        const std::string label = c.second;
+        const std::string file = outFile + ".i757.exr";
+        const ScopedRemove removeFile { file };
+        std::remove(file.c_str());
+        Clip in1, out1; // the images of view 1 (declared before the session, which points to them)
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO") || !s.output()) { ++failures; continue; }
+        Clip& out0 = *s.output();
+        in1.name = s.source().name;
+        out1.name = out0.name;
+        in1.connected = out0.connected = out1.connected = true;
+        for (Clip* clip : { &s.source(), &in1, &out0, &out1 }) {
+            setupClipImage(clip, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        }
+        fill(s.source(), value0);
+        fill(in1, value1);
+        s.source().views[1] = &in1;
+        fill(out0, 9.f); // (unwritten)
+        fill(out1, 9.f);
+        out0.views[1] = &out1;
+        (void)s.clipPreferences(); // (fills the Views menu)
+        if (!s.setChoice("viewsSelector", (c.first == Case::eAbortedOtherAll) ? "All" : "main")) { ++failures; continue; }
+        if (c.first == Case::eRoD) {
+            s.setInt("clipToRoD", 1);
+            const double rod0[4] = { (double)inside.x1, (double)inside.y1, (double)inside.x2, (double)inside.y2 };
+            pSetDoubleN(PH(&s.source().props), kOfxImageEffectPropRegionOfDefinition, 4, rod0);
+            const double rod1[4] = { 0., 0., (double)W, (double)H };
+            pSetDoubleN(PH(&in1.props), kOfxImageEffectPropRegionOfDefinition, 4, rod1);
+            for (int view = 0; view < 2; ++view) {
+                OfxRectD rod {};
+                const OfxStatus st = s.regionOfDefinition(1., &rod, view);
+                expect(ok(st) && (rod.x1 == inside.x1) && (rod.y1 == inside.y1) && (rod.x2 == inside.x2) && (rod.y2 == inside.y2),
+                       label + ": the RoD of view " + (view ? "right" : "main") + " is the input RoD of view main (" + rodString(rod) + ", expected "
+                           + rodString(OfxRectD { rod0[0], rod0[1], rod0[2], rod0[3] }) + ")");
+            }
+            continue;
+        }
+        msgClear(nullptr);
+        const OfxStatus st = s.begin(1);
+        expect(ok(st), label + ": beginSequenceRender succeeds (\"" + persistentError() + "\")");
+        if (c.first != Case::eOtherOnly) {
+            const OfxStatus r0 = ok(st) ? s.render(1., win, 0) : st;
+            const std::string error0 = persistentError();
+            expect(ok(r0), label + ": the render of view main succeeds (\"" + error0 + "\")");
+            expect(outputIs(out0, value0) == "ok", label + ": the output of view main is its input (" + outputIs(out0, value0) + ")");
+        }
+        const bool aborted = (c.first == Case::eAbortedOther) || (c.first == Case::eAbortedOtherAll);
+        const std::string rewritten = "the file written again during the render of view right";
+        if (aborted) {
+            gOnAbortQuery = [&]() { std::ofstream(file, std::ios::binary | std::ios::trunc) << rewritten; };
+            gAbort = 1;
+        }
+        const std::string before = bytes(file);
+        msgClear(nullptr);
+        const OfxStatus r1 = ok(st) ? s.render(1., win, 1) : st;
+        gAbort = 0;
+        gOnAbortQuery = nullptr;
+        const std::string error1 = persistentError();
+        expect(ok(r1) && error1.empty(), label + ": the render of view right succeeds, without an error (" + std::to_string(r1) + ", \"" + error1 + "\")");
+        if (!aborted) {
+            expect(outputIs(out1, value0) == "ok",
+                   label + ": the output of view right is the input of view main (" + outputIs(out1, value0) + ", expected " + std::to_string(value0) + ")");
+        }
+        const OfxStatus est = ok(st) ? s.end(1) : st;
+        expect(ok(est), label + ": endSequenceRender succeeds");
+        switch (c.first) {
+        case Case::eSelectedThenOther: {
+            expect(!before.empty() && (bytes(file) == before), label + ": the render of view right leaves the file as it is");
+            auto in = OIIO::ImageInput::open(file);
+            const OIIO::ImageSpec spec = in ? in->spec() : OIIO::ImageSpec();
+            const bool oneSubimage = in && !in->seek_subimage(1, 0);
+            (void)OIIO::geterror();
+            if (in) {
+                (void)in->geterror(); // (seek_subimage() past the last one sets an error)
+                in->close();
+            }
+            const std::vector<float> pix = in ? readPixelsOIIO<float>(file) : std::vector<float>();
+            const bool selected = !pix.empty() && std::all_of(pix.begin(), pix.end(), [value0](float v) { return v == value0; });
+            expect(oneSubimage && (spec.nchannels == 4) && selected,
+                   label + ": the file holds view main only (" + (in ? std::to_string(spec.nchannels) + " channels, " + (oneSubimage ? "one subimage" : "several subimages") : std::string("no file")) + ")");
+            break;
+        }
+        case Case::eOtherOnly:
+            expect(!std::ifstream(file).good(), label + ": no file is written");
+            break;
+        case Case::eAbortedOther:
+        case Case::eAbortedOtherAll: {
+            const bool kept = (bytes(file) == rewritten);
+            expect(kept, label + ": the render of view right leaves the file as it is (" + (kept ? "kept" : std::ifstream(file).good() ? "changed" : "removed") + ")");
+            break;
+        }
+        case Case::eRoD:
             break;
         }
     }
@@ -12013,7 +12167,8 @@ int testWriteOIIOClipPreferencesAfterPlaneFound(const std::string& outFile, cons
 //   menus with the views, a change of the project's views (to 3), and a change of the compression keep it hidden,
 //   and each view asks for its own input view;
 // - a new EXR file name (without a view pattern: the host does not hide it again) shows it, a later getClipPreferences
-//   keeps it shown (Views All: view 1 asks for its own input view, #742), and a TIFF file name hides it (TIFF holds one view per file).
+//   keeps it shown (Views All: view 1 asks for its own input view, #742; Views main: both views ask for view main,
+//   #757), and a TIFF file name hides it (TIFF holds one view per file).
 int testWriteOIIOViewsHiddenByHost(const std::string& outFile)
 {
     std::printf("==== WriteOIIO EXR: Views stays hidden by the host (a %%V view pattern) after getClipPreferences ====\n");
@@ -12101,6 +12256,11 @@ int testWriteOIIOViewsHiddenByHost(const std::string& outFile)
     needed0 = viewsNeeded(0);
     needed1 = viewsNeeded(1);
     expect((needed0 == "0 1") && (needed1 == "1"), "Views All: view 0 asks for both views, view 1 for its own (view 0: \"" + needed0 + "\", view 1: \"" + needed1 + "\")");
+    setOverrideInt(&ctx, "viewsSelector", choiceIndex(ctx, "viewsSelector", "main"));
+    needed0 = viewsNeeded(0);
+    needed1 = viewsNeeded(1);
+    expect((needed0 == "0") && (needed1 == "0"), "Views main: both views ask for view main, which view 1 outputs (#757) (view 0: \"" + needed0 + "\", view 1: \"" + needed1 + "\")");
+    setOverrideInt(&ctx, "viewsSelector", choiceIndex(ctx, "viewsSelector", "All"));
     expect(setFile(outFile + ".views.tif") && viewsSecret(), "a TIFF file name hides Views");
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
@@ -13499,7 +13659,8 @@ main(int argc, char** argv)
         } else if (mode == "--writeoiio-exr-features") {
             failures = testWriteOIIOEXRFeatures(outFile);
         } else if (mode == "--writeoiio-views-rod") {
-            failures = testWriteOIIOViewsRoD(outFile) + testWriteOIIOViewsAllOutput(outFile) + testWriterClipToRoDVisibility(outFile);
+            failures = testWriteOIIOViewsRoD(outFile) + testWriteOIIOViewsAllOutput(outFile) + testWriteOIIOSingleViewOutput(outFile)
+                + testWriterClipToRoDVisibility(outFile);
         } else if (mode == "--writeoiio-files") {
             failures = testWriteOIIOFiles(outFile) + testWriteOIIOParamVisibility(outFile) + testWriteOIIOTiledPixels(outFile)
                 + testWriteOIIOEXRZipFallback(outFile, "zstd") + testWriteOIIOEXRZipFallback(outFile, "lj2k") + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)

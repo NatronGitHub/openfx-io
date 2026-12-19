@@ -64,6 +64,7 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <utility>
 #include <vector>
 
 #include "ofx14_names.h"
@@ -448,7 +449,18 @@ OfxStatus ieClipGetRoD(OfxImageClipHandle c, OfxTime, OfxRectD* rod)
     return kOfxStatOK;
 }
 std::atomic<int> gAbort { 0 }; // what ieAbort() returns (a render the host is aborting); read by the render threads
-int ieAbort(OfxImageEffectHandle) { return gAbort; }
+// if set, called once by the next ieAbort(), first (and reset before the call): a test makes something happen during
+// a render (e.g. another render writes the file); only set while no other thread renders (ieAbort() only reads it
+// while it is empty, so that the render threads of other tests don't race on it)
+std::function<void()> gOnAbortQuery;
+int ieAbort(OfxImageEffectHandle)
+{
+    if (gOnAbortQuery) {
+        const auto hook = std::exchange(gOnAbortQuery, nullptr);
+        hook();
+    }
+    return gAbort;
+}
 OfxStatus ieMemAlloc(OfxImageEffectHandle, size_t n, OfxImageMemoryHandle* h) { *h = reinterpret_cast<OfxImageMemoryHandle>(malloc(n)); return *h ? kOfxStatOK : kOfxStatErrMemory; }
 OfxStatus ieMemFree(OfxImageMemoryHandle h) { free(reinterpret_cast<void*>(h)); return kOfxStatOK; }
 OfxStatus ieMemLock(OfxImageMemoryHandle h, void** p) { *p = reinterpret_cast<void*>(h); return kOfxStatOK; }

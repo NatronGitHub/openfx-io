@@ -119,7 +119,7 @@ test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); JPH files, when OpenImageIO passed the .jph check (#732, #733); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
-test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; the output of each view is its input view (#742); Clip To RoD shown in a format with a display window, any Format Type (#593)
+test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; the output of each view is its input view (#742); with one view selected, another view outputs it and writes nothing (#757); Clip To RoD shown in a format with a display window, any Format Type (#593)
 test-writeoiio-exr-features # WriteOIIO: Tile Size Custom (#682), ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619); a layer that a view lacks, with each Parts option (#680)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the PixelAspectRatio of the output format (Input, Project, Fixed) in EXR, TIFF and DPX, and with Clip To RoD the display window in the source's pixels; the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
 test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
@@ -646,6 +646,13 @@ render window (also with an RGB output of an RGBA input; an RGB input in an RGBA
 input in an RGBA output goes to its alpha channel), each plane of a colour and depth render, no error when the
 render is aborted, and a failed render when the output image can not be fetched otherwise.
 GenericWriter wrote every view in the RoD of view 0, and the part of view 1 was cropped.
+With one view selected (Views "main"), as in the reference host, the render of view "right" must output the input of
+view "main" (each view has its own colour), write no file and report no error, both after the render of view "main",
+which writes the file with view "main" only (one subimage) and which the render of view "right" leaves as it is, and
+alone (issue #757: it failed with "Inconsistent view to render requested"). With Clip To RoD and a RoD per view, the
+RoD of view "right" must be that of view "main". When the render of view "right", which writes no file, is aborted
+while the file is written again (as by a render of view "main" at the same time; the test host's abort callback
+writes it), it must leave the file as it is, also with Views "All" (it removed it as its own partial file).
 It then checks that Clip To RoD is shown in a format that holds a display window (EXR, not PNG), with any Format Type,
 also after the Format Type or the file changes, and in a node created with an empty file name and then given an EXR
 file name: the instance creation showed it only with the project format.
