@@ -34,6 +34,9 @@
 #                           PNG SEEXPR RUNSCRIPT LCMS2 (LCMS2: the ICC profiles that WriteOIIO and WritePNG generate
 #                           from the OCIO colour space)
 #   OFX_IO_REQUIRE_ALL      fail if a group that is not disabled can't be built (default OFF; for packagers)
+#   OFX_IO_OIIO_JPH_OUTPUT  WriteOIIO's .jph: AUTO (default: if OpenImageIO passes a configure-time check), ON (the
+#                           check must pass, else a configure error), OFF (never offered, not checked); see
+#                           cmake/IOCheckOIIOJphOutput.cmake
 #   OFX_IO_SDK_RPATH        Linux, FreeBSD: builds against an SDK outside the system (e.g. Natron's Linux SDK): put
 #                           the library directories of FFmpeg and LibRaw and of their dependencies into IO.ofx's rpath
 #                           (default OFF; see "The IO.ofx bundle" below)
@@ -114,6 +117,7 @@ list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake" "${PROJECT_SOURCE_DI
 # openfx's add_ofx_plugin() & co. (add_subdirectory(openfx)) and SupportExt's supportext_add_sources()
 include(OpenFXLocal)
 include(IOSupport)
+include(IOCheckOIIOJphOutput)
 
 if(OFX_CXX_STANDARD LESS 17)
   message(FATAL_ERROR "OFX_CXX_STANDARD=${OFX_CXX_STANDARD}: openfx-io needs C++17 or later (OpenImageIO 3.x, OpenColorIO 2.5)")
@@ -547,6 +551,13 @@ if(OFX_IO_WITH_OIIO AND TARGET OpenImageIO::OpenImageIO)
   # OIIOGlobal.cpp includes <IlmThreadPool.h>: OpenEXR's include paths too
   target_link_libraries(IO PRIVATE OpenImageIO::OpenImageIO $<TARGET_NAME_IF_EXISTS:OpenEXR::OpenEXR>)
   set(_io_src_OIIO OIIO/ReadOIIO.cpp OIIO/WriteOIIO.cpp OIIO/OIIOGlobal.cpp OIIO/OIIOText.cpp OIIO/OIIOResize.cpp)
+  # WriteOIIO offers .jph only if this OpenImageIO writes JPH files correctly (#732, #733): a configure-time check
+  # (cmake/IOCheckOIIOJphOutput.cmake; OFX_IO_OIIO_JPH_OUTPUT=AUTO, ON to require it, OFF to skip it);
+  # _io_oiio_jph_output is also used by tests/
+  io_check_oiio_jph_output(_io_oiio_jph_output)
+  if(_io_oiio_jph_output)
+    target_compile_definitions(IO PRIVATE OFX_IO_OIIO_JPH_OUTPUT_OK)
+  endif()
   io_resources(
     OIIO/fr.inria.openfx.OIIOText.png OIIO/fr.inria.openfx.OIIOText.svg
     OIIO/fr.inria.openfx.ReadOIIO.png OIIO/fr.inria.openfx.ReadOIIO.svg
@@ -566,6 +577,10 @@ if(OFX_IO_WITH_OIIO AND TARGET OpenImageIO::OpenImageIO)
   endif()
 else()
   _io_not_built(OIIO "OIIO(OpenImageIO)")
+  if(OFX_IO_OIIO_JPH_OUTPUT STREQUAL "ON")
+    message(FATAL_ERROR "OFX_IO_OIIO_JPH_OUTPUT=ON, but WriteOIIO is not built (OpenImageIO not found, or "
+      "OFX_IO_WITH_OIIO=OFF)")
+  endif()
 endif()
 
 if(OFX_IO_WITH_PNG AND TARGET io_png)

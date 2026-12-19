@@ -108,6 +108,11 @@ if(_io_t_ocio AND _io_t_oiio AND _io_t_ffmpeg)
     target_compile_definitions(io_tests_ofx INTERFACE OFX_IO_USING_LCMS2)
     target_link_libraries(io_tests_ofx INTERFACE PkgConfig::LCMS2)
   endif()
+  # WriteOIIO offers .jph when the configure-time check of OpenImageIO's .jph output passed (#732, #733), as in the
+  # bundle: test-ofx-actions then expects jph among its extensions, and test-writeoiio-files writes .jph files
+  if(_io_oiio_jph_output)
+    target_compile_definitions(io_tests_ofx INTERFACE OFX_IO_OIIO_JPH_OUTPUT_OK)
+  endif()
   # Work around a oneTBB 2023.2 exit crash on macOS (https://github.com/uxlfoundation/oneTBB/pull/1849; patched in
   # Natron's port tree by https://github.com/NatronGitHub/Natron/pull/1253: patch-onetbb-tbbmalloc-pin-macos.diff and
   # patch-onetbb-release-before-unlink.diff; remove this once oneTBB ships the fix): libtbbmalloc's dlopen() of itself,
