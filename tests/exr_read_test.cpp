@@ -5,7 +5,8 @@
  *    display windows, read back exactly: the display window is moved to (0,0), y is flipped, the 1-pixel border
  *    around the data window (when the windows differ) is black, and the channels that are not in the file are 0
  *  - UINT channels are normalized by 2^32-1, as in ReadOIIO
- *  - luminance/chroma files (Y, RY, BY): read as before #123 (not converted)
+ *  - luminance/chroma files (Y, RY, BY): converted to RGB as OpenEXR's RgbaInputFile does, and luminance alone (Y) grey
+ *    (#641); ReadOIIO: deep files read flattened (#641)
  *  - render scales 0.75 and 1/2: the image, scaled (the area-weighted mean of the pixels at scale 1, #194)
  *  - a render window narrower than the data window (in blocks of lines), render scale 1/2, and a file rewritten
  *    with other windows (the header cache is updated by the next render, or emptied by the purge caches action),
@@ -31,14 +32,25 @@
 #include <ImathBox.h>
 #include <ImfChannelList.h>
 #include <ImfCompression.h>
+#include <ImfDeepFrameBuffer.h>
+#include <ImfDeepScanLineOutputFile.h>
+#include <ImfDeepScanLineOutputPart.h>
+#include <ImfDeepTiledOutputFile.h>
 #include <ImfFrameBuffer.h>
 #include <ImfHeader.h>
+#include <ImfMultiPartOutputFile.h>
 #include <ImfOutputFile.h>
+#include <ImfOutputPart.h>
+#include <ImfPartType.h> // Imf::DEEPSCANLINE, Imf::DEEPTILE
+#include <ImfRgbaFile.h>
 #include <ImfStandardAttributes.h> // Imf::addMultiView()
 #include <ImfThreading.h>
+#include <ImfTileDescription.h>
+#include <ImfTiledOutputFile.h>
 #include <half.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -790,10 +802,73 @@ testWindowBlocks(OfxPlugin* p, const std::string& dir)
     check(bad == 0, "the render window has the expected values, the rest is not written (%d wrong)", bad);
 }
 
-// A luminance/chroma file: Y, and RY and BY subsampled 2x2. They are not converted (#123 keeps the behaviour of
-// ReadEXR 1.0): Y is R; RY and BY are G and B on the lines that have samples (y even), side by side from the left
-// of the data window (the sample at x is at column datawin.min.x + (x - datawin.min.x) / 2), and 0 elsewhere. There
-// is no alpha: the image is opaque (GenericReader sets A to 1).
+// the second run (--multiplanar): a Natron-like host, with planes
+bool gMultiPlanarRun = false;
+
+std::string joined(const std::vector<std::string>& v); // (below)
+std::string planeString(const std::string& layer, const std::vector<std::string>& channels); // (below)
+
+// The RGBA of a luminance/chroma file as OpenEXR's RgbaInputFile reads them (the reference, #641: OpenImageIO's reader
+// on OpenEXR's C++ API reads them so too), by EXR pixel of the data window (data), for the layer ("" or "diffuse").
+// False if it can't.
+bool
+readRgbaInputFile(const std::string& path, const std::string& layer, Imath::Box2i* data, std::vector<Imf::Rgba>* pixels)
+{
+    try {
+        Imf::RgbaInputFile in(path.c_str(), layer);
+        *data = in.dataWindow();
+        const int w = data->max.x - data->min.x + 1, h = data->max.y - data->min.y + 1;
+        pixels->assign((size_t)w * h, Imf::Rgba());
+        in.setFrameBuffer(reinterpret_cast<Imf::Rgba*>(sliceBase(pixels->data(), (ptrdiff_t)(data->min.x + (ptrdiff_t)data->min.y * w) * (ptrdiff_t)sizeof(Imf::Rgba))), 1, (size_t)w);
+        in.readPixels(data->min.y, data->max.y);
+    } catch (const std::exception& e) {
+        check(false, "RgbaInputFile cannot read %s: %s", path.c_str(), e.what());
+
+        return false;
+    }
+
+    return true;
+}
+
+// The number of wrong values in a render of the whole RoD of a luminance/chroma file (display window display), against
+// RgbaInputFile's RGBA (readRgbaInputFile()): those exactly in the data window, and black out of it (the border; A is
+// 1 there for a file without A, which is opaque).
+int
+wrongLumaChromaPixels(const Reader& r, const Imath::Box2i& display, const Imath::Box2i& data, const std::vector<Imf::Rgba>& rgba, bool hasAlpha)
+{
+    const int w = data.max.x - data.min.x + 1;
+    int bad = 0;
+    for (int oy = r.rod.y1; oy < r.rod.y2; ++oy) {
+        for (int ox = r.rod.x1; ox < r.rod.x2; ++ox) {
+            const int ex = ox + display.min.x;
+            const int ey = display.max.y - oy;
+            const bool inData = ex >= data.min.x && ex <= data.max.x && ey >= data.min.y && ey <= data.max.y;
+            float expected[4] = { 0.f, 0.f, 0.f, hasAlpha ? 0.f : 1.f };
+            if (inData) {
+                const Imf::Rgba& e = rgba[(size_t)(ey - data.min.y) * w + (ex - data.min.x)];
+                expected[0] = e.r;
+                expected[1] = e.g;
+                expected[2] = e.b;
+                expected[3] = e.a;
+            }
+            const float* px = r.pixel(ox, oy);
+            for (int c = 0; c < 4; ++c) {
+                if (px[c] != expected[c]) {
+                    if (bad < 5) {
+                        std::printf("  pixel (%d,%d) channel %d: %.9g, expected %.9g\n", ox, oy, c, px[c], expected[c]);
+                    }
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    return bad;
+}
+
+// A luminance/chroma file: Y, and RY and BY subsampled 2x2, FLOAT, with the data and display windows apart. They are
+// converted to RGB as OpenEXR's RgbaInputFile converts them (#641): the render is RgbaInputFile's RGBA (half), and alpha
+// is 1 (the file has no A). ReadEXR 1.1 read them unconverted, Y as R and the chroma samples side by side.
 void
 testLumaChroma(OfxPlugin* p, const std::string& dir, const std::string& prefix)
 {
@@ -816,9 +891,10 @@ testLumaChroma(OfxPlugin* p, const std::string& dir, const std::string& prefix)
             for (int i = data.min.x; i <= data.max.x; ++i) {
                 y[(size_t)(j - data.min.y) * w + (i - data.min.x)] = pixelValue(i, j, 0);
                 if (i % 2 == 0 && j % 2 == 0) {
+                    // chroma: (R - Y) / Y and (B - Y) / Y, in -0.5..0.5
                     const size_t k = (size_t)(j - data.min.y) / 2 * (w / 2) + (i - data.min.x) / 2;
-                    ry[k] = pixelValue(i, j, 1);
-                    by[k] = pixelValue(i, j, 2);
+                    ry[k] = pixelValue(i, j, 1) / 12.f - 0.5f;
+                    by[k] = pixelValue(i, j, 2) / 12.f - 0.5f;
                 }
             }
         }
@@ -830,6 +906,159 @@ testLumaChroma(OfxPlugin* p, const std::string& dir, const std::string& prefix)
         Imf::OutputFile out(path.c_str(), header);
         out.setFrameBuffer(fb);
         out.writePixels(h);
+    } catch (const std::exception& e) {
+        check(false, "cannot write %s: %s", path.c_str(), e.what());
+
+        return;
+    }
+    Imath::Box2i rgbaData;
+    std::vector<Imf::Rgba> rgba;
+    if (!readRgbaInputFile(path, prefix.empty() ? prefix : prefix.substr(0, prefix.size() - 1), &rgbaData, &rgba)) {
+        return;
+    }
+    Reader r;
+    if (!r.create(p, path)) {
+        ++gFailures;
+
+        return;
+    }
+    OfxStatus st = r.prepareAndRender();
+    check(ok(st), "render = %d", st);
+    if (!ok(st)) {
+        return;
+    }
+    const int bad = wrongLumaChromaPixels(r, display, rgbaData, rgba, false);
+    check(bad == 0, "every pixel is RgbaInputFile's RGBA (%d wrong)", bad);
+    if (gMultiPlanarRun) {
+        // the chroma is in the color plane: it is not a layer of its own
+        const std::vector<std::string> planes = r.planes();
+        check(planes == std::vector<std::string> { kFnOfxImagePlaneColour }, "planes: %s (the color plane only)", joined(planes).c_str());
+    }
+    // a render window narrower than the data window, at scale 1: the same values in it
+    Reader n;
+    if (!n.create(p, path) || !ok(n.prepare())) {
+        check(false, "getRegionOfDefinition");
+
+        return;
+    }
+    const OfxRectI window = { n.rod.x1 + 7, n.rod.y1 + 5, n.rod.x2 - 9, n.rod.y2 - 3 };
+    st = n.render(window);
+    check(ok(st), "render of a narrow window = %d", st);
+    int badWindow = 0;
+    for (int oy = window.y1; oy < window.y2; ++oy) {
+        for (int ox = window.x1; ox < window.x2; ++ox) {
+            badWindow += std::memcmp(n.pixel(ox, oy), r.pixel(ox, oy), 4 * sizeof(float)) != 0;
+        }
+    }
+    check(badWindow == 0, "a narrow render window has the same pixels (%d wrong)", badWindow);
+}
+
+// A luminance/chroma file with alpha written by OpenEXR's RgbaOutputFile (WRITE_YCA, HALF, the 2x2 chroma) from a
+// smooth RGBA image: the render is RgbaInputFile's RGBA, and within 1/64 of the image (the chroma is subsampled and
+// half; a smooth image loses little)
+void
+testLumaChromaAlpha(OfxPlugin* p, const std::string& dir)
+{
+    std::printf("==== luminance/chroma with alpha (RgbaOutputFile, WRITE_YCA) ====\n");
+    const std::string path = dir + "/lumachroma-alpha.exr";
+    const Imath::Box2i display = box(0, 0, 63, 31);
+    const int w = 64, h = 32;
+    auto source = [](int x, int y) {
+        const float a = 0.5f + 0.5f * x / 63.f;
+        // (premultiplied)
+        return std::array<float, 4> { (0.2f + 0.6f * x / 63.f) * a, 0.4f * a, (0.1f + 0.5f * y / 31.f) * a, a };
+    };
+    try {
+        std::vector<Imf::Rgba> pixels((size_t)w * h);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const std::array<float, 4> v = source(x, y);
+                pixels[(size_t)y * w + x] = Imf::Rgba(v[0], v[1], v[2], v[3]);
+            }
+        }
+        Imf::RgbaOutputFile out(path.c_str(), Imf::Header(w, h), Imf::WRITE_YCA);
+        out.setFrameBuffer(pixels.data(), 1, (size_t)w);
+        out.writePixels(h);
+    } catch (const std::exception& e) {
+        check(false, "cannot write %s: %s", path.c_str(), e.what());
+
+        return;
+    }
+    Imath::Box2i data;
+    std::vector<Imf::Rgba> rgba;
+    if (!readRgbaInputFile(path, "", &data, &rgba)) {
+        return;
+    }
+    Reader r;
+    if (!r.create(p, path)) {
+        ++gFailures;
+
+        return;
+    }
+    OfxStatus st = r.prepareAndRender();
+    check(ok(st), "render = %d", st);
+    if (!ok(st)) {
+        return;
+    }
+    const int bad = wrongLumaChromaPixels(r, display, data, rgba, true);
+    check(bad == 0, "every pixel is RgbaInputFile's RGBA (%d wrong)", bad);
+    float maxErr = 0.f;
+    for (int oy = r.rod.y1; oy < r.rod.y2; ++oy) {
+        for (int ox = r.rod.x1; ox < r.rod.x2; ++ox) {
+            const std::array<float, 4> v = source(ox, display.max.y - oy);
+            for (int c = 0; c < 4; ++c) {
+                maxErr = (std::max)(maxErr, std::fabs(r.pixel(ox, oy)[c] - v[c]));
+            }
+        }
+    }
+    check(maxErr <= 1.f / 64, "the RGBA image, within 1/64: largest difference %.6g", maxErr);
+}
+
+// A luminance file without chroma (Y, or diffuse.Y, FLOAT), scanline or tiled: grey, R = G = B = Y exactly, alpha 1
+// (#641). ReadEXR 1.1 read Y as R, with G and B 0. (A tiled file has no luminance/chroma: OpenEXR refuses subsampled
+// channels in tiled files, checked here too.)
+void
+testLuminance(OfxPlugin* p, const std::string& dir, const std::string& prefix, bool tiled = false)
+{
+    std::printf("==== luminance (%sY%s) ====\n", prefix.c_str(), tiled ? ", tiled" : "");
+    const std::string path = dir + "/luminance" + (prefix.empty() ? "" : "-layer") + (tiled ? "-tiled" : "") + ".exr";
+    const std::string yName = prefix + "Y";
+    const Imath::Box2i display = box(0, 0, 39, 19);
+    const Imath::Box2i data = box(3, 2, 30, 17);
+    const int w = data.max.x - data.min.x + 1, h = data.max.y - data.min.y + 1;
+    try {
+        Imf::Header header(display, data);
+        header.channels().insert(yName, Imf::Channel(Imf::FLOAT));
+        std::vector<float> y((size_t)w * h);
+        for (int j = data.min.y; j <= data.max.y; ++j) {
+            for (int i = data.min.x; i <= data.max.x; ++i) {
+                y[(size_t)(j - data.min.y) * w + (i - data.min.x)] = pixelValue(i, j, 0);
+            }
+        }
+        Imf::FrameBuffer fb;
+        fb.insert(yName, Imf::Slice(Imf::FLOAT, sliceBase(y.data(), (ptrdiff_t)(data.min.x + (ptrdiff_t)data.min.y * w) * (ptrdiff_t)sizeof(float)), sizeof(float), sizeof(float) * w));
+        if (tiled) {
+            header.setTileDescription(Imf::TileDescription(16, 16, Imf::ONE_LEVEL));
+            {
+                // (no subsampled chroma in a tiled file)
+                Imf::Header chroma = header;
+                chroma.channels().insert(prefix + "RY", Imf::Channel(Imf::FLOAT, 2, 2));
+                bool refused = false;
+                try {
+                    Imf::TiledOutputFile(path.c_str(), chroma);
+                } catch (const std::exception&) {
+                    refused = true;
+                }
+                check(refused, "OpenEXR refuses a subsampled channel in a tiled file");
+            }
+            Imf::TiledOutputFile out(path.c_str(), header);
+            out.setFrameBuffer(fb);
+            out.writeTiles(0, out.numXTiles() - 1, 0, out.numYTiles() - 1);
+        } else {
+            Imf::OutputFile out(path.c_str(), header);
+            out.setFrameBuffer(fb);
+            out.writePixels(h);
+        }
     } catch (const std::exception& e) {
         check(false, "cannot write %s: %s", path.c_str(), e.what());
 
@@ -852,11 +1081,8 @@ testLumaChroma(OfxPlugin* p, const std::string& dir, const std::string& prefix)
             const int ex = ox + display.min.x;
             const int ey = display.max.y - oy;
             const bool inData = ex >= data.min.x && ex <= data.max.x && ey >= data.min.y && ey <= data.max.y;
-            // the chroma sample written at column ex: the one at x = data.min.x + 2 * (ex - data.min.x)
-            const int sx = data.min.x + 2 * (ex - data.min.x);
-            const bool hasChroma = inData && ey % 2 == 0 && sx <= data.max.x;
-            const float expected[4] = { inData ? pixelValue(ex, ey, 0) : 0.f, hasChroma ? pixelValue(sx, ey, 1) : 0.f,
-                                        hasChroma ? pixelValue(sx, ey, 2) : 0.f, 1.f };
+            const float v = inData ? pixelValue(ex, ey, 0) : 0.f;
+            const float expected[4] = { v, v, v, 1.f };
             const float* px = r.pixel(ox, oy);
             for (int c = 0; c < 4; ++c) {
                 if (px[c] != expected[c]) {
@@ -868,7 +1094,178 @@ testLumaChroma(OfxPlugin* p, const std::string& dir, const std::string& prefix)
             }
         }
     }
-    check(bad == 0, "every pixel is the expected value (%d wrong)", bad);
+    check(bad == 0, "every pixel is grey Y (%d wrong)", bad);
+}
+
+// ------------------------------------------------------------------ ReadOIIO: deep files (#641)
+
+// The blue of the back sample of the deep files: k/16, 1/16..1 (exact in half, and halved exactly)
+float
+deepBlue(int x, int y)
+{
+    return (float)(1 + (x + 2 * y) % 16) / 16.f;
+}
+
+// Writes a deep OpenEXR file (scanline, or tiled 16x16), RGBA HALF and Z FLOAT, in which EXR pixel (x, y) has:
+// - if (x + y) % 5 == 0: no sample;
+// - if (x + y) % 5 == 1: one sample, red 0.5 with alpha 0.5 (premultiplied) at Z 2;
+// - else that sample, and blue deepBlue(x, y) with alpha 1 at Z 5, stored after it (front to back), or before it if
+//   x is odd (the reader sorts them by depth).
+bool
+writeDeep(const std::string& path, const Imath::Box2i& display, const Imath::Box2i& data, bool tiled)
+{
+    try {
+        Imf::Header header(display, data);
+        header.compression() = Imf::ZIPS_COMPRESSION;
+        for (const char* c : { "R", "G", "B", "A" }) {
+            header.channels().insert(c, Imf::Channel(Imf::HALF));
+        }
+        header.channels().insert("Z", Imf::Channel(Imf::FLOAT));
+        if (tiled) {
+            header.setType(Imf::DEEPTILE);
+            header.setTileDescription(Imf::TileDescription(16, 16, Imf::ONE_LEVEL));
+        } else {
+            header.setType(Imf::DEEPSCANLINE);
+        }
+        const int w = data.max.x - data.min.x + 1, h = data.max.y - data.min.y + 1;
+        const size_t n = (size_t)w * h;
+        std::vector<unsigned int> counts(n);
+        std::vector<half> samples[4] = { std::vector<half>(2 * n), std::vector<half>(2 * n), std::vector<half>(2 * n), std::vector<half>(2 * n) };
+        std::vector<float> z(2 * n);
+        std::vector<half*> ptrs[4] = { std::vector<half*>(n), std::vector<half*>(n), std::vector<half*>(n), std::vector<half*>(n) };
+        std::vector<float*> zptrs(n);
+        for (int y = data.min.y; y <= data.max.y; ++y) {
+            for (int x = data.min.x; x <= data.max.x; ++x) {
+                const size_t i = (size_t)(y - data.min.y) * w + (x - data.min.x);
+                const int kind = ((x + y) % 5 + 5) % 5;
+                counts[i] = (unsigned int)(std::min)(kind, 2); // (the number of samples)
+                const int front = (kind >= 2 && (x & 1)) ? 1 : 0; // the index of the red sample
+                const float red[4] = { 0.5f, 0.f, 0.f, 0.5f };
+                const float blue[4] = { 0.f, 0.f, deepBlue(x, y), 1.f };
+                for (int c = 0; c < 4; ++c) {
+                    samples[c][2 * i + front] = half(red[c]);
+                    samples[c][2 * i + 1 - front] = half(blue[c]);
+                    ptrs[c][i] = &samples[c][2 * i];
+                }
+                z[2 * i + front] = 2.f;
+                z[2 * i + 1 - front] = 5.f;
+                zptrs[i] = &z[2 * i];
+            }
+        }
+        const ptrdiff_t off = data.min.x + (ptrdiff_t)data.min.y * w;
+        Imf::DeepFrameBuffer fb;
+        fb.insertSampleCountSlice(Imf::Slice(Imf::UINT, sliceBase(counts.data(), off * (ptrdiff_t)sizeof(unsigned int)), sizeof(unsigned int), sizeof(unsigned int) * w));
+        for (int c = 0; c < 4; ++c) {
+            fb.insert(std::string(1, "RGBA"[c]), Imf::DeepSlice(Imf::HALF, sliceBase(ptrs[c].data(), off * (ptrdiff_t)sizeof(half*)), sizeof(half*), sizeof(half*) * w, sizeof(half)));
+        }
+        fb.insert("Z", Imf::DeepSlice(Imf::FLOAT, sliceBase(zptrs.data(), off * (ptrdiff_t)sizeof(float*)), sizeof(float*), sizeof(float*) * w, sizeof(float)));
+        if (tiled) {
+            Imf::DeepTiledOutputFile out(path.c_str(), header);
+            out.setFrameBuffer(fb);
+            out.writeTiles(0, out.numXTiles() - 1, 0, out.numYTiles() - 1);
+        } else {
+            Imf::DeepScanLineOutputFile out(path.c_str(), header);
+            out.setFrameBuffer(fb);
+            out.writePixels(h);
+        }
+    } catch (const std::exception& e) {
+        check(false, "cannot write %s: %s", path.c_str(), e.what());
+
+        return false;
+    }
+
+    return true;
+}
+
+// ReadOIIO reads a deep file flattened (#641), as the reference host's Read: the samples of each pixel composited
+// front to back, red 0.5 (alpha 0.5) over blue b (alpha 1) is (0.5, 0, b / 2, 1) (with b = 1, the reference host's
+// (0.5, 0, 0.5, 1)); one sample is itself, none is black. In the data window, out of it black (the border). The whole
+// RoD, and a render window narrower than the data window (not on the tiles' edges in the tiled file).
+void
+testDeep(OfxPlugin* oiio, const std::string& dir, bool tiled)
+{
+    std::printf("==== ReadOIIO: a deep %s file, flattened ====\n", tiled ? "tiled" : "scanline");
+    const std::string path = dir + (tiled ? "/deep-tiled.exr" : "/deep-scanline.exr");
+    const Imath::Box2i display = box(0, 0, 39, 39);
+    const Imath::Box2i data = box(2, 1, 37, 36);
+    if (!oiio || !writeDeep(path, display, data, tiled)) {
+        check(oiio != nullptr, "ReadOIIO, loaded");
+
+        return;
+    }
+    for (int narrow = 0; narrow < 2; ++narrow) {
+        Reader r;
+        gPersistentError.clear();
+        if (!r.create(oiio, path) || !ok(r.prepare())) {
+            check(false, "getRegionOfDefinition%s%s", gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+
+            return;
+        }
+        if (!narrow) {
+            // the data window and its 1-pixel black border (the windows differ)
+            checkRoD(r, { data.min.x - display.min.x - 1, display.max.y - data.max.y - 1, data.max.x - display.min.x + 2, display.max.y - data.min.y + 2 });
+        }
+        const OfxRectI window = narrow ? OfxRectI { r.rod.x1 + 5, r.rod.y1 + 7, r.rod.x2 - 3, r.rod.y2 - 9 } : r.img;
+        const OfxStatus st = r.render(window);
+        check(ok(st) && gPersistentError.empty(), "render of %d,%d,%d,%d = %d%s%s", window.x1, window.y1, window.x2, window.y2, st,
+              gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+        if (!ok(st)) {
+            return;
+        }
+        int bad = 0;
+        for (int oy = window.y1; oy < window.y2; ++oy) {
+            for (int ox = window.x1; ox < window.x2; ++ox) {
+                const int ex = ox + display.min.x;
+                const int ey = display.max.y - oy;
+                const bool inData = ex >= data.min.x && ex <= data.max.x && ey >= data.min.y && ey <= data.max.y;
+                const int kind = ((ex + ey) % 5 + 5) % 5;
+                float expected[4] = { 0.f, 0.f, 0.f, 0.f };
+                if (inData && kind == 1) {
+                    expected[0] = expected[3] = 0.5f;
+                } else if (inData && kind >= 2) {
+                    expected[0] = 0.5f;
+                    expected[2] = deepBlue(ex, ey) / 2.f;
+                    expected[3] = 1.f;
+                }
+                const float* px = r.pixel(ox, oy);
+                for (int c = 0; c < 4; ++c) {
+                    if (std::fabs(px[c] - expected[c]) > 1e-6f || std::isnan(px[c])) {
+                        if (bad < 5) {
+                            std::printf("  pixel (%d,%d) channel %d: %.9g, expected %.9g\n", ox, oy, c, px[c], expected[c]);
+                        }
+                        ++bad;
+                    }
+                }
+            }
+        }
+        check(bad == 0, "%s: every pixel is the flattened samples (%d wrong)", narrow ? "a narrow render window" : "the RoD", bad);
+        if (gMultiPlanarRun && !narrow) {
+            // Z (the plane depth.Z): the blend of the depths, 2 for the red sample alone, 2 * 0.5 + 5 * 0.5 = 3.5 for red
+            // over blue, 0 without samples (and in the border)
+            const std::string zPlane = planeString("depth", { "Z" });
+            gPersistentError.clear();
+            const OfxStatus zs = r.renderPlane(zPlane, zPlane, 1, 0);
+            int badZ = ok(zs) ? 0 : -1;
+            const float* z = reinterpret_cast<const float*>(r.out->buffer.data());
+            for (int oy = r.img.y1; ok(zs) && oy < r.img.y2; ++oy) {
+                for (int ox = r.img.x1; ox < r.img.x2; ++ox) {
+                    const int ex = ox + display.min.x;
+                    const int ey = display.max.y - oy;
+                    const bool inData = ex >= data.min.x && ex <= data.max.x && ey >= data.min.y && ey <= data.max.y;
+                    const int kind = ((ex + ey) % 5 + 5) % 5;
+                    const float expected = !inData || kind == 0 ? 0.f : (kind == 1 ? 2.f : 3.5f);
+                    const float v = z[(size_t)(oy - r.img.y1) * (r.img.x2 - r.img.x1) + (ox - r.img.x1)];
+                    if (std::fabs(v - expected) > 1e-6f || std::isnan(v)) {
+                        if (badZ < 5) {
+                            std::printf("  pixel (%d,%d) Z: %.9g, expected %.9g\n", ox, oy, v, expected);
+                        }
+                        ++badZ;
+                    }
+                }
+            }
+            check(ok(zs) && badZ == 0, "Z: the blend of the depths (render = %d, %d wrong%s%s)", zs, badZ, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+        }
+    }
 }
 
 // ------------------------------------------------------------------ layers and views (#386)
@@ -1061,8 +1458,9 @@ testLayersViews(OfxPlugin* p, OfxPlugin* oiio, const std::string& dir)
                      { 0, "specular", rgb, { "specular.R", "specular.G", "specular.B" } },
                      { 0, "depth", z, { "Z" } } });
     }
-    // luminance/chroma: Y is the color plane, RY and BY are layers (as with OpenImageIO's OpenEXR core reader); the
-    // color plane is Y, RY, BY (not converted, #123), with alpha 1 (no alpha)
+    // Y, RY and BY not subsampled (not luminance/chroma for OpenEXR's RgbaInputFile, which reads only the 2x2 chroma,
+    // #641): Y is the color plane, RY and BY are layers (as with OpenImageIO's OpenEXR core reader); the color plane
+    // is Y, RY, BY (not converted), with alpha 1 (no alpha)
     testPlanes(p, oiio, dir, "luma-chroma-planes", { "Y", "RY", "BY" }, { }, { planeString("BY", { "BY" }), planeString("RY", { "RY" }) },
                { { 0, "", rgba, { "Y", "RY", "BY", "1" } }, { 0, "RY", { "RY" }, { "RY" } }, { 0, "BY", { "BY" }, { "BY" } } });
     // a layer whose channels sort apart (P.X, P.Xa.R, P.Y, P.Z): P is one layer, X, Y, Z (OpenImageIO sorts by layer)
@@ -1492,6 +1890,614 @@ bench(OfxPlugin* p, const std::string& dir, int n)
     return 0;
 }
 
+// A layer of more than 4 channels (depth.R, G, B, A, Z, Zback, u, v, w), in a multi-planar host: a plane has 4
+// channels at most (the plane strings of the multi-plane extension), so the layer is three planes, depth (R, G, B, A),
+// depth.2 (Z, Zback, u, v) and depth.3 (w), named by position, not by their channels (no "depth.ZZbackuv"), in ReadEXR
+// and in ReadOIIO, and each reads its channels. Before, the layer was one plane of 9 channels, which ReadOIIO rendered
+// as nothing, without an error.
+void
+testWideLayer(OfxPlugin* p, OfxPlugin* oiio, const std::string& dir)
+{
+    std::printf("==== a layer of 9 channels (depth.R, G, B, A, Z, Zback, u, v, w) ====\n");
+    const std::string path = dir + "/wide-layer.exr";
+    const std::vector<std::string> channels = { "depth.R", "depth.G", "depth.B", "depth.A", "depth.Z", "depth.Zback", "depth.u", "depth.v", "depth.w" };
+    if (!writeChannels(path, channels, { })) {
+        ++gFailures;
+
+        return;
+    }
+    const struct {
+        std::string plane;
+        std::vector<std::string> expected;
+    } renders[3] = { { planeString("depth", { "R", "G", "B", "A" }), { "depth.R", "depth.G", "depth.B", "depth.A" } },
+                     { planeString("depth.2", { "Z", "Zback", "u", "v" }), { "depth.Z", "depth.Zback", "depth.u", "depth.v" } },
+                     { planeString("depth.3", { "w" }), { "depth.w" } } };
+    const std::vector<std::string> expectedPlanes = { renders[0].plane, renders[1].plane, renders[2].plane, kFnOfxImagePlaneColour };
+    for (OfxPlugin* plugin : { p, oiio }) {
+        if (!plugin) {
+            check(false, "ReadOIIO, loaded");
+            continue;
+        }
+        const char* name = plugin == p ? "ReadEXR" : "ReadOIIO";
+        Reader r;
+        if (!r.create(plugin, path) || !ok(r.prepare())) {
+            check(false, "%s: getRegionOfDefinition", name);
+            continue;
+        }
+        const std::vector<std::string> planes = r.planes();
+        check(planes == expectedPlanes, "%s: planes %s (expected %s)", name, joined(planes).c_str(), joined(expectedPlanes).c_str());
+        for (const auto& pr : renders) {
+            gPersistentError.clear();
+            const OfxStatus st = r.renderPlane(pr.plane, pr.plane, (int)pr.expected.size(), 0);
+            const int bad = ok(st) ? wrongPlaneValues(r, channels, pr.expected) : -1;
+            check(ok(st) && bad == 0 && gPersistentError.empty(), "%s: plane %s: %s (render = %d, %d wrong values%s%s)", name,
+                  pr.plane.c_str(), joined(pr.expected).c_str(), st, bad, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+        }
+    }
+}
+
+// ------------------------------------------------------------------ luminance/chroma layers and views (#641)
+
+// Writes a scanline OpenEXR file (32x20, FLOAT) of these channels: the ones whose name ends with RY or BY subsampled
+// 2x2, with values in -0.5..0.5 (chroma), the others pixelValue(), and these views (none if empty)
+bool
+writeLumaChromaChannels(const std::string& path, const std::vector<std::string>& names, const std::vector<std::string>& views)
+{
+    const int w = 32, h = 20;
+    try {
+        Imf::Header header(w, h);
+        if (!views.empty()) {
+            Imf::addMultiView(header, views);
+        }
+        std::vector<std::vector<float>> values(names.size());
+        Imf::FrameBuffer fb;
+        for (size_t k = 0; k < names.size(); ++k) {
+            const size_t n = names[k].size();
+            const bool chroma = n >= 2 && (names[k].compare(n - 2, 2, "RY") == 0 || names[k].compare(n - 2, 2, "BY") == 0);
+            const int s = chroma ? 2 : 1;
+            header.channels().insert(names[k], Imf::Channel(Imf::FLOAT, s, s));
+            values[k].resize((size_t)(w / s) * (h / s));
+            for (int j = 0; j < h; j += s) {
+                for (int i = 0; i < w; i += s) {
+                    const float v = pixelValue(i, j, (int)k);
+                    values[k][(size_t)(j / s) * (w / s) + i / s] = chroma ? v / 12.f - 0.5f : v;
+                }
+            }
+            fb.insert(names[k], Imf::Slice(Imf::FLOAT, (char*)values[k].data(), sizeof(float), sizeof(float) * (w / s), s, s));
+        }
+        Imf::OutputFile out(path.c_str(), header);
+        out.setFrameBuffer(fb);
+        out.writePixels(h);
+    } catch (const std::exception& e) {
+        check(false, "cannot write %s: %s", path.c_str(), e.what());
+
+        return false;
+    }
+
+    return true;
+}
+
+// The number of wrong values in the render of a plane of nComps components (renderPlane()) of a file written by
+// writeLumaChromaChannels() (display and data windows 32x20): its first 3 or 4 components are RgbaInputFile's RGBA of
+// that layer of the file (readRgbaInputFile())
+int
+wrongLumaChromaPlane(const Reader& r, const std::string& path, const std::string& layer, int nComps)
+{
+    Imath::Box2i data;
+    std::vector<Imf::Rgba> rgba;
+    if (!readRgbaInputFile(path, layer, &data, &rgba)) {
+        return -1;
+    }
+    const float* d = reinterpret_cast<const float*>(r.out->buffer.data());
+    int bad = 0;
+    for (int y = r.img.y1; y < r.img.y2; ++y) {
+        for (int x = r.img.x1; x < r.img.x2; ++x) {
+            const Imf::Rgba& e = rgba[(size_t)(data.max.y - y) * 32 + x];
+            const float expected[4] = { e.r, e.g, e.b, e.a };
+            const float* px = d + ((size_t)(y - r.img.y1) * (r.img.x2 - r.img.x1) + (x - r.img.x1)) * nComps;
+            for (int c = 0; c < nComps; ++c) {
+                if (isUnwritten(&px[c]) || px[c] != expected[c]) {
+                    if (bad < 5) {
+                        std::printf("  pixel (%d,%d) component %d: %.9g, expected %.9g\n", x, y, c, px[c], expected[c]);
+                    }
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    return bad;
+}
+
+// A multi-planar host: a luminance/chroma layer (diffuse.Y, diffuse.RY, diffuse.BY) next to the color plane (R, G, B,
+// A) is an RGB plane, converted as RgbaInputFile converts that layer; with diffuse.A, an RGBA plane (#641). The chroma
+// is not a layer of its own. ReadEXR 1.1 had diffuse as a plane of its three channels, read unconverted.
+void
+testLumaChromaLayer(OfxPlugin* p, const std::string& dir, bool withAlpha)
+{
+    std::printf("==== luminance/chroma layer (diffuse.Y, RY, BY%s) next to R, G, B, A ====\n", withAlpha ? ", A" : "");
+    const std::string path = dir + "/lumachroma-layer" + (withAlpha ? "-alpha" : "") + ".exr";
+    std::vector<std::string> names = { "R", "G", "B", "A", "diffuse.Y", "diffuse.RY", "diffuse.BY" };
+    if (withAlpha) {
+        names.push_back("diffuse.A");
+    }
+    if (!writeLumaChromaChannels(path, names, { })) {
+        return;
+    }
+    Reader r;
+    if (!r.create(p, path) || !ok(r.prepare())) {
+        check(false, "getRegionOfDefinition");
+
+        return;
+    }
+    const std::vector<std::string> layerChannels = withAlpha ? std::vector<std::string> { "R", "G", "B", "A" } : std::vector<std::string> { "R", "G", "B" };
+    const std::string plane = planeString("diffuse", layerChannels);
+    const std::vector<std::string> planes = r.planes();
+    check(planes == std::vector<std::string>({ plane, kFnOfxImagePlaneColour }), "planes: %s (expected %s)", joined(planes).c_str(), joined({ plane, kFnOfxImagePlaneColour }).c_str());
+    {
+        gPersistentError.clear();
+        const OfxStatus st = r.renderPlane(plane, plane, (int)layerChannels.size(), 0);
+        const int bad = ok(st) ? wrongLumaChromaPlane(r, path, "diffuse", (int)layerChannels.size()) : -1;
+        check(ok(st) && bad == 0, "plane diffuse: RgbaInputFile's RGB%s of the layer (render = %d, %d wrong values%s%s)", withAlpha ? "A" : "",
+              st, bad, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+    }
+    // the color plane: R, G, B, A, as they are
+    gPersistentError.clear();
+    const OfxStatus st = r.renderPlane(kFnOfxImagePlaneColour, kOfxImageComponentRGBA, 4, 0);
+    int bad = ok(st) ? 0 : -1;
+    for (int y = r.img.y1; ok(st) && y < r.img.y2; ++y) {
+        for (int x = r.img.x1; x < r.img.x2; ++x) {
+            for (int c = 0; c < 4; ++c) {
+                bad += r.pixel(x, y)[c] != pixelValue(x, 19 - y, c);
+            }
+        }
+    }
+    check(bad == 0, "the color plane is R, G, B, A (%d wrong values)", bad);
+}
+
+// A multi-planar host: a layer with luminance/chroma and other channels (diffuse.Y, RY, BY, A, Z) is not converted
+// (only a layer of Y, or of Y and A, is an RGB(A) plane, lumaLayerToRgb()): its plane is its Y, A and Z as they are in
+// the file, not RGB written into Y, A and Z (#641)
+void
+testLumaChromaMixedLayer(OfxPlugin* p, const std::string& dir)
+{
+    std::printf("==== luminance/chroma layer with other channels (diffuse.Y, RY, BY, A, Z) next to R, G, B, A ====\n");
+    const std::string path = dir + "/lumachroma-mixed.exr";
+    const std::vector<std::string> names = { "R", "G", "B", "A", "diffuse.Y", "diffuse.RY", "diffuse.BY", "diffuse.A", "diffuse.Z" };
+    if (!writeLumaChromaChannels(path, names, { })) {
+        return;
+    }
+    Reader r;
+    if (!r.create(p, path) || !ok(r.prepare())) {
+        check(false, "getRegionOfDefinition");
+
+        return;
+    }
+    const std::string plane = planeString("diffuse", { "Y", "A", "Z" });
+    const std::vector<std::string> planes = r.planes();
+    check(planes == std::vector<std::string>({ plane, kFnOfxImagePlaneColour }), "planes: %s (expected %s)", joined(planes).c_str(), joined({ plane, kFnOfxImagePlaneColour }).c_str());
+    gPersistentError.clear();
+    const OfxStatus st = r.renderPlane(plane, plane, 3, 0);
+    int bad = ok(st) ? 0 : -1;
+    const int k[3] = { 4, 7, 8 }; // diffuse.Y, diffuse.A, diffuse.Z
+    for (int y = r.img.y1; ok(st) && y < r.img.y2; ++y) {
+        for (int x = r.img.x1; x < r.img.x2; ++x) {
+            const float* px = reinterpret_cast<const float*>(r.out->buffer.data()) + ((size_t)(y - r.img.y1) * (r.img.x2 - r.img.x1) + (x - r.img.x1)) * 3;
+            for (int c = 0; c < 3; ++c) {
+                if (isUnwritten(&px[c]) || px[c] != pixelValue(x, 19 - y, k[c])) {
+                    if (bad < 5) {
+                        std::printf("  pixel (%d,%d) component %d: %.9g, expected %.9g\n", x, y, c, px[c], pixelValue(x, 19 - y, k[c]));
+                    }
+                    ++bad;
+                }
+            }
+        }
+    }
+    check(ok(st) && bad == 0, "plane diffuse: Y, A, Z as they are (render = %d, %d wrong values%s%s)", st, bad, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+}
+
+// A multi-view file (views left, right) of luminance/chroma: Y, RY, BY are the default view (left), right.Y, right.RY,
+// right.BY the right view; each view's color plane is RgbaInputFile's RGBA of that view (its layer "right", or the
+// default view's channels, ImfRgbaFile.cpp:91-102 prefixFromLayerName()), with alpha 1 (#641)
+void
+testLumaChromaViews(OfxPlugin* p, const std::string& dir)
+{
+    std::printf("==== luminance/chroma views (left: Y, RY, BY; right: right.Y, right.RY, right.BY) ====\n");
+    const std::string path = dir + "/lumachroma-views.exr";
+    if (!writeLumaChromaChannels(path, { "Y", "RY", "BY", "right.Y", "right.RY", "right.BY" }, { "left", "right" })) {
+        return;
+    }
+    const std::vector<std::string> oldNames = gViewNames;
+    const int oldCount = gViewCount;
+    setViews({ "left", "right" });
+    Reader r;
+    if (!r.create(p, path) || !ok(r.prepare())) {
+        check(false, "getRegionOfDefinition");
+    } else {
+        const std::vector<std::string> planes = r.planes();
+        check(planes == std::vector<std::string> { kFnOfxImagePlaneColour }, "planes: %s (the color plane only)", joined(planes).c_str());
+        for (int view = 0; view < 2; ++view) {
+            gPersistentError.clear();
+            const OfxStatus st = r.renderPlane(kFnOfxImagePlaneColour, kOfxImageComponentRGBA, 4, view);
+            const int bad = ok(st) ? wrongLumaChromaPlane(r, path, view ? "right" : "", 4) : -1;
+            check(ok(st) && bad == 0, "view %s: RgbaInputFile's RGBA of the view (render = %d, %d wrong values%s%s)", view ? "right" : "left", st, bad,
+                  gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+        }
+    }
+    gViewNames = oldNames;
+    gViewCount = oldCount;
+}
+
+// ------------------------------------------------------------------ ReadOIIO: deep cases (#641)
+
+// A sample of a deep pixel
+struct DeepSample {
+    float r, g, b, a, z;
+};
+
+// The channels of the deep files below (FLOAT): R, G, B, A (unless they have none), Z
+const char* const kDeepChannels[5] = { "R", "G", "B", "A", "Z" };
+
+// The samples of a line of deep pixels, and the OpenEXR frame buffer of them (EXR line 0, x from 0)
+struct DeepRow {
+    std::vector<unsigned int> counts;
+    std::vector<float> values[5]; // (in the order of kDeepChannels, the samples of each pixel in a row)
+    std::vector<float*> ptrs[5];
+
+    explicit DeepRow(const std::vector<std::vector<DeepSample>>& pixels)
+    {
+        size_t n = 0;
+        for (const std::vector<DeepSample>& px : pixels) {
+            counts.push_back((unsigned int)px.size());
+            n += px.size();
+        }
+        for (int c = 0; c < 5; ++c) {
+            values[c].reserve(n + 1);
+        }
+        for (const std::vector<DeepSample>& px : pixels) {
+            for (int c = 0; c < 5; ++c) {
+                ptrs[c].push_back(values[c].data() + values[c].size());
+            }
+            for (const DeepSample& s : px) {
+                const float v[5] = { s.r, s.g, s.b, s.a, s.z };
+                for (int c = 0; c < 5; ++c) {
+                    values[c].push_back(v[c]);
+                }
+            }
+        }
+    }
+
+    Imf::Header header(const std::string& name, bool withAlpha) const
+    {
+        const int w = (int)counts.size();
+        Imf::Header header(box(0, 0, w - 1, 0), box(0, 0, w - 1, 0));
+        header.compression() = Imf::ZIPS_COMPRESSION;
+        header.setType(Imf::DEEPSCANLINE);
+        if (!name.empty()) {
+            header.setName(name);
+        }
+        for (int c = 0; c < 5; ++c) {
+            if (withAlpha || c != 3) {
+                header.channels().insert(kDeepChannels[c], Imf::Channel(Imf::FLOAT));
+            }
+        }
+
+        return header;
+    }
+
+    Imf::DeepFrameBuffer frameBuffer(bool withAlpha)
+    {
+        Imf::DeepFrameBuffer fb;
+        fb.insertSampleCountSlice(Imf::Slice(Imf::UINT, (char*)counts.data(), sizeof(unsigned int), 0));
+        for (int c = 0; c < 5; ++c) {
+            if (withAlpha || c != 3) {
+                fb.insert(kDeepChannels[c], Imf::DeepSlice(Imf::FLOAT, (char*)ptrs[c].data(), sizeof(float*), 0, sizeof(float)));
+            }
+        }
+
+        return fb;
+    }
+};
+
+// A NaN depth, with payload bits that are not those of the unwritten pixels of the tests (fillUnwritten())
+float
+deepNaN()
+{
+    const uint32_t bits = 0x7fc0beefu;
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+
+    return f;
+}
+
+// The deep pixels of the cases below, and their flattened RGBA and Z
+struct DeepCase {
+    const char* what;
+    std::vector<DeepSample> samples;
+    float rgba[4];
+    float z;
+};
+
+// The cases of the flattening of deep pixels by ReadOIIO (#641). In the reference host's Read (Nuke 17.1v3, black-box
+// runs of these cases), the samples are composited in their order in the file, and Z is their over (OpenEXR's
+// DeepCompositing): ReadOIIO sorts them (a file that does not say they are sorted may have them in any order, OpenEXR
+// deepImageState), and Z is the blend of the depths of the samples that show (in their range: the reference host's Z
+// is 4.5 for "red over blue" and "three greys", 7.5 for "red behind green, stored first"). The rest is the same: an
+// empty pixel is 0 (also Z), one sample is itself, red 0.5 (alpha 0.5) over blue is (0.5, 0, 0.5, 1).
+std::vector<DeepCase>
+deepCases()
+{
+    std::vector<DeepSample> many;
+    for (int k = 0; k < 200000; ++k) {
+        many.push_back({ 1.f, 0.f, 0.f, 1.f, (float)(200001 - k) }); // (opaque red, back to front: Z 200001..2)
+    }
+    many.push_back({ 0.f, 1.f, 0.f, 1.f, 1.f }); // (opaque green in front, stored last)
+
+    return {
+        { "empty", { }, { 0.f, 0.f, 0.f, 0.f }, 0.f },
+        { "opaque green", { { 0.f, 1.f, 0.f, 1.f, 3.f } }, { 0.f, 1.f, 0.f, 1.f }, 3.f },
+        { "red over blue", { { 0.5f, 0.f, 0.f, 0.5f, 2.f }, { 0.f, 0.f, 1.f, 1.f, 5.f } }, { 0.5f, 0.f, 0.5f, 1.f }, 3.5f },
+        { "red alone", { { 0.5f, 0.f, 0.f, 0.5f, 2.f } }, { 0.5f, 0.f, 0.f, 0.5f }, 2.f },
+        { "three greys", { { 0.25f, 0.25f, 0.25f, 0.5f, 2.f }, { 0.25f, 0.25f, 0.25f, 0.5f, 3.f }, { 0.25f, 0.25f, 0.25f, 0.5f, 4.f } }, { 0.4375f, 0.4375f, 0.4375f, 0.875f }, 2.875f },
+        { "red over blue, stored back to front", { { 0.f, 0.f, 1.f, 1.f, 5.f }, { 0.5f, 0.f, 0.f, 0.5f, 2.f } }, { 0.5f, 0.f, 0.5f, 1.f }, 3.5f },
+        { "red behind opaque green, stored first", { { 0.5f, 0.f, 0.f, 0.5f, 6.f }, { 0.f, 1.f, 0.f, 1.f, 3.f } }, { 0.f, 1.f, 0.f, 1.f }, 3.f },
+        { "opaque red at Z NaN (the farthest), green 0.5 in front", { { 1.f, 0.f, 0.f, 1.f, deepNaN() }, { 0.f, 0.5f, 0.f, 0.5f, 1.f } }, { 0.5f, 0.5f, 0.f, 1.f }, deepNaN() },
+        { "200001 samples, the front one stored last", many, { 0.f, 1.f, 0.f, 1.f }, 1.f },
+    };
+}
+
+// Writes the deep cases (deepCases()) in a line of a deep scanline file, with alpha or not
+bool
+writeDeepCases(const std::string& path, bool withAlpha)
+{
+    std::vector<std::vector<DeepSample>> pixels;
+    for (const DeepCase& c : deepCases()) {
+        pixels.push_back(c.samples);
+    }
+    try {
+        DeepRow row(pixels);
+        Imf::DeepScanLineOutputFile out(path.c_str(), row.header("", withAlpha));
+        out.setFrameBuffer(row.frameBuffer(withAlpha));
+        out.writePixels(1);
+    } catch (const std::exception& e) {
+        check(false, "cannot write %s: %s", path.c_str(), e.what());
+
+        return false;
+    }
+
+    return true;
+}
+
+// The number of wrong values in a render of the deep cases, at OFX x = the index of the case, y = 0: in its RGBA and
+// in its Z, if not null, comps floats per pixel (a NaN Z is expected as NaN, and not the NaN of the unwritten pixels,
+// fillUnwritten(): the NaN of the file, as the compositing propagates it)
+int
+wrongDeepCases(const float* rgba, const float* z, int comps)
+{
+    const std::vector<DeepCase> cases = deepCases();
+    int bad = 0;
+    for (size_t i = 0; i < cases.size(); ++i) {
+        for (int c = 0; c < 4 && rgba; ++c) {
+            const float* v = rgba + i * comps + c;
+            if (isUnwritten(v) || std::fabs(*v - cases[i].rgba[c]) > 1e-6f) {
+                std::printf("  %s: component %d is %.9g, expected %.9g\n", cases[i].what, c, *v, cases[i].rgba[c]);
+                ++bad;
+            }
+        }
+        if (z) {
+            const float* v = z + i * comps;
+            const bool wrong = isUnwritten(&cases[i].z) ? (!isUnwritten(v) || hasBits(v, 0x7fc00000u)) : (isUnwritten(v) || std::fabs(*v - cases[i].z) > 1e-6f);
+            if (wrong) {
+                uint32_t bits;
+                std::memcpy(&bits, v, sizeof(bits));
+                std::printf("  %s: Z is %.9g (bits 0x%08x), expected %.9g\n", cases[i].what, *v, (unsigned)bits, cases[i].z);
+                ++bad;
+            }
+        }
+    }
+
+    return bad;
+}
+
+// ReadOIIO flattens the deep cases (deepCases()): RGBA, and in a multi-planar host Z (the plane depth.Z)
+void
+testDeepCases(OfxPlugin* oiio, const std::string& dir)
+{
+    std::printf("==== ReadOIIO: deep cases, flattened ====\n");
+    const std::string path = dir + "/deep-cases.exr";
+    if (!oiio || !writeDeepCases(path, true)) {
+        check(oiio != nullptr, "ReadOIIO, loaded");
+
+        return;
+    }
+    Reader r;
+    gPersistentError.clear();
+    if (!r.create(oiio, path) || !ok(r.prepare())) {
+        check(false, "getRegionOfDefinition%s%s", gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+
+        return;
+    }
+    const OfxStatus st = r.render();
+    check(ok(st) && gPersistentError.empty(), "render = %d%s%s", st, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+    if (!ok(st)) {
+        return;
+    }
+    int bad = wrongDeepCases(r.pixel(0, 0), nullptr, 4);
+    check(bad == 0, "RGBA: every case is flattened as expected (%d wrong)", bad);
+    if (gMultiPlanarRun) {
+        const std::string zPlane = planeString("depth", { "Z" });
+        const std::vector<std::string> planes = r.planes();
+        check(std::find(planes.begin(), planes.end(), zPlane) != planes.end(), "planes: %s (with %s)", joined(planes).c_str(), zPlane.c_str());
+        gPersistentError.clear();
+        const OfxStatus zs = r.renderPlane(zPlane, zPlane, 1, 0);
+        bad = ok(zs) ? wrongDeepCases(nullptr, reinterpret_cast<const float*>(r.out->buffer.data()), 1) : -1;
+        check(ok(zs) && bad == 0, "Z: every case is flattened as expected (render = %d, %d wrong%s%s)", zs, bad, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+    }
+}
+
+// A deep file without alpha (R, G, B, Z) can't be flattened: ReadOIIO says so when it is read (the render fails), with
+// an error that names the alpha (#641)
+void
+testDeepWithoutAlpha(OfxPlugin* oiio, const std::string& dir)
+{
+    std::printf("==== ReadOIIO: a deep file without alpha ====\n");
+    const std::string path = dir + "/deep-noalpha.exr";
+    if (!oiio || !writeDeepCases(path, false)) {
+        check(oiio != nullptr, "ReadOIIO, loaded");
+
+        return;
+    }
+    Reader r;
+    gPersistentError.clear();
+    if (!r.create(oiio, path)) {
+        ++gFailures;
+
+        return;
+    }
+    const OfxStatus pst = r.prepare();
+    check(ok(pst), "getRegionOfDefinition = %d", pst);
+    if (!ok(pst)) {
+        return;
+    }
+    const OfxStatus st = r.render();
+    const std::string error = persistentError();
+    check(!ok(st) && error.find("without alpha") != std::string::npos, "render = %d, error: %s", st, error.c_str());
+}
+
+// A file that OpenImageIO can't open (an OpenEXR file whose header is cut short): ReadOIIO's region of definition fails,
+// with OpenImageIO's error. Before, it was an empty region without an error, and the render then failed with "OFX Host
+// gave a render window that is not in the output image" (#641, seen with Ubuntu 26.04's OpenEXR 3.1).
+void
+testUnreadableFile(OfxPlugin* oiio, const std::string& dir)
+{
+    std::printf("==== ReadOIIO: a file that OpenImageIO can't open ====\n");
+    const std::string path = dir + "/unreadable.exr";
+    {
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        const unsigned char magic[8] = { 0x76, 0x2f, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00 }; // (the magic and version, no header)
+        const bool written = f && std::fwrite(magic, 1, sizeof(magic), f) == sizeof(magic);
+        if (f) {
+            std::fclose(f);
+        }
+        if (!oiio || !written) {
+            check(false, "ReadOIIO loaded, and %s written", path.c_str());
+
+            return;
+        }
+    }
+    Reader r;
+    gPersistentError.clear();
+    if (!r.create(oiio, path)) {
+        check(false, "create the instance");
+
+        return;
+    }
+    const OfxStatus st = r.prepare();
+    const std::string error = persistentError();
+    check(!ok(st) && error.find("Cannot open file") != std::string::npos, "getRegionOfDefinition = %d, error: %s", st, error.c_str());
+    std::remove(path.c_str());
+}
+
+// A multi-part file, a flat part (RGBA) and a deep one (the deep cases), in a multi-planar host: each part is a layer
+// of ReadOIIO, and the deep part's layers (R, G, B, A and Z, two planes: deep and deep.2) are the flattened cases
+// (#641). A deep part without alpha (R, G, B, Z: one plane) fails only when it is read: the flat part is read.
+void
+testDeepMultiPart(OfxPlugin* oiio, const std::string& dir, bool withAlpha)
+{
+    std::printf("==== ReadOIIO: a multi-part file, flat and deep parts%s ====\n", withAlpha ? "" : " (deep without alpha)");
+    const std::string path = dir + "/deep-multipart" + (withAlpha ? "" : "-noalpha") + ".exr";
+    if (!oiio) {
+        check(false, "ReadOIIO, loaded");
+
+        return;
+    }
+    std::vector<std::vector<DeepSample>> pixels;
+    for (const DeepCase& c : deepCases()) {
+        pixels.push_back(c.samples);
+    }
+    const int w = (int)pixels.size();
+    try {
+        DeepRow row(pixels);
+        Imf::Header headers[2] = { Imf::Header(box(0, 0, w - 1, 0), box(0, 0, w - 1, 0)), row.header("deep", withAlpha) };
+        headers[0].setName("flat");
+        headers[0].setType(Imf::SCANLINEIMAGE);
+        // (every part has the version attribute: OpenEXRCore 3.1 refuses to open a file with deep data that has a part
+        // without it, the flat part included, OpenEXR v3.1.13 src/lib/OpenEXRCore/validation.c:211-215, and so does
+        // OpenImageIO 2.5.19 with it, on Ubuntu 26.04; OpenEXR 3.5.5 opens it)
+        headers[0].setVersion(1);
+        headers[1].setVersion(1);
+        for (int c = 0; c < 4; ++c) {
+            headers[0].channels().insert(kDeepChannels[c], Imf::Channel(Imf::FLOAT));
+        }
+        Imf::MultiPartOutputFile out(path.c_str(), headers, 2);
+        std::vector<float> flat((size_t)w * 4);
+        Imf::FrameBuffer fb;
+        for (int c = 0; c < 4; ++c) {
+            for (int x = 0; x < w; ++x) {
+                flat[(size_t)x * 4 + c] = pixelValue(x, 0, c);
+            }
+            fb.insert(kDeepChannels[c], Imf::Slice(Imf::FLOAT, (char*)(flat.data() + c), 4 * sizeof(float), 0));
+        }
+        Imf::OutputPart flatPart(out, 0);
+        flatPart.setFrameBuffer(fb);
+        flatPart.writePixels(1);
+        Imf::DeepScanLineOutputPart deepPart(out, 1);
+        deepPart.setFrameBuffer(row.frameBuffer(withAlpha));
+        deepPart.writePixels(1);
+    } catch (const std::exception& e) {
+        check(false, "cannot write %s: %s", path.c_str(), e.what());
+
+        return;
+    }
+    Reader r;
+    gPersistentError.clear();
+    if (!r.create(oiio, path) || !ok(r.prepare())) {
+        check(false, "getRegionOfDefinition%s%s", gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+
+        return;
+    }
+    const std::vector<std::string> planes = r.planes();
+    if (withAlpha) {
+        // the deep part: its layer of 5 channels is two planes, deep (R, G, B, A) and deep.2 (Z) (see testWideLayer())
+        const std::string deepPlane = planeString("deep", { "R", "G", "B", "A" });
+        const std::string depthPlane = planeString("deep.2", { "Z" });
+        const bool hasPlanes = std::find(planes.begin(), planes.end(), deepPlane) != planes.end() && std::find(planes.begin(), planes.end(), depthPlane) != planes.end();
+        check(hasPlanes, "planes: %s (with the deep part's deep and deep.2)", joined(planes).c_str());
+        if (!hasPlanes) {
+            return;
+        }
+        gPersistentError.clear();
+        OfxStatus st = r.renderPlane(deepPlane, deepPlane, 4, 0);
+        int bad = ok(st) ? wrongDeepCases(reinterpret_cast<const float*>(r.out->buffer.data()), nullptr, 4) : -1;
+        check(ok(st) && bad == 0, "the deep part: RGBA, every case is flattened as expected (render = %d, %d wrong%s%s)", st, bad, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+        gPersistentError.clear();
+        st = r.renderPlane(depthPlane, depthPlane, 1, 0);
+        bad = ok(st) ? wrongDeepCases(nullptr, reinterpret_cast<const float*>(r.out->buffer.data()), 1) : -1;
+        check(ok(st) && bad == 0, "the deep part: Z, every case is flattened as expected (render = %d, %d wrong%s%s)", st, bad, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+    } else {
+        // the deep part without alpha: its plane (R, G, B, Z) can't be read, with an error that names the alpha
+        const std::string deepPlane = planeString("deep", { "R", "G", "B", "Z" });
+        const bool hasPlane = std::find(planes.begin(), planes.end(), deepPlane) != planes.end();
+        check(hasPlane, "planes: %s (with the deep part's deep)", joined(planes).c_str());
+        if (hasPlane) {
+            gPersistentError.clear();
+            const OfxStatus st = r.renderPlane(deepPlane, deepPlane, 4, 0);
+            const std::string error = persistentError();
+            check(!ok(st) && error.find("without alpha") != std::string::npos, "the deep part without alpha: render = %d, error: %s", st, error.c_str());
+        }
+    }
+    // the flat part: as it is (the color plane is the first part)
+    gPersistentError.clear();
+    const OfxStatus fs = r.renderPlane(kFnOfxImagePlaneColour, kOfxImageComponentRGBA, 4, 0);
+    int badFlat = ok(fs) ? 0 : -1;
+    for (int x = 0; ok(fs) && x < w; ++x) {
+        for (int c = 0; c < 4; ++c) {
+            badFlat += r.pixel(x, 0)[c] != pixelValue(x, 0, c);
+        }
+    }
+    check(badFlat == 0, "the flat part (the color plane): its RGBA (render = %d, %d wrong)", fs, badFlat);
+}
+
 } // namespace
 
 int
@@ -1510,6 +2516,7 @@ main(int argc, char** argv)
     if (multiPlanar) {
         // a Natron-like host: multiple planes (and dynamic choices, for ReadOIIO's output-layer menu)
         setMultiPlanarHost();
+        gMultiPlanarRun = true;
     }
     OfxPlugin* p = findPlugin("fr.inria.openfx.ReadEXR");
     if (!p) {
@@ -1534,7 +2541,7 @@ main(int argc, char** argv)
     }
     std::printf("==== describe ====\n");
     check(!std::strcmp(safety, kOfxImageEffectRenderFullySafe), "render thread safety: %s", safety);
-    check(p->pluginVersionMajor == 1 && p->pluginVersionMinor == 1, "version %u.%u (1.1: planes and views, #386, are compatible with 1.0)", p->pluginVersionMajor, p->pluginVersionMinor);
+    check(p->pluginVersionMajor == 1 && p->pluginVersionMinor == 2, "version %u.%u (1.1: planes and views, #386, are compatible with 1.0; 1.2: luminance/chroma, #641)", p->pluginVersionMajor, p->pluginVersionMinor);
     if (multiPlanar) {
         int multiPlanarDesc = 0;
         pGetInt(PH(&desc.props), kFnOfxImageEffectPropMultiPlanar, 0, &multiPlanarDesc);
@@ -1554,6 +2561,17 @@ main(int argc, char** argv)
         s.display = s.data = box(0, 0, 99, 59);
         testPixels(p, dir, "default", s, { 0, 0, 100, 60 });
         testLayersViews(p, oiio, dir);
+        testLumaChroma(p, dir, ""); // (the color plane only, #641)
+        testLumaChromaLayer(p, dir, false);
+        testLumaChromaLayer(p, dir, true);
+        testLumaChromaMixedLayer(p, dir);
+        testLumaChromaViews(p, dir);
+        testDeep(oiio, dir, false);
+        testDeep(oiio, dir, true);
+        testDeepCases(oiio, dir);
+        testDeepMultiPart(oiio, dir, true);
+        testDeepMultiPart(oiio, dir, false);
+        testWideLayer(p, oiio, dir);
         testPlanesWhileFileChanges(p, dir);
         testThreads(p, dir);
         if (oiio) {
@@ -1635,6 +2653,10 @@ main(int argc, char** argv)
     testViewsColorOnly(p, dir);
     testLumaChroma(p, dir, "");
     testLumaChroma(p, dir, "diffuse."); // (#358)
+    testLumaChromaAlpha(p, dir);
+    testLuminance(p, dir, "");
+    testLuminance(p, dir, "diffuse.");
+    testLuminance(p, dir, "", true);
     testWindow(p, dir);
     testScale(p, dir);
     testScales(p, dir);
@@ -1647,6 +2669,26 @@ main(int argc, char** argv)
     testThreads(p, dir);
     testPoolRefcount(p, dir);
     testPoolChurn(p, dir);
+
+    // ReadOIIO: deep files, flattened (#641)
+    {
+        OfxPlugin* oiio = findPlugin("fr.inria.openfx.ReadOIIO");
+        Effect oiioDesc;
+        if (oiio) {
+            oiio->setHost(&gOfxHost);
+            if (!ok(oiio->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(oiio->mainEntry(kOfxActionDescribe, EH(oiioDesc), nullptr, nullptr))) {
+                oiio = nullptr;
+            }
+        }
+        testDeep(oiio, dir, false);
+        testDeep(oiio, dir, true);
+        testDeepCases(oiio, dir);
+        testDeepWithoutAlpha(oiio, dir);
+        testUnreadableFile(oiio, dir);
+        if (oiio) {
+            oiio->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        }
+    }
 
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     std::printf("%s (%d failure%s)\n", gFailures ? "FAIL" : "PASS", gFailures, gFailures == 1 ? "" : "s");

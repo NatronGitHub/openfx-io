@@ -54,6 +54,8 @@ class GenericOCIO;
  * or "Main" if the file has no views).
  */
 #define kReaderColorLayer "Color" // the channels without a layer named R, G, B, A, I (or Y, for luminance)
+// the most channels of a layer (a plane of the multi-plane extension has 1 to 4): getImageLayers() splits wider ones
+constexpr std::size_t kReaderMaxPlaneChannels = 4;
 #define kReaderXYZLayer "XYZ" // the channels X, Y, Z without a layer
 #define kReaderDepthLayer "depth" // a channel Z without a layer, without X and Y
 

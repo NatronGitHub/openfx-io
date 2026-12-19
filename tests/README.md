@@ -181,14 +181,14 @@ test-exit-without-unload # a host renders ReadOIIO, destroys the instance and ex
 test-raw-unload # a host renders a DNG file with ReadOIIO (LibRaw, OpenMP), unloads IO.ofx, keeps running, exits (5 times)
 test-sequence-parsing # SequenceParsing: its own test (patterns, views, UTF-8, negative frames, %d, padding, int limits) and UTF-8 cases (UBSan)
 test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images and render windows they can't render fail with kOfxStatFailed and a message (#494, #545); OIIOResize keeps a Type, Size or Format set before the Source is connected (#523), and selects the source's format on the first connection (square_2K included)
-test-exr      # ReadEXR: pixels, data/display windows, UINT, truncated file, concurrent renders, layers, views
+test-exr      # ReadEXR: pixels, data/display windows, UINT, luminance/chroma and luminance files (#641), truncated file, concurrent renders, layers, views; ReadOIIO: deep files read flattened (#641)
 test-exr-tsan # test-exr, built with ThreadSanitizer
 test-exr-ubsan # test-exr, built with UndefinedBehaviorSanitizer
 test-exr-tsan-debug # test-exr and test-reader-hooks, DEBUG builds with ThreadSanitizer
 test-reader-window # ReadOIIO, ReadPFM, ReadPNG: narrow render windows, render scales (1/2, 1/4, 0.75, 1/3, 0.5 x 0.75, 1 x 0.5, 2), rewritten files, ReadOIIO windows at the limits of int (#466, #485), ReadOIIO display window params shown for the formats with a display window (#335), ReadOIIO multi-resolution files at scales below 1, from their MIP levels (#73, #563, #566), and the reduced resolutions of JPEG, JPEG 2000 and HTJ2K files (#73) (ASan, UBSan, guard pages); test-reader-window-multiplane: its 2-part EXR run in a Natron-like host, and 2-part MIP-mapped EXRs written with the OpenEXR API (both parts with levels, or only the first) read at scales below 1 (#73); test-reader-window-raw-fringes (with LibRaw): the colour fringes of LibRaw's half-size image of Bayer and X-Trans files at an edge (a stock LibRaw, or one centred by the half-size centring patch), ReadOIIO's RAW output at scale 1/2 from that level, and LinearRaw DNGs read at full resolution (#647, #703, #704)
 test-oiio-layer-menu # ReadOIIO: the output-layer menu rebuilt by a file change while renders and isIdentity run on other threads (#298); the pages of a pyramid or multi-page TIFF are not layers (#563)
 test-oiio-layer-menu-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
-test-oiio-one-channel # ReadOIIO: files of one channel (and of a channel and alpha) by channel name, as the reference host (tests/nuke): A (alpha) is Alpha, R, G or B that color only, any other channel (Y, a grey TIFF, PNG, JPEG or PNM file, Z, mask) grey RGB, rendered as guessed, as RGBA and as Alpha; a one-channel layer next to another layer (Y and Z) read as its layer; grey TIFF files whose PhotometricInterpretation is MinIsWhite read inverted in 8, 16 and 32 bits (not their alpha), a floating-point one as it is; test-oiio-one-channel-multiplane: also the Output Layer menu, a layer picked in it (depth.Z: RGB), a layer of two channels without alpha (uv) read as RGBA ((u, v, 0, 1)) and into Alpha (1, #741), and a Read restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change), in a Natron-like host
+test-oiio-one-channel # ReadOIIO: files of one channel (and of a channel and alpha) by channel name, as the reference host (tests/nuke): A (alpha) is Alpha, R, G or B that color only, any other channel (Y, a grey TIFF, PNG, JPEG or PNM file, Z, mask) grey RGB, rendered as guessed, as RGBA and as Alpha; a one-channel layer next to another layer (Y and Z) read as its layer; grey TIFF files whose PhotometricInterpretation is MinIsWhite read inverted in 8, 16 and 32 bits (not their alpha), a floating-point one as it is; test-oiio-one-channel-multiplane: also the Output Layer menu, a layer picked in it (depth.Z: RGB), a layer of two channels without alpha (uv) read as RGBA ((u, v, 0, 1)) and into Alpha (1, #741), and a Read restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change; "depth.RGBAZ", a layer of 5 channels: depth.RGBA, its first 4), in a Natron-like host
 test-oiio-colorspace # ReadOIIO: the File Colorspace of a file from its oiio:ColorSpace (lin_p3d65_scene, lin_rec2020_scene as in an Ultra HDR JPEG file, also srgb_rec709_scene and g22_rec709_scene): the colorspace of the config by name or alias, by Color Interop ID, or as OCIO's IdentifyBuiltinColorSpace() finds it, else the guess from the bit depth (sRGB for an 8-bit file, also when its colorspace is one the config lacks, e.g. Rec709 for a PPM file, or a known ICC profile name such as "HDTV (Rec. 709)" in a TIFF file) with a persistent warning that names the File Colorspace, set when the file is set and after each render, until the user sets the File Colorspace (even to the guess); the pixels against OCIO's conversion (#644)
 test-png-corrupt # ReadPNG and WritePNG on libpng errors: corrupt PNG files fail cleanly, with kOfxStatFailed (#494) (ASan, UBSan, no leak)
 test-reader-window-host # the same readers and ReadFFmpeg in a host built on openfx's HostSupport (needs expat, oiiotool, ffmpeg); only without IO_HOSTDEMO_TESTS, which runs io-reader-window instead
@@ -1719,18 +1719,47 @@ OCIOLookTransform's Look menu is checked. Then the params are restored, and the 
 and reads them with ReadEXR (linked with `GenericReader.cpp` and its dependencies) in
 the in-process host of `ofx_test_host.h`, in the Reader context:
 
-* **describe** (both runs): render thread safety FullySafe, version 1.1 (1.0 projects load as is, #386).
+* **describe** (both runs): render thread safety FullySafe, version 1.2 (1.0 projects load as is, #386; 1.2: #641).
 * **pixels**: FLOAT and HALF files, with ZIP, PIZ or no compression, and the data and
   display windows of `hostdemo/run.sh` (offset, crop, overscan): the RoD, and every
   pixel and channel of the image, must be exact (the display window moved to (0,0), y
   flipped, the 1-pixel border black); the channels that are not in the file are 0; UINT
-  channels are normalized by 2^32-1, as in ReadOIIO; luminance/chroma files (Y, RY, BY)
-  are read as before (not converted); channels whose names are empty once the digits and dots are
+  channels are normalized by 2^32-1, as in ReadOIIO; channels whose names are empty once the digits and dots are
   removed (`1`, `2.3`, `.`, `..`), or not ASCII, are ignored (ReadEXR read out of bounds on them, #293); R, G, B
   and A named `diffuse.R`, `right.R`, `1R` or `R.1` (also UINT, and `diffuse.Y/RY/BY`) are read from those
   channels, not as zeros (#358); the channels come from one group: plain R, G, B and A win over the others
   (`Beauty.R`, `1G`, `B.1`), a plain RGB image stays opaque next to `matte.A`, and `diffuse.RGBA` is not mixed with
   `albedo.G` (and wins over `specular.RGBA`, which sorts after it).
+* **luminance/chroma** (#641): files of Y, RY and BY (RY and BY subsampled 2x2, FLOAT, also `diffuse.Y/RY/BY`, with
+  the data and display windows apart), and a file with alpha written by OpenEXR's `RgbaOutputFile` (`WRITE_YCA`) from
+  a smooth RGBA image, are converted to RGB: every pixel is exactly what OpenEXR's `RgbaInputFile` reads (the reference:
+  OpenImageIO's reader on OpenEXR's C++ API reads them so too), also in a narrow render window, and the `WRITE_YCA` file
+  is within 1/64 of its image. A file of Y alone (and `diffuse.Y`, and a tiled file of Y: OpenEXR refuses subsampled
+  channels in tiled files, checked too) is grey, R = G = B = Y. In the `--multiplanar` run, the converted chroma is
+  not a layer: the file has the color plane only; a layer `diffuse.Y/RY/BY` (with or without `diffuse.A`) next to R,
+  G, B, A is an RGB (RGBA) plane, exactly `RgbaInputFile`'s RGB(A) of that layer, and the color plane stays R, G, B,
+  A; a layer with other channels too (`diffuse.Y/RY/BY/A/Z`) is not converted: its plane is Y, A and Z as they are
+  in the file; in a multi-view file (`left`, `right`) of Y, RY, BY and `right.Y/RY/BY`, each view's color plane is
+  `RgbaInputFile`'s RGBA of that view. Y, RY and BY that are not subsampled are not luminance/chroma for
+  `RgbaInputFile`: they are read as R, G, B, and are layers (below).
+* **ReadOIIO, deep files** (#641, both runs): deep OpenEXR files (scanline, and tiled 16x16; RGBA half and Z float;
+  0, 1 or 2 samples per pixel, stored front to back or back to front) are read flattened, as the reference host's
+  Read reads them: red 0.5 with alpha 0.5 at Z 2 over blue b with alpha 1 at Z 5 is (0.5, 0, b/2, 1) (the reference
+  host gives (0.5, 0, 0.5, 1) for b = 1), one sample is itself, none is black; the RoD is the data window and its
+  black border, and a narrow render window has the same pixels. A line of deep cases (an empty pixel, one opaque
+  sample, red over blue, three greys, samples stored out of order, a NaN Z, and a pixel of 200001 samples whose front
+  one is stored last) has the expected RGBA, and in the `--multiplanar` run the expected Z (plane `depth.Z`: the
+  blend of the depths of the samples that show, 0 without samples, NaN for the NaN Z behind a sample that does not
+  cover the pixel); the Z of the files above is 2, 3.5 or 0. A deep file without alpha fails when it is rendered,
+  with an error that says so. In the `--multiplanar` run, a multi-part file of a flat part and a deep part has both:
+  the flat part is the color plane, and the deep part's RGBA and Z (planes `deep` and `deep.2`) are the flattened
+  cases; with a deep part without alpha, only that part's plane fails, and the flat part is read. (Every part of
+  these files has the `version` attribute, which OpenEXR 3.1's core reader requires of every part of a file with deep
+  data.) A file that OpenImageIO can't open (an OpenEXR header cut short) fails in the region of definition, with
+  OpenImageIO's error.
+* **a layer of 9 channels** (`--multiplanar`): `depth.R/G/B/A/Z/Zback/u/v/w` is three planes in ReadEXR and ReadOIIO,
+  `depth` (R, G, B, A), `depth.2` (Z, Zback, u, v) and `depth.3` (w), since a plane has 4 channels at most, and each
+  reads its channels (ReadOIIO rendered the 9-channel plane as nothing, without an error).
 * **render windows**: narrower than the data window (decode()'s buffer, in blocks of
   256 lines): exact inside, nothing written outside; render scale 1/2.
 * **render scales 0.75 and 1/2** (#194): every pixel of an RGB file's render is the area-weighted mean of the pixels
@@ -1763,7 +1792,7 @@ the in-process host of `ofx_test_host.h`, in the Reader context:
   (multiple planes, dynamic choices, the host's views by name):
   * ReadEXR is multi-planar, and the planes of its getClipComponents, for the views 0 and 1, are those of ReadOIIO
     (linked in) for the same files: `diffuse.RGBA`, `specular.RGB` and `depth.Z`; plain R, G, B, A with `specular.RGB`
-    and `Z`; Y, RY, BY; `P.X`, `P.Xa.R`, `P.Y`, `P.Z` (layer P's channels are not contiguous in the file); multi-view
+    and `Z`; Y, RY, BY (not subsampled); `P.X`, `P.Xa.R`, `P.Y`, `P.Z` (layer P's channels are not contiguous in the file); multi-view
     files (views `left` and `right`, OpenEXR's `depth.right.Z` and Nuke's `right.depth.Z`, a layer in the left view
     only, and a right view without alpha); and `right.RGBA` in a file without views.
   * Each plane of each view reads the file's channels: alpha 1 for a plane without one, in 4 components (a layer, or
@@ -2944,7 +2973,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `exr_read_test.cpp`         | ReadEXR (`test-exr`, `test-exr-tsan`, `test-exr-ubsan`, `test-exr-tsan-debug`, `test-exr-multiplanar`, `-tsan`, `-ubsan`, `bench-exr`): pixels, windows, UINT, luminance/chroma, a truncated file, concurrent renders, layers and views (the same planes as ReadOIIO, `--multiplanar`), and timings. |
 | `reader_window_test.cpp`    | ReadOIIO, ReadPFM and ReadPNG (`test-reader-window`): narrow render windows, windows out of the RoD, render scale 1/2, scales that are not a power of two (#194), PNG offsets near the int limits at scales 1/2 and 1/4, rewritten files, with ASan, UBSan (signed-integer-overflow) and guard pages. |
 | `oiio_layer_menu_test.cpp`  | ReadOIIO's output-layer menu, rebuilt by file changes on the main thread while 4 threads render one instance and call isIdentity, in a Natron-like host (`test-oiio-layer-menu`, `test-oiio-layer-menu-tsan`, #298); the subimages that are layers (#563). |
-| `oiio_one_channel_test.cpp` | ReadOIIO's output components, pixels (as guessed, as RGBA and as Alpha) and Output Layer menu for files of one channel and of a channel and alpha: OpenEXR Y, R, G, B, A, alpha, Z and mask, grey TIFF, 8- and 16-bit PNG, JPEG, PGM and PBM, grey and alpha PNG and OpenEXR, R and A OpenEXR; a one-channel layer next to another layer (OpenEXR Y and Z, R and Z); grey and grey-and-alpha TIFF files whose PhotometricInterpretation is MinIsWhite, in 8, 16 and 32 bits and float; in a Natron-like host, a layer picked in the Output Layer menu (depth.Z: RGB), a two-channel layer without alpha read as RGBA and into Alpha (uv: (u, v, 0, 1) and 1) and Reads restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change) (`test-oiio-one-channel`, `test-oiio-one-channel-multiplane`). |
+| `oiio_one_channel_test.cpp` | ReadOIIO's output components, pixels (as guessed, as RGBA and as Alpha) and Output Layer menu for files of one channel and of a channel and alpha: OpenEXR Y, R, G, B, A, alpha, Z and mask, grey TIFF, 8- and 16-bit PNG, JPEG, PGM and PBM, grey and alpha PNG and OpenEXR, R and A OpenEXR; a one-channel layer next to another layer (OpenEXR Y and Z, R and Z); grey and grey-and-alpha TIFF files whose PhotometricInterpretation is MinIsWhite, in 8, 16 and 32 bits and float; in a Natron-like host, a layer picked in the Output Layer menu (depth.Z: RGB), a two-channel layer without alpha read as RGBA and into Alpha (uv: (u, v, 0, 1) and 1) and Reads restored from a Natron 2.5.0 project ("Color.Alpha" and Alpha: RGB for a Y file, unchanged for an alpha file or after a file change; "depth.RGBAZ", a layer of 5 channels: depth.RGBA, its first 4) (`test-oiio-one-channel`, `test-oiio-one-channel-multiplane`). |
 | `oiio_colorspace_test.cpp` | ReadOIIO's Input Colorspace, warning and pixels for files whose oiio:ColorSpace is a Color Interop ID, in OCIO's built-in config (names and aliases), a copy of it without aliases (Color Interop IDs), the built-in studio config for OCIO 2.1 and the ACES 1.2 config (`IO_TESTS_ACES_1_2_CONFIG` or `IO_TESTS_ACES_1_2_DOWNLOAD`, else a `SKIP:` line) (IdentifyBuiltinColorSpace()), and tests/test.ocio (no equivalent: the warning; no pixel check, its colorspaces are identities); OpenEXR files written with OpenEXR (colorInteropID and oiio:ColorSpace, read by OpenImageIO 3 and 2.5), and Ultra HDR JPEG files when OpenImageIO writes them and reads their colorspace back, else a `SKIP:` line (`OIIO_COLORSPACE_REQUIRE_UHDR=1` makes it a failure, as in the linux-natron job, whose SDK's OpenImageIO has libuhdr) (`test-oiio-colorspace`, #644, #685). |
 | `png_corrupt_test.cpp`      | ReadPNG and WritePNG on libpng errors (`test-png-corrupt`): corrupt and truncated PNG files, an image too wide for libpng, an oFFs offset out of range, text chunk labels, an 8 TB image, with ASan, UBSan (signed overflow) and a leak check. |
 | `nuke/*.py`, `nuke/pytest.ini` | ReadOIIO and the reference host on multi-resolution and one-channel files: samples, cases, harness and tests (a local pytest, section 4b); SeGrain and the reference host's Grain by the statistics of the grain: `grain.py`, `grain_cases.py`, `test_grain_parity.py` (section 4c); the OCIO plug-ins and the reference host's OCIO nodes: `ocio.py`, `ocio_cases.py`, `test_ocio_parity.py` and the render program `ocio_parity_render.cpp` (section 4d); `test_conftest.py`: with `$REFHOST_RUN` set, a reference host that can't render fails the reader and OCIO parity tests (sections 4b and 4d). |

@@ -45,6 +45,7 @@
 #include "OIIOGlobal.h"
 // clang-format off
 GCC_DIAG_OFF(unused-parameter)
+#include <OpenImageIO/deepdata.h>
 #include <OpenImageIO/filesystem.h> // Filesystem::IOMemReader
 #include <OpenImageIO/imageio.h>
 GCC_DIAG_ON(unused-parameter)
@@ -159,10 +160,20 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "files whose reduced images are plain pages are read at full resolution and "       \
     "downscaled. A later subimage of a file is a layer in \"Output Layer\" only if "    \
     "it has a name or a view of its own (OpenEXR parts, PSD layers, stereo views); "    \
-    "the other pages are not read."
+    "the other pages are not read.\n\n"                                                 \
+    "Deep images (e.g. deep OpenEXR files) are read flattened: the samples of each "    \
+    "pixel are sorted by depth (Z, then Zback) and composited front to back, each "     \
+    "channel over the channels behind it, with the alpha of the image (AR, AG and AB "  \
+    "for R, G and B if the image has them) for every channel. The depth (Z, Zback) "    \
+    "is computed front to back as in OpenImageIO's flatten: at each sample, "           \
+    "Z = Z * a + (1 - a) * Zs, where Zs is the depth of the sample and a the alpha of " \
+    "the samples in front of it, so it stays within the depths of the samples; it is "  \
+    "0 where the pixel has no sample. Volume samples that overlap are not split. A "    \
+    "deep image (or deep part) without alpha channel can not be read."
 #define kPluginIdentifier "fr.inria.openfx.ReadOIIO"
+// 2.2: deep images read flattened (#641)
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 1 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 2 // Increment this when you have fixed a bug or made it faster.
 #define kPluginEvaluation 91
 
 #define kSupportsRGBA true
@@ -472,7 +483,7 @@ private:
 
     string metadata(const string& filename);
 
-    // The specs of the subimages that ReadOIIO reads (none if the file can't be opened, or has a deep subimage). If
+    // The specs of the subimages that ReadOIIO reads (none if the file can't be opened). If
     // openImage is not null, the file stays open in it (null if there are no specs), and fileSubimages, if not null, are the
     // indexes of the subimages in it (see getSpecsFromImageInput()).
     void getSpecs(const string& filename, vector<ImageSpec>* subimages, string* error = 0, std::unique_ptr<ImageInput>* openImage = nullptr, vector<int>* fileSubimages = nullptr) const;
@@ -930,6 +941,30 @@ ReadOIIOPlugin::buildOutputLayerMenu(const vector<ImageSpec>& subimages)
                 break;
             }
         }
+        // ReadOIIO 2.0, in Natron 2.5.0, named the option of a layer of more than 4 channels after all its channels
+        // ("depth.RGBAZ", OIIO/ReadOIIO.cpp:1280-1285 at tag Natron-2.5.0) and read its first 4: that layer is now
+        // split (getImageLayers(): "depth" for R, G, B, A, then "depth.2" for Z), and the old option selects the
+        // first part, which has the same 4 channels. (A continuation renamed with '_', when the file has a layer
+        // "depth.2" of its own, is not matched: the old option then falls back to the first one.)
+        for (int i = 0; (foundOption == -1) && (i < (int)options.size()); ++i) {
+            const string& layerName = _outputLayerMenu[i].first;
+            if ((layerName == kReaderColorLayer) || (_outputLayerMenu[i].second.layer.channelNames.size() != kReaderMaxPlaneChannels)) {
+                continue;
+            }
+            string oldChoice = layerName + '.';
+            std::size_t parts = 0; // the layer and its continuations, layerName.2, layerName.3...
+            while (((std::size_t)i + parts < _outputLayerMenu.size())
+                   && ((parts == 0) || (_outputLayerMenu[i + parts].first == layerName + '.' + std::to_string(parts + 1)))) {
+                for (const string& channel : _outputLayerMenu[i + parts].second.layer.channelNames) {
+                    oldChoice += channel;
+                }
+                ++parts;
+            }
+            if ((parts > 1) && (oldChoice == valueStr)) {
+                foundOption = i;
+                _outputLayerString->setValue(options[i]);
+            }
+        }
         if (foundOption != -1) {
             _outputLayer->setValue(foundOption);
         } else if (!options.empty()) { // (an empty menu has no first option: the params are kept)
@@ -1017,21 +1052,7 @@ ReadOIIOPlugin::getSpecs(const string& filename,
 
         return;
     }
-
-    // check that no subimage is deep
-    for (std::size_t i = 0; i < subimages->size(); ++i) {
-        if ((*subimages)[i].deep) {
-            if (error) {
-                *error = "Cannot read deep image file " + filename;
-            }
-            subimages->clear();
-            if (openImage) {
-                openImage->reset();
-            }
-
-            return;
-        }
-    }
+    // (a deep subimage is read flattened, see readFlattenedDeep())
 }
 
 void
@@ -2378,6 +2399,196 @@ getFrameBoundsOfSpecs(const vector<ImageSpec>& specs,
     *format = formatIntersection;
 }
 
+// The channels of a deep subimage that its flattening uses (readFlattenedDeep()), found as OpenImageIO's DeepData
+// finds them (DeepData::init(), OpenImageIO 3.2.3.0 deepdata.cpp:373-400: Z, Zback, A or Alpha, AR, AG, AB, by name,
+// case-insensitive, alone or after a dot), and R, G and B by their exact names, as ImageBufAlgo::flatten() does
+// (imagebufalgo_deep.cpp:41-43). Indexes in the subimage's channels, -1 if none.
+struct DeepChannels {
+    int z;
+    int zback;
+    int ar, ag, ab; // the alpha of R, G and B: A if the subimage has no AR, AG or AB
+    int r, g, b;
+};
+
+// The channels of a deep subimage (deepChannels() above), none if it has no alpha (its samples can't be composited)
+static std::optional<DeepChannels>
+deepChannels(const ImageSpec& spec)
+{
+    vector<TypeDesc> types(spec.nchannels);
+    for (int c = 0; c < spec.nchannels; ++c) {
+        types[c] = spec.channelformat(c);
+    }
+    DeepData probe; // (one pixel, no samples: only its channels)
+    probe.init(1, spec.nchannels, types, spec.channelnames);
+    if ((probe.AR_channel() < 0) || (probe.AG_channel() < 0) || (probe.AB_channel() < 0)) {
+        return std::nullopt;
+    }
+
+    return DeepChannels { probe.Z_channel(), (probe.Zback_channel() == probe.Z_channel()) ? -1 : probe.Zback_channel(),
+                          probe.AR_channel(), probe.AG_channel(), probe.AB_channel(),
+                          spec.channelindex("R"), spec.channelindex("G"), spec.channelindex("B") };
+}
+
+// The number of lines of a deep scanline file that readFlattenedDeep() reads at once: a few lines per read call, with
+// a memory bound. (A deep OpenEXR part has one line per chunk: its compression is NONE, RLE, ZIPS or ZSTD, OpenEXR
+// 3.5.5 OpenEXRCore compression.c:501-509, all of one line, :328-331, and OpenImageIO's reader requires it,
+// exrinput_c.cpp:1982-1985.) A tiled file is read a row of tiles at a time: its memory is bounded only by the
+// height of its tiles (a single tile may cover the whole image).
+constexpr int kDeepBlockLines = 16;
+
+// Where readFlattenedDeep() writes: the pixels xbegin..xend, ybegin..yend of the subimage (in its data window), and
+// the OFX pixels where they go, numChannels floats each, from topLine (the pixel xbegin of the line ybegin), with
+// rowBytes bytes between lines (ybegin + 1 is at topLine - rowBytes): channels are the output components
+// (constants below kXChannelFirst, else kXChannelFirst + a channel of the subimage)
+struct DeepWindow {
+    int xbegin, xend, ybegin, yend;
+    const vector<int>& channels;
+    float* topLine;
+    std::ptrdiff_t rowBytes;
+    int numChannels;
+};
+
+// A deep subimage (ImageSpec::deep, in any format whose reader has deep data) read flattened (#641): the samples of
+// each pixel, sorted front to back by Z, then Zback, then their order in the file (a NaN Z is the farthest), are
+// composited front to back with the formulas of OpenImageIO's ImageBufAlgo::flatten() (OpenImageIO 3.2.3.0
+// imagebufalgo_deep.cpp:30-86):
+// - each channel is the over of its samples, with AR, AG and AB as the alpha of R, G and B, and their mean as the
+//   alpha of the other channels (alpha too), which stops at the first sample where that mean reaches 1;
+// - Z (and Zback) is the blend of the depths of the samples that show: Z = Z * alpha + (1 - alpha) * Zs, with the alpha
+//   of the samples in front, which stays in the range of the depths of the samples (the over of the depths, as in
+//   OpenEXR's DeepCompositing and in the reference host's Read, does not);
+// - a pixel without samples is 0, also its Z, as in the reference host's Read (flatten() sets Z to 1e30).
+// Unlike flatten(), the samples are sorted, as OpenEXR says a reader must for a file that does not say they are
+// (deepImageState), and OpenImageIO's DeepData::sort() is not used: it sorts on the stack, alloca(), whatever the
+// number of samples (deepdata.cpp:1079-1086), and its comparison does not order NaN (:1038-1051). As in flatten() (its
+// FIXME, imagebufalgo_deep.cpp:26), overlapping volume samples (Zback > Z) are not split, and one alpha is used for
+// every channel, not each layer's own. (flatten() refuses an image without AR, AG and AB,
+// imagebufalgo_deep.cpp:112-116, and so does deepChannels().)
+// Only the channels that the output, the alpha and the depths need are read, in blocks of lines (kDeepBlockLines, or
+// a row of tiles in a tiled file), and the image is written into the OFX pixels as it is read. Returns the error if a
+// read fails, else an empty string (throws std::bad_alloc if it runs out of memory). It stops between blocks when
+// the render is aborted (the image is then discarded by the host).
+static string
+readFlattenedDeep(ImageEffect& effect,
+                  ImageInput& img,
+                  int subimage,
+                  const ImageSpec& spec,
+                  const DeepChannels& dc,
+                  const DeepWindow& w)
+{
+    // the channels read: lo..hi - 1
+    int lo = spec.nchannels;
+    int hi = 0;
+    auto use = [&lo, &hi](int c) {
+        if (c >= 0) {
+            lo = (std::min)(lo, c);
+            hi = (std::max)(hi, c + 1);
+        }
+    };
+    for (int c : w.channels) {
+        if (c >= kXChannelFirst) {
+            use(c - kXChannelFirst);
+        }
+    }
+    for (int c : { dc.z, dc.zback, dc.ar, dc.ag, dc.ab }) {
+        use(c);
+    }
+    assert(lo < hi);
+    const int nc = hi - lo;
+    // the indexes in the channels read (-1 if none)
+    auto local = [lo, hi](int c) { return ((c >= lo) && (c < hi)) ? c - lo : -1; };
+    const int z = local(dc.z), zback = local(dc.zback), ar = local(dc.ar), ag = local(dc.ag), ab = local(dc.ab);
+    const int r = local(dc.r), g = local(dc.g), b = local(dc.b);
+
+    const bool tiled = (spec.tile_width != 0);
+    // the columns read: the whole width of a scanline file, the tiles of the columns of a tiled file (the tile grid
+    // ends at INT_MAX at most, checked in decodePlane())
+    const int xb = tiled ? spec.x + ((w.xbegin - spec.x) / spec.tile_width) * spec.tile_width : spec.x;
+    const int xe = tiled ? (int)(std::min)(tileGridEnd(spec.x, w.xend - spec.x, spec.tile_width), (std::int64_t)spec.x + spec.width) : spec.x + spec.width;
+    const int blockLines = tiled ? spec.tile_height : kDeepBlockLines;
+
+    DeepData dd;
+    vector<float> val(nc);
+    struct Sample {
+        float z, zback;
+        int index;
+    };
+    vector<Sample> order;
+    // (the blocks are aligned on the top of the data window; ye is computed without going past spec.y + spec.height)
+    for (int yb = spec.y + ((w.ybegin - spec.y) / blockLines) * blockLines; yb < w.yend;) {
+        if (effect.abort()) {
+            return string();
+        }
+        const int ye = (int)(std::min)((std::int64_t)yb + blockLines, (std::int64_t)spec.y + spec.height);
+        const bool ok = tiled ? img.read_native_deep_tiles(subimage, 0, xb, xe, yb, ye, spec.z, spec.z + spec.depth, lo, hi, dd)
+                              : img.read_native_deep_scanlines(subimage, 0, yb, ye, spec.z, lo, hi, dd);
+        if (!ok) {
+            const string error = img.geterror();
+
+            return error.empty() ? string("OpenImageIO could not read the deep samples") : error;
+        }
+        for (int y = (std::max)(yb, w.ybegin); y < (std::min)(ye, w.yend); ++y) {
+            float* dst = (float*)((char*)w.topLine - (std::ptrdiff_t)(y - w.ybegin) * w.rowBytes);
+            for (int x = w.xbegin; x < w.xend; ++x, dst += w.numChannels) {
+                const std::int64_t p = (std::int64_t)(y - yb) * (xe - xb) + (x - xb);
+                const int n = dd.samples(p);
+                order.resize(n);
+                for (int s = 0; s < n; ++s) {
+                    order[s] = { (z >= 0) ? dd.deep_value(p, z, s) : 0.f, (zback >= 0) ? dd.deep_value(p, zback, s) : 0.f, s };
+                }
+                if (z >= 0) {
+                    // (a total order of the depths, NaN last, so that the order of the samples is a strict weak one)
+                    auto compare = [](float d1, float d2) {
+                        const bool nan1 = std::isnan(d1), nan2 = std::isnan(d2);
+                        if (nan1 || nan2) {
+                            return (nan1 == nan2) ? 0 : (nan1 ? 1 : -1);
+                        }
+
+                        return (d1 < d2) ? -1 : ((d2 < d1) ? 1 : 0);
+                    };
+                    std::sort(order.begin(), order.end(), [&compare](const Sample& s1, const Sample& s2) {
+                        int c = compare(s1.z, s2.z);
+                        if (c == 0) {
+                            c = compare(s1.zback, s2.zback);
+                        }
+
+                        return (c != 0) ? (c < 0) : (s1.index < s2.index);
+                    });
+                }
+                std::fill(val.begin(), val.end(), 0.f);
+                for (const Sample& sample : order) {
+                    const float AR = val[ar], AG = val[ag], AB = val[ab];
+                    const float alpha = (AR + AG + AB) / 3.f;
+                    if (alpha >= 1.f) {
+                        break;
+                    }
+                    for (int c = 0; c < nc; ++c) {
+                        const float v = dd.deep_value(p, c, sample.index);
+                        if ((c == z) || (c == zback)) {
+                            val[c] *= alpha; // (the depths are not premultiplied)
+                        }
+                        float a = alpha;
+                        if (c == r) {
+                            a = AR;
+                        } else if (c == g) {
+                            a = AG;
+                        } else if (c == b) {
+                            a = AB;
+                        }
+                        val[c] += (1.f - a) * v;
+                    }
+                }
+                for (int i = 0; i < w.numChannels; ++i) {
+                    dst[i] = (w.channels[i] < kXChannelFirst) ? float(w.channels[i]) : val[w.channels[i] - kXChannelFirst - lo];
+                }
+            }
+        }
+        yb = ye;
+    }
+
+    return string();
+}
+
 void
 ReadOIIOPlugin::decodePlane(const string& filename,
                             OfxTime /*time*/,
@@ -2699,6 +2910,29 @@ ReadOIIOPlugin::decodePlane(const string& filename,
     const std::ptrdiff_t bottomScanLineDataStartOffset = (std::ptrdiff_t)(renderWindowUnPadded.y1 - bounds.y1) * rowBytes + (std::ptrdiff_t)(renderWindowUnPadded.x1 - bounds.x1) * pixelBytes;
     // Pixel offset to the start of the last line of the render window
     const std::ptrdiff_t topScanLineDataStartOffset = (std::ptrdiff_t)(renderWindowUnPadded.y2 - 1 - bounds.y1) * rowBytes + (std::ptrdiff_t)(renderWindowUnPadded.x1 - bounds.x1) * pixelBytes; // offset for line y2-1
+
+    // a deep subimage: the render window, flattened (OpenImageIO reads deep data only as samples)
+    if (spec.deep) {
+        const std::optional<DeepChannels> dc = deepChannels(spec);
+        if (!dc) {
+            // (only when this subimage is read: the other parts of the file can be read)
+            persistentErrorAndThrow(*this, "ReadOIIO: cannot read this deep image without alpha channel (A, Alpha, or AR, AG and AB): " + filename);
+        }
+        const DeepWindow window = { xbegin, xend, ybegin, yend, channels, (float*)((char*)pixelData + topScanLineDataStartOffset), rowBytes, numChannels };
+        string error;
+        try {
+            error = readFlattenedDeep(*this, *img, fileSubimage, spec, *dc, window);
+        } catch (const std::bad_alloc&) {
+            setPersistentMessage(Message::eMessageError, "", filename + ": out of memory while reading the deep image");
+            throwSuiteStatusException(kOfxStatErrMemory);
+        }
+        if (!error.empty()) {
+            persistentErrorAndThrow(*this, filename + ": cannot read the deep image: " + error);
+        }
+        img->close();
+
+        return;
+    }
 
     std::size_t incr; // number of channels processed
     for (std::size_t i = 0; i < channels.size(); i += incr) {
@@ -3088,8 +3322,12 @@ ReadOIIOPlugin::getFrameBoundsAndMipmapLevel(const string& filename,
     // (the file stays open to find the level: one opening of the file per render, #73)
     std::unique_ptr<ImageInput> img;
     vector<int> fileSubimages;
-    getSpecs(filename, &specs, nullptr, (level > 0) ? &img : nullptr, &fileSubimages);
-    if (!specs.empty()) {
+    getSpecs(filename, &specs, error, (level > 0) ? &img : nullptr, &fileSubimages);
+    if (specs.empty()) {
+        // (OpenImageIO can't open the file: the error says why, not an empty region of definition)
+        return false;
+    }
+    {
         const ImageSpec spec = colorspaceSpec(specs[0]);
         std::lock_guard<std::mutex> lock(_lastSpecMutex);
         _lastSpecFilename = filename;

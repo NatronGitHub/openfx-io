@@ -1801,6 +1801,11 @@ GenericReaderPlugin::render(const RenderArguments& args)
 #endif
 
         plane.numChans = outputImages[i]->getPixelComponentCount();
+        if ((plane.numChans < 1) || (plane.numChans > 4)) {
+            // (a custom plane that the plane strings can't describe, e.g. of more than 4 channels: see
+            // getImageLayers(); nothing could be written in it)
+            persistentErrorAndThrow(*this, "OFX Host gave an image plane of an unsupported number of components: " + plane.rawComps);
+        }
         planes.push_back(plane);
     }
 
@@ -4289,6 +4294,40 @@ getImageLayers(const vector<ImagePartChannels>& parts,
             foundView->second[layerIndex].second.channelNames.push_back(channel);
         } // for (int j = 0; j < (int)parts[i].channelNames.size(); ++j) {
     } // for (std::size_t i = 0; i < parts.size(); ++i) {
+
+    // A plane has 1 to 4 channels (the plane strings of the multi-plane extension: OFX::extractCustomPlane(),
+    // openfx/Support/Library/ofxsImageEffect.cpp, refuses more, and the host can't make an image of that plane): a
+    // layer of more channels (e.g. the R, G, B, A, Z, Zback of a part named "deep") is split into layers of 4 channels
+    // at most, in the order of the file. The first keeps the layer name, the others are numbered from 2 ("deep.2"), so
+    // that a name never runs channel names together. The color layer is not a plane of its own (setClipPlanes()): its
+    // channels are found by name.
+    for (ViewsLayersMap::iterator it = layersMap->begin(); it != layersMap->end(); ++it) {
+        LayersMap& layers = it->second;
+        for (std::size_t l = 0; l < layers.size(); ++l) {
+            if ((layers[l].first == kReaderColorLayer) || (layers[l].second.channelNames.size() <= kReaderMaxPlaneChannels)) {
+                continue;
+            }
+            const string layerName = layers[l].first;
+            const LayerChannelIndexes all = layers[l].second;
+            layers[l].second.channelIndexes.resize(kReaderMaxPlaneChannels);
+            layers[l].second.channelNames.resize(kReaderMaxPlaneChannels);
+            std::size_t inserted = 0;
+            for (std::size_t c = kReaderMaxPlaneChannels; c < all.channelNames.size(); c += kReaderMaxPlaneChannels) {
+                const std::size_t c2 = std::min(c + kReaderMaxPlaneChannels, all.channelNames.size());
+                LayerChannelIndexes rest = all;
+                rest.channelIndexes.assign(all.channelIndexes.begin() + c, all.channelIndexes.begin() + c2);
+                rest.channelNames.assign(all.channelNames.begin() + c, all.channelNames.begin() + c2);
+                string name = layerName + '.' + std::to_string(c / kReaderMaxPlaneChannels + 1);
+                // (a name that no other layer of the view has)
+                while (std::find_if(layers.begin(), layers.end(), [&name](const LayersMap::value_type& v) { return v.first == name; }) != layers.end()) {
+                    name += '_';
+                }
+                ++inserted;
+                layers.insert(layers.begin() + (l + inserted), make_pair(name, rest));
+            }
+            l += inserted;
+        }
+    }
 
     /// Union all layers across views
     if (layersUnion) {
