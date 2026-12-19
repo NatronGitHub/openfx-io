@@ -197,7 +197,7 @@ test-ofx14-scan # the same after a plug-in scan (Load, Describe, then Unload of 
 test-ofx14-scan-asan # the same, built with AddressSanitizer
 test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow and enum checks (#456)
 test-ofx14-choices # every Choice param of every plug-in out of its range (-1, its number of options, INT_MAX), with ASan and UBSan's enum check: no crash; the render fails with an error where the option selects what is rendered or written (WritePNG's Bit Depth crashed, #299)
-test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, SeGrain 1's output unchanged (#653); SeNoise 2's X Rotate, Y Rotate and sample position as NoiseOFX's, SeNoise 1's kept (#731); SeNoise's Reset Center at a scale near DBL_MAX (#714)
+test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, SeGrain 1's output unchanged (#653), SeGrain 2's PAR and size 0 (#777); SeNoise 2's X Rotate, Y Rotate and sample position as NoiseOFX's, SeNoise 1's kept (#731); SeNoise's Reset Center at a scale near DBL_MAX (#714)
 test-time-domain # the time domain of SeExpr, SeExprSimple, SeNoise and RunScript (all non-mask inputs optional): the union of the connected non-mask inputs in the general context (an infinite start or end stays infinite), not trapped without inputs or in the other contexts (Natron#3010)
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
@@ -2104,14 +2104,19 @@ with the SeExpr of the CMake build), in the Filter context:
   the test, SeExpr's FBM at Rx(-a) Ry(-a) (x / (rs w), y / (rs h), z) at the pixel (x, y), with a 2-D size per
   channel, at render scales 1 and 0.5 (a is 45 irregularity degrees, rs the render scale): irregularity 0 is the
   identity transform, and the pixel (0, 0), at an integer z, is a lattice point, so it has no grain (sampled at the
-  pixel centre, it had). Apply Only Through Alpha (on by default) weights the grain by the Source's alpha clamped to
-  [0, 1] (0, 0.25, 1, 1.5, -0.5...), Invert Alpha by one minus it, Invert Alpha alone changes nothing, the alpha
-  passes through, and an RGB Source is opaque; without a Source (RGB output, Black 0.1), there is no grain through the
-  alpha and the grain from Black without it. With a Mask and Mix, the grain weighted by the alpha is weighted again by
-  Mix times the mask, clamped to [0, 1]. **SeGrain 1**'s output on an 8x4 image whose alpha varies, with its defaults
-  at render scale 1, and at render scale 0.5 with other sizes, irregularities 0, 0.3 and 1, Black, Minimum and
-  Correlation, is the output of the code before #653 (`seexpr_test_segrain_v1.inc`, printed by
-  `SEEXPR_TEST_PRINT_SEGRAIN_V1=1 seexpr_test`), within 4 ulp.
+  pixel centre, it had). At PAR 2, at render scales 1 and 0.5, the width is in square pixels, x par / (rs w) (as
+  openfx-misc's Grain; the reference's Grain ignores the pixel aspect ratio), and a width or height of 0 gives no
+  grain in that channel (the Source's values; it was clamped to 0.001, a grain smaller than a pixel), also with
+  Correlation, where red keeps its grain mixed with the luminance of (red, 0, 0); a width of 1e-9 still renders as
+  0.001, and a seed of 1e15, which puts the noise coordinates past SeExpr's int lattice index, gives no grain and no
+  NaN ([#777](https://github.com/NatronGitHub/openfx-io/issues/777)). Apply Only Through Alpha (on by default) weights
+  the grain by the Source's alpha clamped to [0, 1] (0, 0.25, 1, 1.5, -0.5...), Invert Alpha by one minus it, Invert
+  Alpha alone changes nothing, the alpha passes through, and an RGB Source is opaque; without a Source (RGB output,
+  Black 0.1), there is no grain through the alpha and the grain from Black without it. With a Mask and Mix, the grain
+  weighted by the alpha is weighted again by Mix times the mask, clamped to [0, 1]. **SeGrain 1**'s output on an 8x4
+  image whose alpha varies, with its defaults at render scale 1, and at render scale 0.5 with other sizes,
+  irregularities 0, 0.3 and 1, Black, Minimum and Correlation, is the output of the code before #653
+  (`seexpr_test_segrain_v1.inc`, printed by `SEEXPR_TEST_PRINT_SEGRAIN_V1=1 seexpr_test`), within 4 ulp.
 
 It also passes when built with `-O3 -ffast-math` and with `-fsanitize=undefined,float-cast-overflow`.
 
@@ -2806,7 +2811,9 @@ statistics of the grain, never its pixels. The cases ([`nuke/grain_cases.py`](nu
 presets, a large grain, irregularities 0 and 2, Black, Minimum, and the alpha mask (Apply Only Through Alpha, without
 and with Invert Alpha, on an input whose alpha goes from -0.5 to 1.5 across the image). Each case renders flat grey
 720x576 images of a few brightness levels through SeGrain in openfx's hostDemo and through the reference host's Grain
-node, at four seeds on each side: the reference with the case's params, SeGrain with the values that
+node, at four seeds on each side (hostDemo's clips have PAL's pixel aspect ratio, 768/720, which SeGrain applies to
+the grain width and the reference's Grain ignores, so SeGrain's widths are multiplied by it): the reference with the
+case's params, SeGrain with the values that
 `tools/segrain_presets.py` fits to the reference's renders of those params (with SupportExt's grain fit,
 [`parity/grainfit.py`](../SupportExt/parity/grainfit.py); the same script fits SeGrain's presets).
 [`nuke/grain.py`](nuke/grain.py) takes the grain (the output minus the input) of each channel and level and compares

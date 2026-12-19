@@ -95,7 +95,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginDescriptionGrain \
     "\n" \
     "The grain of each channel is a fractal sum of two octaves of SeExpr's gradient noise, sampled at the pixel " \
-    "(x, y) on a plane of the 3-D noise: x and y are divided by the channel's size (width, height), the plane is " \
+    "(x, y) on a plane of the 3-D noise: x times the pixel aspect ratio and y are divided by the channel's size " \
+    "(width, height; a width or height of 0 gives no grain in that channel), the plane is " \
     "turned by 45 degrees times the irregularity about the x and y axes, and its depth is the frame plus the seed " \
     "times the channel number (1 to 3) plus half the irregularity (the frame is left out with Static Seed). The grain " \
     "is added as max(Minimum, v + noise * (v * Intensity + Black)), and, with Apply Only Through Alpha, weighted by " \
@@ -120,7 +121,9 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //              applied a permuted rotation, in the other order, at the pixel centres), the size is 2-D (width and
 //              height), the grain is masked by the Source's alpha (Apply Only Through Alpha, on by default), and the
 //              presets are fitted to the reference's renders on SeGrain's noise (tools/segrain_presets.py); projects
-//              of those development builds render differently
+//              of those development builds render differently. Also changed before any release (#777): the width
+//              is in square pixels (it counts the pixel aspect ratio, as openfx-misc's Grain), and a width or height
+//              of 0 gives no grain in that channel (it was clamped to 0.001, a grain smaller than a pixel)
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
 #define kPluginVersionMinorV1 0 // the minor version of version 1
@@ -148,7 +151,14 @@ static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first ma
 #define kParamPresetsHint "Presets for common types of film."
 #define kParamPresetsOptionOther "Other"
 
-#define kSizeMin 0.001 // minimum grain size
+#define kSizeMin 0.001 // minimum grain size (a size of 0 gives no grain in version 2)
+// The largest noise coordinate: SeExpr's noise converts the floor of each coordinate to an int, and its FBM's second
+// octave samples it at 2 p + 1234 (SeExpr 2.11, src/SeExpr/SeNoise.cpp:109-110 and :207-210), so outside
+// [-(2^30 + 617), 2^30 - 617.5) the lattice index would overflow. The grain is 0 where |p| >= 2^30 - 1234 (as
+// SupportExt's noise beyond kMaxCoord), a round margin that also takes it away where the old code was defined, in
+// [2^30 - 1234, 2^30 - 617.5) and (-(2^30 + 617), -(2^30 - 1234)] (about 600 and 1850 wide, near +-1.07e9), which
+// only a seed or a frame near 1e9 reaches (in both versions)
+#define kMaxNoiseCoord (1073741824. - 1234.)
 
 struct PresetStruct {
     // Size:
@@ -221,17 +231,17 @@ static const PresetStruct gPresets[NUMPRESETS] = {
 #define kParamSizeRed "grainSizeRed"
 #define kParamSizeRedLabel "Red"
 #define kParamSizeRedHint "Red grain size (in pixels)."
-#define kParamSizeRedHint2D "Red grain size, its width and height (in pixels)."
+#define kParamSizeRedHint2D "Red grain size, its width and height, in pixels at full resolution (canonical: the width counts the pixel aspect ratio). 0 gives no grain."
 
 #define kParamSizeGreen "grainSizeGreen"
 #define kParamSizeGreenLabel "Green"
 #define kParamSizeGreenHint "Green grain size (in pixels)."
-#define kParamSizeGreenHint2D "Green grain size, its width and height (in pixels)."
+#define kParamSizeGreenHint2D "Green grain size, its width and height, in pixels at full resolution (canonical: the width counts the pixel aspect ratio). 0 gives no grain."
 
 #define kParamSizeBlue "grainSizeBlue"
 #define kParamSizeBlueLabel "Blue"
 #define kParamSizeBlueHint "Blue grain size (in pixels)."
-#define kParamSizeBlueHint2D "Blue grain size, its width and height (in pixels)."
+#define kParamSizeBlueHint2D "Blue grain size, its width and height, in pixels at full resolution (canonical: the width counts the pixel aspect ratio). 0 gives no grain."
 
 #define kParamGroupIrregularity "grainIrregularity"
 #define kParamGroupIrregularityLabel "Irregularity"
@@ -325,6 +335,7 @@ protected:
     double _minimum[3];
     AlphaMaskEnum _alphaMask; // the weight of the grain
     bool _pixelCentres; // sample the noise at the pixel centres (version 1), else at the pixel (x, y)
+    bool _noGrain[3]; // a width or height of 0 (version 2): no grain in that channel
     Matrix3x3 _invtransform[3];
 
 public:
@@ -343,6 +354,7 @@ public:
         , _colorCorr(0.)
         , _alphaMask(AlphaMaskEnum::eAlphaMaskNone)
         , _pixelCentres(false)
+        , _noGrain{ false, false, false }
     {
     }
 
@@ -368,6 +380,11 @@ public:
     // were measured on its renders (tests/nuke/grain_probe.py): moving zoffset by one lattice period (16) along the
     // z axis of Rx(-a) Ry(-a) shifts its image by whole pixels (correlation 1, about 0 for the other orders), and at
     // irregularity 0, size 4 and an integer zoffset, its grain is 0 at the pixels (4i, 4j), the lattice points.
+    // In version 2, the width is in square pixels (par is the output's pixel aspect ratio), as openfx-misc's Grain;
+    // the reference's Grain ignores the pixel aspect ratio (its renders at PAR 1 and 768/720 are identical,
+    // tests/nuke/grain.py), and so does version 1. In version 2, a width or height of 0 gives no grain in that
+    // channel, as the reference's Grain (measured by openfx-misc's Grain parity case "green size 0"); version 1
+    // clamps it to kSizeMin, as both versions clamp the other sizes.
     void setValues(double mix,
                    double seed,
                    bool staticSeed,
@@ -378,6 +395,7 @@ public:
                    const double black[3],
                    const double minimum[3],
                    AlphaMaskEnum alphaMask,
+                   double par,
                    GrainVersionEnum version)
     {
         const bool legacy = (version == GrainVersionEnum::eGrainVersion1);
@@ -394,8 +412,14 @@ public:
 
             // the y axis is scaled by the y render scale (it was the x render scale)
             const double z = (staticSeed ? 0. : _time) + (1 + c) * seed + irregularity[c] / 2.;
-            Matrix3x3 sizeMat(1. / _renderScale.x / (std::max)(size[c][0], kSizeMin), 0., 0.,
-                              0., 1. / _renderScale.y / (std::max)(size[c][1], kSizeMin), 0.,
+            // version 2: no grain for a width or height of 0 (or NaN, from the host), and the width in square
+            // pixels, par / (rs.x width); both versions clamp the other sizes to kSizeMin
+            _noGrain[c] = !legacy && ((size[c][0] == 0.) || (size[c][1] == 0.) || OFX::IsNaN(size[c][0]) || OFX::IsNaN(size[c][1]));
+            const double parX = legacy ? 1. : Coords::parOrOne(par);
+            const double sx = _noGrain[c] ? 0. : parX / _renderScale.x / (std::max)(size[c][0], kSizeMin);
+            const double sy = _noGrain[c] ? 0. : 1. / _renderScale.y / (std::max)(size[c][1], kSizeMin);
+            Matrix3x3 sizeMat(sx, 0., 0.,
+                              0., sy, 0.,
                               0., 0., z); // (noisePlane() ignores the last row, and takes z on its own)
             if (legacy) {
                 double rads = irregularity[c] * 45. * OFXS_PI / 180.;
@@ -456,8 +480,17 @@ public:
 
                 double result[3];
                 for (int c = 0; c < 3; ++c) {
+                    if (_noGrain[c]) {
+                        result[c] = 0.;
+                        continue;
+                    }
                     Point3D pc = _invtransform[c] * p;
                     double args[3] = { pc.x, pc.y, pc.z };
+                    if (!(std::fabs(args[0]) < kMaxNoiseCoord) || !(std::fabs(args[1]) < kMaxNoiseCoord) ||
+                        !(std::fabs(args[2]) < kMaxNoiseCoord)) {
+                        result[c] = 0.; // (also for NaN)
+                        continue;
+                    }
                     // process the pixel (the actual computation goes here)
                     // double fbm(int n, const SeVec3d* args) in SeExprBuiltins.cpp
                     SeExpr2::FBM<3, 1, false>(args, &result[c], octaves, lacunarity, gain);
@@ -468,7 +501,8 @@ public:
                     double l = 0.2126 * result[0] + 0.7152 * result[1] + 0.0722 * result[2]; // Rec709 color math
                     // double l = (result[0] + result[1] + result[2])/3; // average color math
                     for (int c = 0; c < 3; ++c) {
-                        result[c] = result[c] * (1. - _colorCorr) + l * _colorCorr;
+                        // (a channel without grain stays without grain)
+                        result[c] = _noGrain[c] ? 0. : result[c] * (1. - _colorCorr) + l * _colorCorr;
                     }
                 }
                 // the weight of the grain: the Source's alpha, clamped to [0, 1] (an image without alpha is opaque, a
@@ -697,7 +731,7 @@ SeGrainPlugin::setupAndProcess(SeGrainProcessorBase& processor,
     }
 
     processor.setValues(mix, seed, staticSeed, size, irregularity, intensity, colorCorr, black, minimum, alphaMask,
-                        _legacy ? GrainVersionEnum::eGrainVersion1 : GrainVersionEnum::eGrainVersion2);
+                        _dstClip->getPixelAspectRatio(), _legacy ? GrainVersionEnum::eGrainVersion1 : GrainVersionEnum::eGrainVersion2);
     processor.process();
 } // SeGrainPlugin::setupAndProcess
 
