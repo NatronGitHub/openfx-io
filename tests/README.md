@@ -174,6 +174,12 @@ test-ocio-plugin-base # the OCIO plug-ins' shared render and messages (tests/v1.
 test-ocio-named-transform # OCIONamedTransform (tests/ocio_nt): menu, renders, name lookup, errors, context, mask/mix/premult, alpha kept bit for bit, config changes and loaded projects
 test-ocio-named-transform-not-natron # the same in a host that is not Natron, without cascading menus
 test-ocio-named-transform-builtin # OCIONamedTransform with a built-in OCIO config (OpenColorIO 2.4 and later, else skipped)
+test-ocio-default-a # a new OCIOColorSpace, OCIOLookTransform or OCIODisplay (tests/ocio_default/a.ocio, scene_linear and reference differ): version 2 takes scene_linear, as the reference host, version 1 reference; no declared default, so always saved (#720)
+test-ocio-default-b # the same with b.ocio, without the role reference: version 2 renders at its defaults; version 1 keeps the name reference
+test-ocio-default-b-not-natron # the same with b.ocio, in a host that is not Natron
+test-ocio-default-c1 # the same with c1.ocio, without scene_linear: version 2 takes the config's default role
+test-ocio-default-c2 # the same with c2.ocio, without scene_linear, reference or default: version 2 takes the first colorspace
+test-ocio-default-builtin # the same with OCIO's built-in cg config, without the role reference (OpenColorIO 2.4 and later, else skipped)
 test-ocio-static-params # the OCIO colorspace params and the like don't animate: descriptors, keys of an old project, menus, Swap (#544)
 test-runscript # RunScript: stderr line splitting (all systems); on MS Windows, quoting, program/batch/shebang launch, abort, a sorted environment block, WSL's bash.exe skipped or rejected, also through an alias of the system directory, which a Unix-style name skips in the PATH too, stderr that is not UTF-8 read in the OEM code page, the private directory removed with what the script wrote in it (not a junction's target), stale private directories of dead processes removed (only those), and the Windows PowerShell 5.1 option allowlist checked with the real powershell.exe (#131); on POSIX, an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), InstanceChanged and getRegionsOfInterest at scales 0.75 and 0.5 succeed (#194), and a script that can only be written in part (RLIMIT_FSIZE of 64 bytes) fails the render instead of running
 test-oiio-threads # OIIO's thread pool is stopped by the last OIIO instance's destruction and the last OIIO plug-in's unload
@@ -1418,6 +1424,30 @@ The test also checks the host's own OpenGL setup before each render (so that its
 plug-in), that the OpenGL render frees the textures it loads, and that it leaves no OpenGL error. It runs on macOS
 and on Linux where CMake finds `OpenGL::EGL` (CI's Linux job checks that it is registered), not on MS Windows, whose
 CI runners have no OpenGL 2 driver.
+
+### 1d8. `test-ocio-default-*` — the colorspaces of a new OCIO node (#720)
+
+`ocio_default_test.cpp` creates OCIOColorSpace, OCIOLookTransform and OCIODisplay, versions 1 and 2, in a
+Natron-like host (or, `-not-natron`, another host), with the hand-written configs of [`ocio_default/`](ocio_default),
+whose colorspaces are First, SceneLin, RefLin and Raw, or OCIO's built-in cg config. The reference host's OCIO nodes
+default their colorspaces to the role `scene_linear` with every config, and fail when the config doesn't have it
+(black-box runs of its OCIOColorSpace, OCIOLookTransform, OCIODisplay, OCIOCDLTransform and OCIOFileTransform,
+2026-12-19, with the configs natron, its cg config v3.0.0 and nuke-default, and with configs without `scene_linear`). It
+checks:
+- version 2: the colorspace params, and OCIODisplay's Display and View, have no declared default, so that their names,
+  which depend on the config, are always saved; a new instance gets `scene_linear` (`a.ocio`, where it differs from
+  `reference`; `b.ocio` and the built-in config, which have no `reference`), else the config's `default` role
+  (`c1.ocio`: Raw), else its first colorspace (`c2.ocio`: First), the config's default display, and the display's
+  default view for the Input Colorspace (`a.ocio` has a viewing rule that makes it differ from the display's own); it
+  renders; a reset of a param to its empty default, by the user or by a plug-in (`kOfxChangePluginEdited`), sets the
+  same value again, and a reset of a colorspace menu gives the same colorspace;
+- version 1, which Natron 2.5.0 shipped: an instance whose params are not set (a new one, or a 2.5.0 project, which
+  didn't save a param left at its default) gets the role `reference`, the declared default of 2.5.0 with a config
+  that has that role (with one that lacks it, 2.5.0's was the unresolved role name `scene_linear` or `default`, and
+  the unresolved name `reference` is kept), the config's default display and the display's own default view;
+- in both versions, saved values stay.
+
+`test-ocio-default-builtin` needs OpenColorIO 2.4 (else exit status 77, a ctest skip).
 
 ### 1e. `test-ocio-static-params` — the OCIO colorspace params don't animate (#544)
 
@@ -3028,6 +3058,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ocio_gl_render_test.cpp`   | The OCIO plug-ins' OpenGL render compared with their CPU render, in an offscreen OpenGL context, with an OpenGL render suite that loads float textures (`test-ocio-gl-render-glctx`, #753). |
 | `offscreen_gl_context.h`, `offscreen_gl_context.cpp` | The offscreen OpenGL context of the tests that draw: CGL's software renderer on macOS, EGL on Mesa's llvmpipe elsewhere (`test-ofx14-overlays-glctx`, `test-ofx14-full-overlays-glctx`, `test-ocio-gl-render-glctx`). |
 | `ocio_plugin_base_test.cpp` | The OCIO plug-ins' shared render and messages: the alpha of versions 1 and 2 (#723), a config error kept after a param change (#728) (`test-ocio-plugin-base`). |
+| `ocio_default_test.cpp`, `ocio_default/` | The colorspaces, display and view of a new OCIO node, versions 1 and 2, with configs with and without the roles `scene_linear`, `reference` and `default` (`test-ocio-default-*`, #720). |
 | `v2-monitor.ocio`           | OpenColorIO 2 config with `v2.ocio`'s display, monitor, but not its view Film (`test-ocio-v2-not-natron`). |
 | `v1.ocio`, `skew.spimtx`    | OpenColorIO version 1 config whose transforms are a cross-channel matrix, and the same matrix as a file (`test-ocio-plugin-base`). |
 | `ocio_static_params_test.cpp` | The OCIO colorspace params and the like don't animate (#544): descriptors, keys of an old project, menus, Swap Colorspaces, with a Natron-like param suite (`test-ocio-static-params`). |

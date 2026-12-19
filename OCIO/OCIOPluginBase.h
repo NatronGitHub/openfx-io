@@ -49,6 +49,22 @@ ocioAlphaFromMajor(unsigned int major,
     return (major >= firstKeptMajor) ? OCIOAlphaEnum::eAlphaKept : OCIOAlphaEnum::eAlphaProcessed;
 }
 
+// The colorspace that a new instance whose major version is major gives its colorspace params (#720), for a plug-in
+// whose first major version that defaults to the role scene_linear is firstSceneLinearMajor: from that major on, the
+// role scene_linear, as the reference host's OCIO nodes (black-box runs with configs with and without the roles
+// reference and scene_linear, 2026-12-19), or the config's default role, else its first colorspace, if the config has
+// no scene_linear (where the reference host's node fails); before it, the role reference, the declared default of the
+// version that Natron 2.5.0 shipped, so that its projects, which didn't save a colorspace left at that default, load as
+// before with a config that has that role. (With a config without it, 2.5.0's default was another unresolved role
+// name, scene_linear or default, the first role of canonicalizeColorSpace() that the config lacks; the name reference
+// is kept, unresolved too, as before this version.)
+inline OCIONewColorspace
+ocioNewColorspaceFromMajor(unsigned int major,
+                           unsigned int firstSceneLinearMajor)
+{
+    return (major >= firstSceneLinearMajor) ? OCIONewColorspace { "scene_linear", true } : OCIONewColorspace { "reference", false };
+}
+
 // The sentence that the description of a version with eAlphaKept ends with
 #define kOCIOPluginDescriptionAlphaKept "\n\nThe alpha channel is left unchanged: the transform sees an alpha of 1."
 

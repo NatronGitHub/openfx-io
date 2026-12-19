@@ -73,6 +73,8 @@ using std::string;
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 #define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
 static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
+#define kPluginVersionMajorSceneLinear 2 // the first major version whose colorspaces default to scene_linear (ocioNewColorspaceFromMajor)
+static_assert(kPluginVersionMajorSceneLinear <= kPluginVersionMajor, "the first major version that defaults to scene_linear must exist");
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -143,7 +145,7 @@ buildLookChoiceMenu(OCIO::ConstConfigRcPtr config,
 class OCIOLookTransformPlugin
     : public OCIOPluginBase {
 public:
-    OCIOLookTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha);
+    OCIOLookTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha, OCIONewColorspace newColorspace);
 
     virtual ~OCIOLookTransformPlugin();
 
@@ -199,7 +201,8 @@ private:
 
 OCIOLookTransformPlugin::OCIOLookTransformPlugin(OfxImageEffectHandle handle,
                                                  MaskClampEnum maskClamp,
-                                                 OCIOAlphaEnum alpha)
+                                                 OCIOAlphaEnum alpha,
+                                                 OCIONewColorspace newColorspace)
     : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha)
     , _lookChoice(NULL)
     , _lookAppend(NULL)
@@ -230,7 +233,7 @@ OCIOLookTransformPlugin::OCIOLookTransformPlugin(OfxImageEffectHandle handle,
     // assigned only once constructed: its constructor sets the colorspace menus, and a host may send instanceChanged
     // for them during kOfxActionCreateInstance (#549), which changedParam() ignores while _ocio is NULL (not last: the
     // code below uses it)
-    _ocio.reset(new GenericOCIO(this));
+    _ocio.reset(new GenericOCIO(this, OCIOColorspaceMenu::colorspaces, newColorspace));
 
     AutoSetAndRestoreThreadLocale locale;
     OCIO::ConstConfigRcPtr config = _ocio->getConfig();
@@ -476,7 +479,9 @@ OCIOLookTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
     // make some pages and to things in
     PageParamDescriptor* page = desc.definePageParam("Controls");
     // insert OCIO parameters
-    GenericOCIO::describeInContextInput(desc, context, page, OCIO::ROLE_REFERENCE);
+    // (no default: the colorspaces of a new instance, ocioNewColorspaceFromMajor(), are always saved, #720)
+    const OCIONewColorspace newColorspace = ocioNewColorspaceFromMajor(majorVersion, kPluginVersionMajorSceneLinear);
+    GenericOCIO::describeInContextInput(desc, context, page, NULL, kOCIOParamInputSpaceLabel, OCIOColorspaceMenu::colorspaces, newColorspace);
     AutoSetAndRestoreThreadLocale locale;
     OCIO::ConstConfigRcPtr config = OCIO::GetCurrentConfig();
     {
@@ -538,7 +543,7 @@ OCIOLookTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
             page->addChild(*param);
         }
     }
-    GenericOCIO::describeInContextOutput(desc, context, page, OCIO::ROLE_REFERENCE);
+    GenericOCIO::describeInContextOutput(desc, context, page, NULL, kOCIOParamOutputSpaceLabel, OCIOColorspaceMenu::colorspaces, newColorspace);
     GenericOCIO::describeInContextContext(desc, context, page);
     {
         PushButtonParamDescriptor* param = desc.definePushButtonParam(kOCIOHelpLooksButton);
@@ -565,7 +570,8 @@ OCIOLookTransformPluginFactory<majorVersion>::createInstance(OfxImageEffectHandl
                                                              ContextEnum /*context*/)
 {
     return new OCIOLookTransformPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
-                                       ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept));
+                                       ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept),
+                                       ocioNewColorspaceFromMajor(this->getMajorVersion(), kPluginVersionMajorSceneLinear));
 }
 
 static OCIOLookTransformPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);

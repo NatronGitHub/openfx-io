@@ -166,6 +166,15 @@ enum class OCIOColorspaceMenu {
     withNamedTransforms,
 };
 
+// The colorspace that a GenericOCIO gives its empty colorspace params (#720). The OCIO plug-ins declare these params
+// without a default (describeInContextInput() and describeInContextOutput() with a NULL default), so that the name,
+// which depends on the config, is always saved (a host saves a param only if it differs from its default): a new
+// instance, a param reset to its (empty) default, and a param still empty when a config loads get this colorspace.
+struct OCIONewColorspace {
+    const char* name = nullptr; //< a role or a colorspace; NULL: the params have a declared default (readers, writers)
+    bool fallback = false; //< if the config has no name: its default role, else its first colorspace; else name, kept
+};
+
 #if defined(OFX_IO_USING_OCIO) && defined(OFX_OCIO_CHOICE)
 struct OCIOMenuEntries; // (GenericOCIO.cpp)
 #endif
@@ -174,7 +183,8 @@ class GenericOCIO {
     friend class OCIOProcessor;
 
 public:
-    explicit GenericOCIO(OFX::ImageEffect* parent, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);
+    explicit GenericOCIO(OFX::ImageEffect* parent, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces,
+                         OCIONewColorspace newColorspace = {});
     bool isIdentity(double time) const;
 
 #if defined(OFX_IO_USING_OCIO) && defined(OFX_SUPPORTS_OPENGLRENDER)
@@ -268,8 +278,10 @@ public:
     std::string configFileError() const;
 
     // Each of the following functions re-reads the OCIO config: Not optimal but more clear.
-    static void describeInContextInput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* inputSpaceNameDefault, const char* inputSpaceLabel = kOCIOParamInputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);
-    static void describeInContextOutput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* outputSpaceNameDefault, const char* outputSpaceLabel = kOCIOParamOutputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);
+    // A NULL inputSpaceNameDefault or outputSpaceNameDefault: the colorspace param has no default, and newColorspace,
+    // that of the instances (OCIONewColorspace), gives the default entry of its menu (a reset of the menu then sets it).
+    static void describeInContextInput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* inputSpaceNameDefault, const char* inputSpaceLabel = kOCIOParamInputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces, OCIONewColorspace newColorspace = {});
+    static void describeInContextOutput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* outputSpaceNameDefault, const char* outputSpaceLabel = kOCIOParamOutputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces, OCIONewColorspace newColorspace = {});
     static void describeInContextContext(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page);
 
     // update the choice menus (and their state) from the string params, at time
@@ -343,6 +355,8 @@ private:
     };
     // canonicalize the colorspace string param of a side that changed at time, or reset it to a valid colorspace
     void fixColorspaceAtTime(Side& side, double time, FixColorspace what);
+    // give the empty colorspace string params the colorspace of _newColorspace (if it has one)
+    void fillEmptyColorspaces(double time);
     // the side of a colorspace param (its string param or its menu), or NULL
     Side* sideOfParam(const std::string& paramName, bool* isChoice);
     // update the state and value of the menu of a side from its string param
@@ -384,6 +398,7 @@ private:
     std::function<bool(double time)> _outputForcedToACES2065_1; //< see setOutputForcedToACES2065_1()
 #ifdef OFX_IO_USING_OCIO
     const OCIOColorspaceMenu _menu; //< the entries of the colorspace menus
+    const OCIONewColorspace _newColorspace; //< the colorspace of the empty colorspace params
     bool _settingColorspaces; //< see SettingColorspaces
     std::string _ocioConfigFileName;
     OFX::StringParam* _ocioConfigFile; //< filepath of the OCIO config file

@@ -285,8 +285,8 @@ testDisplay(const OCIO::ConstConfigRcPtr& config,
     if (!in.created) {
         return;
     }
-    // (the defaults: the default display and view, and the input colorspace "reference", whose canonical name is the
-    // role scene_linear: the colorspace "linear", with the encoding scene-linear)
+    // (the defaults: the default display and view, and the input colorspace, the role scene_linear: the colorspace
+    // "linear", with the encoding scene-linear)
     check(stringValue(in.ctx, kInputSpace) == "scene_linear", "OCIODisplay: the default Input Colorspace is scene_linear (%s)", stringValue(in.ctx, kInputSpace).c_str());
     const std::vector<std::string> displays { "monitor", "projector", "studio" };
     check(options(in.ctx, kDisplayChoice) == displays, "OCIODisplay: the Display menu is %s", join(options(in.ctx, kDisplayChoice)).c_str());
