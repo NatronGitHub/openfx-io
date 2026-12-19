@@ -434,6 +434,37 @@ planeLabel(const string& plane,
     return MultiPlane::ImagePlaneDesc::mapOFXPlaneStringToPlane(plane).getPlaneLabel();
 }
 
+// The index of the alpha channel of an RGBA pixel
+constexpr int kRGBAAlphaIndex = 3;
+
+// The channels that copyInputToOutput() copies from an input of components src (srcCount channels) to an output of
+// other components dst (dstCount channels), as Natron converts them (Image::convertToFormat(), Engine/ImageConvert.cpp
+// on RB-2.6, with alpha to colour black): alpha to alpha, colour (or XY) to colour. RGBA in Alpha copies its alpha, RGB
+// or XY in Alpha nothing (0); Alpha in RGBA copies to its alpha, in RGB or XY nothing (colour 0); otherwise the colour
+// channels of both (the counts differ, so at most 3: alpha is never copied there).
+struct ChannelCopy
+{
+    int srcStart;
+    int dstStart;
+    int count;
+};
+
+static ChannelCopy
+channelCopy(PixelComponentEnum src,
+            int srcCount,
+            PixelComponentEnum dst,
+            int dstCount)
+{
+    if (dst == ePixelComponentAlpha) {
+        return (src == ePixelComponentRGBA) ? ChannelCopy { kRGBAAlphaIndex, 0, 1 } : ChannelCopy { 0, 0, 0 };
+    }
+    if (src == ePixelComponentAlpha) {
+        return (dst == ePixelComponentRGBA) ? ChannelCopy { 0, kRGBAAlphaIndex, 1 } : ChannelCopy { 0, 0, 0 };
+    }
+
+    return ChannelCopy { 0, 0, (std::min)(srcCount, dstCount) };
+}
+
 bool
 GenericWriterPlugin::copyInputToOutput(const Image* srcImg,
                                        const string& plane,
@@ -483,38 +514,39 @@ GenericWriterPlugin::copyInputToOutput(const Image* srcImg,
         int dstRowBytes = 0;
 
         getImageData(dstImg.get(), &dstPixelData, &dstBounds, &dstPixelComponents, &dstBitDepth, &dstRowBytes);
-        // Be careful: src may have more components than dst (eg dst is RGB, src is RGBA).
-        // In this case, only copy the first components (thus the std::min), except for an Alpha source in an RGBA
-        // output, which goes to its alpha channel.
-        // The copy covers only the part of the render window in the input image, and only the channels of both: the
-        // rest of the output is black (it would otherwise keep the host's buffer), and an RGB source in an RGBA
-        // output is opaque, as a host converts RGB to RGBA (Natron: Engine/ImageConvert.cpp).
+        // The colour plane of the output has other components than that of the input: a host keeps its own output
+        // components, since a plug-in can't remap them outside the general context (ofxClipPreferences.rst, "nor can
+        // the output"). They are converted as the host converts components (channelCopy()); the channels that the
+        // input lacks are 0, an RGB or XY input in an RGBA output is opaque, and the output out of the input image is
+        // black (it would otherwise keep the host's buffer).
         fillBlack(*this, renderWindow, renderScale, dstImg.get());
-        const bool alphaToRGBA = (srcMappedComponents == ePixelComponentAlpha) && (dstMappedComponents == ePixelComponentRGBA);
-        const int nComps = alphaToRGBA ? 1 : (std::min)(srcMappedComponentsCount, dstMappedComponentsCount);
-        const int dstStartIndex = alphaToRGBA ? 3 : 0;
-
-        assert(dstStartIndex + nComps <= dstMappedComponentsCount);
-        interleavePixelBuffers(renderWindowClipped, renderScale,
-                               srcPixelData,
-                               srcBounds,
-                               srcPixelComponents,
-                               srcMappedComponentsCount,
-                               0, // srcNCompsStartIndex
-                               nComps, // desiredSrcNComps
-                               srcBitDepth,
-                               srcRowBytes,
-                               dstBounds,
-                               dstPixelComponents,
-                               dstStartIndex, // dstPixelComponentStartIndex
-                               dstMappedComponentsCount,
-                               dstRowBytes,
-                               dstPixelData);
-        if ((srcMappedComponents == ePixelComponentRGB) && (dstMappedComponents == ePixelComponentRGBA) && (dstBitDepth == eBitDepthFloat)) {
+        const ChannelCopy channels = channelCopy(srcMappedComponents, srcMappedComponentsCount, dstMappedComponents, dstMappedComponentsCount);
+        if (channels.count > 0) {
+            assert(channels.srcStart + channels.count <= srcMappedComponentsCount);
+            assert(channels.dstStart + channels.count <= dstMappedComponentsCount);
+            interleavePixelBuffers(renderWindowClipped, renderScale,
+                                   srcPixelData,
+                                   srcBounds,
+                                   srcPixelComponents,
+                                   srcMappedComponentsCount,
+                                   channels.srcStart, // srcNCompsStartIndex
+                                   channels.count, // desiredSrcNComps
+                                   srcBitDepth,
+                                   srcRowBytes,
+                                   dstBounds,
+                                   dstPixelComponents,
+                                   channels.dstStart, // dstPixelComponentStartIndex
+                                   dstMappedComponentsCount,
+                                   dstRowBytes,
+                                   dstPixelData);
+        }
+        const bool opaqueInRGBA = ((srcMappedComponents == ePixelComponentRGB) || (srcMappedComponents == ePixelComponentXY)) &&
+                                  (dstMappedComponents == ePixelComponentRGBA);
+        if (opaqueInRGBA && (dstBitDepth == eBitDepthFloat)) {
             for (int y = renderWindowClipped.y1; y < renderWindowClipped.y2; ++y) {
                 float* dstPix = reinterpret_cast<float*>(static_cast<char*>(dstPixelData) + (std::ptrdiff_t)(y - dstBounds.y1) * dstRowBytes) + (std::size_t)(renderWindowClipped.x1 - dstBounds.x1) * 4;
                 for (int x = renderWindowClipped.x1; x < renderWindowClipped.x2; ++x, dstPix += 4) {
-                    dstPix[3] = 1.f;
+                    dstPix[kRGBAAlphaIndex] = 1.f;
                 }
             }
         }
@@ -630,41 +662,6 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
 
         *tmpMemPtr = (float*)srcPixelData;
         *rowBytes = srcRowBytes;
-
-        // copy to dstImg if necessary
-        if ((renderRequestedView == view) && _outputClip && _outputClip->isConnected()) {
-            std::unique_ptr<Image> dstImg(_outputClip->fetchImagePlane(time, renderRequestedView, plane.c_str()));
-            if (!dstImg.get()) {
-                if (abort()) {
-                    // no data: the callers write nothing when aborted (they check abort() before encoding)
-                    *tmpMemPtr = 0;
-
-                    return;
-                }
-                persistentErrorAndThrow(*this, "Output image could not be fetched");
-            }
-            /*
-            // the following will break on Resolve, Fusion, and maybe others
-            if ( (dstImg->getRenderScale().x != renderScale.x) ||
-                 ( dstImg->getRenderScale().y != renderScale.y) ||
-                 ( dstImg->getField() != fieldToRender) ) {
-                persistentErrorAndThrow(*this, "OFX Host gave image with wrong scale or field properties");
-            }
-            */
-            if (dstImg->getPixelComponents() != pixelComponents) {
-                persistentErrorAndThrow(*this, "OFX Host gave image with wrong components");
-            }
-
-            // copy the source image (the writer is a no-op)
-            copyPixelData(renderWindow, renderScale,
-                          srcPixelData,
-                          renderWindow,
-                          pixelComponents /* could also be srcMappedComponents */,
-                          srcMappedComponentsCount,
-                          bitDepth,
-                          srcRowBytes,
-                          dstImg.get());
-        }
     } else {
         // generic case: some conversions are needed.
 
@@ -778,18 +775,19 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                 }
             } // if (isOCIOIdentity) {
         } // if (overlaps)
-        // copy the source image to the output image (the writer is a no-op): black if the render window does not
-        // intersect it, as the temporary buffer (zeroed above)
-        if ((renderRequestedView == view) && !copyInputToOutput(srcImg, plane, view, time, renderWindow, renderScale)) {
-            // no data: the callers write nothing when aborted (they check abort() before encoding)
-            *tmpMemPtr = 0;
-
-            return;
-        }
         // From now on, the data is the temporary buffer, which covers the render window,
         // and it still has to go through packing below (even if nothing was copied).
         *bounds = renderWindow;
     } // if (renderWindowIsBounds && srcRowsPacked && !forceOpaqueAlpha && isOCIOIdentity && (noPremult || userPremult == pluginExpectedPremult))
+
+    // copy the source image to the output image (the writer is a no-op), converted if their components differ: black
+    // if the render window does not intersect it
+    if ((renderRequestedView == view) && !copyInputToOutput(srcImg, plane, view, time, renderWindow, renderScale)) {
+        // no data: the callers write nothing when aborted (they check abort() before encoding)
+        *tmpMemPtr = 0;
+
+        return;
+    }
 
     // Pack unless the selected channels are exactly the source channels, in order: a contiguous selection
     // that does not start at the first channel (e.g. G,B,A of an RGB source) must be packed too (#90).
