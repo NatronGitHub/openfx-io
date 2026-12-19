@@ -63,11 +63,10 @@ CHECKS = {"histogram": ("mean", "intensity", "shape"),
           "spectrum": ("size", "spectrum")}
 STATISTICS = CHECKS["histogram"] + CHECKS["spectrum"]
 # grainstats.compare()'s tolerances in measure(): no floor and twice the
-# sampling spread, the largest difference between two seeds of one side.
-# measure() uses compare() only for its differences, and reads the spread
-# back from its bound, bound / standard_errors, which holds only with the
-# floors 0; the tests' verdicts compare the differences with the cases'
-# tolerances (grain_cases.py), not with compare()'s bound.
+# sampling spread, the largest difference between two seeds of one side
+# (grainstats.sample_spread()). measure() uses compare() only for its
+# differences; the tests' verdicts compare them with the cases' tolerances
+# (grain_cases.py), not with compare()'s bound.
 SPREAD = grainstats.SPREAD_TOLERANCES._replace(
     floors=dict.fromkeys(grainstats.STATISTICS, 0.), standard_errors=2.)
 
@@ -340,8 +339,8 @@ def measure(stats, check):
 
     Each channel and level compares the seed s of the reference with the
     seed s of SeGrain (grainstats.compare(), paired, with SPREAD), one pair
-    at a time for the worst difference and its seed, all the seeds at once
-    for the spread.
+    at a time, for the worst difference and its seed; the spread is
+    grainstats.sample_spread() of all the seeds of both sides.
 
     Args:
         stats: run_case()'s statistics of the case.
@@ -376,12 +375,9 @@ def measure(stats, check):
                                     "%s at level %g, seed %g"
                                     % (c, level, seed))
             # all the seeds, for the spread
-            for result in grainstats.compare(ref, ofx, SPREAD, CHECKS[check],
-                                             paired=True):
-                k = result.statistic
-                if k in spread:
-                    spread[k] = max(spread[k],
-                                    result.bound / SPREAD.standard_errors)
+            for k in CHECKS[check]:
+                spread[k] = max(spread[k],
+                                grainstats.sample_spread((ref, ofx), k))
     return worst, spread
 
 
