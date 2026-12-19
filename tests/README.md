@@ -163,6 +163,7 @@ test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs); a 
 test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getFrameBoundsAndMipmapLevel() hooks (#96, #163, #232, #73); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568)
 test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457); the mask weight clamped in version 2, not in version 1
 test-ocio-cdl-gl # the same in a host with OpenGL render: the OpenGL render support follows Mix and the Mask
+test-ocio-gl-render-glctx # the OCIO plug-ins' OpenGL render, in an offscreen OpenGL context, matches their CPU render: OCIOFileTransform's alpha-kept and alpha-processed shaders on a matrix that changes alpha, OCIOCDLTransform (a changed grade, bounds off the origin) and OCIOFileTransform (1D and 3D LUTs) (#753; macOS, and Linux with OpenGL::EGL)
 test-ocio-filetransform # OCIOFileTransform's CCC Id param, with AddressSanitizer
 test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402); the mask clamp of each masked OCIO plug-in, in both versions
 test-ocio-processor-cache-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
@@ -1381,6 +1382,36 @@ leaves alpha alone). The input is 6x1, with the alphas 0.7 (on a pixel whose R i
   the Help button, a param change that doesn't render, no longer clears; once the config file loads again, the
   message is gone. OCIOCDLTransform and OCIOFileTransform use the current config, which always loads.
 
+### 1d7. `test-ocio-gl-render-glctx` — the OCIO plug-ins' OpenGL render (#753)
+
+`ocio_gl_render_test.cpp` renders with OpenGL, as Natron does, through the code that no other test reaches:
+`OCIOPluginBase::renderGPU()`, `GenericOCIO::applyGL()` (`IOSupport/GenericOCIOOpenGL.cpp`, its fragment shader) and
+OCIO's shader and LUT texture builder (`IOSupport/glsl.cpp`). It gives `ofx_test_host.h` (with `OFX14_GL=1`) an
+OpenGL render suite that loads the input clip into a float texture, and binds a framebuffer object whose float
+texture is the output, with a viewport and an orthographic projection in pixels, in the offscreen OpenGL context of
+`offscreen_gl_context.h` (the software renderers of the `-glctx` tests of section 1f3: CGL's on macOS, Mesa's llvmpipe
+through EGL on Linux). The instance gets its context data from `kOfxActionOpenGLContextAttached`, as in Natron.
+
+Each case renders a 16x8 premultiplied RGBA float image, with values from -0.25 to 1.5 and alphas from 0 to 1, on the
+CPU and with OpenGL; every component must agree within the case's tolerance, relative above 1 (rounding, not bit for
+bit: 2e-5 for the CDL and 3e-7 for the others, just above the differences measured with both renderers; CI's macOS
+runner's renderer was not measured, and its results are informative). The cases:
+
+* OCIOFileTransform version 2 (the shader that keeps the source's alpha: OCIO sees an alpha of 1) and version 1 (the
+  shader that hands alpha to OCIO), with a 4x4 matrix in an Autodesk CTF file that reads and writes alpha, written by
+  the test: the two versions' CPU renders must differ, in R and in alpha, and each OpenGL render must match its own
+  version's, so that a `keepAlpha` that is inverted or constant fails;
+* OCIOCDLTransform version 2 and version 1, then version 2 after a change of the grade, with the same context data
+  (the cached shader must be rebuilt), and version 2 with the images and the render window at (-3, 5)-(13, 13): the
+  host's projection is the render window's, as in Natron, and the plug-in draws its quad at the source's bounds;
+* OCIOFileTransform version 2 with a 1D LUT (`.spi1d`) and a 3D LUT (`.spi3d`), written by the test, which the shader
+  reads from OCIO's textures.
+
+The test also checks the host's own OpenGL setup before each render (so that its errors aren't blamed on the
+plug-in), that the OpenGL render frees the textures it loads, and that it leaves no OpenGL error. It runs on macOS
+and on Linux where CMake finds `OpenGL::EGL` (CI's Linux job checks that it is registered), not on MS Windows, whose
+CI runners have no OpenGL 2 driver.
+
 ### 1e. `test-ocio-static-params` — the OCIO colorspace params don't animate (#544)
 
 `ocio_static_params_test.cpp` drives `OCIOColorSpace`, `OCIODisplay`, `OCIOLookTransform`, `OCIONamedTransform`,
@@ -1637,7 +1668,7 @@ overlays (and, on macOS and Linux, twice with an OpenGL context), and twice more
   framebuffer object, as openfx's `DrawContextOpenGLTest.cpp`; on Linux
   ([#575](https://github.com/NatronGitHub/openfx-io/issues/575)), EGL on Mesa's llvmpipe (`LIBGL_ALWAYS_SOFTWARE=1`)
   with a pbuffer, on Mesa's surfaceless platform (no display server). The Linux tests are added only if CMake finds
-  `OpenGL::EGL` (Ubuntu: `libegl-dev`, `libegl-mesa0` and `libgl1-mesa-dri`, as CI's Linux job installs); MS Windows has none.
+  `OpenGL::EGL` (Ubuntu: `libegl-dev`, `libopengl-dev`, `libegl-mesa0` and `libgl1-mesa-dri`, as CI's Linux job installs); MS Windows has none.
   Without that context, a V1 draw must succeed and make no DrawSuite call. It draws nothing, since SupportExt's
   overlays check for a current OpenGL context before any OpenGL call
   ([NatronGitHub/openfx-supportext#325](https://github.com/NatronGitHub/openfx-supportext/issues/325); before,
@@ -2987,6 +3018,8 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `hostdemo/reader_window.cpp`, `hostdemo/reader_window.sh` | The readers' render windows in a host built on HostSupport (ctest `io-reader-window`, or `test-reader-window-host` without `IO_HOSTDEMO_TESTS`). |
 | `oiio_edge_test.cpp`        | OIIOResize and OIIOText with degenerate inputs and images they can't render, OIIOResize's size set before the Source is connected (`test-oiio-edge`). |
 | `oiio_threadpool_test.cpp`  | OpenImageIO's thread pool, started and stopped by the OIIO plug-ins' instances, loads and unloads, also from several threads (`test-oiio-threads`, `test-oiio-threads-tsan`, #118, #250, #256). |
+| `ocio_gl_render_test.cpp`   | The OCIO plug-ins' OpenGL render compared with their CPU render, in an offscreen OpenGL context, with an OpenGL render suite that loads float textures (`test-ocio-gl-render-glctx`, #753). |
+| `offscreen_gl_context.h`, `offscreen_gl_context.cpp` | The offscreen OpenGL context of the tests that draw: CGL's software renderer on macOS, EGL on Mesa's llvmpipe elsewhere (`test-ofx14-overlays-glctx`, `test-ofx14-full-overlays-glctx`, `test-ocio-gl-render-glctx`). |
 | `ocio_plugin_base_test.cpp` | The OCIO plug-ins' shared render and messages: the alpha of versions 1 and 2 (#723), a config error kept after a param change (#728) (`test-ocio-plugin-base`). |
 | `v2-monitor.ocio`           | OpenColorIO 2 config with `v2.ocio`'s display, monitor, but not its view Film (`test-ocio-v2-not-natron`). |
 | `v1.ocio`, `skew.spimtx`    | OpenColorIO version 1 config whose transforms are a cross-channel matrix, and the same matrix as a file (`test-ocio-plugin-base`). |
