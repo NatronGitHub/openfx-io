@@ -114,6 +114,7 @@ protected:
 
     // The message of an OCIO config that doesn't load: an error, or a warning if the plug-in renders with another
     // config; none (the default) if it loaded, or for the plug-ins that use the current config, which always loads.
+    // OCIOCDLTransform, which uses the current config, gives the error of its CDL file instead (#755).
     // Called on the main thread.
     virtual PersistentMessage configMessage() const { return PersistentMessage(); }
 
@@ -127,8 +128,13 @@ protected:
         ChangedParamMessages(const ChangedParamMessages&) = delete;
         ChangedParamMessages& operator=(const ChangedParamMessages&) = delete;
 
+        // send: if the host doesn't take the persistent message (an OFX 1.4 host without OfxMessageSuiteV2, or one
+        // that refuses it), the destructor sends it instead (sendMessage(), a modal dialog in Natron); off by default
+        void sendIfNotPersistent(bool send) { _send = send; }
+
     private:
         OCIOPluginBase& _effect;
+        bool _send = false;
     };
 
     // The checks of the images of the plug-ins (#494). Each fails the render with persistentErrorAndThrow():

@@ -85,7 +85,7 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
 // Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight) and leaves alpha as it is
 // (OCIOAlphaEnum::eAlphaKept); version 1 (obsolete, kept so that old projects render as before) does neither.
-#define kPluginVersionMinorV1 2 // the minor version of version 1
+#define kPluginVersionMinorV1 3 // the minor version of version 1
 #define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 #define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
@@ -235,6 +235,10 @@ public:
     virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
     void exportCDL(double time, const string& exportName);
 
+    // The error of the CDL file, which a param change must not clear (#755): ChangedParamMessages sets it at the end
+    // of changedParam(). Main thread.
+    virtual PersistentMessage configMessage() const OVERRIDE FINAL;
+
 
     // override the rod call
     // virtual bool getRegionOfDefinition(const RegionOfDefinitionArguments &args, OfxRectD &rod) OVERRIDE FINAL;
@@ -266,15 +270,15 @@ private:
     void setGradeParams(const CDLGrade& grade);
 
     // Load the grade of the CDL file into the grade params (paramSetValue): only from changedParam(), see the
-    // constructor. On error, sets a persistent message (or, if userEdit and the host has no persistent message suite,
-    // sends it), and leaves the params unchanged.
-    void loadCDLFileIntoParams(double time, bool userEdit);
+    // constructor. On error, leaves the params unchanged: changedParam()'s ChangedParamMessages reports the error
+    // (configMessage()).
+    void loadCDLFileIntoParams(double time);
 
 private:
     // Thread safety: render() and isIdentity() may run concurrently in several threads (eRenderFullySafe), and
     // concurrently with the main-thread actions (constructor, changedParam()).
     // - The clip and param pointers are set by the constructor and never changed: they may be read without a lock.
-    // - _cdlFileMutex guards _cdlFileCache.
+    // - _cdlFileMutex guards _cdlFileCache and _cdlFileError.
     // - _procCache has its own mutex (see OCIOProcessorCache).
     // The two mutexes are never held at the same time.
 
@@ -294,14 +298,31 @@ private:
     // that is missing for a while (e.g. at the start of a NatronRenderer batch, which has no Reload button) is read
     // again by the next render. version is the hidden "version" param, which Reload increments, so that the file is
     // read again.
-    struct CDLFileCache {
+    struct CDLFileKey {
         string file;
         string cccid;
         int version = 0;
+
+        auto tie() const { return std::tie(file, cccid, version); }
+        friend bool operator==(const CDLFileKey& a, const CDLFileKey& b) { return a.tie() == b.tie(); }
+    };
+    struct CDLFileCache {
+        CDLFileKey key;
         CDLGrade grade;
     };
-    GenericOCIO::Mutex _cdlFileMutex;
+    // The last failure of getFileGradeAtTime() (#755): the params that it read with, the file's stamp at that time (it
+    // exists, its size and its times, from stat()), and its error; reset by the next read that succeeds.
+    // configMessage() gives this error while "Read from file" is on and the params and the stamp are unchanged,
+    // without reading the file again: once the file is created or changed, the error goes, so that the host renders
+    // again (Nuke doesn't render while a persistent error is set) and the render reads it.
+    struct CDLFileError {
+        CDLFileKey key;
+        FileStamp stamp;
+        string error;
+    };
+    mutable GenericOCIO::Mutex _cdlFileMutex; // (mutable: configMessage() is const)
     std::optional<CDLFileCache> _cdlFileCache; // guarded by _cdlFileMutex
+    std::optional<CDLFileError> _cdlFileError; // guarded by _cdlFileMutex
 
     // everything that the processor depends on
     struct ProcKey {
@@ -379,28 +400,64 @@ OCIOCDLTransformPlugin::getParamsGradeAtTime(double time) const
 CDLGradeResult
 OCIOCDLTransformPlugin::getFileGradeAtTime(double time)
 {
-    string file;
-    _file->getValueAtTime(time, file);
-    string cccid;
-    _cccid->getValueAtTime(time, cccid);
-    const int version = _version->getValueAtTime(time);
+    CDLFileKey key;
+    _file->getValueAtTime(time, key.file);
+    _cccid->getValueAtTime(time, key.cccid);
+    key.version = _version->getValueAtTime(time);
 
-    // The lock is deliberately held while OCIO reads the file (CP.43:
-    // https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#rconc-time): the render threads that need the same
-    // file wait for one read instead of all reading it, and OCIO never calls back into the plug-in.
-    GenericOCIO::AutoMutex guard(_cdlFileMutex);
-    if (_cdlFileCache && (_cdlFileCache->file == file) && (_cdlFileCache->cccid == cccid) && (_cdlFileCache->version == version)) {
-        CDLGradeResult result;
-        result.grade = _cdlFileCache->grade;
+    CDLGradeResult result;
+    bool errorGone = false;
+    {
+        // The lock is deliberately held while OCIO reads the file (CP.43:
+        // https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#rconc-time): the render threads that need the
+        // same file wait for one read instead of all reading it, and OCIO never calls back into the plug-in.
+        GenericOCIO::AutoMutex guard(_cdlFileMutex);
+        if (_cdlFileCache && (_cdlFileCache->key == key)) {
+            result.grade = _cdlFileCache->grade;
 
-        return result;
+            return result;
+        }
+        // (the stamp before the read: a file that changes during the read then drops the error)
+        const FileStamp stamp = fileStamp(key.file);
+        result = readCDLFile(key.file, key.cccid);
+        if (result.grade) {
+            _cdlFileCache = CDLFileCache { key, *result.grade };
+            errorGone = _cdlFileError.has_value();
+            _cdlFileError.reset();
+        } else {
+            _cdlFileError = CDLFileError { key, stamp, result.error };
+        }
     }
-    CDLGradeResult result = readCDLFile(file, cccid);
-    if (result.grade) {
-        _cdlFileCache = CDLFileCache { file, cccid, version, *result.grade };
+    if (errorGone) {
+        // the error that a failed read reported (persistent: Natron keeps it over the image that this read renders).
+        // (This clears any persistent message of the instance; another one, e.g. of another frame, is set again by
+        // the render that finds it.)
+        clearPersistentMessage();
     }
 
     return result;
+}
+
+OCIOPluginBase::PersistentMessage
+OCIOCDLTransformPlugin::configMessage() const
+{
+    if (!_readFromFile->getValue()) {
+        return PersistentMessage();
+    }
+    // (the params at the current time, where the failure was at the time of its read: with an animated File or CCC
+    // Id, the error may be kept or dropped for another frame, which its next render reports)
+    CDLFileKey key;
+    _file->getValue(key.file);
+    _cccid->getValue(key.cccid);
+    key.version = _version->getValue();
+    const FileStamp stamp = fileStamp(key.file);
+    // (this may wait for a render thread's read of the file, as loadCDLFileIntoParams() does)
+    GenericOCIO::AutoMutex guard(_cdlFileMutex);
+    if (_cdlFileError && (_cdlFileError->key == key) && (_cdlFileError->stamp == stamp)) {
+        return { Message::eMessageError, _cdlFileError->error };
+    }
+
+    return PersistentMessage();
 }
 
 CDLGradeResult
@@ -494,20 +551,12 @@ OCIOCDLTransformPlugin::refreshKnobEnabledState(bool readFromFile)
 }
 
 void
-OCIOCDLTransformPlugin::loadCDLFileIntoParams(double time,
-                                              bool userEdit)
+OCIOCDLTransformPlugin::loadCDLFileIntoParams(double time)
 {
     const CDLGradeResult result = getFileGradeAtTime(time);
-    if (!result.grade) {
-        // sendMessage() (a modal dialog in Natron) only if the host has no persistent message (OFX 1.4 hosts without
-        // OfxMessageSuiteV2)
-        if ((setPersistentMessage(Message::eMessageError, "", result.error) == Message::eMessageReplyFailed) && userEdit) {
-            sendMessage(Message::eMessageError, "", result.error);
-        }
-
-        return;
+    if (result.grade) {
+        setGradeParams(*result.grade);
     }
-    setGradeParams(*result.grade);
 }
 
 void
@@ -612,7 +661,7 @@ OCIOCDLTransformPlugin::changedParam(const InstanceChangedArgs& args,
                                      const string& paramName)
 {
     // clears the persistent message, and sets the config error again at the end (#728)
-    const ChangedParamMessages messages(*this);
+    ChangedParamMessages messages(*this);
     changedPremultParam(args, paramName); // (#457)
 
     if ((paramName == kParamReadFromFile) || (paramName == kParamFile) || (paramName == kParamCCCID) || (paramName == kParamReload)) {
@@ -627,7 +676,10 @@ OCIOCDLTransformPlugin::changedParam(const InstanceChangedArgs& args,
         refreshKnobEnabledState(readFromFile);
         // kOfxActionInstanceChanged is where the file is loaded into the params (paramSetValue)
         if (readFromFile) {
-            loadCDLFileIntoParams(args.time, args.reason == eChangeUserEdit);
+            loadCDLFileIntoParams(args.time);
+            // (a user edit that fails to load the file shows the error in a dialog if the host has no persistent
+            // message, e.g. an OFX 1.4 host without OfxMessageSuiteV2)
+            messages.sendIfNotPersistent(args.reason == eChangeUserEdit);
         } else if (paramName == kParamReadFromFile) {
             // "Read from file" was turned off: keep the grade that was applied, the file's, rather than jump to the
             // params, which may be stale (they are only loaded from the file by changedParam()). An unreadable file

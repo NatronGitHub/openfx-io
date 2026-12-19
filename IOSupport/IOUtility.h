@@ -53,13 +53,13 @@
 #include <utility> // std::move
 
 #include <cfloat> // DBL_MAX
-#ifndef _WIN32
-#include <sys/stat.h> // stat, chmod
-#endif
+#include <sys/types.h>
+#include <sys/stat.h> // stat, chmod (POSIX); _wstat64 (MS Windows), for fileStamp()
 
 #include "ofxsParamHelpers.h" // ofxsChoiceToEnum(), for the Choice params
 #include "ofxsImageEffect.h"
 #include "ofxsMacros.h" // OFXS_LN2
+#include "ofxsFileOpen.h" // utf8_to_utf16 (MS Windows)
 
 // The frame params (first/last frame, ...) and the plug-ins' other params with no range of their own (RunScript,
 // OIIOText) get their range and display range from the Support library (the spec's defaults, e.g. INT_MIN..INT_MAX):
@@ -491,6 +491,59 @@ removeWritePermissionOfAllFromNewFile(int fd)
     }
 }
 #endif
+
+// What GenericWriter's render() compares to know whether a render changed a file, and OCIOCDLTransform to know
+// whether its CDL file changed since a failed read (#755): whether it exists, and its device, inode, size,
+// modification time and status change time (nanoseconds where POSIX gives them). The writers remove the previous
+// file and create a new one, or truncate it, so a file that they wrote, even in part, differs, even within the same
+// second (MS Windows has no inodes, _wstat64() gives 0, and its times are in seconds).
+struct FileStamp {
+    bool exists = false;
+    uint64_t device = 0;
+    uint64_t inode = 0;
+    int64_t size = 0;
+    int64_t mtime = 0;
+    int64_t mtimeNsec = 0;
+    int64_t ctime = 0;
+
+    friend bool operator==(const FileStamp& a, const FileStamp& b) noexcept
+    {
+        return (a.exists == b.exists) && (a.device == b.device) && (a.inode == b.inode) && (a.size == b.size)
+            && (a.mtime == b.mtime) && (a.mtimeNsec == b.mtimeNsec) && (a.ctime == b.ctime);
+    }
+    friend bool operator!=(const FileStamp& a, const FileStamp& b) noexcept { return !(a == b); }
+};
+
+// The FileStamp of the file at the UTF-8 path filename (exists false if it can't be stat()ed)
+inline FileStamp
+fileStamp(const std::string& filename)
+{
+#ifdef _WIN32
+    struct _stat64 sb;
+    if (::_wstat64(utf8_to_utf16(filename).c_str(), &sb) != 0) {
+        return FileStamp();
+    }
+#else
+    struct stat sb;
+    if (::stat(filename.c_str(), &sb) != 0) {
+        return FileStamp();
+    }
+#endif
+    FileStamp stamp;
+    stamp.exists = true;
+    stamp.device = static_cast<uint64_t>(sb.st_dev);
+    stamp.inode = static_cast<uint64_t>(sb.st_ino);
+    stamp.size = static_cast<int64_t>(sb.st_size);
+    stamp.mtime = static_cast<int64_t>(sb.st_mtime);
+#if defined(__APPLE__)
+    stamp.mtimeNsec = static_cast<int64_t>(sb.st_mtimespec.tv_nsec);
+#elif !defined(_WIN32)
+    stamp.mtimeNsec = static_cast<int64_t>(sb.st_mtim.tv_nsec); // POSIX.1-2008
+#endif
+    stamp.ctime = static_cast<int64_t>(sb.st_ctime);
+
+    return stamp;
+}
 
 NAMESPACE_OFX_IO_EXIT
 NAMESPACE_OFX_EXIT

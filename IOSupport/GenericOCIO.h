@@ -246,9 +246,10 @@ public:
     // and line breaks as spaces
     static std::string oneLine(const std::string& text);
     // The menu label of a colorspace or named transform name: with cascading menus, "family/name" (the top level if
-    // the family is empty), where a '/' of the family makes a submenu, and a '/' of the name, which OCIO allows, shows
+    // the family is empty), where familySeparator, the config's Config::getFamilySeparator() ('/' by default, '\0' for
+    // none), splits the family into submenus (#754), and any other '/', which OCIO allows in a family or a name, shows
     // as U+2215 DIVISION SLASH, so that it doesn't (#724); else the name. Only the label: the params keep the name.
-    static std::string menuLabel(const std::string& family, const std::string& name, bool cascading);
+    static std::string menuLabel(const std::string& family, char familySeparator, const std::string& name, bool cascading);
     // the string param has an expression or a link (Natron's two keys, see hasExpressionKeys() in GenericOCIO.cpp): its
     // value is that of the expression, and the plug-in must not set it
     static bool stringHasExpression(OFX::StringParam* str);
@@ -491,8 +492,9 @@ public:
 
     // keepAlpha: OCIO sees an alpha of 1 (an RGBA image's alpha is then restored, bit for bit; an RGB image is
     // processed as RGBA pixels whose alpha is 1), whatever the version of OpenColorIO (OCIOAlphaEnum::eAlphaKept,
-    // OCIOPluginBase.h). Not a 3-channel view of the pixels: OCIO's CPU packing gives the missing alpha 0 in
-    // OpenColorIO 2.5.1 and 1 in 2.6.0 (src/OpenColorIO/ImagePacking.cpp, Generic<>::PackRGBAFromImageDesc).
+    // OCIOPluginBase.h), in blocks of rows through a bounded buffer (#735). Not a 3-channel view of the pixels: OCIO's
+    // CPU packing (src/OpenColorIO/ImagePacking.cpp, Generic<>::PackRGBAFromImageDesc) gives the missing alpha 0 in
+    // OpenColorIO 2.5.1 (v2.5.1, line 73) and the bit depth's maximum, 1 in float, in 2.6.0 (v2.6.0, line 80).
     void setKeepAlpha(bool keepAlpha)
     {
         _keepAlpha = keepAlpha;

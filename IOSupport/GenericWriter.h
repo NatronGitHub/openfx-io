@@ -58,27 +58,6 @@ namespace IO {
 // The name of the Clip To RoD param, which a writer may describe further in its describeInContext() (#559)
 #define kParamClipToRoD "clipToRoD"
 
-    // What render() compares to know whether a render changed a file: whether it exists, and its device, inode, size,
-    // modification time and status change time (nanoseconds where POSIX gives them). The writers remove the previous
-    // file and create a new one, or truncate it, so a file that they wrote, even in part, differs, even within the same
-    // second (MS Windows has no inodes, _wstat64() gives 0, and its times are in seconds).
-    struct FileStamp {
-        bool exists = false;
-        uint64_t device = 0;
-        uint64_t inode = 0;
-        int64_t size = 0;
-        int64_t mtime = 0;
-        int64_t mtimeNsec = 0;
-        int64_t ctime = 0;
-
-        friend bool operator==(const FileStamp& a, const FileStamp& b) noexcept
-        {
-            return (a.exists == b.exists) && (a.device == b.device) && (a.inode == b.inode) && (a.size == b.size)
-                && (a.mtime == b.mtime) && (a.mtimeNsec == b.mtimeNsec) && (a.ctime == b.ctime);
-        }
-        friend bool operator!=(const FileStamp& a, const FileStamp& b) noexcept { return !(a == b); }
-    };
-
     /**
      * @brief A generic writer plugin, derive this to create a new writer for a specific file format.
      * This class propose to handle the common stuff among writers:

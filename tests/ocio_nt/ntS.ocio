@@ -1,0 +1,18 @@
+# OCIO config of test-ocio-v2-cascading (ocio_v2_test.cpp) and test-ocio-named-transform (T40): a family_separator
+# other than "/" (#754): "|" makes the menu levels, and a "/" in a family or a name is not one.
+ocio_profile_version: 2.1
+search_path: ""
+strictparsing: true
+family_separator: "|"
+roles: {default: lin, reference: lin, scene_linear: lin, data: raw}
+displays:
+  d1:
+    - !<View> {name: v1, colorspace: lin}
+active_displays: []
+active_views: []
+colorspaces:
+  - !<ColorSpace> {name: lin, family: "Scene|Linear", bitdepth: 32f}
+  - !<ColorSpace> {name: raw, family: a/b, bitdepth: 32f, isdata: true}
+named_transforms:
+  - !<NamedTransform> {name: twice, family: "Util|Scale", transform: !<MatrixTransform> {matrix: [2,0,0,0, 0,2,0,0, 0,0,2,0, 0,0,0,1]}}
+  - !<NamedTransform> {name: c/d, family: "e/f|g", transform: !<MatrixTransform> {matrix: [3,0,0,0, 0,3,0,0, 0,0,3,0, 0,0,0,1]}}

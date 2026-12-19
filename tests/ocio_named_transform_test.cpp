@@ -8,9 +8,10 @@
  * function), plus 5e-7 for the precision of the expected values; an ExponentTransform of +inf is +inf or at least
  * 1e19 (OCIO's fast power function gives a finite value).
  *
- * - The menu (T1, T2, T14, T18): the active named transforms of the config, in its order (not sorted), as
- *   family/name (more levels for a family with "/", the top level without a family; a "/" in the name shows as
- *   U+2215 DIVISION SLASH, so that it is not a level, #724); an inactive one is not in it.
+ * - The menu (T1, T2, T14, T18, T40): the active named transforms of the config, in its order (not sorted), as
+ *   family/name (more levels for a family with the config's family separator, "/" by default or "|" in ntS.ocio,
+ *   #754; the top level without a family; any other "/" shows as U+2215 DIVISION SLASH, so that it is not a level,
+ *   #724); an inactive one is not in it.
  *   A new instance gets the first entry from the plug-in (the default is empty, so that the name is always saved); a
  *   config without an active named transform gives an empty menu, an empty name, and a render error; then a user's
  *   change of the config file gives the empty name the first named transform, a plug-in's doesn't ("No named
@@ -32,7 +33,9 @@
  * - OCIO sees an alpha of 1 (ntG.ocio), whatever the version of OpenColorIO: with premult, RGB is premultiplied by
  *   the source's alpha, not by the alpha of a transform that changes it; a transform that reads alpha sees 1, also
  *   in an RGB image.
- * - A render window inside the image, with top-down padded rows: only the window is written.
+ * - A render window inside the image, with top-down padded rows: only the window is written; RGB and RGBA are
+ *   processed in blocks of rows, through a buffer much smaller than the window, with the same output, bit for bit, as
+ *   one row at a time (#735).
  * - Config changes and loaded projects (T24 to T27, T33): the name always wins: it is found again at its new index,
  *   or kept, with an error, and works again when the config comes back.
  * --not-natron: a host that is not Natron, without cascading menus: the entries are names, the menu is the one of
@@ -47,11 +50,13 @@
 
 #include <OpenColorIO/OpenColorIO.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -68,6 +73,10 @@ const char* const kNameChoice = "namedTransformIndex";
 
 std::string gDir; // tests/ocio_nt
 bool gNatron = true;
+
+// The largest allocation (operator new, below) while gTrackAllocations is set: the keep-alpha path's buffer (#735)
+std::atomic<bool> gTrackAllocations { false };
+std::atomic<size_t> gLargestAllocation { 0 };
 
 // sets (or, with nullptr, unsets) the environment variable name
 void
@@ -449,6 +458,19 @@ testMenu()
         check(options(in.ctx, kNameChoice) == labels, "T14: the menu of ntD is %s (expected %s: tail at the top level)",
               join(options(in.ctx, kNameChoice)).c_str(), join(labels).c_str());
     }
+    {
+        Instance in;
+        if (!in.load(config("ntS.ocio").c_str()) || !in.create()) {
+            check(false, "ntS: create");
+
+            return;
+        }
+        // T40 (#754): the family separator of ntS is "|": it makes the levels, and a "/" of a family or a name shows as
+        // U+2215 DIVISION SLASH
+        const std::vector<std::string> labels = gNatron ? std::vector<std::string> { "Util/Scale/twice", "e\xE2\x88\x95" "f/g/c\xE2\x88\x95" "d" } : std::vector<std::string> { "twice", "c/d" };
+        check(options(in.ctx, kNameChoice) == labels, "T40: the menu of ntS (family separator \"|\") is %s (expected %s)",
+              join(options(in.ctx, kNameChoice)).c_str(), join(labels).c_str());
+    }
     for (const char* c : { "ntC.ocio", "ntE.ocio" }) {
         Instance in;
         if (!in.load(config(c).c_str()) || !in.create()) {
@@ -822,76 +844,132 @@ testAlphaView()
     rgb.rendersAs("alpha_reads, RGB source: A is seen as 1", rgbPlusOne);
 }
 
-// The keep-alpha path on a render window inside the image (a tile), with top-down padded rows: 24x3, window x 5..15,
-// y 1..3 (two rows), both (x2), premult, an alpha that varies with x; the pixels outside the window and the row padding are not
-// written
+// The keep-alpha path on a render window inside the image (a tile), with top-down padded rows: 600x400, window x
+// 7..590, y 3..390, which the keep-alpha path processes in several blocks of rows (the last one shorter, #735).
+// - The named transform both (x2): only the window is written (not the pixels outside it, nor the row padding);
+//   inside it, RGB is x2 and an RGBA image (premult, an alpha that varies with x and y) keeps the source's alpha, bit
+//   for bit. The largest allocation during the render is less than an eighth of the window's RGBA copy (a buffer as
+//   large as the tile before #735).
+// - The blocks don't change the output (G50): with zeta_fwd (x^2, not exact in float), the window rendered at once
+//   is the same, bit for bit, as the window rendered one row at a time (one block per render).
 void
-testRenderWindow()
+testRenderWindow(bool rgb)
 {
-    std::printf("==== A render window inside the image, top-down padded rows ====\n");
-    const int kH2 = 3;
+    const int w = 600;
+    const int h = 400;
+    const int win[4] = { 7, 3, 590, 390 };
+    const int n = rgb ? 3 : 4;
+    const char* const what = rgb ? "RGB" : "RGBA";
+    std::printf("==== A render window inside the image, top-down padded rows, %s ====\n", what);
     Instance in;
-    if (!in.load(config("ntA.ocio").c_str())) {
+    if (!in.load(config("ntA.ocio").c_str(), nullptr, rgb)) {
         return;
     }
+    setInstanceProps(in.inst, w, h, 1, kOfxImageEffectContextFilter);
     gRowLayout = RowLayout::eTopDownPadded;
     Clip* src = in.ctx.clips.at(kOfxImageEffectSimpleSourceClipName);
     Clip* dst = in.ctx.clips.at(kOfxImageEffectOutputClipName);
-    setupClipImage(src, kW, kH2, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
-    setupClipImage(dst, kW, kH2, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+    const char* comps = rgb ? kOfxImageComponentRGB : kOfxImageComponentRGBA;
+    setupClipImage(src, w, h, comps, kOfxBitDepthFloat, false);
+    setupClipImage(dst, w, h, comps, kOfxBitDepthFloat, false);
     gRowLayout = RowLayout::ePacked;
-    auto alphaOf = [](int x, int y) { return 0.25f + 0.02f * x + 0.1f * y; };
-    for (int y = 0; y < kH2; ++y) {
+    for (int y = 0; y < h; ++y) {
         float* s = reinterpret_cast<float*>(clipRow(src, y));
-        for (int x = 0; x < kW; ++x) {
-            const RGB v = input(x);
-            const float a = alphaOf(x, y);
-            s[4 * x] = a * v.r;
-            s[4 * x + 1] = a * (v.g + 0.1f * y);
-            s[4 * x + 2] = a * v.b;
-            s[4 * x + 3] = a;
+        for (int x = 0; x < w; ++x) {
+            const float a = rgb ? 1.f : 0.25f + 0.001f * (x + y);
+            s[n * x] = a * 0.001f * x;
+            s[n * x + 1] = a * (0.3f + 0.001f * y);
+            s[n * x + 2] = a * (1.f - 0.001f * x);
+            if (!rgb) {
+                s[4 * x + 3] = a;
+            }
         }
-        fillUnwritten(reinterpret_cast<float*>(clipRow(dst, y)), (size_t)4 * kW);
     }
     setOverrideString(&in.ctx, kName, "both");
-    setOverrideInt(&in.ctx, "premult", 1);
+    setOverrideInt(&in.ctx, "premult", rgb ? 0 : 1);
     if (!in.create()) {
-        check(false, "create");
+        check(false, "%s: create", what);
 
         return;
     }
-    PropSet a = makeRenderInArgs(1., kW, kH2);
-    int win[4] = { 5, 1, 15, 3 };
-    pSetIntN(PH(&a), kOfxImageEffectPropRenderWindow, 4, win);
-    gPersistentError.clear();
-    const OfxStatus st = in.p->mainEntry(kOfxImageEffectActionRender, EH(in.inst), PH(&a), nullptr);
-    check(ok(st), "render the window (status %d, error \"%s\")", st, gPersistentError.c_str());
+    // renders the window r; track: record gLargestAllocation
+    auto renderWindow = [&](const int (&r)[4], bool track) {
+        PropSet args = makeRenderInArgs(1., w, h);
+        pSetIntN(PH(&args), kOfxImageEffectPropRenderWindow, 4, r);
+        gPersistentError.clear();
+        gLargestAllocation = 0;
+        gTrackAllocations = track;
+        const OfxStatus st = in.p->mainEntry(kOfxImageEffectActionRender, EH(in.inst), PH(&args), nullptr);
+        gTrackAllocations = false;
+
+        return st;
+    };
+    auto clearOutput = [&]() {
+        for (int y = 0; y < h; ++y) {
+            fillUnwritten(reinterpret_cast<float*>(clipRow(dst, y)), (size_t)n * w);
+        }
+    };
+    // (a first render builds OCIO's processor; the second one is the one whose allocations are measured)
+    for (int pass = 0; pass < 2; ++pass) {
+        clearOutput();
+        const OfxStatus st = renderWindow(win, pass == 1);
+        check(ok(st), "%s: render the window, pass %d (status %d, error \"%s\")", what, pass + 1, st, gPersistentError.c_str());
+    }
+    const size_t copy = (size_t)(win[2] - win[0]) * (size_t)(win[3] - win[1]) * 4 * sizeof(float);
+    check(gLargestAllocation < copy / 8, "%s: the largest allocation of the render, %zu bytes, is less than an eighth (%zu bytes) of the window's RGBA copy (%zu bytes)",
+          what, gLargestAllocation.load(), copy / 8, copy);
     int bad = 0;
-    for (int y = 0; y < kH2; ++y) {
+    for (int y = 0; y < h; ++y) {
         const float* s = reinterpret_cast<const float*>(clipRow(src, y));
         const float* d = reinterpret_cast<const float*>(clipRow(dst, y));
-        for (int x = 0; x < kW; ++x) {
+        for (int x = 0; x < w; ++x) {
             const bool inside = (y >= win[1]) && (y < win[3]) && (x >= win[0]) && (x < win[2]);
             bool good = true;
-            for (int c = 0; c < 4; ++c) {
+            for (int c = 0; c < n; ++c) {
                 if (!inside) {
-                    good = good && isUnwritten(&d[4 * x + c]);
+                    good = good && isUnwritten(&d[n * x + c]);
                 } else if (c == 3) {
                     good = good && (std::memcmp(&d[4 * x + 3], &s[4 * x + 3], sizeof(float)) == 0);
                 } else {
-                    good = good && (std::fabs(d[4 * x + c] - 2.f * s[4 * x + c]) <= 1e-5f * std::fabs(2.f * s[4 * x + c]) + 5e-7f);
+                    good = good && (std::fabs(d[n * x + c] - 2.f * s[n * x + c]) <= 1e-5f * std::fabs(2.f * s[n * x + c]) + 5e-7f);
                 }
             }
             if (!good) {
-                ++bad;
-                std::printf("  (pixel (%d, %d): (%g, %g, %g, %g), source (%g, %g, %g, %g), %s the window)\n", x, y, (double)d[4 * x],
-                            (double)d[4 * x + 1], (double)d[4 * x + 2], (double)d[4 * x + 3], (double)s[4 * x], (double)s[4 * x + 1],
-                            (double)s[4 * x + 2], (double)s[4 * x + 3], inside ? "in" : "outside");
+                if (++bad <= 10) {
+                    std::printf("  (pixel (%d, %d): (%g, %g, %g), source (%g, %g, %g), %s the window)\n", x, y, (double)d[n * x],
+                                (double)d[n * x + 1], (double)d[n * x + 2], (double)s[n * x], (double)s[n * x + 1],
+                                (double)s[n * x + 2], inside ? "in" : "outside");
+                }
             }
         }
     }
-    check(bad == 0, "both, premult, window (5, 1)-(15, 3): inside, RGB x2 and the source's alpha; outside, not written (%d wrong pixels)", bad);
-    check(rowPaddingIntact(dst), "the row padding of the output is intact");
+    check(bad == 0, "%s, both, window (%d, %d)-(%d, %d): inside, RGB x2%s; outside, not written (%d wrong pixels)", what, win[0],
+          win[1], win[2], win[3], rgb ? "" : " and the source's alpha", bad);
+    check(rowPaddingIntact(dst), "%s: the row padding of the output is intact", what);
+
+    // G50: zeta_fwd, the window at once (several blocks), then one row at a time
+    check(ok(in.editString(kName, "zeta_fwd")), "%s: edit zeta_fwd", what);
+    clearOutput();
+    check(ok(renderWindow(win, false)), "%s, zeta_fwd: render the window (error \"%s\")", what, gPersistentError.c_str());
+    const size_t rowBytes = (size_t)(win[2] - win[0]) * n * sizeof(float);
+    std::vector<uint8_t> whole;
+    for (int y = win[1]; y < win[3]; ++y) {
+        const uint8_t* r = clipRow(dst, y) + (size_t)win[0] * n * sizeof(float);
+        whole.insert(whole.end(), r, r + rowBytes);
+    }
+    clearOutput();
+    int failedRows = 0;
+    for (int y = win[1]; y < win[3]; ++y) {
+        const int r[4] = { win[0], y, win[2], y + 1 };
+        failedRows += ok(renderWindow(r, false)) ? 0 : 1;
+    }
+    check(failedRows == 0, "%s, zeta_fwd: render the window one row at a time (%d failed)", what, failedRows);
+    int diffRows = 0;
+    for (int y = win[1]; y < win[3]; ++y) {
+        const uint8_t* r = clipRow(dst, y) + (size_t)win[0] * n * sizeof(float);
+        diffRows += (std::memcmp(r, whole.data() + (size_t)(y - win[1]) * rowBytes, rowBytes) == 0) ? 0 : 1;
+    }
+    check(diffRows == 0, "%s, zeta_fwd: the window at once is the window row by row, bit for bit (%d rows differ)", what, diffRows);
 }
 
 // T24 to T27, T33: config changes and projects loaded with another config
@@ -975,6 +1053,37 @@ testBuiltin()
 
 } // namespace
 
+// The replaceable global allocation functions, which the plug-in (linked in this program) uses: they record
+// gLargestAllocation
+void*
+operator new(std::size_t size)
+{
+    if (gTrackAllocations) {
+        size_t largest = gLargestAllocation;
+        while ((size > largest) && !gLargestAllocation.compare_exchange_weak(largest, size)) {
+        }
+    }
+    void* p = std::malloc(size ? size : 1);
+    if (!p) {
+        throw std::bad_alloc();
+    }
+
+    return p;
+}
+
+void
+operator delete(void* ptr) noexcept
+{
+    std::free(ptr);
+}
+
+void
+operator delete(void* ptr,
+                std::size_t) noexcept
+{
+    std::free(ptr);
+}
+
 int
 main(int argc,
      char** argv)
@@ -1005,7 +1114,8 @@ main(int argc,
         testErrorsAndContext();
         testMaskMixAlpha();
         testAlphaView();
-        testRenderWindow();
+        testRenderWindow(false);
+        testRenderWindow(true);
         testConfigChanges();
     }
 

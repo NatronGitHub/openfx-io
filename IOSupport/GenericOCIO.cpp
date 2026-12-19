@@ -401,7 +401,7 @@ buildChoiceMenu(const OCIOMenuEntries& entries,
             def = i;
         }
         OCIO::ConstColorSpaceRcPtr cs = config->getColorSpace(csname.c_str());
-        const string label = GenericOCIO::menuLabel(cs ? cs->getFamily() : "", csname, cascading);
+        const string label = GenericOCIO::menuLabel(cs ? cs->getFamily() : "", config->getFamilySeparator(), csname, cascading);
         string csdesc = cs ? cs->getDescription() : "(no colorspace)";
         csdesc = GenericOCIO::oneLine(csdesc);
         int csdesclen = csdesc.size();
@@ -482,7 +482,7 @@ buildChoiceMenu(const OCIOMenuEntries& entries,
         string msg = nt ? GenericOCIO::oneLine(nt->getDescription()) : string();
         msg += msg.empty() ? "(named transform)" : " (named transform)";
         assert(choice->getNOptions() == numColorSpaces + i);
-        choice->appendOption(GenericOCIO::menuLabel(nt ? nt->getFamily() : "", ntname, cascading), msg);
+        choice->appendOption(GenericOCIO::menuLabel(nt ? nt->getFamily() : "", config->getFamilySeparator(), ntname, cascading), msg);
     }
     if (def != -1) {
         choice->setDefault(def);
@@ -595,16 +595,30 @@ GenericOCIO::oneLine(const string& text)
 // static
 string
 GenericOCIO::menuLabel(const string& family,
+                       char familySeparator,
                        const string& name,
                        bool cascading)
 {
     if (!cascading) {
         return name;
     }
-    string label = family.empty() ? string() : (family + '/');
+    const char* const divisionSlash = "\xE2\x88\x95"; // U+2215 DIVISION SLASH, in UTF-8 (the encoding of OFX strings)
+    string label;
+    for (const char c : family) {
+        if (c == familySeparator) {
+            label += '/';
+        } else if (c == '/') {
+            label += divisionSlash;
+        } else {
+            label += c;
+        }
+    }
+    if (!family.empty()) {
+        label += '/';
+    }
     for (const char c : name) {
         if (c == '/') {
-            label += "\xE2\x88\x95"; // U+2215 DIVISION SLASH, in UTF-8 (the encoding of OFX strings)
+            label += divisionSlash;
         } else {
             label += c;
         }
@@ -1029,6 +1043,10 @@ OCIOProcessor::preProcess()
     }
 }
 
+// The pixels of a block of the keep-alpha path (OCIOProcessor::setKeepAlpha()): its buffer is at most 64 KB (RGBA,
+// the saved alpha) or 256 KB (RGB, a packed RGBA copy), except for a wider row (#735)
+constexpr int kKeepAlphaBlockPixels = 16384;
+
 void
 OCIOProcessor::multiThreadProcessImages(const OfxRectI& renderWindow, const OfxPointD& renderScale)
 {
@@ -1077,47 +1095,56 @@ OCIOProcessor::multiThreadProcessImages(const OfxRectI& renderWindow, const OfxP
                                       OCIO::BIT_DEPTH_F32, // For now, only float
                                       sizeof(float), pixelBytes, _dstRowBytes);
             cpuproc->apply(img);
-        } else if (numChannels == 4) {
-            // _keepAlpha, RGBA: the alpha of this tile is saved, OCIO sees 1, and the alpha is restored (memcpy: bit
-            // for bit, NaN included), whatever the transform does to it
-            std::vector<float> alpha((size_t)w * (size_t)h);
-            for (int y = 0; y < h; ++y) {
-                float* p = row(y);
-                for (int x = 0; x < w; ++x, p += 4) {
-                    std::memcpy(&alpha[(size_t)y * w + x], &p[3], sizeof(float));
-                    p[3] = 1.f;
-                }
-            }
-            OCIO::PackedImageDesc img(pix, w, h, 4, OCIO::BIT_DEPTH_F32, sizeof(float), pixelBytes, _dstRowBytes);
-            cpuproc->apply(img);
-            for (int y = 0; y < h; ++y) {
-                float* p = row(y);
-                for (int x = 0; x < w; ++x, p += 4) {
-                    std::memcpy(&p[3], &alpha[(size_t)y * w + x], sizeof(float));
-                }
-            }
         } else {
-            // _keepAlpha, RGB: the tile is processed as packed RGBA pixels whose alpha is 1, then its RGB copied back
-            std::vector<float> rgba((size_t)w * (size_t)h * 4);
-            for (int y = 0; y < h; ++y) {
-                const float* p = row(y);
-                float* q = &rgba[(size_t)y * w * 4];
-                for (int x = 0; x < w; ++x, p += 3, q += 4) {
-                    q[0] = p[0];
-                    q[1] = p[1];
-                    q[2] = p[2];
-                    q[3] = 1.f;
-                }
-            }
-            OCIO::PackedImageDesc img(rgba.data(), w, h, 4, OCIO::BIT_DEPTH_F32, sizeof(float), 4 * sizeof(float), (ptrdiff_t)w * 4 * sizeof(float));
-            cpuproc->apply(img);
-            for (int y = 0; y < h; ++y) {
-                float* p = row(y);
-                const float* q = &rgba[(size_t)y * w * 4];
-                for (int x = 0; x < w; ++x, p += 3, q += 4) {
-                    p[0] = q[0];
-                    p[1] = q[1];
-                    p[2] = q[2];
+            // _keepAlpha: the tile is processed in blocks of rows, through one buffer of at most
+            // kKeepAlphaBlockPixels pixels (at least one row), reused for each block (#735). RGBA: the alpha of the
+            // block is saved, OCIO sees 1, and the alpha is restored (memcpy: bit for bit, NaN included), whatever the
+            // transform does to it. RGB: the block is processed as packed RGBA pixels whose alpha is 1, then its RGB is
+            // copied back. (OCIO's CPU processor transforms each pixel on its own: the blocks don't change the output.)
+            const int blockRows = std::min(h, std::max(1, kKeepAlphaBlockPixels / w));
+            std::vector<float> buffer((size_t)blockRows * (size_t)w * ((numChannels == 4) ? 1 : 4));
+            for (int y0 = 0; y0 < h; y0 += blockRows) {
+                const int rows = std::min(blockRows, h - y0);
+                if (numChannels == 4) {
+                    for (int y = 0; y < rows; ++y) {
+                        float* p = row(y0 + y);
+                        float* a = &buffer[(size_t)y * w];
+                        for (int x = 0; x < w; ++x, p += 4) {
+                            std::memcpy(&a[x], &p[3], sizeof(float));
+                            p[3] = 1.f;
+                        }
+                    }
+                    OCIO::PackedImageDesc img(row(y0), w, rows, 4, OCIO::BIT_DEPTH_F32, sizeof(float), pixelBytes, _dstRowBytes);
+                    cpuproc->apply(img);
+                    for (int y = 0; y < rows; ++y) {
+                        float* p = row(y0 + y);
+                        const float* a = &buffer[(size_t)y * w];
+                        for (int x = 0; x < w; ++x, p += 4) {
+                            std::memcpy(&p[3], &a[x], sizeof(float));
+                        }
+                    }
+                } else {
+                    for (int y = 0; y < rows; ++y) {
+                        const float* p = row(y0 + y);
+                        float* q = &buffer[(size_t)y * w * 4];
+                        for (int x = 0; x < w; ++x, p += 3, q += 4) {
+                            q[0] = p[0];
+                            q[1] = p[1];
+                            q[2] = p[2];
+                            q[3] = 1.f;
+                        }
+                    }
+                    OCIO::PackedImageDesc img(buffer.data(), w, rows, 4, OCIO::BIT_DEPTH_F32, sizeof(float), 4 * sizeof(float), (ptrdiff_t)w * 4 * sizeof(float));
+                    cpuproc->apply(img);
+                    for (int y = 0; y < rows; ++y) {
+                        float* p = row(y0 + y);
+                        const float* q = &buffer[(size_t)y * w * 4];
+                        for (int x = 0; x < w; ++x, p += 3, q += 4) {
+                            p[0] = q[0];
+                            p[1] = q[1];
+                            p[2] = q[2];
+                        }
+                    }
                 }
             }
         }

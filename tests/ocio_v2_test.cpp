@@ -38,7 +38,8 @@
  * The plug-ins are linked directly and driven through the OFX actions by the in-process host of ofx_test_host.h.
  * Usage: ocio_v2_test <test.ocio> [--cascading | --not-natron]   ($OCIO: tests/v2.ocio, see tests/CMakeLists.txt)
  * --cascading: the host has cascading menus (kNatronOfxParamPropChoiceCascading); only the menus of part 3, where a
- * "/" in a name shows as U+2215 DIVISION SLASH, so that it is not a submenu (#724; the entry still sets the name).
+ * "/" in a name shows as U+2215 DIVISION SLASH, so that it is not a submenu (#724; the entry still sets the name),
+ * and those of tests/ocio_nt/ntS.ocio, whose family separator "|" makes the submenus (#754).
  * --not-natron: a host that is not Natron; only part 5.
  * Exit status: 0 = all checks passed.
  */
@@ -371,6 +372,7 @@ testDisplayUnknownInput()
 
 void
 testColorSpace(const OCIO::ConstConfigRcPtr& config,
+               const char* testConfig,
                bool cascading)
 {
     Instance in;
@@ -386,6 +388,7 @@ testColorSpace(const OCIO::ConstConfigRcPtr& config,
     expected.push_back("triple");
     expected.push_back("1/4");
     std::vector<std::string> labels = expected; // (with cascading menus: family/name, with no "/" in the name, #724)
+    const std::string divisionSlash = "\xE2\x88\x95"; // (U+2215 DIVISION SLASH, in UTF-8)
     if (cascading) {
         for (int i = 0; i < config->getNumColorSpaces(); ++i) {
             const char* family = config->getColorSpace(labels[i].c_str())->getFamily();
@@ -393,7 +396,6 @@ testColorSpace(const OCIO::ConstConfigRcPtr& config,
         }
         labels[labels.size() - 3] = "utility/double";
         labels[labels.size() - 2] = "utility/triple";
-        const std::string divisionSlash = "\xE2\x88\x95"; // (U+2215 DIVISION SLASH, in UTF-8)
         labels[labels.size() - 1] = "utility/1" + divisionSlash + "4";
         const auto it = std::find(labels.begin(), labels.end(), "scene/alt/log/alt");
         check(it != labels.end(), "OCIOColorSpace: v2.ocio has the colorspace log/alt, of the family scene/alt");
@@ -409,6 +411,15 @@ testColorSpace(const OCIO::ConstConfigRcPtr& config,
         check(ok(in.editChoice(kInputSpaceChoice, labels.back())), "OCIOColorSpace: choose the input 1/4 in the menu");
         check(stringValue(in.ctx, kInputSpace) == "1/4", "OCIOColorSpace: the input colorspace is 1/4 (%s)", stringValue(in.ctx, kInputSpace).c_str());
         check(in.renders(0.25), "OCIOColorSpace: 1/4 -> scene_linear renders x1/4");
+        // (#754) the config's family separator makes the levels: "|" in ocio_nt/ntS.ocio, where a "/" of a family or
+        // a name is not a level
+        const std::string testDir = std::string(testConfig).substr(0, std::string(testConfig).find_last_of('/') + 1);
+        check(ok(in.editString(kConfigFile, testDir + "ocio_nt/ntS.ocio")), "OCIOColorSpace: set the OCIO config file param to ocio_nt/ntS.ocio");
+        const std::vector<std::string> separated { "Scene/Linear/lin", "a" + divisionSlash + "b/raw", "Util/Scale/twice",
+                                                   "e" + divisionSlash + "f/g/c" + divisionSlash + "d" };
+        for (const char* menu : { kInputSpaceChoice, kOutputSpaceChoice }) {
+            check(options(in.ctx, menu) == separated, "OCIOColorSpace, ntS.ocio (family separator \"|\"): the %s menu is %s (expected %s)", menu, join(options(in.ctx, menu)).c_str(), join(separated).c_str());
+        }
 
         return;
     }
@@ -486,12 +497,12 @@ main(int argc,
     } else if (cascading) {
         pSetInt(PH(&gHostProps), kNatronOfxHostIsNatron, 0, 1);
         pSetInt(PH(&gHostProps), kNatronOfxParamPropChoiceCascading, 0, 1);
-        testColorSpace(config, true);
+        testColorSpace(config, argv[1], true);
     } else {
         pSetInt(PH(&gHostProps), kNatronOfxHostIsNatron, 0, 1);
         testDisplay(config, argv[1]);
         testDisplayUnknownInput();
-        testColorSpace(config, false);
+        testColorSpace(config, argv[1], false);
     }
 
     std::printf("Result: failures=%d\n", gFailures);

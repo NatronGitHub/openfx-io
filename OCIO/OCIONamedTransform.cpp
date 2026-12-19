@@ -109,9 +109,9 @@ unknownNamedTransformMessage(const OCIO::ConstConfigRcPtr& config,
 }
 
 // The menu of the active named transforms of config, in the config's order, labelled by GenericOCIO::menuLabel(): in a
-// host with cascading menus, "family/name" (a family with "/" gives more levels; an empty family puts the entry at the
-// top level; a "/" of the name doesn't), else "name"; the option hint is the description. ChoiceParamType may be
-// ChoiceParamDescriptor or ChoiceParam.
+// host with cascading menus, "family/name" (a family with the config's family separator gives more levels; an empty
+// family puts the entry at the top level; a "/" of the name doesn't), else "name"; the option hint is the
+// description. ChoiceParamType may be ChoiceParamDescriptor or ChoiceParam.
 template <typename ChoiceParamType>
 void
 buildNamedTransformMenu(const OCIO::ConstConfigRcPtr& config,
@@ -125,7 +125,7 @@ buildNamedTransformMenu(const OCIO::ConstConfigRcPtr& config,
     for (int i = 0; i < config->getNumNamedTransforms(); ++i) {
         const char* name = config->getNamedTransformNameByIndex(i);
         const OCIO::ConstNamedTransformRcPtr nt = config->getNamedTransform(name);
-        choice->appendOption(GenericOCIO::menuLabel(nt ? nt->getFamily() : "", name, cascading), nt ? GenericOCIO::oneLine(nt->getDescription()) : string());
+        choice->appendOption(GenericOCIO::menuLabel(nt ? nt->getFamily() : "", config->getFamilySeparator(), name, cascading), nt ? GenericOCIO::oneLine(nt->getDescription()) : string());
     }
 }
 
