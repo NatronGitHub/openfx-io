@@ -141,12 +141,6 @@ P3_ALPHA = (
 NAN_CDL = {"rgb": (("inf",), INF_CDL)}
 NAN_GAMUT = {"rgb": (("inf",), INF_GAMUT)}
 NAN_VIEW = {"alpha": (("inf", "nan"), VIEW_ALPHA)}
-DEFAULT_ROLE = (
-    "%s's default colourspace is the config's reference role, which the"
-    " ACES configuration doesn't have: the plug-in fails to render at its"
-    " defaults, where the reference defaults to scene_linear (openfx-io#720,"
-    " a decision for the maintainer): every value fails, so there is no"
-    " twin")
 
 
 def case(name, config, node, knobs, ours, **fields):
@@ -264,10 +258,8 @@ CASES = [
              known={"rgb": DISPLAY_CLAMP}, bound={"rgb": {
                  "tolerance": STANDARD, "exclude": ("aInf", "inf"),
                  "outliers": 16, "outlier_tolerance": .7}}),
-    case("d_default", "aces", "OCIODisplay", [], (DI, []),
-         known={"rgb": DEFAULT_ROLE % "OCIODisplay",
-                "alpha": DEFAULT_ROLE % "OCIODisplay"},
-         bound={"rgb": None, "alpha": None}),
+    # (the defaults: the role scene_linear, as the reference, openfx-io#720)
+    case("d_default", "aces", "OCIODisplay", [], (DI, [])),
     _missing("d_sat", "aces", "OCIODisplay",
              [["colorspace", "ACEScg"], ["display", "sRGB - Display"],
               ["view", SDR], ["saturation", .5]], "Saturation"),
@@ -344,9 +336,7 @@ CASES = [
     _look("lt_unknown", "lin", "lin", "nosuchlook", config="ctx",
           error=True),
     case("lt_default", "aces", "OCIOLookTransform", [], (LT, []),
-         known={"rgb": DEFAULT_ROLE % "OCIOLookTransform",
-                "alpha": DEFAULT_ROLE % "OCIOLookTransform"},
-         bound={"rgb": None, "alpha": None}),
+         nan=NAN_GAMUT),
     _missing("lt_ignore_errors", "ctx", "OCIOLookTransform",
              [["in_colorspace", "lin"], ["out_colorspace", "lin"],
               ["look", "missinglook"], ["ignore_errors", True]],

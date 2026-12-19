@@ -678,6 +678,22 @@ if(TARGET io_tests_ofx)
   # -not-natron: OCIODisplay's display and view after a change of config, in a host without their menus (#718)
   io_test(test-ocio-v2-not-natron ENV "OCIO=${T}/v2.ocio" COMMAND ocio_v2_test "${T}/test.ocio" --not-natron)
 
+  # test-ocio-default-*: the colorspaces, display and view of a new instance of OCIOColorSpace, OCIOLookTransform and
+  # OCIODisplay (#720), with the configs of tests/ocio_default: version 2 takes the role scene_linear, as the reference
+  # host, else the config's default role, else its first colorspace (-a: scene_linear and reference differ, -b: no
+  # reference, -c1: no scene_linear, -c2: no scene_linear, reference or default, -builtin: OCIO's built-in cg config,
+  # OpenColorIO 2.4 and later, else skipped, exit status 77); version 1 keeps reference; no declared default (always
+  # saved); -b-not-natron: in a host that is not Natron
+  io_test_program(ocio_default_test OFX SOURCES ${T}/ocio_default_test.cpp ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp
+                  ${S}/OCIO/OCIOLookTransform.cpp ${_io_ocio_v2_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs}
+                  LIBS ${_io_gl_libs})
+  foreach(_m a b c1 c2)
+    io_test(test-ocio-default-${_m} ENV "OCIO=${T}/ocio_default/${_m}.ocio" COMMAND ocio_default_test ${_m})
+  endforeach()
+  io_test(test-ocio-default-b-not-natron ENV "OCIO=${T}/ocio_default/b.ocio" COMMAND ocio_default_test b --not-natron)
+  io_test(test-ocio-default-builtin ENV "OCIO=ocio://cg-config-v2.2.0_aces-v1.3_ocio-v2.4" COMMAND ocio_default_test builtin)
+  set_tests_properties(test-ocio-default-builtin PROPERTIES SKIP_RETURN_CODE 77)
+
   # test-ocio-named-transform: OCIONamedTransform (functional), with the hand-written configs of tests/ocio_nt: its
   # menu, renders, name lookup (aliases, case, an inactive name), errors, context params, mask, mix and premult, the
   # source's alpha kept bit for bit, config changes and loaded projects, in a Natron-like host with cascading menus;

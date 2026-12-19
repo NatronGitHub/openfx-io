@@ -74,7 +74,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "How negative values are handled depends on the version of the OCIO config (the OCIO environment variable): with a " \
     "version 1 config, they are clamped to 0 before the power, unless the three powers are 1; with a version 2 config, " \
     "they are not clamped.\n\n"                                                                                          \
-    "The grade can be loaded from an ASC .ccc (Color Correction Collection) or .cc (Color Correction) file."
+    "The grade can be loaded from an ASC .ccc (Color Correction Collection), .cc (Color Correction) or .cdl (Color " \
+    "Decision List) file."
 #define kPluginDescriptionLinks                                                                                                \
     "\n\nSee the CDLTransform of OpenColorIO (https://opencolorio.readthedocs.io/en/latest/api/transforms.html#cdltransform) " \
     "and the ASC CDL (https://en.wikipedia.org/wiki/ASC_CDL)."
@@ -129,13 +130,14 @@ static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first ma
 #define kParamReadFromFile "readFromFile"
 #define kParamReadFromFileLabel "Read from file"
 #define kParamReadFromFileHint \
-    "Load color correction information from the .cc or .ccc file."
+    "Load color correction information from the .cdl, .cc or .ccc file."
 
 #define kParamFile "file"
 #define kParamFileLabel "File"
 #define kParamFileHint                                                   \
     "Specify the src ASC CDL file, on disk, to use for this transform. " \
-    "This can be either a .cc or .ccc file. If .ccc is specified, the cccid is required."
+    "This can be a .cdl, .cc or .ccc file. In a file with several color corrections, CCC Id selects one (the first " \
+    "one if CCC Id is empty)."
 
 // Reload button, and hidden "version" knob to invalidate cache on reload
 #define kParamReload "reload"
@@ -145,8 +147,9 @@ static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first ma
 
 #define kParamCCCID "cccId"
 #define kParamCCCIDLabel "CCC Id"
-#define kParamCCCIDHint "If the source file is an ASC CDL CCC (color correction collection), " \
-                        "this specifies the id to lookup. OpenColorIO::Contexts (envvars) are obeyed."
+#define kParamCCCIDHint "If the source file has several color corrections (an ASC CDL .ccc, color correction " \
+                        "collection, or a .cdl), this selects one: its id (case-sensitive), or its index as a " \
+                        "number, from 0. Empty: the first one."
 #define kParamCCCIDChoice "cccIdIndex"
 
 #define kParamExport "export"
@@ -175,8 +178,9 @@ struct FileCloser {
     void operator()(std::FILE* f) const noexcept { std::fclose(f); }
 };
 
-// Read the grade of a .cc file, or of the id cccid in a .ccc file. It makes no OFX call, so it may be called from
-// any action, render included, and it is thread-safe (OCIO's file cache has its own lock).
+// Read the grade of a .cc file, or of the id or 0-based index cccid (empty: the first) in a .ccc or .cdl file. It
+// makes no OFX call, so it may be called from any action, render included, and it is thread-safe (OCIO's file cache
+// has its own lock).
 CDLGradeResult
 readCDLFile(const string& file,
             const string& cccid)

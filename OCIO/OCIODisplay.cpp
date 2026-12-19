@@ -52,8 +52,15 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginGrouping "Color/OCIO"
 #define kPluginDescription "Uses the OpenColorIO library to apply a colorspace conversion to an image sequence, so that it can be accurately represented on a specific display device."
 #define kPluginIdentifier "fr.inria.openfx.OCIODisplay"
-#define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 3 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
+#define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
+// Version 1 (in Natron 2.5.0) is kept for the projects that use it (its node is created with its own defaults; the
+// host lists it as obsolete)
+#define kPluginVersionMinorV1 3 // the minor version of version 1
+#define kPluginVersionMajorSceneLinear 2 // the first major version whose Input Colorspace defaults to scene_linear (ocioNewColorspaceFromMajor)
+static_assert(kPluginVersionMajorSceneLinear <= kPluginVersionMajor, "the first major version that defaults to scene_linear must exist");
+#define kPluginVersionMajorViewRules 2 // the first major version whose new View is the default view of the Input Colorspace's viewing rules
+static_assert(kPluginVersionMajorViewRules <= kPluginVersionMajor, "the first major version whose new View follows the viewing rules must exist");
 
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
@@ -214,7 +221,9 @@ buildViewMenu(ChoiceParamType* choice,
 class OCIODisplayPlugin
     : public OCIOPluginBase {
 public:
-    OCIODisplayPlugin(OfxImageEffectHandle handle);
+    // viewRules: a new View is the default view of the display for the Input Colorspace (its viewing rules), as the
+    // plug-in's other defaults; else the display's default view, the declared default of version 1
+    OCIODisplayPlugin(OfxImageEffectHandle handle, OCIONewColorspace newColorspace, bool viewRules);
 
     virtual ~OCIODisplayPlugin();
 
@@ -248,6 +257,9 @@ private:
     // override the roi call
     // virtual void getRegionsOfInterest(const RegionsOfInterestArguments &args, RegionOfInterestSetter &rois) OVERRIDE FINAL;
 
+    // give an empty Display the config's default display, and then an empty View the display's default view (#720:
+    // they have no declared default, so that they are always saved)
+    void fillEmptyDisplayAndView(double time);
     void displayCheck(double time);
     void viewCheck(double time, bool setDefaultIfInvalid = false);
     // the views of the display param for the input colorspace, at time (the config must be valid)
@@ -260,6 +272,7 @@ private:
     virtual OCIO::ConstProcessorRcPtr getProcessor(OfxTime time) OVERRIDE FINAL;
 
     // do not need to delete these, the ImageEffect is managing them for us
+    const bool _viewRules; //< see the constructor
     StringParam* _display;
     StringParam* _view;
     ChoiceParam* _displayChoice;
@@ -290,8 +303,11 @@ private:
 
 };
 
-OCIODisplayPlugin::OCIODisplayPlugin(OfxImageEffectHandle handle)
+OCIODisplayPlugin::OCIODisplayPlugin(OfxImageEffectHandle handle,
+                                     OCIONewColorspace newColorspace,
+                                     bool viewRules)
     : OCIOPluginBase(handle, /*maskMix=*/false, MaskClampEnum::eMaskClampNone)
+    , _viewRules(viewRules)
     , _display(NULL)
     , _view(NULL)
     , _displayChoice(NULL)
@@ -323,7 +339,10 @@ OCIODisplayPlugin::OCIODisplayPlugin(OfxImageEffectHandle handle)
     // assigned only once constructed: its constructor sets the colorspace menus, and a host may send instanceChanged
     // for them during kOfxActionCreateInstance (#549), which changedParam() ignores while _ocio is NULL (not last: the
     // code below uses it)
-    _ocio.reset(new GenericOCIO(this));
+    _ocio.reset(new GenericOCIO(this, OCIOColorspaceMenu::colorspaces, newColorspace));
+    // a new instance, or a project that didn't save them (setValue() may be called from createInstance, OFX
+    // ofxParameter.rst, "Setting Parameters")
+    fillEmptyDisplayAndView(0.);
 
     if (gHostIsNatron) {
         _display->setIsSecretAndDisabled(true);
@@ -341,6 +360,39 @@ OCIODisplayPlugin::OCIODisplayPlugin(OfxImageEffectHandle handle)
 
 OCIODisplayPlugin::~OCIODisplayPlugin()
 {
+}
+
+void
+OCIODisplayPlugin::fillEmptyDisplayAndView(double time)
+{
+    AutoSetAndRestoreThreadLocale locale;
+    OCIO::ConstConfigRcPtr config = _ocio->getConfig();
+    if (!config) {
+        // (a config file that doesn't load: the config of $OCIO, which gave version 1 its declared defaults)
+        try {
+            config = OCIO::GetCurrentConfig();
+        } catch (const OCIO::Exception&) {
+        }
+    }
+    if (!config) {
+        return;
+    }
+    string display;
+    _display->getValueAtTime(time, display);
+    if (display.empty() && !GenericOCIO::stringHasExpression(_display)) {
+        display = config->getDefaultDisplay();
+        _display->setValue(display);
+    }
+    string view;
+    _view->getValueAtTime(time, view);
+    if (view.empty() && !display.empty() && !GenericOCIO::stringHasExpression(_view)) {
+        // version 2: the default view for the Input Colorspace, as displayViews() gives it to viewCheck() and the
+        // config change; version 1: the display's, its declared default (from the config of $OCIO)
+        string inputSpace;
+        _ocio->getInputColorspaceAtTime(time, inputSpace);
+        const string ruleView = _viewRules ? displayViews(config, display, inputSpace).defaultView : string();
+        _view->setValue(ruleView.empty() ? string(config->getDefaultView(display.c_str())) : ruleView);
+    }
 }
 
 // sets the correct choice menu item from the display string value
@@ -630,6 +682,7 @@ OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
     // the other parameters assume there is a valid config
     if (paramName == kParamDisplay) {
         assert(_display);
+        fillEmptyDisplayAndView(args.time); // (reset to its default)
         displayCheck(args.time);
         refreshViewMenu(args.time, true);
     } else if ((paramName == kParamDisplayChoice) && (args.reason == eChangeUserEdit)) {
@@ -649,6 +702,7 @@ OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
         }
     } else if (paramName == kParamView) {
         assert(_view);
+        fillEmptyDisplayAndView(args.time); // (reset to its default)
         viewCheck(args.time);
     } else if ((paramName == kParamViewChoice) && (args.reason == eChangeUserEdit)) {
         assert(_view);
@@ -679,12 +733,14 @@ OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
     }
 } // OCIODisplayPlugin::changedParam
 
-mDeclarePluginFactory(OCIODisplayPluginFactory, { ofxsThreadSuiteCheck(); }, {});
+mDeclarePluginFactoryVersioned(OCIODisplayPluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
 /** @brief The basic describe function, passed a plugin descriptor */
+template <unsigned int majorVersion>
 void
-OCIODisplayPluginFactory::describe(ImageEffectDescriptor& desc)
+OCIODisplayPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
 {
+    desc.setIsObsolete(majorVersion < kPluginVersionMajor);
     // basic labels
     desc.setLabel(kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
@@ -708,8 +764,9 @@ OCIODisplayPluginFactory::describe(ImageEffectDescriptor& desc)
 }
 
 /** @brief The describe in context function, passed a plugin descriptor and a context */
+template <unsigned int majorVersion>
 void
-OCIODisplayPluginFactory::describeInContext(ImageEffectDescriptor& desc,
+OCIODisplayPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
                                             ContextEnum context)
 {
     // Source clip only in the filter context
@@ -733,11 +790,12 @@ OCIODisplayPluginFactory::describeInContext(ImageEffectDescriptor& desc,
     // make some pages and to things in
     PageParamDescriptor* page = desc.definePageParam("Controls");
     // insert OCIO parameters
-    GenericOCIO::describeInContextInput(desc, context, page, OCIO::ROLE_REFERENCE);
+    // (no default: the Input Colorspace of a new instance, ocioNewColorspaceFromMajor(), its Display and its View
+    // are always saved, #720)
+    GenericOCIO::describeInContextInput(desc, context, page, NULL, kOCIOParamInputSpaceLabel, OCIOColorspaceMenu::colorspaces,
+                                        ocioNewColorspaceFromMajor(majorVersion, kPluginVersionMajorSceneLinear));
     AutoSetAndRestoreThreadLocale locale;
     OCIO::ConstConfigRcPtr config = OCIO::GetCurrentConfig();
-    const char* display = config ? config->getDefaultDisplay() : NULL;
-    const char* view = display ? config->getDefaultView(display) : NULL;
 
     // display device
     {
@@ -745,9 +803,6 @@ OCIODisplayPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         param->setLabel(kParamDisplayLabel);
         param->setHint(kParamDisplayHint);
         param->setAnimates(false);
-        if (display) {
-            param->setDefault(display);
-        }
         if (page) {
             page->addChild(*param);
         }
@@ -773,9 +828,6 @@ OCIODisplayPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         StringParamDescriptor* param = desc.defineStringParam(kParamView);
         param->setLabel(kParamViewLabel);
         param->setHint(kParamViewHint);
-        if (display) {
-            param->setDefault(view);
-        }
         // (like the input colorspace, #544: the View menu is built for the input colorspace and the display at the time
         // of their last edit, see refreshViewMenu())
         param->setAnimates(false);
@@ -876,15 +928,19 @@ OCIODisplayPluginFactory::describeInContext(ImageEffectDescriptor& desc,
 } // OCIODisplayPluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */
+template <unsigned int majorVersion>
 ImageEffect*
-OCIODisplayPluginFactory::createInstance(OfxImageEffectHandle handle,
-                                         ContextEnum /*context*/)
+OCIODisplayPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
+                                                       ContextEnum /*context*/)
 {
-    return new OCIODisplayPlugin(handle);
+    return new OCIODisplayPlugin(handle, ocioNewColorspaceFromMajor(this->getMajorVersion(), kPluginVersionMajorSceneLinear),
+                                 this->getMajorVersion() >= kPluginVersionMajorViewRules);
 }
 
-static OCIODisplayPluginFactory p(kPluginIdentifier, kPluginVersionMajor, kPluginVersionMinor);
+static OCIODisplayPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);
 mRegisterPluginFactoryInstance(p)
+static OCIODisplayPluginFactory<1> p1(kPluginIdentifier, kPluginVersionMinorV1);
+mRegisterPluginFactoryInstance(p1)
 
     OFXS_NAMESPACE_ANONYMOUS_EXIT
 

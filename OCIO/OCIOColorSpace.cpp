@@ -58,6 +58,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 #define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
 static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
+#define kPluginVersionMajorSceneLinear 2 // the first major version whose colorspaces default to scene_linear (ocioNewColorspaceFromMajor)
+static_assert(kPluginVersionMajorSceneLinear <= kPluginVersionMajor, "the first major version that defaults to scene_linear must exist");
 
 // the entries of the colorspace menus (of the GenericOCIO and of its descriptors): with the named transforms (since
 // version 1.4, #354), which the processor, a ColorSpaceTransform, applies
@@ -71,7 +73,7 @@ constexpr OCIOColorspaceMenu kColorspaceMenu = OCIOColorspaceMenu::withNamedTran
 class OCIOColorSpacePlugin
     : public OCIOPluginBase {
 public:
-    OCIOColorSpacePlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha);
+    OCIOColorSpacePlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha, OCIONewColorspace newColorspace);
 
     virtual ~OCIOColorSpacePlugin();
 
@@ -106,7 +108,8 @@ private:
 
 OCIOColorSpacePlugin::OCIOColorSpacePlugin(OfxImageEffectHandle handle,
                                            MaskClampEnum maskClamp,
-                                           OCIOAlphaEnum alpha)
+                                           OCIOAlphaEnum alpha,
+                                           OCIONewColorspace newColorspace)
     : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha)
     , _ocio() // (set in the constructor body, #549)
 {
@@ -116,7 +119,7 @@ OCIOColorSpacePlugin::OCIOColorSpacePlugin(OfxImageEffectHandle handle,
 
     // assigned only once constructed: its constructor sets the colorspace menus, and a host may send instanceChanged
     // for them during kOfxActionCreateInstance (#549), which changedParam() ignores while _ocio is NULL
-    _ocio.reset(new GenericOCIO(this, kColorspaceMenu));
+    _ocio.reset(new GenericOCIO(this, kColorspaceMenu, newColorspace));
 }
 
 OCIOColorSpacePlugin::~OCIOColorSpacePlugin()
@@ -248,8 +251,10 @@ OCIOColorSpacePluginFactory<majorVersion>::describeInContext(ImageEffectDescript
     // make some pages and to things in
     PageParamDescriptor* page = desc.definePageParam("Controls");
     // insert OCIO parameters
-    GenericOCIO::describeInContextInput(desc, context, page, OCIO::ROLE_REFERENCE, kOCIOParamInputSpaceLabel, kColorspaceMenu);
-    GenericOCIO::describeInContextOutput(desc, context, page, OCIO::ROLE_REFERENCE, kOCIOParamOutputSpaceLabel, kColorspaceMenu);
+    // (no default: the colorspaces of a new instance, ocioNewColorspaceFromMajor(), are always saved, #720)
+    const OCIONewColorspace newColorspace = ocioNewColorspaceFromMajor(majorVersion, kPluginVersionMajorSceneLinear);
+    GenericOCIO::describeInContextInput(desc, context, page, NULL, kOCIOParamInputSpaceLabel, kColorspaceMenu, newColorspace);
+    GenericOCIO::describeInContextOutput(desc, context, page, NULL, kOCIOParamOutputSpaceLabel, kColorspaceMenu, newColorspace);
     GenericOCIO::describeInContextInverseAndSwap(desc, context, page);
     GenericOCIO::describeInContextContext(desc, context, page);
     {
@@ -277,7 +282,8 @@ OCIOColorSpacePluginFactory<majorVersion>::createInstance(OfxImageEffectHandle h
                                                           ContextEnum /*context*/)
 {
     return new OCIOColorSpacePlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
-                                    ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept));
+                                    ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept),
+                                    ocioNewColorspaceFromMajor(this->getMajorVersion(), kPluginVersionMajorSceneLinear));
 }
 
 static OCIOColorSpacePluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);
