@@ -884,7 +884,8 @@ WriteOIIOPlugin::refreshOutputComponentsVisibility()
     MultiPlane::ImagePlaneDesc plane;
     OFX::Clip* clip = 0;
     int channelIndex = -1;
-    MultiPlane::MultiPlaneEffect::GetPlaneNeededRetCodeEnum stat = getPlaneNeeded(_outputLayers->getName(), &clip, &plane, &channelIndex);
+    // getClipPreferences has no time: the params are read at the timeline's time
+    MultiPlane::MultiPlaneEffect::GetPlaneNeededRetCodeEnum stat = getPlaneNeeded(timeLineGetTime(), _outputLayers->getName(), &clip, &plane, &channelIndex);
 
     if (stat == MultiPlane::MultiPlaneEffect::eGetPlaneNeededRetCodeFailed) {
         _outputComponents->setIsSecretAndDisabled(true);
@@ -935,14 +936,14 @@ WriteOIIOPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
 }
 
 OfxStatus
-WriteOIIOPlugin::getClipComponents(const ClipComponentsArguments& /*args*/,
+WriteOIIOPlugin::getClipComponents(const ClipComponentsArguments& args,
                                    ClipComponentsSetter& clipComponents)
 {
     MultiPlane::ImagePlaneDesc dstPlane;
 
     OFX::Clip* clip = 0;
     int channelIndex = -1;
-    MultiPlane::MultiPlaneEffect::GetPlaneNeededRetCodeEnum stat = getPlaneNeeded(_outputLayers->getName(), &clip, &dstPlane, &channelIndex);
+    MultiPlane::MultiPlaneEffect::GetPlaneNeededRetCodeEnum stat = getPlaneNeeded(args.time, _outputLayers->getName(), &clip, &dstPlane, &channelIndex);
     if (stat == MultiPlane::MultiPlaneEffect::eGetPlaneNeededRetCodeFailed) {
         // only OK or ReplyDefault: no host handles a failure of this action, and the render reports it (#494)
         return kOfxStatReplyDefault;

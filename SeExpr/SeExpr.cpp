@@ -106,6 +106,14 @@ using std::vector;
 
 OFXS_NAMESPACE_ANONYMOUS_ENTER
 
+// The line of the help of cpixel() and apixel() for the interp number n: "- n: <label> - <hint>", from SupportExt's
+// option macro of the filter (label, hint, name: ofxsFilter.h), whose FilterEnum number is not n (kInterpFilters).
+// Two macros, because the filter's macro is one argument of kSeExprInterpHelpLine: it is expanded there into its three
+// parts, which kSeExprInterpHelpLine_ then takes as its three arguments. Both are undefined after the last use of the
+// description (in describe()).
+#define kSeExprInterpHelpLine_(label, hint, name) label " - " hint
+#define kSeExprInterpHelpLine(n, filter) "- " #n ": " kSeExprInterpHelpLine_(filter) "\n"
+
 #define kPluginName "SeExpr"
 #define kPluginNameSimple "SeExprSimple"
 #define kPluginGrouping "Merge"
@@ -175,17 +183,17 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "\n"                                                                                                                                              \
     "`interp` controls the interpolation filter, and can take one of the following values:\n"                                                         \
     "\n"                                                                                                                                              \
-    "- 0: impulse - (nearest neighbor / box) Use original values\n"                                                                                   \
-    "- 1: bilinear - (tent / triangle) Bilinear interpolation between original values\n"                                                              \
-    "- 2: cubic - (cubic spline) Some smoothing\n"                                                                                                    \
-    "- 3: Keys - (Catmull-Rom / Hermite spline) Some smoothing, plus minor sharpening (\\*)\n"                                                        \
-    "- 4: Simon - Some smoothing, plus medium sharpening (\\*)\n"                                                                                     \
-    "- 5: Rifman - Some smoothing, plus significant sharpening (\\*)\n"                                                                               \
-    "- 6: Mitchell - Some smoothing, plus blurring to hide pixelation (\\*)(\\+)\n"                                                                   \
-    "- 7: Parzen - (cubic B-spline) Greatest smoothing of all filters (\\+)\n"                                                                        \
-    "- 8: notch - Flat smoothing (which tends to hide moire' patterns) (\\+)\n"                                                                       \
+    kSeExprInterpHelpLine(0, kFilterImpulse)                                                                                                          \
+    kSeExprInterpHelpLine(1, kFilterBilinear)                                                                                                         \
+    kSeExprInterpHelpLine(2, kFilterCubic)                                                                                                            \
+    kSeExprInterpHelpLine(3, kFilterKeys)                                                                                                             \
+    kSeExprInterpHelpLine(4, kFilterSimon)                                                                                                            \
+    kSeExprInterpHelpLine(5, kFilterRifman)                                                                                                           \
+    kSeExprInterpHelpLine(6, kFilterMitchell)                                                                                                         \
+    kSeExprInterpHelpLine(7, kFilterParzen)                                                                                                           \
+    kSeExprInterpHelpLine(8, kFilterNotch)                                                                                                            \
     "\n"                                                                                                                                              \
-    "Some filters may produce values outside of the initial range (\\*) or modify the values even at integer positions (\\+).\n"                      \
+    "Some filters may produce values outside of the initial range (*) or modify the values even at integer positions (+).\n"                          \
     "\n"                                                                                                                                              \
     "### Sample scripts\n"                                                                                                                            \
     "\n"                                                                                                                                              \
@@ -4220,9 +4228,12 @@ SeExprPlugin::isIdentity(const IsIdentityArguments& args,
 void
 SeExprPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
 {
-
+    // this action has no time: the params are read at the timeline's time (getValue() is only for instance-changed
+    // and interact actions, ofxParam.h paramGetValue), as MultiPlaneEffect::getClipPreferences does; they don't
+    // animate, so any time gives the same value (0 in a host without the timeline suite)
+    const double time = timeLineGetTime();
     double par = 0.;
-    switch ( boundingBoxOption( _boundingBox->getValue() ) ) {
+    switch ( boundingBoxOption( _boundingBox->getValueAtTime(time) ) ) {
     case eRegionOfDefinitionOptionSize: {
         // size
         break;
@@ -4230,7 +4241,7 @@ SeExprPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
     case eRegionOfDefinitionOptionFormat: {
         // format (no PAR for a value out of range)
         int w = 0, h = 0;
-        static_cast<void>( getFormatResolution(_format->getValue(), &w, &h, &par) );
+        static_cast<void>( getFormatResolution(_format->getValueAtTime(time), &w, &h, &par) );
         break;
     }
     case eRegionOfDefinitionOptionProject: {
@@ -4256,8 +4267,7 @@ SeExprPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
     clipPreferences.setOutputFrameVarying(true);
     clipPreferences.setOutputHasContinuousSamples(true);
 
-    // this action has no time: the current value (timeLineGetTime() would be 0 in a host without the timeline suite)
-    PixelComponentEnum outputComponents = outputComponentsOption( _outputComponents->getValue() );
+    PixelComponentEnum outputComponents = outputComponentsOption( _outputComponents->getValueAtTime(time) );
     if (outputComponents == ePixelComponentRGB) {
         // Opaque, unless the host may give the output an alpha (it chooses the components in the filter and generator
         // contexts, ofxImageEffectContexts.rst; in the general context it gives RGB, without alpha) that is the first
@@ -4843,6 +4853,8 @@ SeExprPluginFactory<simple, majorVersion>::describe(ImageEffectDescriptor& desc)
     } else {
         desc.setPluginDescription(simple ? kPluginDescriptionSimple : kPluginDescription);
     }
+#undef kSeExprInterpHelpLine
+#undef kSeExprInterpHelpLine_
 
     // add the supported contexts
     desc.addSupportedContext(eContextFilter);
