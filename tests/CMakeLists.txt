@@ -1267,7 +1267,8 @@ io_test(io-majors PARALLEL TIMEOUT 300 ENV ${_io_majors_env}
 
 # ---- test-nuke-harness: the parts of tests/nuke (the reference-host parity tests, a local pytest: tests/README.md,
 # sections 4b to 4d) that need no reference host, hostDemo or bundle: test_conftest.py, the rule of the parity fixtures
-# (with $REFHOST_RUN set, a reference host that can't render fails the reader and OCIO parity tests; unset, they skip).
+# (with $REFHOST_RUN set, a reference host that can't render fails the reader and OCIO parity tests; unset, they skip),
+# and test_harness.py, harness.py's runs of the reference host through SupportExt's parity/refhost.py, with a stand-in.
 # Only where Python has pytest, NumPy and OpenImageIO's module (Python_EXECUTABLE chooses the Python). PARALLEL: it
 # writes only to its own directory (pytest's --basetemp); no __pycache__ in the source tree.
 find_package(Python COMPONENTS Interpreter QUIET)
@@ -1282,7 +1283,7 @@ endif()
 if(_io_nuke_python)
   io_test(test-nuke-harness PARALLEL DIR "${B}/.nuke_harness" TIMEOUT 600 ENV PYTHONDONTWRITEBYTECODE=1
           COMMAND "${Python_EXECUTABLE}" -m pytest -q -rfs --basetemp "${B}/.nuke_harness/run"
-                  "${T}/nuke/test_conftest.py")
+                  "${T}/nuke/test_conftest.py" "${T}/nuke/test_harness.py")
 else()
   message(STATUS "tests: no test-nuke-harness (it needs a Python with pytest, NumPy and OpenImageIO's module, and "
                  "runs shell-script stubs: not on MS Windows)")

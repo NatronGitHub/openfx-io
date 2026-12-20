@@ -208,7 +208,7 @@ test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (neg
 test-ofx14-choices # every Choice param of every plug-in out of its range (-1, its number of options, INT_MAX), with ASan and UBSan's enum check: no crash; the render fails with an error where the option selects what is rendered or written (WritePNG's Bit Depth crashed, #299)
 test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, SeGrain 1's output unchanged (#653), SeGrain 2's PAR and size 0 (#777); SeNoise 2's X Rotate, Y Rotate and sample position as NoiseOFX's, SeNoise 1's kept (#731); SeNoise's Reset Center at a scale near DBL_MAX (#714); SeNoise's noise 0 where its coordinates would overflow SeExpr's lattice index (#779)
 test-seexpr-ubsan # the same, built with UBSan (IO_TESTS_SANITIZERS; libSeExpr's own conversions only with a libSeExpr built with UBSan)
-test-nuke-harness # tests/nuke without the reference host: the rule of its parity fixtures (test_conftest.py), where Python has pytest, NumPy and OpenImageIO's module
+test-nuke-harness # tests/nuke without the reference host: the rule of its parity fixtures (test_conftest.py), harness.py's runs of the reference host through refhost.py (test_harness.py), where Python has pytest, NumPy and OpenImageIO's module
 test-time-domain # the time domain of SeExpr, SeExprSimple, SeNoise and RunScript (all non-mask inputs optional): the union of the connected non-mask inputs in the general context (an infinite start or end stays infinite), not trapped without inputs or in the other contexts (Natron#3010)
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
@@ -2883,8 +2883,9 @@ Python modules, the bundle, hostDemo or `$REFHOST_RUN`, every test is skipped. W
 host that fails to render a Constant node makes every test fail, as in section 4c, so that a broken reference setup is
 not a pass ([`nuke/test_conftest.py`](nuke/test_conftest.py) checks this without the reference host, in the ctest
 `test-nuke-harness`, registered where the Python of the build, `Python_EXECUTABLE`, has pytest, NumPy and
-OpenImageIO's module: CI's `linux` job runs it). On the shared
-Mac, inside the build slot:
+OpenImageIO's module: CI's `linux` job runs it; [`nuke/test_harness.py`](nuke/test_harness.py) runs harness.py's
+reference-host calls there too, through `parity/refhost.py` and a `$REFHOST_RUN` that runs the script with a stand-in
+`nuke` module). On the shared Mac, inside the build slot:
 
 ```sh
 REFHOST_RUN=... IO_TEST_WRAPPER=/tmp/ff9/natron-lldb.sh timeout -s TERM 1800 /tmp/ff9/natron-lldb.sh \
