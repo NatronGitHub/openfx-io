@@ -584,11 +584,13 @@ if(TARGET io_tests_ofx)
     # test-writeffmpeg-videotoolbox (#76): h264, hevc and prores_videotoolbox round trips (PSNR bound), read back by
     # ReadFFmpeg; without the hardware encoder (e.g. in a VM) it uses Apple's software encoder (require_sw=1), and it is
     # skipped (exit status 77) only where neither opens; the alpha layer of hevc_videotoolbox is checked where it is
-    # written, elsewhere (the CI runners' paravirtualized encoder, #650) WriteFFmpeg's warning that it is dropped
+    # written, elsewhere (the paravirtualized encoder of some CI runners, #650) WriteFFmpeg's warning that it is
+    # dropped
     io_render_test(test-writeffmpeg-videotoolbox --videotoolbox OUT "${B}/.render_out.i76vt")
     set_tests_properties(test-writeffmpeg-videotoolbox PROPERTIES SKIP_RETURN_CODE 77)
     # test-writeffmpeg-videotoolbox-no-alpha (#650): the same, with hevc_videotoolbox made to write no alpha layer
-    # ($OFX_IO_TEST_VT_NO_ALPHA), as on the CI runners, on every Mac: WriteFFmpeg must warn that the alpha is dropped
+    # ($OFX_IO_TEST_VT_NO_ALPHA), as on some CI runners, on every Mac: WriteFFmpeg must warn that the alpha is
+    # dropped
     io_render_test(test-writeffmpeg-videotoolbox-no-alpha --videotoolbox OUT "${B}/.render_out.i650vt" ENV "OFX_IO_TEST_VT_NO_ALPHA=1")
     set_tests_properties(test-writeffmpeg-videotoolbox-no-alpha PROPERTIES SKIP_RETURN_CODE 77)
   endif()
@@ -610,6 +612,11 @@ if(TARGET io_tests_ofx)
   # with the UBSan checks of test-writer-int-ranges (#184: tiles and sequence times near the limits of an int)
   io_test_program(reader_hooks_test OFX THREADS SOURCES ${T}/reader_hooks_test.cpp ${_io_reader_srcs} SANITIZE ${_io_int_ubsan})
   io_test(test-reader-hooks ENV "${_io_ocio_env}" COMMAND reader_hooks_test "${B}/.reader_hooks")
+
+  # every OCIO plug-in and OCIOPluginBase: the bundle's list (_io_src_OCIO, top-level CMakeLists.txt), for the tests
+  # that register all of them (test-ocio-processor-cache, test-ocio-plugin-base, ocio_parity_render, test-ofx14), so
+  # that a new OCIO plug-in is in each of them
+  list(TRANSFORM _io_src_OCIO PREPEND "${S}/" OUTPUT_VARIABLE _io_ocio_plugin_srcs)
 
   # test-ocio-cdl: OCIOCDLTransform's Export param writes a .cc file that OCIO reads back
   set(_io_ocio_cdl_srcs ${S}/OCIO/OCIOCDLTransform.cpp ${S}/OCIO/OCIOPluginBase.cpp ${S}/IOSupport/GenericOCIO.cpp
@@ -642,8 +649,8 @@ if(TARGET io_tests_ofx)
 
   # test-ocio-processor-cache: the processor caches of the OCIO plug-ins (#282, #283, #284) and GenericOCIO's config
   # (#275), and with ThreadSanitizer
-  set(_io_ocio_pc_srcs ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp ${S}/OCIO/OCIOFileTransform.cpp
-      ${S}/OCIO/OCIOLogConvert.cpp ${S}/OCIO/OCIOLookTransform.cpp ${S}/OCIO/OCIONamedTransform.cpp ${_io_ocio_cdl_srcs})
+  set(_io_ocio_pc_srcs ${_io_ocio_plugin_srcs} ${S}/IOSupport/GenericOCIO.cpp ${_io_gl_srcs}
+      ${S}/SupportExt/ofxsThreadSuite.cpp ${S}/SupportExt/ofxsFileOpen.cpp)
   io_test_program(ocio_processor_cache_test OFX THREADS SOURCES ${T}/ocio_processor_cache_test.cpp ${_io_ocio_pc_srcs}
                   DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
   # (with DIR, run_test.cmake runs the program: give its path, not the target name)
@@ -717,8 +724,9 @@ if(TARGET io_tests_ofx)
           COMMAND ocio_named_transform_test "${T}/ocio_nt" --builtin)
   set_tests_properties(test-ocio-named-transform-builtin PROPERTIES SKIP_RETURN_CODE 77)
 
-  # ocio_parity_render: not a test, the render program of the OCIO parity tests with the reference host (tests/nuke,
-  # a local pytest: tests/README.md, section 4d), built here so that a change that breaks it fails the build
+  # ocio_parity_render: not a test, the render program of the OCIO parity tests with the reference host (the
+  # reference-host parts of tests/nuke: tests/README.md, section 4d), built here so that a change that breaks it fails
+  # the build
   io_test_program(ocio_parity_render OFX SOURCES ${T}/nuke/ocio_parity_render.cpp ${_io_ocio_pc_srcs}
                   DEFINITIONS ${_io_gl_defs} INCLUDES ${T} ${_io_gl_incs} LIBS ${_io_gl_libs})
 
@@ -1043,8 +1051,7 @@ if(TARGET io_tests_ofx)
       ${S}/FFmpeg/ReadFFmpeg.cpp ${S}/FFmpeg/WriteFFmpeg.cpp ${S}/FFmpeg/FFmpegFile.cpp ${S}/FFmpeg/PixelFormat.cpp
       ${S}/OIIO/ReadOIIO.cpp ${S}/OIIO/WriteOIIO.cpp ${S}/OIIO/OIIOGlobal.cpp ${S}/OIIO/OIIOText.cpp ${S}/OIIO/OIIOResize.cpp
       ${S}/PFM/ReadPFM.cpp ${S}/PFM/WritePFM.cpp
-      ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp ${S}/OCIO/OCIOCDLTransform.cpp ${S}/OCIO/OCIOFileTransform.cpp
-      ${S}/OCIO/OCIOLogConvert.cpp ${S}/OCIO/OCIOLookTransform.cpp ${S}/OCIO/OCIONamedTransform.cpp ${S}/OCIO/OCIOPluginBase.cpp
+      ${_io_ocio_plugin_srcs}
       ${S}/IOSupport/GenericReader.cpp ${S}/IOSupport/ExrThreads.cpp ${S}/IOSupport/GenericWriter.cpp ${S}/IOSupport/GenericOCIO.cpp
       ${S}/IOSupport/ICCProfile.cpp ${S}/IOSupport/GenericOCIOOpenGL.cpp ${S}/IOSupport/glsl.cpp ${S}/IOSupport/SequenceParsing/SequenceParsing.cpp
       ${S}/RunScript/RunScript.cpp ${S}/RunScript/RunScriptWin32.cpp
@@ -1189,13 +1196,23 @@ if(TARGET io_tests_ofx)
 
   # test-seexpr: SeExpr, SeNoise and SeGrain, with the SeExpr of this build
   if(_io_t_seexpr)
-    io_test_program(seexpr_test OFX SOURCES ${T}/seexpr_test.cpp
+    set(_io_seexpr_test_srcs ${T}/seexpr_test.cpp
       ${S}/SeExpr/SeExpr.cpp ${S}/SeExpr/SeNoise.cpp ${S}/SeExpr/SeGrain.cpp
       ${S}/SupportExt/ofxsRectangleInteract.cpp ${S}/SupportExt/ofxsTransformInteract.cpp ${S}/SupportExt/ofxsRamp.cpp
       ${S}/SupportExt/ofxsOGLTextRenderer.cpp ${S}/SupportExt/ofxsOGLFontData.cpp
-      ${S}/SupportExt/ofxsThreadSuite.cpp
+      ${S}/SupportExt/ofxsThreadSuite.cpp)
+    io_test_program(seexpr_test OFX SOURCES ${_io_seexpr_test_srcs}
       INCLUDES ${S}/openfx/Support/Plugins/include LIBS SeExpr::SeExpr OpenGL::GL)
     io_test(test-seexpr COMMAND seexpr_test)
+    if(IO_TESTS_SANITIZERS AND NOT WIN32)
+      # test-seexpr-ubsan: the same with UBSan, stopping at the first error. It instruments the plug-ins and the test;
+      # the conversions inside libSeExpr (its noise, fbm, cellnoise and voronoi lattice indices) are only checked when
+      # libSeExpr is built with UBSan too, as CI's linux-sanitizers job builds it
+      io_test_program(seexpr_test_ubsan OFX SOURCES ${_io_seexpr_test_srcs}
+        INCLUDES ${S}/openfx/Support/Plugins/include LIBS SeExpr::SeExpr OpenGL::GL
+        SANITIZE -fsanitize=undefined -fsanitize=float-cast-overflow -fno-sanitize-recover=all)
+      io_test(test-seexpr-ubsan ENV "UBSAN_OPTIONS=print_stacktrace=1 $ENV{UBSAN_OPTIONS}" COMMAND seexpr_test_ubsan)
+    endif()
     # test-time-domain: the time domain of the plug-ins whose non-mask inputs are all optional (SeExpr, SeExprSimple,
     # SeNoise, and RunScript if it is built) in the general context, and in their other contexts (Natron#3010)
     set(_io_time_domain_srcs)
@@ -1254,3 +1271,27 @@ io_test(io-majors PARALLEL TIMEOUT 300 ENV ${_io_majors_env}
         COMMAND "${CMAKE_COMMAND}" "-DVERIFY=$<TARGET_FILE:io_verify_plugin_loads>" "-DBINARY=$<TARGET_FILE:IO>"
                 "-DBUNDLE=${_io_bundle}" "-DRELEASED=${T}/released-versions.txt" "-DSOURCE_DIR=${S}"
                 -P "${T}/check_majors.cmake")
+
+# ---- test-nuke-harness: the parts of tests/nuke (the reference-host parity tests, a local pytest: tests/README.md,
+# sections 4b to 4d) that need no reference host, hostDemo or bundle: test_conftest.py, the rule of the parity fixtures
+# (with $REFHOST_RUN set, a reference host that can't render fails the reader and OCIO parity tests; unset, they skip),
+# and test_harness.py, harness.py's runs of the reference host through SupportExt's parity/refhost.py, with a stand-in.
+# Only where Python has pytest, NumPy and OpenImageIO's module (Python_EXECUTABLE chooses the Python). PARALLEL: it
+# writes only to its own directory (pytest's --basetemp); no __pycache__ in the source tree.
+find_package(Python COMPONENTS Interpreter QUIET)
+set(_io_nuke_python OFF)
+if(Python_Interpreter_FOUND AND NOT WIN32)
+  execute_process(COMMAND "${Python_EXECUTABLE}" -c "import numpy, OpenImageIO, pytest"
+                  RESULT_VARIABLE _io_rv OUTPUT_QUIET ERROR_QUIET TIMEOUT 60)
+  if(_io_rv EQUAL 0)
+    set(_io_nuke_python ON)
+  endif()
+endif()
+if(_io_nuke_python)
+  io_test(test-nuke-harness PARALLEL DIR "${B}/.nuke_harness" TIMEOUT 600 ENV PYTHONDONTWRITEBYTECODE=1
+          COMMAND "${Python_EXECUTABLE}" -m pytest -q -rfs --basetemp "${B}/.nuke_harness/run"
+                  "${T}/nuke/test_conftest.py" "${T}/nuke/test_harness.py")
+else()
+  message(STATUS "tests: no test-nuke-harness (it needs a Python with pytest, NumPy and OpenImageIO's module, and "
+                 "runs shell-script stubs: not on MS Windows)")
+endif()

@@ -90,8 +90,6 @@ on:
       - CONTRIBUTING.md
       - 'Documentation/**'
       - tests/README.md
-      # the reference-host parity tests: a local pytest, which no job runs (tests/CMakeLists.txt)
-      - 'tests/nuke/**'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   # the merge queue (see "Merge queue" above)
@@ -241,6 +239,8 @@ jobs:
           sudo apt-get update
           # fonts-freefont-ttf: FreeMono, one of the default fonts of OpenImageIO (DroidSans, cour, Courier New, FreeMono),
           # for OIIOText (io-hostdemo); python3-dev, nanobind and NumPy: openfx's ofxh module, the host of io-hostdemo;
+          # python3-openimageio and python3-pytest (with NumPy): test-nuke-harness, the parts of tests/nuke that need no
+          # reference host;
           # libegl-mesa0 and libgl1-mesa-dri: Mesa's EGL and llvmpipe, the offscreen OpenGL context of the V1 overlay
           # draws (test-ofx14-overlays-glctx, test-ofx14-full-overlays-glctx, #575) and of the OCIO plug-ins' OpenGL
           # render (test-ocio-gl-render-glctx, #753); libopengl-dev: GLVND's libOpenGL.so, without which CMake's
@@ -248,7 +248,7 @@ jobs:
           sudo apt-get install -y cmake ninja-build bison flex libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
             libgl-dev libegl-dev libopengl-dev libegl-mesa0 libgl1-mesa-dri liblcms2-dev libraw-dev libwebp-dev libtiff-dev libopenjp2-7-dev libpng-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg patchelf libexpat1-dev fonts-freefont-ttf \
-            python3-dev python3-nanobind nanobind-dev python3-numpy ccache
+            python3-dev python3-nanobind nanobind-dev python3-numpy python3-openimageio python3-pytest ccache
       - name: Configure a source archive (no .git, no submodules)
         # Like GitHub's source tarballs, git archive has no .git and empty submodule directories: the configure must
         # stop and say how to get the submodules without git (#224), not "git submodule update", which needs .git.
@@ -312,6 +312,11 @@ jobs:
           glctx=$(ctest --test-dir build -N -R '[-]glctx$')
           grep -q '^Total Tests: 3$' <<< "$glctx" \
             || { echo "$glctx"; echo "::error::test-ofx14-overlays-glctx, test-ofx14-full-overlays-glctx and test-ocio-gl-render-glctx are not all registered (OpenGL::EGL?)"; exit 1; }
+          # test-nuke-harness (tests/nuke without the reference host) must be registered too (CMake drops it, with only a
+          # status line, if /usr/bin/python3 lacks pytest, NumPy or OpenImageIO's module)
+          nuke=$(ctest --test-dir build -N -R '^test-nuke-harness$')
+          grep -q '^Total Tests: 1$' <<< "$nuke" \
+            || { echo "$nuke"; echo "::error::test-nuke-harness is not registered (python3-openimageio, python3-pytest, python3-numpy?)"; exit 1; }
       - name: Check the installed bundle (linuxCheckBundle.sh)
         # openfx's linuxCheckBundle.sh (OFX_LINUX_CHECK_BUNDLE): no bundled system library, no GLIBC_PRIVATE, GLIBC_ABI_*,
         # DT_RELR or unnumbered version need, only $ORIGIN rpaths (or OFX_ABI_RPATH_ALLOW's). This build uses
@@ -460,9 +465,11 @@ jobs:
     # The sanitizer variants of the tests (IO_TESTS_SANITIZERS: ThreadSanitizer, AddressSanitizer and UBSan builds of
     # the test programs, e.g. the race tests of #319 and #250), which no other job runs (#399). A job of its own, run
     # when the "linux" job runs and in parallel with it, so that the required jobs don't wait for it, and nothing waits
-    # for it (macos needs linux and windows only). It builds the plug-ins and the tests (without SeExpr, which no
-    # sanitizer test uses: no SeExpr build) and runs only the sanitizer tests (not all of them: see below). Ubuntu
-    # runners are not the scarce ones (macOS and Windows are).
+    # for it (macos needs linux and windows only). It builds the plug-ins and the tests, with a SeExpr 2.11 built with
+    # UBSan (SEEXPR_CXX_FLAGS_RELEASE), so that test-seexpr-ubsan also checks the conversions inside libSeExpr (its
+    # noise, fbm, cellnoise and voronoi lattice indices), which a sanitizer flag on the plug-ins can't instrument, and
+    # runs only the sanitizer tests (not all of them: see below). Ubuntu runners are not the scarce ones (macOS and
+    # Windows are).
     name: Linux sanitizers (Ubuntu 26.04)
     # (as linux: no CI for draft pull requests, nor for those labelled ci:skip)
     # It needs changes (full: false for a pull request labelled ci:skip, or a pull request or merge group that changes
@@ -479,6 +486,11 @@ jobs:
       # sanitizer
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 1G
+      # the compile and link flags of libSeExpr (all of them in its cache key): GCC's default for its Release build type
+      # (-O3 -DNDEBUG), -g for UBSan's stack traces, and the UBSan flags of test-seexpr-ubsan (tests/CMakeLists.txt),
+      # stopping at the first error, in the test that reaches it. No comma: actions/cache rejects a key that has one
+      # (repeated -fsanitize= flags add up).
+      SEEXPR_CXX_FLAGS_RELEASE: -O3 -DNDEBUG -g -fsanitize=undefined -fsanitize=float-cast-overflow -fno-sanitize-recover=all
     defaults:
       run:
         shell: bash -eo pipefail {0}
@@ -493,8 +505,9 @@ jobs:
           # ffmpeg: test-readffmpeg-views-concurrent-tsan makes its clip with the ffmpeg CLI, and test-ffmpeg-leaks-asan
           # (tests/run_ffmpeg_leak_test.sh) reads clips that it makes; openimageio-tools: the
           # imported targets of OpenImageIO's CMake package (OpenImageIO::iconvert...) need its programs;
-          # fonts-freefont-ttf: OIIOText's default font (test-ofx14-scan-asan renders it), as in the "linux" job
-          sudo apt-get install -y cmake ninja-build libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
+          # fonts-freefont-ttf: OIIOText's default font (test-ofx14-scan-asan renders it), as in the "linux" job;
+          # bison, flex: SeExpr's parser
+          sudo apt-get install -y cmake ninja-build bison flex libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
             libgl-dev libegl-dev liblcms2-dev libraw-dev libpng-dev libavcodec-dev libavformat-dev libavutil-dev \
             libswscale-dev libexpat1-dev ffmpeg fonts-freefont-ttf ccache
       - name: Restore the compiler cache (ccache)
@@ -505,12 +518,26 @@ jobs:
           path: .ccache
           key: ccache-linux-sanitizers-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           restore-keys: ccache-linux-sanitizers-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache SeExpr (UBSan)
+        id: cache-seexpr
+        uses: actions/cache@v6.1.0
+        with:
+          path: SeExprBuild
+          key: seexpr-2.11-ubuntu-26.04-LinuxSDK-ubsan-${{ hashFiles('.github/workflows/seexpr211_build.sh') }}-${{ env.NATRON_SEEXPR_COMMIT }}-${{ env.NATRON_SEEXPR_PATCHES }}-${{ env.SEEXPR_CXX_FLAGS_RELEASE }}
+      - name: Build SeExpr 2.11 (UBSan)
+        if: steps.cache-seexpr.outputs.cache-hit != 'true'
+        run: |
+          # as in the "linux" job, with UBSan: SeExpr's CMakeLists.txt sets CMAKE_CXX_FLAGS itself, so the flags go in
+          # those of its Release build type, and in the link of libSeExpr.so (which then needs GCC's libubsan; the
+          # driver ignores -O3, -DNDEBUG and -g there)
+          .github/workflows/seexpr211_build.sh "$GITHUB_WORKSPACE/SeExprBuild" LinuxSDK \
+            "-DCMAKE_CXX_FLAGS_RELEASE=$SEEXPR_CXX_FLAGS_RELEASE" "-DCMAKE_SHARED_LINKER_FLAGS=$SEEXPR_CXX_FLAGS_RELEASE"
       - name: Build (C++17, CMake, IO_TESTS_SANITIZERS)
         id: build
         run: |
           ccache -z
           # OFX_IO_REQUIRE_ALL: a missing library fails here, instead of silently dropping its sanitizer tests
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DOFX_IO_WITH_SEEXPR=OFF \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME="$PWD/SeExprBuild" \
             -DIO_TESTS_SANITIZERS=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build -j"$(nproc)"
           ccache -s
@@ -943,7 +970,7 @@ jobs:
           HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           CI_SKIP: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:skip') }}
           # the push trigger's paths-ignore, as one extended regular expression on the whole path
-          IGNORED: '^(LICENSE|README\.md|CONTRIBUTING\.md|Documentation/.*|tests/README\.md|tests/nuke/.*)$'
+          IGNORED: '^(LICENSE|README\.md|CONTRIBUTING\.md|Documentation/.*|tests/README\.md)$'
         run: |
           set -euo pipefail
           files="$RUNNER_TEMP/changed-files"
@@ -1993,10 +2020,23 @@ jobs:
           export PKG_CONFIG_PATH="$libraw/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           "$ffmpeg/bin/ffmpeg" -version | sed -n 1p | tee ffmpeg-version.txt
           grep -q -E '^ffmpeg version n?9\.' ffmpeg-version.txt || { echo "::error::Natron's FFmpeg is not FFmpeg 9"; exit 1; }
+          # Their DLLs, for the program that the configure runs: the .jph output check (cmake/IOCheckOIIOJphOutput.cmake)
+          # links Natron's OpenImageIO, which needs them, and OpenImageIO's CMake package doesn't name them, so the
+          # check can't put their directories on PATH itself (without them: exit code 0xc0000135, a DLL not found)
+          export PATH="$ffmpeg/bin:$libraw/bin:$PATH"
+          # (msys2 {0} has no pipefail: without it, tee would hide a failed configure)
+          set -o pipefail
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON \
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$(cygpath -m "$ffmpeg/lib/pkgconfig")" \
             -DCMAKE_PREFIX_PATH="$(cygpath -m "$libraw");$(cygpath -m "$ffmpeg");$(cygpath -m "$MINGW_PREFIX")" \
-            -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD")" -DPLUGIN_INSTALLDIR=Bundle
+            -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD")" -DPLUGIN_INSTALLDIR=Bundle | tee configure.log
+          # The .jph check must build and run here (its result may be a failure, as with OpenImageIO 3.2.3): otherwise,
+          # once Natron's OpenImageIO writes JPH files, this bundle would still leave .jph out, with only a STATUS line
+          if grep -E 'OpenImageIO \.jph output: OFF.*the check program did not (build|run)' configure.log; then
+            cat build/CMakeFiles/io_oiio_jph_check/*.log || true
+            echo "::error::the configure-time .jph output check of OpenImageIO could not build or run"
+            exit 1
+          fi
           # x86-64 builds require SSE4.2 (OFX_X86_64_V2, ON in CMakeLists.txt: -march=x86-64-v2 on x86-64)
           grep -q -- '-march=x86-64-v2' build/build.ninja || { echo "::error::no -march=x86-64-v2 in build/build.ninja"; exit 1; }
           cmake --build build -j"$(nproc)"

@@ -3247,10 +3247,14 @@ if part hevc-alpha; then
 # The encoders are those that FFmpeg lists for HEVC (the "encoders:" of its hevc codec), each tried with the first
 # pixel format with alpha that it supports (2 or 4 components: about AV_PIX_FMT_FLAG_ALPHA, which the CLI doesn't
 # print; a format without alpha would fail the alpha check below).
-# libx265 opens with one only if x265 was built with ENABLE_ALPHA, which Ubuntu's and MSYS2's packages are not; a
-# virtual machine's hevc_videotoolbox (the macOS runners) writes no alpha layer and gives no error, so the clip's
-# alpha is checked with the ffmpeg CLI before the reader reads it. Without such an encoder, the part is skipped
-# (exit status 77, a ctest skip).
+# libx265 opens with one only if x265 was built with ENABLE_ALPHA, which Ubuntu's, MSYS2's and MacPorts' packages are
+# not. hevc_videotoolbox writes it on a Mac's hardware; in a virtual machine (the macOS runners), whether its
+# paravirtualized encoder writes it depends on the runner (its image or its host), and it gives no error when it
+# doesn't: on macos-15-arm64 image 20261207.0585.1 (Hosted Compute Agent 20261111.635, weekly run 49009912248) it wrote
+# none from ayuv at alpha_quality 0.5 (test-writeffmpeg-videotoolbox, #650, #668); on image 20261215.0602.1 (agent
+# 20261207.648, weekly run 50470152845) it wrote it from ayuv at 0.5 (that test) and from bgra at 1 (this part passed).
+# So the clip's alpha is checked with the ffmpeg CLI before the reader reads it. Without such an encoder, the part is
+# skipped (exit status 77, a ctest skip).
 echo "== Alpha: HEVC with an alpha layer in MOV =="
 hevcAlphaSource="color=c=red:s=64x48:r=24:d=0.25,format=rgba,geq=r=255:g=0:b=0:a='if(lt(X,32),0,255)'"
 hevcAlphaTried=""

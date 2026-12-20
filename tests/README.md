@@ -34,7 +34,8 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
 * `IO_TESTS_SANITIZERS` (OFF): also `test-ofx14-scan-asan` (and `-full`), `test-exr-tsan`, `test-exr-ubsan`,
   `test-exr-multiplanar-tsan`, `test-exr-multiplanar-ubsan`, `test-writer-input-connect-ubsan-debug`, `test-oiio-layer-menu-tsan`, `test-oiio-threads-tsan`,
   `test-ocio-processor-cache-tsan` (and `-renders-tsan`), `test-exr-tsan-debug`, `test-reader-hooks-tsan-debug`,
-  `test-readffmpeg-views-concurrent-tsan`, `test-writeffmpeg-codec-edit-during-begin-tsan`, and on Linux
+  `test-readffmpeg-views-concurrent-tsan`, `test-writeffmpeg-codec-edit-during-begin-tsan`, `test-seexpr-ubsan` (with
+  SeExpr), and on Linux
   `test-ffmpeg-leaks-asan` (it needs a compiler with
   `-fsanitize=address,thread,undefined`, and does nothing on MS Windows, where MinGW has no sanitizer runtime):
   `ctest --test-dir build -R '[-](a|t|ub)san([-]|$)'` (`[-]`: a value of `-R` can't start with `-`).
@@ -98,7 +99,8 @@ apart from the skips (a notice per test in CI), and they don't fail `FFMPEG_READ
 run on a platform is not registered there.
 
 `bench-exr` is not a ctest test: `cmake --build build --target bench-exr`. Nor is `tests/nuke`, a local pytest
-(sections 4b, 4c and 4d). The tests (ctest names, or the prefixes of the groups above):
+(sections 4b, 4c and 4d), except `test-nuke-harness`, its parts that need no reference host. The tests (ctest names,
+or the prefixes of the groups above):
 
 ```sh
 test-ffmpeg-read # FFmpeg reader-core: frame-accuracy + seek validation (test-ffmpeg-read-PART: one test per part of run_ffmpeg_read_test.sh)
@@ -207,6 +209,8 @@ test-ofx14-scan-asan # the same, built with AddressSanitizer
 test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow and enum checks (#456)
 test-ofx14-choices # every Choice param of every plug-in out of its range (-1, its number of options, INT_MAX), with ASan and UBSan's enum check: no crash; the render fails with an error where the option selects what is rendered or written (WritePNG's Bit Depth crashed, #299)
 test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, SeGrain 1's output unchanged (#653), SeGrain 2's PAR and size 0 (#777); SeNoise 2's X Rotate, Y Rotate and sample position as NoiseOFX's, SeNoise 1's kept (#731); SeNoise's Reset Center at a scale near DBL_MAX (#714); SeNoise's noise 0 where its coordinates would overflow SeExpr's lattice index (#779)
+test-seexpr-ubsan # the same, built with UBSan (IO_TESTS_SANITIZERS; libSeExpr's own conversions only with a libSeExpr built with UBSan)
+test-nuke-harness # tests/nuke without the reference host: the rule of its parity fixtures (test_conftest.py), harness.py's runs of the reference host through refhost.py (test_harness.py), where Python has pytest, NumPy and OpenImageIO's module
 test-time-domain # the time domain of SeExpr, SeExprSimple, SeNoise and RunScript (all non-mask inputs optional): the union of the connected non-mask inputs in the general context (an infinite start or end stays infinite), not trapped without inputs or in the other contexts (Natron#3010)
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
@@ -947,17 +951,19 @@ the alpha stream must not be a view. Whether the encoder writes the alpha layer 
 probed outside WriteFFmpeg: one frame of its Y'CbCr format with alpha, encoded and decoded by FFmpeg (the probe prints
 the decoded format and the layers of the extradata; a probe that fails is a failure). Where it writes no alpha layer
 (issue [#650](https://github.com/NatronGitHub/openfx-io/issues/650): the paravirtualized HEVC encoder of the macOS CI
-runners, which are virtual machines), a `SKIP:` line says so, the alpha and the views are not checked, and WriteFFmpeg
-must warn that the alpha channel is dropped. It is also encoded with the RGB Pref. Pixel Coding (a Y'CbCr format is
-written; the PSNR bound holds). An encoder that is not in the FFmpeg build, or that opens neither way, is skipped with
-a message; the test is skipped (exit status 77) only if none ran. With `OFX_IO_TEST_VT_REQUIRE_SW` set, only Apple's
-software encoders are tried, to run the path of the CI runners on a Mac that has the hardware encoders.
+runners, which are virtual machines, did so on macos-15-arm64 image 20261207.0585.1 with Hosted Compute Agent
+20261111.635, and wrote the alpha layer on image 20261215.0602.1 with agent 20261207.648: it depends on the runner, its
+image or its host), a `SKIP:` line says so, the alpha and the views are not checked, and WriteFFmpeg must warn that the
+alpha channel is dropped. It is also encoded with the RGB Pref. Pixel Coding (a Y'CbCr format is written; the PSNR bound
+holds). An encoder that is not in the FFmpeg build, or that opens neither way, is skipped with a message; the test is
+skipped (exit status 77) only if none ran. With `OFX_IO_TEST_VT_REQUIRE_SW` set, only Apple's software encoders are
+tried, to run the path of the CI runners on a Mac that has the hardware encoders.
 
 `test-writeffmpeg-videotoolbox-no-alpha` (issue [#650](https://github.com/NatronGitHub/openfx-io/issues/650), macOS
 only) runs the same program with `OFX_IO_TEST_VT_NO_ALPHA=1`: the program's `avcodec_open2()` opens every encoder that
-has an `alpha_quality` option with `alpha_quality=0`, so hevc_videotoolbox writes no alpha layer, as on the CI runners.
-The probe must find no alpha (else the test fails), and WriteFFmpeg's warning is required on every Mac, not only on
-the runners.
+has an `alpha_quality` option with `alpha_quality=0`, so hevc_videotoolbox writes no alpha layer, as on some CI
+images. The probe must find no alpha (else the test fails), and WriteFFmpeg's warning is required on every Mac, not
+only on those runners.
 
 `test-writeffmpeg-format-from-filename` (issue [#382](https://github.com/NatronGitHub/openfx-io/issues/382)) runs
 `ofx_render_test OUT --format-from-filename`: for each extension that WriteFFmpeg declares, plus `MKV` and `WebM`, it
@@ -2222,9 +2228,12 @@ with the SeExpr of the CMake build), in the Filter context:
   irregularities 0, 0.3 and 1, Black, Minimum and Correlation, is the output of the code before #653
   (`seexpr_test_segrain_v1.inc`, printed by `SEEXPR_TEST_PRINT_SEGRAIN_V1=1 seexpr_test`), within 4 ulp.
 
-It also passes when built with `-O3 -ffast-math` and with `-fsanitize=undefined,float-cast-overflow`. That checks
-the plug-ins and the test, not the conversions inside libSeExpr (its noise, FBM and Voronoi), which only a libSeExpr
-built with the same flags would check.
+It also passes when built with `-O3 -ffast-math`. `test-seexpr-ubsan` (with `IO_TESTS_SANITIZERS`) runs it built with
+`-fsanitize=undefined -fsanitize=float-cast-overflow -fno-sanitize-recover=all`, stopping at the first error. That
+instruments the plug-ins and the test only: the conversions inside libSeExpr (the lattice indices of its noise, fbm,
+cellnoise and voronoi) are checked only with a libSeExpr built with UBSan too, as CI's `linux-sanitizers` job builds it
+(`SEEXPR_CXX_FLAGS_RELEASE` in `.github/workflows/ci.yml`). The out-of-range checks of the test catch a regression of
+SeNoise's and SeGrain's range checks without UBSan.
 
 ### 1m. `test-time-domain` — the time domain of the plug-ins whose non-mask inputs are all optional (Natron#3010)
 
@@ -2299,12 +2308,15 @@ the warning of the file (`FFmpegFile::getWarning()`, ReadFFmpeg's persistent war
 `--no-warning` that there is none.
 HEVC with an alpha layer (issue #642) is `test-ffmpeg-read-hevc-alpha`: the half-transparent clip in MOV, made by the
 first HEVC encoder of the ffmpeg CLI that writes an alpha layer, must give RGBA with its alpha, also in an out-of-order
-decode, and no warning. libx265 writes one only when x265 is built with `ENABLE_ALPHA`, and hevc_videotoolbox only on
-a Mac's hardware. The test runs on real Macs and wherever x265 has `ENABLE_ALPHA`, and is skipped elsewhere (exit
-status 77, a ctest skip, with the reason in its `SKIPPED:` line): today, in every CI job, since the x265 of Ubuntu,
-MSYS2 and MacPorts has no alpha, the macOS runners are virtual machines, and the jobs on Natron's SDKs don't run it.
-Their strict mode expects the skip only with libx265's own refusal in the list of tried encoders. A strict step in
-`linux-natron` and `macos-natron`, once the SDKs' x265 has alpha, is tracked in
+decode, and no warning. libx265 writes one only when x265 is built with `ENABLE_ALPHA`, and hevc_videotoolbox on a
+Mac's hardware, and in a virtual machine only on some runners (the paravirtualized encoder of the macOS runners wrote
+it on macos-15-arm64 image 20261215.0602.1 with Hosted Compute Agent 20261207.648, and gives no error when it
+doesn't: the clip's alpha is checked with the ffmpeg CLI first). The test runs on real Macs, wherever x265 has
+`ENABLE_ALPHA`, and on the `macos` CI job while its runner writes the alpha layer; it is skipped elsewhere (exit
+status 77, a ctest skip, with the reason in its `SKIPPED:` line): in the Linux and Windows jobs, since the x265 of
+Ubuntu, MSYS2 and MacPorts has no alpha, and the jobs on Natron's SDKs don't run it. The strict mode of the CI jobs
+expects the skip only with libx265's own refusal in the list of tried encoders. A strict step in `linux-natron` and
+`macos-natron`, once the SDKs' x265 has alpha, is tracked in
 [Natron#2933](https://github.com/NatronGitHub/Natron/issues/2933).
 `--min-sample V` checks that no color sample of the first frame is below V (0-255 scale); if some are, the harness
 decodes that frame again with libavcodec alone, and exits with status 3 instead of 1 if the decoder itself gives
@@ -2890,8 +2902,11 @@ without the user's init files and plug-in path (the host's `--safe`), so that th
 defaults (with a wrapper that runs only the scripts under some directories, give `--keep` one of them). Without the
 Python modules, the bundle, hostDemo or `$REFHOST_RUN`, every test is skipped. With `$REFHOST_RUN` set, a reference
 host that fails to render a Constant node makes every test fail, as in section 4c, so that a broken reference setup is
-not a pass ([`nuke/test_conftest.py`](nuke/test_conftest.py) checks this without the reference host). On the shared
-Mac, inside the build slot:
+not a pass ([`nuke/test_conftest.py`](nuke/test_conftest.py) checks this without the reference host, in the ctest
+`test-nuke-harness`, registered where the Python of the build, `Python_EXECUTABLE`, has pytest, NumPy and
+OpenImageIO's module: CI's `linux` job runs it; [`nuke/test_harness.py`](nuke/test_harness.py) runs harness.py's
+reference-host calls there too, through `parity/refhost.py` and a `$REFHOST_RUN` that runs the script with a stand-in
+`nuke` module). On the shared Mac, inside the build slot:
 
 ```sh
 REFHOST_RUN=... IO_TEST_WRAPPER=/tmp/ff9/natron-lldb.sh timeout -s TERM 1800 /tmp/ff9/natron-lldb.sh \
@@ -3076,7 +3091,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ofx_actions_test.cpp`      | In-process OFX host + action-dispatch integration test (all plugins). |
 | `ofx_test_host.h`           | Minimal in-process OFX host (suites, param values, image clips) and test helpers (`check()`, `instanceChanged()`...) shared by the test programs that link the plug-ins; its property and param suite calls lock the host's data (reads shared, writes exclusive), so that render threads may read params while the main thread sets them. |
 | `ofx_render_test.cpp`       | Full WriteFFmpeg encode -> ReadFFmpeg decode round-trip through the plugins, and the tests of WriteOIIO, WritePFM, ReadPFM, WritePNG and GenericWriter (with a test writer). |
-| `seexpr_test.cpp`           | SeExpr's frames needed, `cpixel()` domain and parameter variables at the render time, SeNoise and SeGrain with degenerate params, SeGrain 2's noise transform and alpha mask, SeGrain 1's unchanged output (`test-seexpr`); `seexpr_test_pre176.inc`: the frames needed before #176 for the review corpus; `seexpr_test_segrain_v1.inc`: SeGrain 1's output before #653. |
+| `seexpr_test.cpp`           | SeExpr's frames needed, `cpixel()` domain and parameter variables at the render time, SeNoise and SeGrain with degenerate params, SeGrain 2's noise transform and alpha mask, SeGrain 1's unchanged output (`test-seexpr`, `test-seexpr-ubsan`); `seexpr_test_pre176.inc`: the frames needed before #176 for the review corpus; `seexpr_test_segrain_v1.inc`: SeGrain 1's output before #653. |
 | `time_domain_test.cpp`      | The time domain of SeExpr, SeExprSimple, SeNoise and RunScript, whose non-mask inputs are all optional, in the general context and the others (`test-time-domain`, Natron#3010). |
 | `reader_hooks_test.cpp`     | GenericReader's `isOutputFrameVarying()`, `getRenderTime()`, `refreshFrameBounds()`, `clipToFile()` and `getFrameBoundsAndMipmapLevel()` hooks, on test readers. |
 | `sequence_parsing_utf8_test.cpp` | SequenceParsing on UTF-8 file names, the cases that SequenceParsing's own test (built as `sequence_parsing_test`) doesn't cover: 3-byte characters, `%v` of an empty view name, `%V` (`test-sequence-parsing`). With UBSan except on MS Windows, for SequenceParsing's arithmetic: UBSan can't detect #357. |
