@@ -584,11 +584,13 @@ if(TARGET io_tests_ofx)
     # test-writeffmpeg-videotoolbox (#76): h264, hevc and prores_videotoolbox round trips (PSNR bound), read back by
     # ReadFFmpeg; without the hardware encoder (e.g. in a VM) it uses Apple's software encoder (require_sw=1), and it is
     # skipped (exit status 77) only where neither opens; the alpha layer of hevc_videotoolbox is checked where it is
-    # written, elsewhere (the CI runners' paravirtualized encoder, #650) WriteFFmpeg's warning that it is dropped
+    # written, elsewhere (the paravirtualized encoder of some CI runners, #650) WriteFFmpeg's warning that it is
+    # dropped
     io_render_test(test-writeffmpeg-videotoolbox --videotoolbox OUT "${B}/.render_out.i76vt")
     set_tests_properties(test-writeffmpeg-videotoolbox PROPERTIES SKIP_RETURN_CODE 77)
     # test-writeffmpeg-videotoolbox-no-alpha (#650): the same, with hevc_videotoolbox made to write no alpha layer
-    # ($OFX_IO_TEST_VT_NO_ALPHA), as on the CI runners, on every Mac: WriteFFmpeg must warn that the alpha is dropped
+    # ($OFX_IO_TEST_VT_NO_ALPHA), as on some CI runners, on every Mac: WriteFFmpeg must warn that the alpha is
+    # dropped
     io_render_test(test-writeffmpeg-videotoolbox-no-alpha --videotoolbox OUT "${B}/.render_out.i650vt" ENV "OFX_IO_TEST_VT_NO_ALPHA=1")
     set_tests_properties(test-writeffmpeg-videotoolbox-no-alpha PROPERTIES SKIP_RETURN_CODE 77)
   endif()

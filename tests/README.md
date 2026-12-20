@@ -947,17 +947,19 @@ the alpha stream must not be a view. Whether the encoder writes the alpha layer 
 probed outside WriteFFmpeg: one frame of its Y'CbCr format with alpha, encoded and decoded by FFmpeg (the probe prints
 the decoded format and the layers of the extradata; a probe that fails is a failure). Where it writes no alpha layer
 (issue [#650](https://github.com/NatronGitHub/openfx-io/issues/650): the paravirtualized HEVC encoder of the macOS CI
-runners, which are virtual machines), a `SKIP:` line says so, the alpha and the views are not checked, and WriteFFmpeg
-must warn that the alpha channel is dropped. It is also encoded with the RGB Pref. Pixel Coding (a Y'CbCr format is
-written; the PSNR bound holds). An encoder that is not in the FFmpeg build, or that opens neither way, is skipped with
-a message; the test is skipped (exit status 77) only if none ran. With `OFX_IO_TEST_VT_REQUIRE_SW` set, only Apple's
-software encoders are tried, to run the path of the CI runners on a Mac that has the hardware encoders.
+runners, which are virtual machines, did so on macos-15-arm64 image 20261207.0585.1 with Hosted Compute Agent
+20261111.635, and wrote the alpha layer on image 20261215.0602.1 with agent 20261207.648: it depends on the runner, its
+image or its host), a `SKIP:` line says so, the alpha and the views are not checked, and WriteFFmpeg must warn that the
+alpha channel is dropped. It is also encoded with the RGB Pref. Pixel Coding (a Y'CbCr format is written; the PSNR bound
+holds). An encoder that is not in the FFmpeg build, or that opens neither way, is skipped with a message; the test is
+skipped (exit status 77) only if none ran. With `OFX_IO_TEST_VT_REQUIRE_SW` set, only Apple's software encoders are
+tried, to run the path of the CI runners on a Mac that has the hardware encoders.
 
 `test-writeffmpeg-videotoolbox-no-alpha` (issue [#650](https://github.com/NatronGitHub/openfx-io/issues/650), macOS
 only) runs the same program with `OFX_IO_TEST_VT_NO_ALPHA=1`: the program's `avcodec_open2()` opens every encoder that
-has an `alpha_quality` option with `alpha_quality=0`, so hevc_videotoolbox writes no alpha layer, as on the CI runners.
-The probe must find no alpha (else the test fails), and WriteFFmpeg's warning is required on every Mac, not only on
-the runners.
+has an `alpha_quality` option with `alpha_quality=0`, so hevc_videotoolbox writes no alpha layer, as on some CI
+images. The probe must find no alpha (else the test fails), and WriteFFmpeg's warning is required on every Mac, not
+only on those runners.
 
 `test-writeffmpeg-format-from-filename` (issue [#382](https://github.com/NatronGitHub/openfx-io/issues/382)) runs
 `ofx_render_test OUT --format-from-filename`: for each extension that WriteFFmpeg declares, plus `MKV` and `WebM`, it
@@ -2283,12 +2285,15 @@ the warning of the file (`FFmpegFile::getWarning()`, ReadFFmpeg's persistent war
 `--no-warning` that there is none.
 HEVC with an alpha layer (issue #642) is `test-ffmpeg-read-hevc-alpha`: the half-transparent clip in MOV, made by the
 first HEVC encoder of the ffmpeg CLI that writes an alpha layer, must give RGBA with its alpha, also in an out-of-order
-decode, and no warning. libx265 writes one only when x265 is built with `ENABLE_ALPHA`, and hevc_videotoolbox only on
-a Mac's hardware. The test runs on real Macs and wherever x265 has `ENABLE_ALPHA`, and is skipped elsewhere (exit
-status 77, a ctest skip, with the reason in its `SKIPPED:` line): today, in every CI job, since the x265 of Ubuntu,
-MSYS2 and MacPorts has no alpha, the macOS runners are virtual machines, and the jobs on Natron's SDKs don't run it.
-Their strict mode expects the skip only with libx265's own refusal in the list of tried encoders. A strict step in
-`linux-natron` and `macos-natron`, once the SDKs' x265 has alpha, is tracked in
+decode, and no warning. libx265 writes one only when x265 is built with `ENABLE_ALPHA`, and hevc_videotoolbox on a
+Mac's hardware, and in a virtual machine only on some runners (the paravirtualized encoder of the macOS runners wrote
+it on macos-15-arm64 image 20261215.0602.1 with Hosted Compute Agent 20261207.648, and gives no error when it
+doesn't: the clip's alpha is checked with the ffmpeg CLI first). The test runs on real Macs, wherever x265 has
+`ENABLE_ALPHA`, and on the `macos` CI job while its runner writes the alpha layer; it is skipped elsewhere (exit
+status 77, a ctest skip, with the reason in its `SKIPPED:` line): in the Linux and Windows jobs, since the x265 of
+Ubuntu, MSYS2 and MacPorts has no alpha, and the jobs on Natron's SDKs don't run it. The strict mode of the CI jobs
+expects the skip only with libx265's own refusal in the list of tried encoders. A strict step in `linux-natron` and
+`macos-natron`, once the SDKs' x265 has alpha, is tracked in
 [Natron#2933](https://github.com/NatronGitHub/Natron/issues/2933).
 `--min-sample V` checks that no color sample of the first frame is below V (0-255 scale); if some are, the harness
 decodes that frame again with libavcodec alone, and exits with status 3 instead of 1 if the decoder itself gives

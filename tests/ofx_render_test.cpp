@@ -532,8 +532,8 @@ avcodec_find_decoder(enum AVCodecID id)
 // need it are skipped there (kCanFailEncoderOpen).
 // #650: with $OFX_IO_TEST_VT_NO_ALPHA set, an encoder that has an alpha_quality option (hevc_videotoolbox) is opened
 // with alpha_quality=0, whatever the options and the context say, so that it writes no alpha layer, as the
-// paravirtualized HEVC encoder of the macOS CI runners (virtual machines) does with alpha_quality=0.5 (see
-// testWriteFFmpegVideoToolbox()): the probe of the test and WriteFFmpeg's render both see it.
+// paravirtualized HEVC encoder of some macOS CI runners (virtual machines) does with alpha_quality=0.5 (see
+// videoToolboxAlphaProbe()): the probe of the test and WriteFFmpeg's render both see it.
 extern "C" int
 avcodec_open2(AVCodecContext* avctx, const AVCodec* codec, AVDictionary** options)
 {
@@ -9736,11 +9736,13 @@ struct AlphaProbe {
 // FFmpeg's decoder with ReadFFmpeg's choice of pixel format (FFmpeg::firstSoftwarePixelFormat(): FFmpeg 8's default
 // choice drops the alpha layer), whose frames have an alpha plane if the stream has an alpha layer. This does not go
 // through WriteFFmpeg, so that a WriteFFmpeg regression fails the test instead of skipping it. The paravirtualized
-// HEVC encoder of the macOS CI runners (virtual machines) writes no alpha layer, and gives no error;
-// $OFX_IO_TEST_VT_NO_ALPHA makes hevc_videotoolbox do so everywhere (see avcodec_open2() above). The detail has the
-// layers that the decoder finds in the extradata, which do not tell whether the alpha is written: the runners' encoder
-// lists 2 layers there, and writes frames without alpha (#668), so WriteFFmpeg's warning depends on the decoded first
-// packet, as this probe does.
+// HEVC encoder of a macOS CI runner (a virtual machine) may write no alpha layer, with no error, depending on the
+// runner (its image or its host): on macos-15-arm64 image 20261207.0585.1 (Hosted Compute Agent 20261111.635, weekly
+// run 49009912248) it wrote none, on image 20261215.0602.1 (agent 20261207.648, weekly run 50470152845: no SKIP line)
+// it wrote it; $OFX_IO_TEST_VT_NO_ALPHA makes hevc_videotoolbox write none everywhere (see avcodec_open2() above). The
+// detail has the layers that the decoder finds in the extradata, which do not tell whether the alpha is written: in
+// run 49009912248, the encoder listed 2 layers there, and wrote frames without alpha (#668), so WriteFFmpeg's warning
+// depends on the decoded first packet, as this probe does.
 AlphaProbe videoToolboxAlphaProbe(const AVCodec* c, const std::string& options)
 {
     AlphaProbe probe;
@@ -10088,14 +10090,20 @@ int testWriteFFmpegVideoToolbox(const std::string& outFile)
             // Alpha: the alpha is only written with alpha_quality > 0 (videotoolboxenc.c n9.0.2 :528-530, :2877)
             const std::string aFile = outFile + ".i76.alpha.mov";
             const std::string noAlphaFile = outFile + ".i76.noalpha.mov"; // (written with alpha_quality=0)
-            // #650: and only where this computer's encoder writes an alpha layer (not the CI runners' paravirtualized
-            // one, see videoToolboxAlphaProbe()); elsewhere, WriteFFmpeg must warn that the alpha is dropped. With
-            // $OFX_IO_TEST_VT_NO_ALPHA (test-writeffmpeg-videotoolbox-no-alpha), the probe must find no alpha
+            // #650: and only where this computer's encoder writes an alpha layer (not every CI runner's
+            // paravirtualized one, see videoToolboxAlphaProbe()); elsewhere, WriteFFmpeg must warn that the alpha is
+            // dropped. With $OFX_IO_TEST_VT_NO_ALPHA (test-writeffmpeg-videotoolbox-no-alpha), the probe must find no
+            // alpha
             const AlphaProbe probe = videoToolboxAlphaProbe(avcodec_find_encoder_by_name(encoder), *base);
             const bool alphaMissing = probe.error.empty() && !probe.alpha;
             if (!probe.error.empty()) {
                 std::printf("  FAIL: %s, the alpha_quality=0.5 probe: %s\n", encoder, probe.error.c_str());
                 ++failures;
+            } else if (alphaMissing && std::getenv("OFX_IO_TEST_VT_NO_ALPHA")) {
+                // (not a skip: no alpha layer is what this variant forces, and its checks run)
+                std::printf("  %s: no alpha layer, as forced by $OFX_IO_TEST_VT_NO_ALPHA (alpha_quality=0) (%s): only WriteFFmpeg's "
+                            "warning that the alpha channel is dropped is checked\n",
+                            encoder, probe.detail.c_str());
             } else if (alphaMissing) {
                 std::printf("  SKIP: %s writes no alpha layer on this computer with alpha_quality=0.5 (%s): its alpha and the views are "
                             "not checked, only WriteFFmpeg's warning that the alpha channel is dropped\n",
