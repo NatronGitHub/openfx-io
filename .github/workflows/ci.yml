@@ -89,8 +89,6 @@ on:
       - CONTRIBUTING.md
       - 'Documentation/**'
       - tests/README.md
-      # the reference-host parity tests: a local pytest, which no job runs (tests/CMakeLists.txt)
-      - 'tests/nuke/**'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   # the merge queue (see "Merge queue" above)
@@ -240,6 +238,8 @@ jobs:
           sudo apt-get update
           # fonts-freefont-ttf: FreeMono, one of the default fonts of OpenImageIO (DroidSans, cour, Courier New, FreeMono),
           # for OIIOText (io-hostdemo); python3-dev, nanobind and NumPy: openfx's ofxh module, the host of io-hostdemo;
+          # python3-openimageio and python3-pytest (with NumPy): test-nuke-harness, the parts of tests/nuke that need no
+          # reference host;
           # libegl-mesa0 and libgl1-mesa-dri: Mesa's EGL and llvmpipe, the offscreen OpenGL context of the V1 overlay
           # draws (test-ofx14-overlays-glctx, test-ofx14-full-overlays-glctx, #575) and of the OCIO plug-ins' OpenGL
           # render (test-ocio-gl-render-glctx, #753); libopengl-dev: GLVND's libOpenGL.so, without which CMake's
@@ -247,7 +247,7 @@ jobs:
           sudo apt-get install -y cmake ninja-build bison flex libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
             libgl-dev libegl-dev libopengl-dev libegl-mesa0 libgl1-mesa-dri liblcms2-dev libraw-dev libwebp-dev libtiff-dev libopenjp2-7-dev libpng-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg patchelf libexpat1-dev fonts-freefont-ttf \
-            python3-dev python3-nanobind nanobind-dev python3-numpy ccache
+            python3-dev python3-nanobind nanobind-dev python3-numpy python3-openimageio python3-pytest ccache
       - name: Configure a source archive (no .git, no submodules)
         # Like GitHub's source tarballs, git archive has no .git and empty submodule directories: the configure must
         # stop and say how to get the submodules without git (#224), not "git submodule update", which needs .git.
@@ -311,6 +311,11 @@ jobs:
           glctx=$(ctest --test-dir build -N -R '[-]glctx$')
           grep -q '^Total Tests: 3$' <<< "$glctx" \
             || { echo "$glctx"; echo "::error::test-ofx14-overlays-glctx, test-ofx14-full-overlays-glctx and test-ocio-gl-render-glctx are not all registered (OpenGL::EGL?)"; exit 1; }
+          # test-nuke-harness (tests/nuke without the reference host) must be registered too (CMake drops it, with only a
+          # status line, if /usr/bin/python3 lacks pytest, NumPy or OpenImageIO's module)
+          nuke=$(ctest --test-dir build -N -R '^test-nuke-harness$')
+          grep -q '^Total Tests: 1$' <<< "$nuke" \
+            || { echo "$nuke"; echo "::error::test-nuke-harness is not registered (python3-openimageio, python3-pytest, python3-numpy?)"; exit 1; }
       - name: Check the installed bundle (linuxCheckBundle.sh)
         # openfx's linuxCheckBundle.sh (OFX_LINUX_CHECK_BUNDLE): no bundled system library, no GLIBC_PRIVATE, GLIBC_ABI_*,
         # DT_RELR or unnumbered version need, only $ORIGIN rpaths (or OFX_ABI_RPATH_ALLOW's). This build uses
@@ -964,7 +969,7 @@ jobs:
           HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           CI_SKIP: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:skip') }}
           # the push trigger's paths-ignore, as one extended regular expression on the whole path
-          IGNORED: '^(LICENSE|README\.md|CONTRIBUTING\.md|Documentation/.*|tests/README\.md|tests/nuke/.*)$'
+          IGNORED: '^(LICENSE|README\.md|CONTRIBUTING\.md|Documentation/.*|tests/README\.md)$'
         run: |
           set -euo pipefail
           files="$RUNNER_TEMP/changed-files"

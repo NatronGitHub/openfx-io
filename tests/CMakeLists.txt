@@ -717,8 +717,9 @@ if(TARGET io_tests_ofx)
           COMMAND ocio_named_transform_test "${T}/ocio_nt" --builtin)
   set_tests_properties(test-ocio-named-transform-builtin PROPERTIES SKIP_RETURN_CODE 77)
 
-  # ocio_parity_render: not a test, the render program of the OCIO parity tests with the reference host (tests/nuke,
-  # a local pytest: tests/README.md, section 4d), built here so that a change that breaks it fails the build
+  # ocio_parity_render: not a test, the render program of the OCIO parity tests with the reference host (the
+  # reference-host parts of tests/nuke: tests/README.md, section 4d), built here so that a change that breaks it fails
+  # the build
   io_test_program(ocio_parity_render OFX SOURCES ${T}/nuke/ocio_parity_render.cpp ${_io_ocio_pc_srcs}
                   DEFINITIONS ${_io_gl_defs} INCLUDES ${T} ${_io_gl_incs} LIBS ${_io_gl_libs})
 
@@ -1263,3 +1264,26 @@ io_test(io-majors PARALLEL TIMEOUT 300 ENV ${_io_majors_env}
         COMMAND "${CMAKE_COMMAND}" "-DVERIFY=$<TARGET_FILE:io_verify_plugin_loads>" "-DBINARY=$<TARGET_FILE:IO>"
                 "-DBUNDLE=${_io_bundle}" "-DRELEASED=${T}/released-versions.txt" "-DSOURCE_DIR=${S}"
                 -P "${T}/check_majors.cmake")
+
+# ---- test-nuke-harness: the parts of tests/nuke (the reference-host parity tests, a local pytest: tests/README.md,
+# sections 4b to 4d) that need no reference host, hostDemo or bundle: test_conftest.py, the rule of the parity fixtures
+# (with $REFHOST_RUN set, a reference host that can't render fails the reader and OCIO parity tests; unset, they skip).
+# Only where Python has pytest, NumPy and OpenImageIO's module (Python_EXECUTABLE chooses the Python). PARALLEL: it
+# writes only to its own directory (pytest's --basetemp); no __pycache__ in the source tree.
+find_package(Python COMPONENTS Interpreter QUIET)
+set(_io_nuke_python OFF)
+if(Python_Interpreter_FOUND AND NOT WIN32)
+  execute_process(COMMAND "${Python_EXECUTABLE}" -c "import numpy, OpenImageIO, pytest"
+                  RESULT_VARIABLE _io_rv OUTPUT_QUIET ERROR_QUIET TIMEOUT 60)
+  if(_io_rv EQUAL 0)
+    set(_io_nuke_python ON)
+  endif()
+endif()
+if(_io_nuke_python)
+  io_test(test-nuke-harness PARALLEL DIR "${B}/.nuke_harness" TIMEOUT 600 ENV PYTHONDONTWRITEBYTECODE=1
+          COMMAND "${Python_EXECUTABLE}" -m pytest -q -rfs --basetemp "${B}/.nuke_harness/run"
+                  "${T}/nuke/test_conftest.py")
+else()
+  message(STATUS "tests: no test-nuke-harness (it needs a Python with pytest, NumPy and OpenImageIO's module, and "
+                 "runs shell-script stubs: not on MS Windows)")
+endif()
