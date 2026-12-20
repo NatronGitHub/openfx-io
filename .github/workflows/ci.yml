@@ -2014,10 +2014,23 @@ jobs:
           export PKG_CONFIG_PATH="$libraw/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           "$ffmpeg/bin/ffmpeg" -version | sed -n 1p | tee ffmpeg-version.txt
           grep -q -E '^ffmpeg version n?9\.' ffmpeg-version.txt || { echo "::error::Natron's FFmpeg is not FFmpeg 9"; exit 1; }
+          # Their DLLs, for the program that the configure runs: the .jph output check (cmake/IOCheckOIIOJphOutput.cmake)
+          # links Natron's OpenImageIO, which needs them, and OpenImageIO's CMake package doesn't name them, so the
+          # check can't put their directories on PATH itself (without them: exit code 0xc0000135, a DLL not found)
+          export PATH="$ffmpeg/bin:$libraw/bin:$PATH"
+          # (msys2 {0} has no pipefail: without it, tee would hide a failed configure)
+          set -o pipefail
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON \
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$(cygpath -m "$ffmpeg/lib/pkgconfig")" \
             -DCMAKE_PREFIX_PATH="$(cygpath -m "$libraw");$(cygpath -m "$ffmpeg");$(cygpath -m "$MINGW_PREFIX")" \
-            -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD")" -DPLUGIN_INSTALLDIR=Bundle
+            -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD")" -DPLUGIN_INSTALLDIR=Bundle | tee configure.log
+          # The .jph check must build and run here (its result may be a failure, as with OpenImageIO 3.2.3): otherwise,
+          # once Natron's OpenImageIO writes JPH files, this bundle would still leave .jph out, with only a STATUS line
+          if grep -E 'OpenImageIO \.jph output: OFF.*the check program did not (build|run)' configure.log; then
+            cat build/CMakeFiles/io_oiio_jph_check/*.log || true
+            echo "::error::the configure-time .jph output check of OpenImageIO could not build or run"
+            exit 1
+          fi
           # x86-64 builds require SSE4.2 (OFX_X86_64_V2, ON in CMakeLists.txt: -march=x86-64-v2 on x86-64)
           grep -q -- '-march=x86-64-v2' build/build.ninja || { echo "::error::no -march=x86-64-v2 in build/build.ninja"; exit 1; }
           cmake --build build -j"$(nproc)"
