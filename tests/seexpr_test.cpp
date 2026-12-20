@@ -27,6 +27,8 @@
  *  - SeNoise with a noise size of 0 (the range of the param starts at 0) or a render scale of 0: the scale was
  *    infinite, and the noise NaN. A size of 0 or less is replaced by 0.001; a positive size (e.g. 0.0005) is used
  *    as is.
+ *  - SeNoise where a coordinate of the noise would overflow SeExpr's lattice index (a huge Z0, many FBM octaves): it
+ *    called SeExpr's noise there (undefined behaviour); the noise is now 0, and FBM sums the octaves in range.
  *  - SeNoise's X Rotate and Y Rotate (#731): version 2 samples the noise at Rx(-xRotate) Ry(-yRotate) (u, v, z), the
  *    rotation of NoiseOFX, at its sample position, (u, v) = (x, y) / size, against a model written here; version 1
  *    (obsolete) keeps rotY * rotX, rotY a rotation about Y with permuted axes, at (u, v) = (x + 1, y + 1) / size.
@@ -62,6 +64,7 @@
  *
  * Exit status: 0 = all checks passed.
  */
+#include "../SeExpr/SeExprNoiseRange.h" // the bounds checked by testSeExprNoiseBounds()
 #include "ofx_test_host.h"
 #include "ofxsFilter.h" // the filters of cpixel()'s interp, as references
 #include "ofxsMacros.h" // OFXS_PI
@@ -82,6 +85,7 @@
 #include <cstring>
 #include <chrono>
 #include <climits> // INT_MIN, INT_MAX
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -724,6 +728,136 @@ testSeNoiseRotation()
             check(model <= 1e-6f, "the model: largest difference %g (expected at most 1e-6)", model);
             check(otherRotation > 1e-3f, "the other version's rotation: largest difference %g (expected more than 1e-3)", otherRotation);
             check(otherPosition > 1e-3f, "the other version's sample position: largest difference %g (expected more than 1e-3)", otherPosition);
+        }
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    }
+}
+
+// The bounds of SeExprNoiseRange.h at their edges: SeExpr's int lattice index is defined for -2^31 <= x < 2^31 - 1, its
+// cell noise's uint32_t index for x < 2^32, less one unit each; FBM's octave k + 1 is at 2 p_k + 1234 (lacunarity 2),
+// so SeGrain's two octaves are in range for -(2^30 + 616.5) <= p < 2^30 - 618, where Natron 2.5.0's SeGrain was
+// defined for -(2^30 + 617) <= p < 2^30 - 617.5
+void
+testSeExprNoiseBounds()
+{
+    std::printf("==== SeExprNoiseRange.h: the bounds at their edges ====\n");
+    using OFX::IO::kSeExprCellBounds;
+    using OFX::IO::seexprFBMOctavesInRange;
+    using OFX::IO::seexprNoiseInRange;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const struct {
+        double x;
+        bool lattice;
+        bool cell;
+    } cases[] = {
+        { 0., true, true },
+        { 2147483645.5, true, true },
+        { 2147483646., false, true },
+        { -2147483647., true, true },
+        { -2147483647.5, false, false },
+        { 4294967294.5, false, true },
+        { 4294967295., false, false },
+        { nan, false, false },
+    };
+    for (const auto& c : cases) {
+        const double p[3] = { 0., c.x, 0. };
+        check(seexprNoiseInRange(p) == c.lattice, "lattice index at %.17g: %s", c.x, c.lattice ? "in range" : "out of range");
+        check(seexprNoiseInRange(p, 0., kSeExprCellBounds) == c.cell, "cell index at %.17g: %s", c.x, c.cell ? "in range" : "out of range");
+    }
+    const double p1[3] = { 2147483645.5 - 10., 0., 0. };
+    check(!seexprNoiseInRange(p1, 10.5) && seexprNoiseInRange(p1, 10.), "a margin applies to both sides of the coordinate");
+    const struct {
+        double p;
+        int octaves;
+    } grain[] = {
+        { 1073741205.5, 2 },
+        { 1073741206., 1 },
+        { -1073742440.5, 2 },
+        { -1073742441., 1 },
+        { 1e15, 0 },
+        { nan, 0 },
+    };
+    for (const auto& g : grain) {
+        const double p[3] = { g.p, 0., 0. };
+        const int n = seexprFBMOctavesInRange(p, 2, 2.);
+        check(n == g.octaves, "SeGrain's two octaves at p = %.17g: %d in range (expected %d)", g.p, n, g.octaves);
+    }
+}
+
+// SeNoise where a coordinate of the noise would overflow SeExpr's lattice index (SeExprNoiseRange.h), both versions,
+// on the 8x8 image of renderSeNoise() with a noise size of 3 (coordinates below 4 in magnitude): a Z0 of 1e15 gives the
+// noise 0, so the Noise type renders 0.5 (replace, the ramp's second colour white); FBM with 1000 octaves sums only the
+// 21 octaves in range, the octave k at 2^k p + 1234 (2^k - 1) (gain 1, so that the 21st counts), as 21 octaves do.
+void
+testSeNoiseOutOfRange()
+{
+    const auto base = [](Effect& ctx, int type) {
+        setOverrideInt(&ctx, "noiseType", type); // 1: Noise, 2: FBM
+        setOverrideInt(&ctx, "replace", 1);
+        setOverrideInt(&ctx, "rampType", 5); // None
+        ctx.params["rampColor1"].hasOv = true;
+        ctx.params["rampColor1"].ov.d = { 1., 1., 1., 1. };
+    };
+    for (int major : { 2, 1 }) {
+        OfxPlugin* p = findPlugin(kPluginIdentifierSeNoise, major);
+        Effect describeEffect;
+        if (!p) {
+            check(false, "SeNoise %d not found", major);
+
+            continue;
+        }
+        p->setHost(&gOfxHost);
+        if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(describeEffect), nullptr, nullptr))) {
+            check(false, "SeNoise %d: load/describe", major);
+
+            continue;
+        }
+        std::printf("==== SeNoise %d, Z0 1e15: the noise is 0 (Noise renders 0.5) ====\n", major);
+        std::vector<float> px;
+        OfxStatus st = renderSeNoise(p, 3., 1., &px, [&](Effect& ctx) {
+            base(ctx, 1);
+            ctx.params["noiseZ"].hasOv = true;
+            ctx.params["noiseZ"].ov.d = { 1e15 };
+        });
+        int notHalf = 0;
+        for (const float v : px) {
+            notHalf += (v == 0.5f) ? 0 : 1;
+        }
+        check(ok(st) && (notHalf == 0), "render = %d, %d values that are not 0.5 (expected 0)", st, notHalf);
+
+        std::printf("==== SeNoise %d, FBM with 1000 octaves: the 21 octaves in range ====\n", major);
+        std::vector<float> fbm[3];
+        const int octaves[3] = { 1000, 21, 20 };
+        bool rendered = true;
+        for (int k = 0; k < 3; ++k) {
+            st = renderSeNoise(p, 3., 1., &fbm[k], [&](Effect& ctx) {
+                base(ctx, 2);
+                setOverrideInt(&ctx, "fbmOctaves", octaves[k]);
+                ctx.params["fbmGain"].hasOv = true;
+                ctx.params["fbmGain"].ov.d = { 1. };
+            });
+            rendered = rendered && ok(st);
+        }
+        const int notFinite = countNotFinite(fbm[0]);
+        check(rendered && (notFinite == 0), "renders ok, %d values that are not finite (expected 0)", notFinite);
+        check(rendered && (fbm[0] == fbm[1]), "1000 octaves render as 21");
+        check(rendered && (fbm[1] != fbm[2]), "21 octaves differ from 20 (the 21st is in range)");
+
+        for (const double fbmScale : { 0., 0.5 }) {
+            std::printf("==== SeNoise %d, Voronoi at Z0 1e15, FBM Scale %g: the noise is 0 ====\n", major, fbmScale);
+            std::vector<float> vor;
+            st = renderSeNoise(p, 3., 1., &vor, [&](Effect& ctx) {
+                base(ctx, 4); // Voronoi
+                ctx.params["noiseZ"].hasOv = true;
+                ctx.params["noiseZ"].ov.d = { 1e15 };
+                ctx.params["fbmScale"].hasOv = true;
+                ctx.params["fbmScale"].ov.d = { fbmScale };
+            });
+            int notZero = 0;
+            for (const float v : vor) {
+                notZero += (v == 0.f) ? 0 : 1;
+            }
+            check(ok(st) && (notZero == 0), "render = %d, %d values that are not 0 (expected 0)", st, notZero);
         }
         p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     }
@@ -2464,6 +2598,8 @@ main(int /*argc*/,
 
     testSeNoise();
     testSeNoiseRotation();
+    testSeNoiseOutOfRange();
+    testSeExprNoiseBounds();
     testMaskClamp();
     testSeGrain();
     testMixIdentity();

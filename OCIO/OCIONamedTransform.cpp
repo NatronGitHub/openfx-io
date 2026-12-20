@@ -474,17 +474,10 @@ OCIONamedTransformPlugin::changedParam(const InstanceChangedArgs& args,
         changedMenu(args.time);
         refreshMenu(args.time);
     } else if (paramName == kOCIOHelpButton) {
-        string msg = "OpenColorIO Help\n"
-                     "The OCIO configuration file can be set using the \"OCIO\" environment variable, which should contain the full path to the .ocio file.\n"
-                     "OpenColorIO version (compiled with / running with): " OCIO_VERSION "/";
-        msg += OCIO::GetVersion();
-        msg += '\n';
-        if (const OCIO::ConstConfigRcPtr& config = _config.getOnMainThread()) {
-            AutoSetAndRestoreThreadLocale locale;
-            const string configdesc = GenericOCIO::oneLine(config->getDescription());
-            if (!configdesc.empty()) {
-                msg += "\nThis OCIO configuration is " + configdesc + '\n';
-            }
+        const OCIO::ConstConfigRcPtr& config = _config.getOnMainThread();
+        AutoSetAndRestoreThreadLocale locale;
+        string msg = GenericOCIO::helpHeader(config);
+        if (config) {
             const int n = config->getNumNamedTransforms(OCIO::NAMEDTRANSFORM_ALL);
             msg += (n == 0) ? "\nNo named transform in this OCIO configuration.\n" : "\nNamed transforms in this OCIO configuration:\n";
             for (int i = 0; i < n; ++i) {

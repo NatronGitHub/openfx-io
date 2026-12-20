@@ -245,21 +245,9 @@ OCIOLogConvertPlugin::changedParam(const InstanceChangedArgs& args,
             sendMessage(Message::eMessageError, "", string("Cannot load OCIO config file \"") + filename + '"');
         }
     } else if (paramName == kOCIOHelpButton) {
-        string msg = "OpenColorIO Help\n"
-                     "The OCIO configuration file can be set using the \"OCIO\" environment variable, which should contain the full path to the .ocio file.\n"
-                     "OpenColorIO version (compiled with / running with): " OCIO_VERSION "/";
-        msg += OCIO::GetVersion();
-        msg += '\n';
-        if (const OCIO::ConstConfigRcPtr config = _config.get()) {
-            const char* configdesc = config->getDescription();
-            int configdesclen = std::strlen(configdesc);
-            if (configdesclen > 0) {
-                msg += "\nThis OCIO configuration is ";
-                msg += configdesc;
-                if (configdesc[configdesclen - 1] != '\n') {
-                    msg += '\n';
-                }
-            }
+        const OCIO::ConstConfigRcPtr config = _config.get();
+        string msg = GenericOCIO::helpHeader(config);
+        if (config) {
             msg += '\n';
 
             {

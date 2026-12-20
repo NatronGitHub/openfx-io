@@ -288,8 +288,8 @@ renderCase(const std::vector<std::string>& fields,
         }
     }
     writeCase(fields[0], status, missing, d, w, first, out);
-    std::printf("%s: status %d%s%s\n", fields[0].c_str(), status, missing.empty() ? "" : " (missing params)",
-                persistentError().c_str());
+    std::printf("%s: status %d%s%s%s\n", fields[0].c_str(), status, missing.empty() ? "" : " (missing params)",
+                persistentError().empty() ? "" : ": ", persistentError().c_str());
     msgClear(nullptr);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 

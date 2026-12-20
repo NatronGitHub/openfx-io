@@ -649,6 +649,25 @@ GenericOCIO::oneLine(const string& text)
 
 // static
 string
+GenericOCIO::helpHeader(const OCIO::ConstConfigRcPtr& config)
+{
+    string msg = "OpenColorIO Help\n"
+                 "The OCIO configuration file can be set using the \"OCIO\" environment variable, which should contain the full path to the .ocio file.\n"
+                 "OpenColorIO version (compiled with / running with): " OCIO_VERSION "/";
+    msg += OCIO::GetVersion();
+    msg += '\n';
+    if (config) {
+        const string configdesc = oneLine(config->getDescription());
+        if (!configdesc.empty()) {
+            msg += "\nThis OCIO configuration is " + configdesc + '\n';
+        }
+    }
+
+    return msg;
+}
+
+// static
+string
 GenericOCIO::menuLabel(const string& family,
                        char familySeparator,
                        const string& name,
@@ -1417,19 +1436,9 @@ GenericOCIO::changedParam(const InstanceChangedArgs& args,
             _parent->sendMessage(Message::eMessageError, "", string("Cannot load OCIO config file \"") + filename + '"');
         }
     } else if ((paramName == kOCIOHelpButton) || (paramName == kOCIOHelpLooksButton) || (paramName == kOCIOHelpDisplaysButton)) {
-        string msg = "OpenColorIO Help\n"
-                     "The OCIO configuration file can be set using the \"OCIO\" environment variable, which should contain the full path to the .ocio file.\n"
-                     "OpenColorIO version (compiled with / running with): " OCIO_VERSION "/";
-        msg += OCIO::GetVersion();
-        msg += '\n';
-        if (const OCIO::ConstConfigRcPtr config = mainConfig()) {
-            string configdesc = config->getDescription();
-            configdesc = oneLine(configdesc);
-            if (configdesc.size() > 0) {
-                msg += "\nThis OCIO configuration is ";
-                msg += configdesc;
-                msg += '\n';
-            }
+        const OCIO::ConstConfigRcPtr config = mainConfig();
+        string msg = helpHeader(config);
+        if (config) {
             msg += '\n';
             if (paramName == kOCIOHelpLooksButton) {
                 msg += (config->getNumLooks() <= 0 ? "No look available in this OCIO configuration.\n" : "Available looks in this OCIO Configuration (applied in the given colorspace):\n");

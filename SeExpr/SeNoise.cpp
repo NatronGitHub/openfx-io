@@ -106,6 +106,7 @@ Vec3d pvoronoiFn(VoronoiPointData& data, int n, const Vec3d* args);
 #endif // defined(_WIN32) || defined(__WIN32__) || defined(WIN32)
 
 #include "IOUtility.h" // validRenderScale()
+#include "SeExprNoiseRange.h" // seexprNoiseInRange(), seexprFBMOctavesInRange()
 #include "ofxsCoords.h"
 #include "ofxsMaskMix.h"
 #include "ofxsMatrix2D.h"
@@ -139,6 +140,12 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 // versions 1.1 and 2.0: in the general context, the time domain is the frame range of Source, which is optional,
 //              when it is connected (Mask doesn't count); a host that follows the OFX spec made it infinite; with
 //              Source not connected, the host decides (Natron#3010)
+// versions 1.1 and 2.0 (#779): where a coordinate of the noise would overflow SeExpr's integer lattice index
+//              (undefined behaviour), e.g. with a huge Z0, a tiny Scale or Noise Size, or many FBM octaves, the noise
+//              is 0, and FBM and Turbulence sum the octaves before the first one that would, as SeGrain
+//              (SeExprNoiseRange.h); unchanged wherever it was defined, except within the bounds' spare unit and,
+//              for Voronoi, within its cell margin below 2^32 (Cell Noise at a negative coordinate is still undefined
+//              in libSeExpr)
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
 #define kPluginVersionMinorV1 1 // the minor version of version 1
@@ -481,15 +488,25 @@ public:
                 // process the pixel (the actual computation goes here)
                 double resultComps[3];
                 for (int i = 0; i < noiseComponents; ++i) {
+                    // where a coordinate would overflow SeExpr's integer lattice index (or is NaN), e.g. a huge Z0, a
+                    // tiny Scale or Noise Size, the noise is 0, and FBM and Turbulence sum only the octaves before the
+                    // first one that would (SeExprNoiseRange.h; cell noise at a negative coordinate stays undefined in
+                    // libSeExpr)
                     switch (_noiseType) {
                     case eNoiseTypeCellNoise: {
                         // double cellnoise(const Vec3d& p)
-                        SeExpr2::CellNoise<3, 1>(args, &resultComps[i]);
+                        resultComps[i] = 0.;
+                        if (OFX::IO::seexprNoiseInRange(args, 0., OFX::IO::kSeExprCellBounds)) {
+                            SeExpr2::CellNoise<3, 1>(args, &resultComps[i]);
+                        }
                         break;
                     }
                     case eNoiseTypeNoise: {
                         // double noise(int n, const Vec3d* args)
-                        SeExpr2::Noise<3, 1>(args, &resultComps[i]);
+                        resultComps[i] = 0.;
+                        if (OFX::IO::seexprNoiseInRange(args)) {
+                            SeExpr2::Noise<3, 1>(args, &resultComps[i]);
+                        }
                         resultComps[i] = .5 * resultComps[i] + .5;
                         break;
                     }
@@ -501,27 +518,51 @@ public:
 #endif
                     case eNoiseTypeFBM: {
                         // double fbm(int n, const Vec3d* args) in SeExprBuiltins.cpp
-                        SeExpr2::FBM<3, 1, false>(args, &resultComps[i], _octaves, _lacunarity, _gain);
+                        resultComps[i] = 0.;
+                        // (SeExpr's FBM computes at least one octave, also for a host that doesn't clamp Octaves)
+                        const int octaves = OFX::IO::seexprFBMOctavesInRange(args, (std::max)(1, _octaves), _lacunarity);
+                        if (octaves > 0) {
+                            SeExpr2::FBM<3, 1, false>(args, &resultComps[i], octaves, _lacunarity, _gain);
+                        }
                         resultComps[i] = .5 * resultComps[i] + .5;
                         break;
                     }
                     case eNoiseTypeTurbulence: {
                         // double turbulence(int n, const Vec3d* args)
-                        SeExpr2::FBM<3, 1, true>(args, &resultComps[i], _octaves, _lacunarity, _gain);
+                        resultComps[i] = 0.;
+                        // (SeExpr's FBM computes at least one octave, also for a host that doesn't clamp Octaves)
+                        const int octaves = OFX::IO::seexprFBMOctavesInRange(args, (std::max)(1, _octaves), _lacunarity);
+                        if (octaves > 0) {
+                            SeExpr2::FBM<3, 1, true>(args, &resultComps[i], octaves, _lacunarity, _gain);
+                        }
                         break;
                         // resultComps = .5*resultComps+.5;
                     }
 #ifdef SENOISE_VORONOI
                     case eNoiseTypeVoronoi: {
-                        SeExpr2::Vec3d vargs[7];
-                        vargs[0] = SeExpr2::Vec3d(args[0], args[1], args[2]);
-                        vargs[1][0] = (int)_voronoiType + 1;
-                        vargs[2][0] = _jitter;
-                        vargs[3][0] = _fbmScale;
-                        vargs[4][0] = _octaves;
-                        vargs[5][0] = _lacunarity;
-                        vargs[6][0] = _gain;
-                        resultComps[i] = SeExpr2::voronoiFn(voronoiPointData, 7, vargs)[0];
+                        // voronoiFn() (SeExpr 2.11, src/SeExpr/SeExprBuiltins.cpp:882-933), with fbmScale > 0, moves p by
+                        // fbmScale times its 3-output FBM at 2 p, of 1 to 8 octaves (vfbm(), :680-699), each below 2 in
+                        // magnitude (unit gradients; gain is in [0, 1]), whose noise also adds 1000 and 2000 (margin
+                        // 2000); then it reads the cell noise of the cells around p, one cell away, jittered by at most
+                        // 0.5, and of the nearest point moved by 10 (margin 16, plus 16 fbmScale for the move: a bound,
+                        // so near 2^32 a few defined values with fbmScale > 0 may give 0)
+                        resultComps[i] = 0.;
+                        const int fbmOctaves = (_fbmScale > 0.) ? (std::max)(1, (std::min)(_octaves, 8)) : 0;
+                        const double p2[3] = { 2. * args[0], 2. * args[1], 2. * args[2] };
+                        const double cellMargin = 16. + ((fbmOctaves > 0) ? 16. * _fbmScale : 0.);
+                        const bool cellsInRange = OFX::IO::seexprNoiseInRange(args, cellMargin, OFX::IO::kSeExprCellBounds);
+                        const bool fbmInRange = (fbmOctaves == 0) || (OFX::IO::seexprFBMOctavesInRange(p2, fbmOctaves, _lacunarity, 2000.) == fbmOctaves);
+                        if (cellsInRange && fbmInRange) {
+                            SeExpr2::Vec3d vargs[7];
+                            vargs[0] = SeExpr2::Vec3d(args[0], args[1], args[2]);
+                            vargs[1][0] = (int)_voronoiType + 1;
+                            vargs[2][0] = _jitter;
+                            vargs[3][0] = _fbmScale;
+                            vargs[4][0] = _octaves;
+                            vargs[5][0] = _lacunarity;
+                            vargs[6][0] = _gain;
+                            resultComps[i] = SeExpr2::voronoiFn(voronoiPointData, 7, vargs)[0];
+                        }
                         break;
                     }
 #endif
