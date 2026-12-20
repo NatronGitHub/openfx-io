@@ -611,6 +611,11 @@ if(TARGET io_tests_ofx)
   io_test_program(reader_hooks_test OFX THREADS SOURCES ${T}/reader_hooks_test.cpp ${_io_reader_srcs} SANITIZE ${_io_int_ubsan})
   io_test(test-reader-hooks ENV "${_io_ocio_env}" COMMAND reader_hooks_test "${B}/.reader_hooks")
 
+  # every OCIO plug-in and OCIOPluginBase: the bundle's list (_io_src_OCIO, top-level CMakeLists.txt), for the tests
+  # that register all of them (test-ocio-processor-cache, test-ocio-plugin-base, ocio_parity_render, test-ofx14), so
+  # that a new OCIO plug-in is in each of them
+  list(TRANSFORM _io_src_OCIO PREPEND "${S}/" OUTPUT_VARIABLE _io_ocio_plugin_srcs)
+
   # test-ocio-cdl: OCIOCDLTransform's Export param writes a .cc file that OCIO reads back
   set(_io_ocio_cdl_srcs ${S}/OCIO/OCIOCDLTransform.cpp ${S}/OCIO/OCIOPluginBase.cpp ${S}/IOSupport/GenericOCIO.cpp
       ${_io_gl_srcs} ${S}/SupportExt/ofxsThreadSuite.cpp ${S}/SupportExt/ofxsFileOpen.cpp)
@@ -639,8 +644,8 @@ if(TARGET io_tests_ofx)
 
   # test-ocio-processor-cache: the processor caches of the OCIO plug-ins (#282, #283, #284) and GenericOCIO's config
   # (#275), and with ThreadSanitizer
-  set(_io_ocio_pc_srcs ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp ${S}/OCIO/OCIOFileTransform.cpp
-      ${S}/OCIO/OCIOLogConvert.cpp ${S}/OCIO/OCIOLookTransform.cpp ${S}/OCIO/OCIONamedTransform.cpp ${_io_ocio_cdl_srcs})
+  set(_io_ocio_pc_srcs ${_io_ocio_plugin_srcs} ${S}/IOSupport/GenericOCIO.cpp ${_io_gl_srcs}
+      ${S}/SupportExt/ofxsThreadSuite.cpp ${S}/SupportExt/ofxsFileOpen.cpp)
   io_test_program(ocio_processor_cache_test OFX THREADS SOURCES ${T}/ocio_processor_cache_test.cpp ${_io_ocio_pc_srcs}
                   DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
   # (with DIR, run_test.cmake runs the program: give its path, not the target name)
@@ -1036,8 +1041,7 @@ if(TARGET io_tests_ofx)
       ${S}/FFmpeg/ReadFFmpeg.cpp ${S}/FFmpeg/WriteFFmpeg.cpp ${S}/FFmpeg/FFmpegFile.cpp ${S}/FFmpeg/PixelFormat.cpp
       ${S}/OIIO/ReadOIIO.cpp ${S}/OIIO/WriteOIIO.cpp ${S}/OIIO/OIIOGlobal.cpp ${S}/OIIO/OIIOText.cpp ${S}/OIIO/OIIOResize.cpp
       ${S}/PFM/ReadPFM.cpp ${S}/PFM/WritePFM.cpp
-      ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp ${S}/OCIO/OCIOCDLTransform.cpp ${S}/OCIO/OCIOFileTransform.cpp
-      ${S}/OCIO/OCIOLogConvert.cpp ${S}/OCIO/OCIOLookTransform.cpp ${S}/OCIO/OCIONamedTransform.cpp ${S}/OCIO/OCIOPluginBase.cpp
+      ${_io_ocio_plugin_srcs}
       ${S}/IOSupport/GenericReader.cpp ${S}/IOSupport/ExrThreads.cpp ${S}/IOSupport/GenericWriter.cpp ${S}/IOSupport/GenericOCIO.cpp
       ${S}/IOSupport/ICCProfile.cpp ${S}/IOSupport/GenericOCIOOpenGL.cpp ${S}/IOSupport/glsl.cpp ${S}/IOSupport/SequenceParsing/SequenceParsing.cpp
       ${S}/RunScript/RunScript.cpp ${S}/RunScript/RunScriptWin32.cpp
