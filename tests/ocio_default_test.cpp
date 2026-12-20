@@ -574,6 +574,34 @@ testLookConfigLoads(const std::string& config)
     check(in.value(kLook) == "Half", "%s: the look of the config that loads is its first one, Half (got %s)", in.what.c_str(), in.value(kLook).c_str());
 }
 
+// In Natron, the Look menu is rebuilt with the looks of the new config on any change of the config file, by the user
+// or by a plug-in or a script (kOfxChangePluginEdited, as Natron reports a project script's change): to otherConfig,
+// which has no look, and back to config, which has two (Half, Same).
+void
+testLookMenuRebuilt(const std::string& config,
+                    const std::string& otherConfig)
+{
+    for (const char* reason : { kOfxChangeUserEdited, kOfxChangePluginEdited }) {
+        Instance in(kLookTransform, 2);
+        if (!in.p || !in.create()) {
+            return;
+        }
+        auto options = [&]() {
+            int n = -1;
+            pGetDimension(PH(in.ctx.params[kLookChoice].props), kOfxParamPropChoiceOption, &n);
+
+            return n;
+        };
+        check(options() == 2, "%s: the Look menu has the two looks of the config (got %d)", in.what.c_str(), options());
+        setOverrideString(&in.ctx, kConfigFile, otherConfig);
+        check(ok(instanceChanged(in.p, in.inst, kConfigFile, reason)), "%s: set a config file without looks (%s)", in.what.c_str(), reason);
+        check(options() == 0, "%s: the Look menu of a config without looks is empty (%s, got %d options)", in.what.c_str(), reason, options());
+        setOverrideString(&in.ctx, kConfigFile, config);
+        check(ok(instanceChanged(in.p, in.inst, kConfigFile, reason)), "%s: back to the config (%s)", in.what.c_str(), reason);
+        check(options() == 2, "%s: the Look menu has the two looks again (%s, got %d)", in.what.c_str(), reason, options());
+    }
+}
+
 // In a host that is not Natron, whose Look menu keeps the looks of $OCIO: with another config file, the menu, Append
 // and Single Look are hidden (and Single Look checked); back to the config of $OCIO, they are shown again.
 void
@@ -653,6 +681,9 @@ main(int argc,
         } else {
             testLook();
             testLookConfigLoads(std::getenv("OCIO"));
+            // (c1.ocio, next to d.ocio)
+            const std::string ocio = std::getenv("OCIO");
+            testLookMenuRebuilt(ocio, ocio.substr(0, ocio.size() - std::strlen("d.ocio")) + "c1.ocio");
         }
     }
 

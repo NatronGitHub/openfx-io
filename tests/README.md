@@ -181,7 +181,7 @@ test-ocio-default-b # the same with b.ocio, without the role reference: version 
 test-ocio-default-b-not-natron # the same with b.ocio, in a host that is not Natron
 test-ocio-default-c1 # the same with c1.ocio, without scene_linear: version 2 takes the config's default role
 test-ocio-default-c2 # the same with c2.ocio, without scene_linear, reference or default: version 2 takes the first colorspace
-test-ocio-default-d # the same with d.ocio, without the role reference but with default: version 1's menu reset gives default (#783); OCIOLookTransform's Look, a saved string param, filled with the first look, version 1's saved menu index, a menu with an expression and an index past the looks; the Look menu, Append and Single Look shown once a config that loads is set (#783)
+test-ocio-default-d # the same with d.ocio, without the role reference but with default: version 1's menu reset gives default (#783); OCIOLookTransform's Look, a saved string param, filled with the first look, version 1's saved menu index, a menu with an expression and an index past the looks; the Look menu, Append and Single Look shown once a config that loads is set (#783); the Look menu rebuilt on a config-file change by the user or by a script
 test-ocio-default-d-not-natron # OCIOLookTransform in a host that is not Natron: the Look menu, Append and Single Look are hidden with the node's own config file, and shown again with that of $OCIO (#783)
 test-ocio-default-builtin # the same with OCIO's built-in cg config, without the role reference (OpenColorIO 2.4 and later, else skipped)
 test-ocio-static-params # the OCIO colorspace params and the like don't animate: descriptors, keys of an old project, menus, Swap (#544)
@@ -1478,7 +1478,9 @@ string param without a declared default, gets the first look (Half), renders it,
 look again on a reset; a saved look stays; version 1, whose menu is saved by index as Natron 2.5.0 did, gets the look
 of a saved index when the project has no Look string param, renders the look of the menu's index when the menu has an
 expression (which Natron reports as keys), and fails the render when the saved index is past the looks; an instance
-created without a config shows the Look menu, Append and Single Look once a config file that loads is set; Single Look
+created without a config shows the Look menu, Append and Single Look once a config file that loads is set; the Look
+menu is rebuilt with the looks of the new config file (none in `c1.ocio`, then d's two again), whether the user or a
+plug-in or a script changes it (`kOfxChangePluginEdited`, as Natron reports a project script's change); Single Look
 defaults to checked, whatever `$OCIO`. In a host that is not Natron (`test-ocio-default-d-not-natron`), whose menu
 keeps the looks of `$OCIO`, another config file hides the Look menu, Append and Single Look, and the config of `$OCIO`
 shows them again.
