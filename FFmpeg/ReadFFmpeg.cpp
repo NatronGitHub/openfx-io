@@ -456,13 +456,9 @@ ReadFFmpegPlugin::probeFilmGrain(double time)
     FFmpegFile::FilmGrainScan scan;
     bool scanned = false;
     {
-        // (progressEnd() also if the scan throws)
-        struct ProgressGuard {
-            ImageEffect& effect;
-            ~ProgressGuard() { effect.progressEnd(); }
-        };
         progressStart("Probing the film grain of " + filename, kParamProbeFilmGrain);
-        const ProgressGuard guard { *this };
+        // (progressEnd() also if the scan throws)
+        const ScopeExit endProgress([this] { progressEnd(); });
         scanned = file->scanFilmGrain(streamIndexForView(0), [this](double done) { return progressUpdate(done); }, &scan, &error);
     }
     if (!scanned) {

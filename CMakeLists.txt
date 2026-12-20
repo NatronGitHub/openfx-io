@@ -108,7 +108,7 @@ endif()
 
 # x86-64-v2 (SSE4.2), Natron 2.6's baseline (https://github.com/NatronGitHub/Natron/issues/2949): openfx's OFX_X86_64_V2
 # (openfx/cmake/OpenFX.cmake), ON here; OFF for the compiler's default. It applies to the plug-ins and openfx's targets
-# only: unlike #698's add_compile_options() on MinGW, the test programs (not shipped) keep their own flags.
+# only (on every x86-64 system, MinGW included): the test programs (not shipped) keep their own flags.
 option(OFX_X86_64_V2 "x86-64: compile the plug-ins and openfx's targets for x86-64-v2 (SSE4.2): -march=x86-64-v2" ON)
 
 set(OPENFX_PATH "${PROJECT_SOURCE_DIR}/openfx")

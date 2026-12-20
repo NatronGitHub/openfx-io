@@ -3346,16 +3346,11 @@ ReadOIIOPlugin::getFrameBoundsAndMipmapLevel(const string& filename,
         return false;
     }
     getFrameBoundsOfSpecs(specs, offsetNegativeDisplayWindow, edgePixelsMode, bounds, format);
-    if (specs.size() > 0) {
-        *tile_width = specs[0].tile_width;
-        *tile_height = specs[0].tile_height;
-        const float pixelAspectRatio = specs[0].get_float_attribute("PixelAspectRatio", 1);
-        // a PAR of 0 or less in the file is invalid (the host divides by it)
-        *par = (pixelAspectRatio > 0.f) ? pixelAspectRatio : 1.;
-    } else {
-        *tile_width = *tile_height = 0;
-        *par = 1.;
-    }
+    *tile_width = specs[0].tile_width;
+    *tile_height = specs[0].tile_height;
+    const float pixelAspectRatio = specs[0].get_float_attribute("PixelAspectRatio", 1);
+    // a PAR of 0 or less in the file is invalid (the host divides by it)
+    *par = (pixelAspectRatio > 0.f) ? pixelAspectRatio : 1.;
     *fileLevelOffset = { 0., 0. };
     if (img) {
         *fileLevel = mipmapLevelOfSpecs(filename, *img, specs, fileSubimages, offsetNegativeDisplayWindow, *bounds, level);
