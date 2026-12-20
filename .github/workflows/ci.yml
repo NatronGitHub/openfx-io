@@ -20,18 +20,19 @@ name: Continuous Integration
 # a clean Rocky Linux 9 container (#554).
 #
 # Weekly packages (https://github.com/NatronGitHub/Natron/issues/2156): the weekly run, and a manual run on master,
-# publish the rocky9, ubuntu_24 and windows_ucrt64 bundles on this repository's natron_testing pre-release, each once
-# its own checks have passed, and only if the run's tests (linux, linux-sanitizers, windows) have passed: dated, as
-# openfx-io-master-<platform>-<YYYYMMDD>-<short sha>.zip with its .sha256, -build-key.txt, -build-inputs.txt and
-# -tests.txt (the output of the bundle's checks), and
-# under the stable names that Natron's CI downloads, openfx-io-build-<platform>-testing.zip. Natron's
-# weekly_release.yml (pinned) uploads them and deletes the dated assets older than 30 days, except the 2 newest of each
-# platform; it never deletes a stable name. The build key (weekly-inputs, then Natron's read-only weekly_key.yml in
-# weekly-key, which also keeps it as the run's weekly-key artifact) is recorded with each package. Pinned jobs: none.
-# Every job installs a rolling toolchain (apt on the ubuntu-24.04 image, dnf in rockylinux:9, MSYS2; linux-natron takes
-# the pinned SDK, but its natron-sdk-setup.sh installs the current Rocky Linux packages that dnf no longer has at the
-# SDK's versions), so the weekly run builds and publishes even when the key is unchanged. Pull requests, pushes, tags
-# and manual runs on other branches publish nothing (manual runs still upload the pkg-* artifacts).
+# publish the rocky9, ubuntu_24, windows_ucrt64 and macos_arm64 bundles on this repository's natron_testing
+# pre-release, each once its own checks have passed, and only if the run's tests (linux, linux-sanitizers, windows)
+# have passed: dated, as openfx-io-master-<platform>-<YYYYMMDD>-<short sha>.zip with its .sha256, -build-key.txt,
+# -build-inputs.txt and -tests.txt (the output of the bundle's checks), and under the stable names
+# openfx-io-build-<platform>-testing.zip that Natron's CI downloads (macos_arm64: not yet). Natron's
+# weekly_release.yml (pinned) uploads them and deletes the dated assets older than 30 days, except the 2 newest of
+# each platform; it never deletes a stable name. The build key (weekly-inputs, then Natron's read-only weekly_key.yml
+# in weekly-key, which also keeps it as the run's weekly-key artifact) is recorded with each package. Pinned jobs:
+# none. Every job installs a rolling toolchain (apt on the ubuntu-24.04 image, dnf in rockylinux:9, MSYS2, the macOS
+# runner image; linux-natron and macos-natron take a pinned SDK, but linux-natron's natron-sdk-setup.sh installs the
+# current Rocky Linux packages that dnf no longer has at the SDK's versions), so the weekly run builds and publishes
+# even when the key is unchanged. Pull requests, pushes, tags and manual runs on other branches publish nothing
+# (manual runs still upload the pkg-* artifacts).
 #
 # Weekly run (Saturdays): every job's upstream moves (linux: Ubuntu 26.04's updates and runner image; windows: MSYS2
 # UCRT64, a rolling distribution; macos: MacPorts, updated by "port selfupdate"; the natron_testing jobs: the
@@ -1264,7 +1265,7 @@ jobs:
           read -r linux linux_digest <<< "$pin"
           # "<SDK id> <SHA-256 of <SDK id>.tar.zst>", for each macOS architecture and its runner: arm64 on every run,
           # x86_64 only on the weekly, manual and tag runs (macos-15-intel runners are the scarcest, and no Natron
-          # job uses a macOS bundle; the weekly run catches an x86_64-only breakage within a week)
+          # job uses the x86_64 bundle; the weekly run catches an x86_64-only breakage within a week)
           archs="arm64=macos-15"
           if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ] || [[ $GITHUB_REF == refs/tags/* ]]; then
             archs="$archs x86_64=macos-15-intel"
@@ -2080,7 +2081,7 @@ jobs:
           retention-days: 14
 
   macos-natron:
-    # The macOS testing bundles (openfx-io-build-macos_<arch>-testing; Natron's CI doesn't use them today): macOS 15,
+    # The macOS testing bundles (openfx-io-build-macos_<arch>-testing; Natron's CI doesn't use them yet): macOS 15,
     # targeting macOS 14.0 (Natron 2.6's macOS target), arm64 (macos-15) and, on weekly, manual and tag runs only
     # (natron-sdks), x86_64 (macos-15-intel), each with the macOS SDK of its architecture that Natron's
     # tools/sdk-pins.txt pins (natron-sdks: MacPorts with Natron's ports, in /opt/local: FFmpeg 9, OpenImageIO,
@@ -2185,6 +2186,8 @@ jobs:
       - name: Check the testing bundle (self-contained, macOS 14.0, verify_plugin_loads, hostDemo)
         run: |
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+          # (the output of the checks, the weekly package's -tests.txt)
+          {
           # The bundle is self-contained (osxDeploy.sh copies its libraries into Contents/Libraries): it may only
           # reference @rpath/@loader_path libraries and system libraries, and load without any DYLD_* path
           shopt -s nullglob
@@ -2228,6 +2231,7 @@ jobs:
           codesign -f -s - TestingBundle/IO.ofx.bundle
           codesign --verify --strict TestingBundle/IO.ofx.bundle
           build/io_verify_plugin_loads TestingBundle/IO.ofx.bundle/Contents/MacOS/IO.ofx
+          } 2>&1 | tee bundle-tests.txt
       - name: Upload the hostDemo test outputs
         if: failure()
         uses: actions/upload-artifact@v7.0.2
@@ -2243,14 +2247,34 @@ jobs:
           path: TestingBundle
           # 90 days: the repository's default and maximum, pinned so that a lower default doesn't shorten it
           retention-days: 90
+      # the weekly package: arm64 only (Natron's macOS Tests job runs on arm64)
+      - name: Zip the weekly package
+        if: env.WEEKLY_PACKAGES == 'true' && matrix.arch == 'arm64'
+        run: |
+          base=pkg/openfx-io-master-macos_arm64-$(date -u +%Y%m%d)-${GITHUB_SHA::7}
+          mkdir pkg
+          # the layout of the Linux and Windows packages (IO.ofx.bundle and README.txt); -y: the bundle's symbolic
+          # links stay links
+          (cd TestingBundle && zip -qry "../$base.zip" .)
+          # its test results: the output of its checks
+          { echo "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), macos_arm64 testing bundle: the output of its checks. The other jobs' results:"
+            echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; echo; cat bundle-tests.txt; } > "$base-tests.txt"
+      - name: Upload the weekly package
+        if: env.WEEKLY_PACKAGES == 'true' && matrix.arch == 'arm64'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pkg-macos_arm64
+          path: pkg
+          if-no-files-found: error
+          retention-days: 14
 
   # The weekly packages (see "Weekly packages" above), weekly and on demand: the build key, then, on master only, the
   # publication. Natron's weekly_key.yml and weekly_release.yml are pinned to NATRON_CI_COMMIT: "uses:" can't read env,
   # so keep their two "uses:" lines and two script_refs on that commit (the linux job checks it).
   # The inputs of the build key (sdk_release.sh key: NAME=VALUE lines): the repository's commit, its submodules, the
   # workflows (the .github tree: this file and its scripts, with the library versions of ubuntu24_libs_build.sh),
-  # NATRON_CI_COMMIT (Natron's scripts, patches and Windows package repository), and Natron's Linux SDK. And the
-  # PREFIXes and stable names of the three packages.
+  # NATRON_CI_COMMIT (Natron's scripts, patches and Windows package repository), and Natron's Linux and macOS arm64
+  # SDKs. And the PREFIXes and stable names of the four packages.
   weekly-inputs:
     name: Weekly build key inputs
     needs: natron-sdks
@@ -2271,6 +2295,7 @@ jobs:
       - id: inputs
         env:
           SDK_LINUX: ${{ needs.natron-sdks.outputs.linux }}
+          SDK_MACOS: ${{ needs.natron-sdks.outputs.macos }}
         run: |
           inputs="self=$(git rev-parse HEAD)
           submodule.openfx=$(git rev-parse HEAD:openfx)
@@ -2278,13 +2303,14 @@ jobs:
           submodule.SequenceParsing=$(git rev-parse HEAD:IOSupport/SequenceParsing)
           workflow=$(git rev-parse HEAD:.github)
           natron=$NATRON_CI_COMMIT
-          sdk.linux=$SDK_LINUX"
+          sdk.linux=$SDK_LINUX
+          sdk.macos_arm64=$(jq -r '.[] | select(.arch == "arm64") | .sdk' <<<"$SDK_MACOS")"
           echo "$inputs"
           # openfx-io-master-<platform>-<YYYYMMDD>-<short sha>.zip (and -tests.txt), also published as
           # openfx-io-build-<platform>-testing.zip: the platforms are those of the existing stable names, which Natron's
           # CI downloads (two Linux bundles, so the distribution, not only the OS and architecture)
           pattern='' stable=''
-          for p in rocky9 ubuntu_24 windows_ucrt64; do
+          for p in rocky9 ubuntu_24 windows_ucrt64 macos_arm64; do
             pattern="$pattern openfx-io-master-$p-"
             stable="$stable openfx-io-master-$p-=openfx-io-build-$p-testing"
           done
@@ -2304,24 +2330,29 @@ jobs:
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-inputs.outputs.inputs }}
 
-  # The publication, on master only, of the run's pkg-* artifacts (each uploaded by the last steps of its job, so only
-  # once that bundle's checks have passed: linux-ubuntu24, rocky9-clean after linux-natron, windows-natron), once the
-  # run's tests have passed (linux, linux-sanitizers and windows; not macOS, which is informative, nor linux-tsan, which
-  # nothing waits for). A bundle whose job failed has no artifact: its assets stay as they are. Then the retention (the
-  # defaults: dated assets older than 30 days deleted, the 2 newest of each platform kept; never a stable name). The
-  # only job that writes. A test job that got no runner (e.g. windows) holds back all three bundles: re-run it with
-  # "gh run rerun --failed", which re-runs this job too. Once a newer master run has published, don't re-run an older
-  # one: it would put its bundles back under the stable names; dispatch a new run instead.
+  # The publication, on master only, of the run's pkg-* artifacts (each uploaded by the last steps of its job, so
+  # only once that bundle's checks have passed: linux-ubuntu24, rocky9-clean after linux-natron, windows-natron, and
+  # the arm64 leg of macos-natron), once the run's tests have passed (linux, linux-sanitizers and windows; not
+  # macOS, which is informative, nor linux-tsan, which nothing waits for). A bundle whose job failed has no
+  # artifact: its assets stay as they are. The publication waits for both legs of macos-natron, x86_64 included,
+  # whose bundle isn't published (a job can't wait for one leg of a matrix): when macOS runners are short, all the
+  # bundles are published late, and a macOS job that never gets a runner fails, after which the other bundles are
+  # published without it. Then the retention (the defaults: dated assets older than 30 days deleted, the 2 newest of
+  # each platform kept; never a stable name). The only job that writes. A test job that got no runner (e.g. windows)
+  # holds back all the bundles: re-run it with "gh run rerun --failed", which re-runs this job too. Once a newer
+  # master run has published, don't re-run an older one: it would put its bundles back under the stable names;
+  # dispatch a new run instead.
   weekly-publish:
     name: Publish the weekly packages
-    needs: [weekly-inputs, weekly-key, linux, linux-sanitizers, windows, linux-ubuntu24, rocky9-clean, windows-natron]
+    needs: [weekly-inputs, weekly-key, linux, linux-sanitizers, windows, linux-ubuntu24, rocky9-clean, windows-natron,
+      macos-natron]
     if: >-
       !cancelled() && github.ref == 'refs/heads/master' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       needs.weekly-inputs.result == 'success' && needs.weekly-key.result == 'success' &&
       needs.linux.result == 'success' && needs.linux-sanitizers.result == 'success' && needs.windows.result == 'success' &&
       (needs.linux-ubuntu24.result == 'success' || needs.rocky9-clean.result == 'success' ||
-       needs.windows-natron.result == 'success')
+       needs.windows-natron.result == 'success' || needs.macos-natron.result == 'success')
     permissions:
       contents: write
     uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@6b5d127f2c4a2ba71fd087a40520823c80f462ba
