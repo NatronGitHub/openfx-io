@@ -369,8 +369,12 @@
  *   ReadFFmpeg, H.274 film grain (issue #706), with the option --readffmpeg-film-grain-h274 (only this test; the cases
  *   of a missing libx264 or libx265 encoder of the ffmpeg CLI are skipped, and the test, exit status 77, without
  *   both): H.264 and HEVC streams with a film grain SEI message that the test adds, with and without a colour
- *   description of its own, and H.264 streams with B-frames, with model 0 and model 1; File Info and Probe Film Grain
- *   say whether FFmpeg's decoder synthesizes the grain, as the frames rendered with Apply Film Grain on and off show.
+ *   description of its own, and H.264 and HEVC streams with B-frames, H.264 with model 0 and model 1; File Info and
+ *   Probe Film Grain say whether FFmpeg's decoder synthesizes the grain, as the frames rendered with Apply Film Grain
+ *   on and off show; H.264 with model 1, which FFmpeg cannot synthesize, also from a later picture on, is unchanged
+ *   on every frame (issue #748: the FFmpeg versions whose H.264 frame threads output unfilled pictures then decode
+ *   with one thread from the first frame with grain on), H.264 grain from a later picture on is applied from there,
+ *   and H.264 without grain keeps its frame threads.
  *   ReadFFmpeg, DestroyInstance closes the movie (issue #290), with the option --destroy-closes-file (only this test):
  *     - render a frame, destroy the instance: the movie is no longer open, before Unload; twice, with the movie
  *       rewritten at another size in between: the second instance (maybe at the address of the first one) reads it
@@ -519,6 +523,22 @@ avcodec_find_decoder(enum AVCodecID id)
     return experimental;
 }
 
+// #748: while gRecordH264Opens is set, the thread count and the export_side_data that each H.264 decoder that this
+// program opens asks for (see testReadFFmpegFilmGrainH274()), in gH264Opens (recorded by the avcodec_open2() override
+// below, so never on Windows: kCanRecordDecoderOpens). While gFailH264ApplyingOneThread is set, an H.264 decoder
+// opened with 1 thread that applies the film grain (no AV_CODEC_EXPORT_DATA_FILM_GRAIN) fails to open, with
+// AVERROR(ENOMEM). Both only for the opens without an options dictionary, as FFmpegFile's: on ELF systems the
+// override also gets libavformat's opens, and avformat_find_stream_info() opens H.264 with 1 thread, without the
+// export, always with a dictionary (n8.0.1 libavformat/demux.c:2139-2146, 2608-2622 and 2878)
+struct DecoderOpen {
+    int threads;
+    int exportSideData;
+};
+static std::atomic<bool> gFailH264ApplyingOneThread { false };
+static std::atomic<bool> gRecordH264Opens { false };
+static std::mutex gH264OpensMutex;
+static std::vector<DecoderOpen> gH264Opens;
+
 #ifndef _WIN32
 // #76: the encoders named in $OFX_IO_TEST_FAIL_OPEN_ENCODERS (comma-separated) fail to open with AVERROR(ENODEV), as a
 // hardware encoder on a computer without its device (the probe of WriteFFmpeg and the render): the plug-in sources
@@ -538,6 +558,14 @@ extern "C" int
 avcodec_open2(AVCodecContext* avctx, const AVCodec* codec, AVDictionary** options)
 {
     const AVCodec* c = codec ? codec : (avctx ? avctx->codec : nullptr);
+    const bool readerH264Decoder = !options && c && avctx && av_codec_is_decoder(c) && (c->id == AV_CODEC_ID_H264);
+    if (gRecordH264Opens && readerH264Decoder) {
+        std::lock_guard<std::mutex> lock(gH264OpensMutex);
+        gH264Opens.push_back({ avctx->thread_count, avctx->export_side_data });
+    }
+    if (gFailH264ApplyingOneThread && readerH264Decoder && (avctx->thread_count == 1) && !(avctx->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN)) {
+        return AVERROR(ENOMEM);
+    }
     if (const char* failing = std::getenv("OFX_IO_TEST_FAIL_OPEN_ENCODERS")) {
         const std::string list = std::string(",") + failing + ",";
         if (c && av_codec_is_encoder(c) && (list.find(std::string(",") + c->name + ",") != std::string::npos)) return AVERROR(ENODEV);
@@ -552,8 +580,10 @@ avcodec_open2(AVCodecContext* avctx, const AVCodec* codec, AVDictionary** option
     return libavcodecOpen ? libavcodecOpen(avctx, codec, options) : AVERROR(ENOSYS);
 }
 constexpr bool kCanFailEncoderOpen = true;
+constexpr bool kCanRecordDecoderOpens = true;
 #else
 constexpr bool kCanFailEncoderOpen = false;
+constexpr bool kCanRecordDecoderOpens = false;
 #endif
 
 namespace {
@@ -11032,8 +11062,8 @@ static std::vector<unsigned char> filmGrainSeiNal(bool hevc, bool ownColour, uns
 
 // Writes the Annex B elementary stream in to out, with a NAL unit (filmGrainSeiNal()) before each VCL NAL unit (H.264:
 // nal_unit_type 1 and 5; HEVC: 0-31), i.e. in each picture of a stream of one slice per picture: nal before the
-// pictures of decoding order 0 to laterFrom - 1, laterNal before the next ones. False on a read or write error, or
-// without VCL NAL units.
+// pictures of decoding order 0 to laterFrom - 1, laterNal before the next ones (none where it is empty). False on a
+// read or write error, or without VCL NAL units.
 static bool insertBeforePictures(const std::string& in, const std::string& out, bool hevc, const std::vector<unsigned char>& nal, int laterFrom,
                                  const std::vector<unsigned char>& laterNal)
 {
@@ -11054,8 +11084,10 @@ static bool insertBeforePictures(const std::string& in, const std::string& out, 
         const unsigned type = hevc ? ((es[begin] >> 1) & 0x3fu) : (es[begin] & 0x1fu);
         if (hevc ? (type < 32) : ((type == 1) || (type == 5))) {
             const std::vector<unsigned char>& sei = (pictures < laterFrom) ? nal : laterNal;
-            result.insert(result.end(), { 0, 0, 1 });
-            result.insert(result.end(), sei.begin(), sei.end());
+            if (!sei.empty()) {
+                result.insert(result.end(), { 0, 0, 1 });
+                result.insert(result.end(), sei.begin(), sei.end());
+            }
             ++pictures;
         }
         result.insert(result.end(), { 0, 0, 1 });
@@ -11066,9 +11098,35 @@ static bool insertBeforePictures(const std::string& in, const std::string& out, 
     return (pictures > 0) && bool(os);
 }
 
+// Which frames of the video stream of file carry film grain, in their output order (which is the order of the frames
+// of the test's streams): AV_FRAME_DATA_FILM_GRAIN_PARAMS on the frames of a decoder with one thread that exports the
+// grain. Empty if the file or its decoder can't be opened.
+static std::vector<bool> framesWithFilmGrain(const std::string& file)
+{
+    std::vector<bool> grain;
+    AvSession s;
+    if (avformat_open_input(&s.fmt, file.c_str(), nullptr, nullptr) < 0) return grain;
+    const AVCodec* codec = nullptr;
+    const int si = (avformat_find_stream_info(s.fmt, nullptr) >= 0) ? av_find_best_stream(s.fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0) : -1;
+    if ((si < 0) || !codec || !(s.codec = avcodec_alloc_context3(codec)) || !s.frame || !s.pkt) return grain;
+    s.codec->export_side_data |= AV_CODEC_EXPORT_DATA_FILM_GRAIN;
+    s.codec->thread_count = 1;
+    if ((avcodec_parameters_to_context(s.codec, s.fmt->streams[si]->codecpar) < 0) || (avcodec_open2(s.codec, codec, nullptr) < 0)) return grain;
+    const auto receive = [&]() {
+        while (avcodec_receive_frame(s.codec, s.frame) >= 0) grain.push_back(av_frame_get_side_data(s.frame, AV_FRAME_DATA_FILM_GRAIN_PARAMS) != nullptr);
+    };
+    for (; av_read_frame(s.fmt, s.pkt) >= 0; av_packet_unref(s.pkt)) {
+        if ((s.pkt->stream_index == si) && (avcodec_send_packet(s.codec, s.pkt) >= 0)) receive();
+    }
+    if (avcodec_send_packet(s.codec, nullptr) >= 0) receive();
+    return grain;
+}
+
 // The number of CPUs that the host reports while testReadFFmpegFilmGrainH274() runs (OfxMultiThreadSuiteV1, which the
 // test host makes 1): ReadFFmpeg's decoders, the two of Probe Film Grain included, then have OFX_FFMPEG_MAX_THREADS (16)
-// frame threads on any machine, as with Natron on 16 cores or more
+// frame threads on any machine, as with Natron on 16 cores or more (but one thread for H.264 on the FFmpeg versions of
+// ffmpegH264FilmGrainBreaksFrameThreads(), see testReadFFmpegFilmGrainH274(): on those, the HEVC case with B-frames
+// is the one whose Probe Film Grain pairs the frames of two decoders with 16 frame threads)
 static OfxStatus mtNum16(unsigned int* n) { *n = 16; return kOfxStatOK; }
 
 // ReadFFmpeg's film grain line of File Info and Probe Film Grain, and the Apply Film Grain switch, on H.274 film grain
@@ -11084,24 +11142,31 @@ static OfxStatus mtNum16(unsigned int* n) { *n = 16; return kOfxStatOK; }
 // - 48 frames of a moving picture (testsrc2) with B-frames (two between the P-frames), whose frames the decoders output
 //   in another order than their packets, and some of them (at the end) without a timestamp, in AVI (the Matroska muxer
 //   needs the timestamps of the pictures, which a raw stream with B-frames doesn't give): H.264 with a colour
-//   description of its own (applied), and HEVC with one (not applied, so that a frame paired with another frame of the
-//   picture would show).
-// The grain that FFmpeg does not synthesize is in HEVC streams only: the HEVC decoder decides it when the picture
-// starts (FFmpeg n8.0.1 libavcodec/hevc/hevcdec.c:3356-3363), whereas the H.264 decoder of FFmpeg 8.0.1 to 8.0.3, 8.1
-// to 8.1.3 and 9.0 to 9.0.2 tries to synthesize every set and, when that fails (e.g. model 1, n8.0.1
-// libavcodec/h274.c:228-229), outputs the grain buffer that it did not fill from a frame thread that copied the picture
-// before the failure (n8.0.1 h264_slice.c:524-528 and 207-213, h264_picture.c:105 and 218-222, h264dec.c:864; fixed by
-// FFmpeg commit 3a78197c4c, in n8.0.4, n8.1.4 and n9.0.3): the frames then differ, and the reader rightly says the
-// grain changes them.
+//   description of its own (applied), HEVC with one (not applied, so that a frame paired with another frame of the
+//   picture would show), and H.264 with model 1 (not applied); H.264 with model 1 and with model 0 from the 24th
+//   picture on (the frames before have no film grain SEI), and H.264 without film grain.
+// The HEVC decoder decides whether it synthesizes the grain when the picture starts (FFmpeg n8.0.1
+// libavcodec/hevc/hevcdec.c:3357-3366), whereas the H.264 decoder tries to synthesize every set; with frame threads,
+// that of FFmpeg 8.0.1 to 8.0.3, 8.1 to 8.1.3 and 9.0 to 9.0.2 then outputs, for a set that it cannot synthesize (a
+// model other than 0, or a frame that is not yuv420p, n8.0.1 libavcodec/h274.c:228-233), a grain buffer that it never
+// filled (fixed by FFmpeg commit 3a78197c4c, in n8.0.4, n8.1.4 and n9.0.3; see ffmpegH264FilmGrainBreaksFrameThreads()
+// in FFmpegFile.cpp). On those versions, with the switch on, ReadFFmpeg decodes H.264 with frame threads and the grain
+// exported until a frame has some, then from the keyframe before it with one thread and the grain applied; Probe Film
+// Grain decodes H.264 with one thread. The H.264 cases with model 1 check that their frames are not changed (on the
+// other versions they cannot fail without this, which the test says), the one with model 0 from the 24th picture that
+// the grain is applied from its first frame with grain on, and the threads of the H.264 decoders opened with the switch
+// on are checked (not on Windows, where this program can't see the opens): on those versions, none applies the grain
+// with frame threads, and the stream without film grain keeps its frame threads.
 // The host reports 16 CPUs (mtNum16()), so that the decoders have 16 frame threads, also on CI's 4-core runners: at the
 // end of a stream, each decoder of Probe Film Grain then gives more frames at once (its 15 frames in flight, n9.1
 // libavcodec/pthread_frame.c:560-630, and the frames held for the B-frames) than the frames that one decoder may be
 // ahead of the other (kMaxGrainFrameLag in FFmpegFile.cpp, 16), which must not leave frames unpaired.
 // Checks: File Info and Probe Film Grain say "H.274 grain (applied)", "(not applied: ...)" or "(applied where ...)" as
-// above, and the frame rendered with the switch on differs from the frame with it off exactly where the grain is said
-// to be applied on the first frame. The cases of an encoder that the ffmpeg CLI doesn't have are skipped, and the test
-// (exit status 77) without libx264 and libx265; a failed encode, or a decoder that exports no film grain for the
-// streams, fails.
+// above (or no grain on the first frame, or in the stream), and each frame rendered with the switch on differs from
+// the frame with it off exactly where the grain is applied: on the frames with film grain (framesWithFilmGrain()),
+// but only on the pictures with model 0 in the HEVC case with both. The cases of an encoder that the ffmpeg CLI
+// doesn't have are skipped, and the test (exit status 77) without libx264 and libx265; a failed encode, or a decoder
+// that exports no film grain for the streams, fails.
 int testReadFFmpegFilmGrainH274(const std::string& outFile)
 {
     std::printf("==== ReadFFmpeg, H.274 film grain in H.264 and HEVC: File Info, Probe Film Grain and the Apply Film Grain switch (issue #706) ====\n");
@@ -11133,9 +11198,10 @@ int testReadFFmpegFilmGrainH274(const std::string& outFile)
         bool bFrames; // (and 48 frames, else 12)
         unsigned modelId;
         int model1From; // (the pictures from this one on have model 1; 0: none)
-        bool firstApplied; // (what FFmpeg's decoder does on the first frame, see above)
+        bool firstApplied; // (what FFmpeg's decoder does on the first frame, see above; on the first frame with grain)
         std::string probe; // (what Probe Film Grain says)
         std::string file;
+        int grainFrom = 0; // (the pictures before this one, in decoding order, have no film grain SEI; INT_MAX: none has)
         int frames() const { return bFrames ? 48 : 12; }
     };
     std::vector<Case> cases;
@@ -11147,6 +11213,10 @@ int testReadFFmpegFilmGrainH274(const std::string& outFile)
              { true, false, false, 0, 6, true, mixed, "" },
              { false, true, true, 0, 0, true, applied, "" },
              { true, true, true, 0, 0, false, notApplied, "" },
+             { false, false, true, 1, 0, false, notApplied, "" },
+             { false, false, true, 1, 0, false, notApplied, "", 24 },
+             { false, false, true, 0, 0, true, applied, "", 24 },
+             { false, false, true, 0, 0, false, "", "", INT_MAX },
          }) {
         if (c.hevc ? hasX265 : hasX264) {
             cases.push_back(c);
@@ -11157,12 +11227,13 @@ int testReadFFmpegFilmGrainH274(const std::string& outFile)
     // (the files of each case: its elementary stream, with the SEI messages, and the Matroska or AVI file)
     const auto base = [&](const Case& c) {
         return outFile + (c.hevc ? ".hevc" : ".h264") + (c.ownColour ? ".colour" : "") + (c.bFrames ? ".b" : "") + ".model" + std::to_string(c.modelId)
-            + (c.model1From ? ".mixed" : "");
+            + (c.model1From ? ".mixed" : "") + ((c.grainFrom == INT_MAX) ? ".none" : c.grainFrom ? ".from" + std::to_string(c.grainFrom) : "");
     };
     std::vector<std::string> files;
     for (Case& c : cases) {
         c.file = base(c) + (c.bFrames ? ".avi" : ".mkv");
-        files.insert(files.end(), { base(c) + ".es", base(c) + ".sei.es", c.file });
+        files.insert(files.end(), { base(c) + ".es", base(c) + ".sei.es", c.file, base(c) + ".seek" + (c.bFrames ? ".avi" : ".mkv"),
+                                    base(c) + ".noreopen" + (c.bFrames ? ".avi" : ".mkv") });
     }
     const ScopedRemove removeFiles(files);
     int failures = 0;
@@ -11183,8 +11254,14 @@ int testReadFFmpegFilmGrainH274(const std::string& outFile)
             + std::to_string(c.frames()) + " -pix_fmt yuv420p -g 4 -color_primaries bt709 -color_trc bt709 -colorspace bt709 " + encoder + es + "\"" + quietStderr;
         // (-tag:v H265: a tag of HEVC in AVI, n8.0.1 libavformat/riff.c:526, which the muxer does not choose itself)
         const std::string mux = "ffmpeg -y -loglevel error -framerate 24 -i \"" + withSei + "\" -c copy " + ((c.hevc && c.bFrames) ? "-tag:v H265 " : "") + "\"" + c.file + "\"";
-        if ((std::system(enc.c_str()) != 0) || !insertBeforePictures(es, withSei, c.hevc, filmGrainSeiNal(c.hevc, c.ownColour, c.modelId), c.model1From ? c.model1From : INT_MAX,
-                                                                          filmGrainSeiNal(c.hevc, c.ownColour, 1)) || (std::system(mux.c_str()) != 0)) {
+        // (pictures without grain, then with model modelId, then with model 1)
+        const std::vector<unsigned char> none;
+        const std::vector<unsigned char> grain = filmGrainSeiNal(c.hevc, c.ownColour, c.modelId);
+        const auto insert = [&]() {
+            return c.grainFrom ? insertBeforePictures(es, withSei, c.hevc, none, c.grainFrom, (c.grainFrom == INT_MAX) ? none : grain)
+                               : insertBeforePictures(es, withSei, c.hevc, grain, c.model1From ? c.model1From : INT_MAX, filmGrainSeiNal(c.hevc, c.ownColour, 1));
+        };
+        if ((std::system(enc.c_str()) != 0) || !insert() || (std::system(mux.c_str()) != 0)) {
             std::printf("  FAIL: cannot write %s\n", c.file.c_str());
             ++failures;
             continue;
@@ -11193,8 +11270,9 @@ int testReadFFmpegFilmGrainH274(const std::string& outFile)
         std::string error;
         int64_t damagePos = -1;
         int damageSize = 0;
-        if (decoderExportsFilmGrain(c.file, &decoder, &damagePos, &damageSize, &error) != GrainExport::Exported) {
-            std::printf("  FAIL: the %s decoder exports no film grain for %s %s\n", decoder.c_str(), c.file.c_str(), error.c_str());
+        // (the first frame, which has no grain from grainFrom on: the frames are checked by framesWithFilmGrain() below)
+        if (decoderExportsFilmGrain(c.file, &decoder, &damagePos, &damageSize, &error) != (c.grainFrom ? GrainExport::None : GrainExport::Exported)) {
+            std::printf("  FAIL: the %s decoder exports %s film grain for %s %s\n", decoder.c_str(), c.grainFrom ? "the" : "no", c.file.c_str(), error.c_str());
             ++failures;
         }
     }
@@ -11233,37 +11311,238 @@ int testReadFFmpegFilmGrainH274(const std::string& outFile)
             std::printf("  %s: \"%s\"\n", button, expected.c_str());
         }
     };
-    // frame 1, with the switch on or off
-    auto render = [&](bool apply) {
+    // the frames at those times, in that order, with the switch on or off
+    auto renderAt = [&](bool apply, const std::vector<int>& times) {
         setOverrideInt(&ctx, "applyFilmGrain", apply ? 1 : 0);
         if (!ok(instanceChanged(p, inst, "applyFilmGrain"))) { std::printf("  FAIL: InstanceChanged (applyFilmGrain)\n"); ++failures; }
         PropSet outArgs;
         if (!ok(p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs)))) { std::printf("  FAIL: getClipPreferences\n"); ++failures; }
         float* fp = reinterpret_cast<float*>(out->buffer.data());
         const size_t n = static_cast<size_t>(W) * H * 3;
-        fillUnwritten(fp, n);
-        PropSet a = makeRenderInArgs(1., W, H);
-        if (!ok(p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr))) { std::printf("  FAIL: render, Apply Film Grain %s\n", apply ? "on" : "off"); ++failures; }
-        return std::vector<float>(fp, fp + n);
+        std::vector<std::vector<float>> images;
+        for (int t : times) {
+            fillUnwritten(fp, n);
+            PropSet a = makeRenderInArgs(double(t), W, H);
+            if (!ok(p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr))) { std::printf("  FAIL: render of frame %d, Apply Film Grain %s\n", t, apply ? "on" : "off"); ++failures; }
+            images.emplace_back(fp, fp + n);
+        }
+        return images;
     };
+    // frames 1 to frames, in their order
+    auto render = [&](bool apply, int frames) {
+        std::vector<int> times;
+        for (int t = 1; t <= frames; ++t) times.push_back(t);
+        return renderAt(apply, times);
+    };
+    // Counts the H.264 decoders recorded in gH264Opens; whether they are those expected with Apply Film Grain on, on a
+    // stream with or without film grain: on the affected FFmpeg versions, one that applies the grain has 1 thread, and
+    // the others export it (FFmpegFile::Stream::_watchFilmGrain), with frame threads; a stream with film grain gets one
+    // that applies it, a stream without keeps its frame threads. Elsewhere, every one has frame threads and applies the
+    // grain.
+    const bool brokenFrameThreads = ffmpegH264FilmGrainBreaksFrameThreads();
+    auto checkOpens = [&](bool hasGrain) {
+        std::vector<DecoderOpen> opens;
+        {
+            std::lock_guard<std::mutex> lock(gH264OpensMutex);
+            opens = gH264Opens;
+        }
+        int applyingWithThreads = 0, applyingOneThread = 0, exporting = 0, exportingWithThreads = 0;
+        for (const DecoderOpen& o : opens) {
+            const bool exports = (o.exportSideData & AV_CODEC_EXPORT_DATA_FILM_GRAIN) != 0;
+            exporting += exports ? 1 : 0;
+            exportingWithThreads += (exports && (o.threads != 1)) ? 1 : 0;
+            applyingOneThread += (!exports && (o.threads == 1)) ? 1 : 0;
+            applyingWithThreads += (!exports && (o.threads != 1)) ? 1 : 0;
+        }
+        std::printf("  H.264 decoders opened with Apply Film Grain on: %d that apply it with frame threads, %d with 1 thread, %d that export it "
+                    "(%d with frame threads)\n",
+                    applyingWithThreads, applyingOneThread, exporting, exportingWithThreads);
+        bool right;
+        if (brokenFrameThreads) {
+            right = !applyingWithThreads && (exportingWithThreads > 0) && (hasGrain ? (applyingOneThread > 0) : !applyingOneThread);
+        } else {
+            right = (applyingWithThreads > 0) && !applyingOneThread && !exporting;
+        }
+        if (!right) {
+            std::printf("  FAIL: expected %s\n",
+                        !brokenFrameThreads ? "decoders that apply the grain with frame threads only"
+                        : hasGrain          ? "decoders that export the grain with frame threads, then one that applies it with 1 thread, and none that applies it with frame threads"
+                                            : "decoders that export the grain with frame threads only");
+            ++failures;
+        }
+    };
+    auto clearOpens = [&]() {
+        std::lock_guard<std::mutex> lock(gH264OpensMutex);
+        gH264Opens.clear();
+    };
+    if (!brokenFrameThreads) {
+        std::printf("  NOTE: the H.264 decoder of this FFmpeg (libavcodec %u.%u.%u) applies film grain right with frame threads: the H.264 cases with model 1 "
+                    "check their frames, but cannot catch a regression of the decoding of the affected versions\n",
+                    AV_VERSION_MAJOR(avcodec_version()), AV_VERSION_MINOR(avcodec_version()), AV_VERSION_MICRO(avcodec_version()));
+    }
+    if (!kCanRecordDecoderOpens) {
+        std::printf("  SKIP: the threads of the H.264 decoders are not checked: no dlsym() on this platform to see their opens\n");
+    }
     for (const Case& c : cases) {
-        std::printf("  %s (%s%s, model %u%s, %s a colour description of its own in the film grain SEI)\n", c.file.c_str(), c.hevc ? "HEVC" : "H.264",
-                    c.bFrames ? " with B-frames" : "", c.modelId, c.model1From ? " then 1" : "", c.ownColour ? "with" : "without");
+        std::printf("  %s (%s%s, model %u%s, %s a colour description of its own in the film grain SEI%s)\n", c.file.c_str(), c.hevc ? "HEVC" : "H.264",
+                    c.bFrames ? " with B-frames" : "", c.modelId, c.model1From ? " then 1" : "", c.ownColour ? "with" : "without",
+                    (c.grainFrom == INT_MAX) ? "; no film grain" : c.grainFrom ? ("; from picture " + std::to_string(c.grainFrom) + " on").c_str() : "");
+        const std::vector<bool> grainAt = framesWithFilmGrain(c.file);
+        if (int(grainAt.size()) != c.frames()) {
+            std::printf("  FAIL: %d frames with or without film grain decoded from %s, %d expected\n", int(grainAt.size()), c.file.c_str(), c.frames());
+            ++failures;
+            continue;
+        }
+        const int firstGrain = int(std::find(grainAt.begin(), grainAt.end(), true) - grainAt.begin()) + 1; // (frames() + 1: none)
+        // (the H.264 decoders opened for the file with the switch on, and for its renders, without those of File Info
+        // and Probe Film Grain, which have decoders of their own: see the checks below. The open of the file also opens
+        // the 1-thread decoder of probeDecoderPixelFormat(), which applies the grain, but only for a stream of several
+        // layers, which no case has: so a stream without film grain must get no decoder with 1 thread)
+        clearOpens();
         setOverrideInt(&ctx, "applyFilmGrain", 1);
         setOverrideString(&ctx, kOfxImageEffectFileParamName, c.file);
+        gRecordH264Opens = true;
         if (!ok(instanceChanged(p, inst, kOfxImageEffectFileParamName))) { std::printf("  FAIL: InstanceChanged (file)\n"); ++failures; }
+        gRecordH264Opens = false;
+        // (the frames of the file at the times 1 to frames(): the reader keeps the range of the previous file)
+        setOverrideInt(&ctx, "firstFrame", 1);
+        setOverrideInt(&ctx, "lastFrame", c.frames());
+        setOverrideInt(&ctx, "timeOffset", 0);
         const std::string n = std::to_string(c.frames());
-        press("fileInfo", "Film grain: first frame: H.274 grain" + (c.firstApplied ? applied : notApplied));
-        press("probeFilmGrain", "Film grain: H.274 on frames 1-" + n + " of " + n + c.probe);
-        const std::vector<float> on = render(true);
-        const std::vector<float> off = render(false);
-        double maxDiff = 0.;
-        for (size_t i = 0; i < on.size(); ++i) maxDiff = (std::max)(maxDiff, static_cast<double>(std::fabs(on[i] - off[i])));
-        std::printf("  frame 1: largest difference between Apply Film Grain on and off: %g\n", maxDiff);
-        if ((maxDiff > 0.) != c.firstApplied) {
-            std::printf("  FAIL: the frame with Apply Film Grain on %s the frame with it off, though File Info says the grain is%s applied\n",
-                        c.firstApplied ? "is" : "differs from", c.firstApplied ? "" : " not");
-            ++failures;
+        if (firstGrain == 1) {
+            press("fileInfo", "Film grain: first frame: H.274 grain" + (c.firstApplied ? applied : notApplied));
+        } else {
+            press("fileInfo", "Film grain: first frame: none (press Probe Film Grain to scan the stream)");
+        }
+        if (firstGrain > c.frames()) {
+            press("probeFilmGrain", "Film grain: none in " + n + " frames");
+        } else {
+            press("probeFilmGrain", "Film grain: H.274 on frames " + std::to_string(firstGrain) + "-" + n + " of " + n + c.probe);
+        }
+        gRecordH264Opens = true;
+        const std::vector<std::vector<float>> on = render(true, c.frames());
+        gRecordH264Opens = false;
+        const bool hasGrain = firstGrain <= c.frames();
+        if (kCanRecordDecoderOpens && !c.hevc) {
+            checkOpens(hasGrain);
+        }
+        const std::vector<std::vector<float>> off = render(false, c.frames());
+        // (the frames with film grain, where FFmpeg synthesizes it: without B-frames, the pictures are in the order of
+        // the frames, so model 1 from the frame after model1From)
+        const auto applies = [&](int t) { return grainAt[size_t(t - 1)] && c.firstApplied && (!c.model1From || (t <= c.model1From)); };
+        const auto largestDifference = [](const std::vector<float>& a, const std::vector<float>& b) {
+            double maxDiff = 0.;
+            for (size_t i = 0; i < a.size(); ++i) maxDiff = (std::max)(maxDiff, static_cast<double>(std::fabs(a[i] - b[i])));
+            return maxDiff;
+        };
+        int wrongFrames = 0;
+        for (int t = 1; t <= c.frames(); ++t) {
+            const double maxDiff = largestDifference(on[size_t(t - 1)], off[size_t(t - 1)]);
+            if (t == 1) {
+                std::printf("  frame 1: largest difference between Apply Film Grain on and off: %g\n", maxDiff);
+            }
+            if ((maxDiff > 0.) != applies(t)) {
+                if (++wrongFrames <= 3) {
+                    std::printf("  FAIL: frame %d with Apply Film Grain on %s the frame with it off (largest difference %g), though the grain is%s applied there\n", t,
+                                applies(t) ? "is" : "differs from", maxDiff, applies(t) ? "" : " not");
+                }
+                ++failures;
+            }
+        }
+        if (wrongFrames) {
+            std::printf("  FAIL: %d of %d frames\n", wrongFrames, c.frames());
+        } else {
+            std::printf("  frames 1-%d: Apply Film Grain changes the frames where the grain is applied, and only those\n", c.frames());
+        }
+        if (c.grainFrom && (c.grainFrom != INT_MAX)) {
+            // A first request that seeks into the grain: frame 30, then frame 1, with the switch on, from a copy of the
+            // file (a file that the reader has not opened: it keeps the decoders of the ones it has). On the affected
+            // versions, the decoder restarts on 1 thread after that seek (FFmpegFile::decode()). Both frames must be
+            // those rendered above from frame 1 on, and differ from the frames with the switch off where the grain is
+            // applied, and only there.
+            // (opens a copy of the file with that suffix, with the switch on; false if it can't be written)
+            const auto openCopy = [&](const char* suffix) {
+                const std::string copy = base(c) + suffix + (c.bFrames ? ".avi" : ".mkv");
+                {
+                    std::ifstream in(c.file, std::ios::binary);
+                    std::ofstream outCopy(copy, std::ios::binary);
+                    outCopy << in.rdbuf();
+                    if (!in || !outCopy) {
+                        std::printf("  FAIL: cannot copy %s to %s\n", c.file.c_str(), copy.c_str());
+                        ++failures;
+                        return false;
+                    }
+                }
+                setOverrideInt(&ctx, "applyFilmGrain", 1);
+                setOverrideString(&ctx, kOfxImageEffectFileParamName, copy);
+                if (!ok(instanceChanged(p, inst, kOfxImageEffectFileParamName))) { std::printf("  FAIL: InstanceChanged (file)\n"); ++failures; }
+                setOverrideInt(&ctx, "firstFrame", 1);
+                setOverrideInt(&ctx, "lastFrame", c.frames());
+                setOverrideInt(&ctx, "timeOffset", 0);
+                return true;
+            };
+            clearOpens();
+            gRecordH264Opens = true;
+            if (!openCopy(".seek")) continue;
+            const std::vector<int> times { 30, 1 };
+            const std::vector<std::vector<float>> seekFirst = renderAt(true, times);
+            gRecordH264Opens = false;
+            if (kCanRecordDecoderOpens && !c.hevc) {
+                checkOpens(hasGrain);
+            }
+            for (size_t k = 0; k < times.size(); ++k) {
+                const int t = times[k];
+                const double fromStart = largestDifference(seekFirst[k], on[size_t(t - 1)]);
+                const double fromOff = largestDifference(seekFirst[k], off[size_t(t - 1)]);
+                if ((fromStart > 0.) || ((fromOff > 0.) != applies(t))) {
+                    std::printf("  FAIL: frame %d rendered %s, with Apply Film Grain on: largest difference %g from the frame rendered from frame 1 on, "
+                                "%g from the frame with it off, though the grain is%s applied there\n",
+                                t, k ? "after it" : "first", fromStart, fromOff, applies(t) ? "" : " not");
+                    ++failures;
+                } else {
+                    std::printf("  frame %d rendered %s: the frame rendered from frame 1 on\n", t, k ? "after it" : "first");
+                }
+            }
+            if (brokenFrameThreads && kCanRecordDecoderOpens && c.model1From == 0 && !c.firstApplied) {
+                // The decoder that applies the grain with 1 thread fails to open (gFailH264ApplyingOneThread): frame 30,
+                // which has grain, must fail with an error rather than come without its grain; frame 1, which has none,
+                // is still the frame rendered from frame 1 on.
+                gFailH264ApplyingOneThread = true;
+                const bool opened = openCopy(".noreopen");
+                {
+                    std::lock_guard<std::mutex> lock(gMessagesMutex);
+                    gMessages.clear();
+                }
+                float* fp = reinterpret_cast<float*>(out->buffer.data());
+                const size_t nValues = static_cast<size_t>(W) * H * 3;
+                fillUnwritten(fp, nValues);
+                PropSet a30 = makeRenderInArgs(30., W, H);
+                const OfxStatus st30 = opened ? p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a30), nullptr) : kOfxStatOK;
+                std::string got;
+                {
+                    std::lock_guard<std::mutex> lock(gMessagesMutex);
+                    got = gMessages;
+                }
+                const std::string expected = "cannot reopen the decoder to apply the film grain";
+                if (opened && (ok(st30) || (got.find(expected) == std::string::npos))) {
+                    std::printf("  FAIL: frame 30, when the decoder that applies the grain can't be opened: render status %d, expected a failure "
+                                "with \"%s\" in:\n%s\n",
+                                st30, expected.c_str(), got.c_str());
+                    ++failures;
+                } else if (opened) {
+                    std::printf("  frame 30, when the decoder that applies the grain can't be opened: fails with \"%s\"\n", expected.c_str());
+                }
+                fillUnwritten(fp, nValues);
+                PropSet a1 = makeRenderInArgs(1., W, H);
+                const OfxStatus st1 = opened ? p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a1), nullptr) : kOfxStatFailed;
+                if (opened && (!ok(st1) || (std::vector<float>(fp, fp + nValues) != on[0]))) {
+                    std::printf("  FAIL: frame 1, after it: render status %d, or not the frame rendered from frame 1 on\n", st1);
+                    ++failures;
+                } else if (opened) {
+                    std::printf("  frame 1, after it: the frame rendered from frame 1 on\n");
+                }
+                gFailH264ApplyingOneThread = false;
+            }
         }
     }
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);

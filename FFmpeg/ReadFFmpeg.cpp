@@ -125,16 +125,20 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "and its HEVC and VVC decoders skip a film grain set whose colour description doesn't match the frame's). When "      \
     "unchecked, the frames are decoded without the grain, if the decoder can export it instead (one that can't, e.g. "    \
     "libaom-av1, still adds it), e.g. to add it back after compositing. File Info says whether the first frame has film " \
-    "grain, and whether it is applied; Probe Film Grain scans the whole stream."
+    "grain, and whether it is applied; Probe Film Grain scans the whole stream. With FFmpeg 8.0.1 to 8.0.3, 8.1 to "      \
+    "8.1.3 and 9.0 to 9.0.2, whose H.264 decoder outputs wrong frames for film grain that it can't synthesize when it "   \
+    "decodes on several threads, an H.264 stream is decoded on one thread (slower) from its first frame that has film "   \
+    "grain, while Apply Film Grain is checked."
 
 #define kParamProbeFilmGrain "probeFilmGrain"
 #define kParamProbeFilmGrainLabel "Probe Film Grain"
 #define kParamProbeFilmGrainHint                                                                                          \
-    "Decodes every frame of the stream twice, without and with the grain (with decoders of their own: renders are not "  \
+    "Decodes every frame of the stream twice, without and with the grain (with decoders of their own: renders are not "   \
     "affected), and shows in File Info which frames carry film grain, its model (AV1 or H.274), and whether the decoder " \
     "synthesizes it. The film grain may start after the first frame, e.g. after a title. This may take twice as long as " \
-    "decoding the whole file, and can only be cancelled from the host's progress window: a host without one can't "      \
-    "cancel it."
+    "decoding the whole file, and can only be cancelled from the host's progress window: a host without one can't "       \
+    "cancel it. With FFmpeg 8.0.1 to 8.0.3, 8.1 to 8.1.3 and 9.0 to 9.0.2, it decodes H.264 on one thread (slower), "     \
+    "since their H.264 decoder outputs wrong frames on several threads for film grain that it can't synthesize."
 
 #define kParamTimecode "timecode"
 #define kParamTimecodeLabel "Start Timecode"

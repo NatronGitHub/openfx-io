@@ -102,6 +102,12 @@ static_assert(!ffmpegIsRelease80(FFMPEG_VERSION),
 // library.
 std::string ffmpegRuntimeVersionError();
 
+// Whether the H.264 decoder of the libavcodec loaded at run time returns wrong pictures with frame threads when it
+// applies film grain that it cannot synthesize (FFmpeg 8.0.1 to 8.0.3, 8.1 to 8.1.3 and 9.0 to 9.0.2): ReadFFmpeg then
+// decodes H.264 with one thread from its first frame that has film grain, while it applies the grain, and always in
+// Probe Film Grain (FFmpegFile.cpp). Also for the tests.
+bool ffmpegH264FilmGrainBreaksFrameThreads();
+
 #include "IOMutex.h" // FFmpegFile::Mutex
 #include "ofxsMultiThread.h"
 
@@ -306,7 +312,13 @@ private:
         bool _drainedEarly; // the decoder was drained after too many damaged packets: decoding further needs a seek
         bool _damageSeen; // a damaged packet was dropped in this file (see seek())
         bool _damagedSinceOpen; // a damaged packet was dropped since the decoder was opened (see flushDecoder())
-        bool _singleThreaded; // long-GOP codecs: damage was found with frame threads, the decoder now has 1 thread
+        // the decoder now has 1 thread: damage was found with frame threads (long-GOP codecs), or film grain
+        // (_watchFilmGrain)
+        bool _singleThreaded;
+        // Apply Film Grain on, and a decoder that applies the grain right only with one thread (FilmGrainNeedsOneThread()
+        // in FFmpegFile.cpp): the decoder keeps its frame threads and exports the grain instead, until a decoded frame
+        // has some; that frame is not used, and the stream is decoded again with 1 thread and the grain applied
+        bool _watchFilmGrain;
         int64_t _keyFrames; // the keyframes decoded without an error
         int64_t _packetsWithoutPts; // the video packets sent without a PTS (see positionTaint())
         bool _awaitRestartFrame; // position taint: the next decoded frame is the frame of the restart keyframe
@@ -543,6 +555,7 @@ private:
             , _damageSeen(false)
             , _damagedSinceOpen(false)
             , _singleThreaded(false)
+            , _watchFilmGrain(false)
             , _keyFrames(0)
             , _packetsWithoutPts(0)
             , _awaitRestartFrame(false)

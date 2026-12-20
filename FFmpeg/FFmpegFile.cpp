@@ -3259,12 +3259,67 @@ DecoderThreadCount()
     return (std::min)((int)MultiThread::getNumCPUs(), OFX_FFMPEG_MAX_THREADS);
 }
 
+// Whether the libavcodec loaded at run time (avcodec_version(), not the version of the headers) is a release whose
+// H.264 decoder, with frame threads, outputs a picture that it never filled when it applies film grain that it cannot
+// synthesize: FFmpeg 8.0.1 to 8.0.3, 8.1 to 8.1.3 and 9.0 to 9.0.2. ff_h274_apply_film_grain() refuses a set of a
+// model other than 0, and any frame that is not yuv420p (FFmpeg n8.0.1 libavcodec/h274.c:228-233): also model 0 in
+// full-range (yuvj420p, h264_slice.c:903-906), 10-bit, 4:2:2 or 4:4:4 H.264. The decoder allocates a grain buffer for
+// every picture with a film grain characteristics SEI (h264_slice.c:524-528 and 207-213); when the synthesis fails,
+// it clears needs_fg only in the picture of the decoding thread (h264_picture.c:218-222), while the copies that the
+// other frame threads made earlier keep it (h264_picture.c:105), and output_frame() then returns the unfilled grain
+// buffer (h264dec.c:864), with no error and no side data that would tell it apart. Fixed by FFmpeg commit 3a78197c4c
+// (n8.0.4, n8.1.4, n9.0.3 and n9.1 h264_picture.c:223-225). The library versions of these releases (their
+// libavcodec/version.h): 62.11.100 to 62.11.103 (8.0.1 has the version of 8.0, which the plug-ins refuse, see
+// FFmpegFile.h), 62.28.100 to 62.28.103 and 63.1.100 to 63.1.102. Development snapshots of FFmpeg's master between
+// these releases are not detected, and a distribution's package with the fix backported is still taken as affected.
+bool
+ffmpegH264FilmGrainBreaksFrameThreads()
+{
+    const unsigned version = avcodec_version();
+    const unsigned major = AV_VERSION_MAJOR(version);
+    const unsigned minor = AV_VERSION_MINOR(version);
+    const unsigned micro = AV_VERSION_MICRO(version);
+
+    return ((major == 62) && (minor == 11) && (micro < 104)) // 8.0.1 to 8.0.3
+        || ((major == 62) && (minor == 28) && (micro < 104)) // 8.1 to 8.1.3
+        || ((major == 63) && (minor == 1) && (micro < 103)); // 9.0 to 9.0.2
+}
+
+// Whether codec, a decoder, applies film grain right only with one thread: FFmpeg's H.264 decoder with frame threads
+// (AV_CODEC_CAP_FRAME_THREADS, which the wrappers of other H.264 decoders don't have) on the versions of
+// ffmpegH264FilmGrainBreaksFrameThreads(). A test of the codec, because the defect is in FFmpeg's H.264 decoder alone
+// (the HEVC decoder decides whether it synthesizes the grain when the picture starts, n8.0.1
+// libavcodec/hevc/hevcdec.c:3357-3366), and no flag, side data or option of FFmpeg says which decoders are affected or
+// which frames are wrong.
+static bool
+FilmGrainNeedsOneThread(const AVCodec* codec)
+{
+    return (codec->id == AV_CODEC_ID_H264) && (codec->capabilities & AV_CODEC_CAP_FRAME_THREADS) && ffmpegH264FilmGrainBreaksFrameThreads();
+}
+
+// The number of threads of a decoder of codec: threadCount, but 1 for a decoder that applies the film grain of its
+// stream (exportSideData without AV_CODEC_EXPORT_DATA_FILM_GRAIN) where it does so right only with one thread
+// (FilmGrainNeedsOneThread()), as `ffmpeg -threads 1` decodes it right. decode() avoids that for the streams without
+// film grain (see Stream::_watchFilmGrain).
+static int
+FilmGrainThreadCount(const AVCodec* codec,
+                     int exportSideData,
+                     int threadCount)
+{
+    if ((threadCount != 1) && !(exportSideData & AV_CODEC_EXPORT_DATA_FILM_GRAIN) && FilmGrainNeedsOneThread(codec)) {
+        return 1;
+    }
+
+    return threadCount;
+}
+
 // Opens codec, a video decoder, in ctx (which has the stream parameters), as every stream's decoder is opened: with
 // the time base of the packets, pktTimebase (the stream's AVStream::time_base, as ffplay and the ffmpeg CLI set it,
 // FFmpeg n9.1 fftools/ffplay.c:2990, fftools/ffmpeg_dec.c:1593 from fftools/ffmpeg_demux.c:1602; some decoders need
 // it, e.g. libjxl for the timestamps of the frames of an animation, libavcodec/libjxldec.c:571-572, and ffv1 for the
 // time of a damaged slice in its error message, ffv1dec.c:819-823), with threadCount threads (by default
-// multithreaded decoding, DecoderThreadCount()), the callbacks of SetDecoderCallbacks(), and exportSideData
+// multithreaded decoding, DecoderThreadCount(); 1 where frame threads would apply film grain wrongly,
+// FilmGrainThreadCount()), the callbacks of SetDecoderCallbacks(), and exportSideData
 // (AV_CODEC_EXPORT_DATA_* flags) in AVCodecContext::export_side_data: with
 // AV_CODEC_EXPORT_DATA_FILM_GRAIN (the Apply Film Grain switch off, see FFmpegFile::FFmpegFile()), the decoders don't
 // synthesize the film grain that the stream carries, and attach its parameters to the frames
@@ -3286,7 +3341,7 @@ OpenVideoDecoder(AVCodecContext* ctx,
 
     // Activate multithreaded decoding. This must be done before opening the codec; see
     // http://lists.gnu.org/archive/html/bino-list/2011-08/msg00019.html
-    ctx->thread_count = threadCount;
+    ctx->thread_count = FilmGrainThreadCount(codec, exportSideData, threadCount);
     // The thread type is FFmpeg's default (frame and slice threads, as the codec supports them).
     // Slice threads only were asked here for codecs that support them, but the test was always
     // false (codecCtx->codec is set by avcodec_open2()), and frame threads have been used.
@@ -3297,17 +3352,18 @@ OpenVideoDecoder(AVCodecContext* ctx,
 }
 
 // A new decoder of a stream, opened as by OpenVideoDecoder() from the stream parameters par, with the packet time base
-// and the exported side data of the decoder that it replaces, old (see FFmpegFile::openAlphaDecoder() and
+// of the decoder that it replaces, old, and exportSideData (see FFmpegFile::openAlphaDecoder() and
 // FFmpegFile::flushDecoder()), or nullptr if it does not open. The caller frees it (avcodec_free_context()).
 static AVCodecContext*
 NewVideoDecoder(const AVCodecParameters* par,
                 const AVCodecContext* old,
                 const AVCodec* codec,
+                int exportSideData,
                 int threadCount = DecoderThreadCount())
 {
     AVCodecContext* ctx = avcodec_alloc_context3(nullptr);
     if (ctx && (avcodec_parameters_to_context(ctx, par) >= 0)) {
-        if (OpenVideoDecoder(ctx, codec, old->pkt_timebase, old->export_side_data, threadCount) >= 0) {
+        if (OpenVideoDecoder(ctx, codec, old->pkt_timebase, exportSideData, threadCount) >= 0) {
             return ctx;
         }
     }
@@ -3505,19 +3561,19 @@ private:
     std::deque<FramePtr> _exported; // the frames of the first decoder, not scanned yet
     std::deque<FramePtr> _applied; // the frames of the second decoder, not paired yet
 };
-
-// (see FFmpegFile.h) On a demuxer of its own (OpenDemuxer(), as the constructor's), so that the
-// demuxer and the decoders of decode() are not used, and _lock is held only to read the stream parameters: renders go
-// on during the scan. Seeking decode()'s demuxer back to the start may read much of a file (e.g. a Matroska file
-// without cues), which the open of the file must not do. A demuxer that creates its streams while it reads
-// (AVFMTCTX_NOHEADER, e.g. MPEG-PS and FLV, n8.1.4 libavformat/mpeg.c:141 and flvdec.c:934) has its streams found as
-// the constructor does (avformat_find_stream_info(), with its probesize). The stream is the one of the same index, with the same codec
-// (else it is not found). Every frame is decoded, since the film grain may change on any frame (an AV1 frame header
+// (see FFmpegFile.h) On a demuxer of its own (OpenDemuxer(), as the constructor's), so that the demuxer and the
+// decoders of decode() are not used, and _lock is held only to read the stream parameters: renders go on during the
+// scan. Seeking decode()'s demuxer back to the start may read much of a file (e.g. a Matroska file without cues), which
+// the open of the file must not do. A demuxer that creates its streams while it reads (AVFMTCTX_NOHEADER, e.g. MPEG-PS
+// and FLV, n8.1.4 libavformat/mpeg.c:141 and flvdec.c:934) has its streams found as the constructor does
+// (avformat_find_stream_info(), with its probesize). The stream is the one of the same index, with the same codec (else
+// it is not found). Every frame is decoded, since the film grain may change on any frame (an AV1 frame header
 // signals apply_grain and update_grain, n8.1.4 libavcodec/cbs_av1_syntax_template.c:1222-1234; an H.274 SEI may be on
 // any picture), and no generic property of a codec says that it does not: by a decoder opened as decode()'s
 // (OpenVideoDecoder(), with its threads, or one for maxFrames 1: the first frame then comes without the delay of frame
-// threads), with AV_CODEC_EXPORT_DATA_FILM_GRAIN, so that the grain is not synthesized. A decoder that ignores the flag
-// (e.g. libaom-av1, n8.1.4 libavcodec/libaomdec.c) exports nothing: its film grain is not seen. The deprecated
+// threads; one also where FilmGrainThreadCount() gives the second decoder one, so that both output their frames with
+// the same delay), with AV_CODEC_EXPORT_DATA_FILM_GRAIN, so that the grain is not synthesized. A decoder that ignores
+// the flag (e.g. libaom-av1, n8.1.4 libavcodec/libaomdec.c) exports nothing: its film grain is not seen. The deprecated
 // FF_CODEC_PROPERTY_FILM_GRAIN of AVCodecContext::properties is not used (FF_API_CODEC_PROPS, n8.1.4
 // libavcodec/version_major.h:43; removed in FFmpeg 9). Whether FFmpeg synthesizes the grain of a frame is seen on the
 // frame itself: a second decoder, opened as the first one but without the flag, decodes the same packets, and the grain
@@ -3584,7 +3640,10 @@ FFmpegFile::scanFilmGrain(int streamIndex,
             return false;
         }
     }
-    const int threads = (maxFrames == 1) ? 1 : DecoderThreadCount();
+    // (both with the threads of the decoder that applies the grain, FilmGrainThreadCount(): 1 for H.264 on the FFmpeg
+    // versions of ffmpegH264FilmGrainBreaksFrameThreads(), whether or not the stream has film grain, since the frames
+    // of the two decoders are paired from the first one on, see above)
+    const int threads = (maxFrames == 1) ? 1 : FilmGrainThreadCount(stream->_videoCodec, 0, DecoderThreadCount());
     int res = OpenVideoDecoder(ctx.get(), stream->_videoCodec, fmt->streams[idx]->time_base, AV_CODEC_EXPORT_DATA_FILM_GRAIN, threads);
     if (res >= 0) {
         res = OpenVideoDecoder(applying.get(), stream->_videoCodec, fmt->streams[idx]->time_base, 0, threads);
@@ -3711,7 +3770,7 @@ FFmpegFile::openAlphaDecoder(Stream& stream)
             !FFmpeg::pixelFormatAlpha(probeDecoderPixelFormat(stream, codec))) {
             continue;
         }
-        if (AVCodecContext* ctx = NewVideoDecoder(stream._avstream->codecpar, stream._codecContext, codec)) {
+        if (AVCodecContext* ctx = NewVideoDecoder(stream._avstream->codecpar, stream._codecContext, codec, stream._codecContext->export_side_data)) {
 #if TRACE_FILE_OPEN
             std::cout << "      Decoder \"" << codec->name << "\" outputs the alpha channel that the stream signals, instead of \"" << first->name << "\"" << std::endl;
 #endif
@@ -3842,7 +3901,14 @@ FFmpegFile::FFmpegFile(const string& filename,
         }
 
         // skip if the codec can't be open
-        if ((ret = OpenVideoDecoder(codecCtx, videoCodec, avstream->time_base, _applyFilmGrain ? 0 : AV_CODEC_EXPORT_DATA_FILM_GRAIN)) < 0) {
+        // (with Apply Film Grain on, a decoder that applies it right only with one thread, on the FFmpeg versions of
+        // ffmpegH264FilmGrainBreaksFrameThreads(), exports it instead while the stream has none, see
+        // Stream::_watchFilmGrain; not on an input that can't seek, where the restart could not go back to the
+        // keyframe, see IsSeekableInput(): on those versions, FilmGrainThreadCount() then gives it 1 thread from the
+        // start)
+        const bool canRestart = (DecoderThreadCount() > 1) && IsSeekableInput(_context);
+        const bool watchFilmGrain = _applyFilmGrain && FilmGrainNeedsOneThread(videoCodec) && canRestart;
+        if ((ret = OpenVideoDecoder(codecCtx, videoCodec, avstream->time_base, (_applyFilmGrain && !watchFilmGrain) ? 0 : AV_CODEC_EXPORT_DATA_FILM_GRAIN)) < 0) {
 #if TRACE_FILE_OPEN
             std::cout << "Decoder \"" << videoCodec->name << "\" failed to open, skipping..." << std::endl;
 #endif
@@ -3878,6 +3944,7 @@ FFmpegFile::FFmpegFile(const string& filename,
         stream->_avstream = avstream;
         stream->_codecContext = codecCtx;
         stream->_videoCodec = videoCodec;
+        stream->_watchFilmGrain = watchFilmGrain;
         stream->_intraOnlyCodec = IsIntraOnly(codecCtx);
         stream->_avFrame = av_frame_alloc(); // avcodec_alloc_frame();
         stream->_avIntermediateFrame = av_frame_alloc();
@@ -5611,7 +5678,14 @@ FFmpegFile::flushDecoder(Stream* stream)
                                         !stream->_singleThreaded;
     if ((stream->_damagedSinceOpen || stream->_restartSingleThread || fieldsWithFrameThreads) && stream->_videoCodec) {
         stream->_restartSingleThread = false;
-        if (AVCodecContext* ctx = NewVideoDecoder(stream->_avstream->codecpar, stream->_codecContext, stream->_videoCodec,
+        // (a decoder with 1 thread applies the film grain right: a stream that damage made single-threaded stops
+        // watching it, see Stream::_watchFilmGrain)
+        if (stream->_singleThreaded) {
+            stream->_watchFilmGrain = false;
+        }
+        // (without the export of the film grain once a watched stream has film grain, see Stream::_watchFilmGrain)
+        const int exportSideData = (_applyFilmGrain && !stream->_watchFilmGrain) ? 0 : AV_CODEC_EXPORT_DATA_FILM_GRAIN;
+        if (AVCodecContext* ctx = NewVideoDecoder(stream->_avstream->codecpar, stream->_codecContext, stream->_videoCodec, exportSideData,
                                                   stream->_singleThreaded ? 1 : stream->_codecContext->thread_count)) {
             avcodec_free_context(&stream->_codecContext);
             stream->_codecContext = ctx;
@@ -5619,6 +5693,8 @@ FFmpegFile::flushDecoder(Stream* stream)
             stream->_paletteNeeded = true;
             return;
         }
+        // (the decoder that it replaces is kept: if it exports the film grain of a stream no longer watched, its
+        // frames with film grain fail, see processDecodedFrame in demuxAndDecode())
     }
     stream->flushCodec();
 }
@@ -5952,6 +6028,25 @@ FFmpegFile::demuxAndDecode(Stream* stream, AVFrame* avFrameOut, int64_t frame, b
         return noteDamage(AVERROR_INVALIDDATA, ts, DamageSource::eConcealedFrame) != DamageAction::eSkip;
     };
     auto processDecodedFrame = [&](AVFrame* decodedFrame) -> bool {
+        // (a decoder that exports the film grain, though Apply Film Grain is on and the stream is not watched)
+        const bool grainExportedNotWatched = _applyFilmGrain && !stream->_watchFilmGrain && (stream->_codecContext->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN);
+        if (grainExportedNotWatched && FrameFilmGrainModels(decodedFrame)) {
+            // A frame with film grain from such a decoder: a watched stream (Stream::_watchFilmGrain) whose decoder that
+            // applies the grain could not be opened (flushDecoder() then keeps the old one). Its frames without grain
+            // are right; this one would come without its grain. Not retried: the next reopen is after damage.
+            setDecodeError("cannot reopen the decoder to apply the film grain", "FFmpeg Reader: ");
+            return true; // stop without a picture
+        }
+        if (stream->_watchFilmGrain && FrameFilmGrainModels(decodedFrame)) {
+            // The first frame with film grain of a watched stream (Stream::_watchFilmGrain), decoded without it: not
+            // used. decode() decodes again with 1 thread, from the keyframe before the requested frame, by a decoder
+            // that applies the grain (flushDecoder()); the frames before this one have no grain, which the export
+            // shows on every frame that has some (as the decoder applies it, n8.0.1 libavcodec/h264_slice.c:524-528).
+            stream->_watchFilmGrain = false;
+            stream->_singleThreaded = true;
+            stream->_restartSingleThread = true;
+            return true; // stop without a picture
+        }
         if (!_applyFilmGrain) {
             // (the decoders export the film grain instead of applying it: File Info shows it, see getFileInfo())
             _decodedGrain |= FrameFilmGrainModels(decodedFrame);
@@ -6297,6 +6392,9 @@ FFmpegFile::demuxAndDecode(Stream* stream, AVFrame* avFrameOut, int64_t frame, b
                                 !stream->_verifyNextPacket && (stream->_restartPts == int64_t(AV_NOPTS_VALUE));
         if (restartKey && !stream->skipRestartAfterHeldBack()) {
             const bool stop = drainAll(/*skipRecent=*/false);
+            if (stream->_restartSingleThread) {
+                return hasPicture; // (a frame with film grain of a watched stream: decode() decodes again with 1 thread)
+            }
             flushDecoder(stream);
             // The frames of the packets from here on are used once this keyframe decodes cleanly (see
             // Stream::verifyRestart(); the tainted PTS are kept until the next seek), unless the drain verified
