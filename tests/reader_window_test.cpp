@@ -135,6 +135,9 @@
 #include <unistd.h>
 #endif
 
+// the number of times that ReadOIIO opened a file (OIIO/ReadOIIO.cpp, built with READ_OIIO_COUNT_OPENS, #73)
+extern std::atomic<unsigned> gReadOIIOFileOpens;
+
 namespace {
 
 // $READER_WINDOW_ONLY: run only the tests whose title contains it (e.g. "ReadPFM", "rewrite", "scale 0.5")
@@ -2286,13 +2289,15 @@ compareMip(const Reader& r,
 }
 
 // The number of levels of a MIP-mapped file whose level 0 is w x h: every level, down to 1 pixel wide or high,
-// rounded down (OpenEXR's MIPMAP_LEVELS and ROUND_DOWN, which OpenImageIO writes for a "Plain Texture")
+// rounded down (OpenEXR's MIPMAP_LEVELS and ROUND_DOWN, which OpenImageIO writes for a "Plain Texture"), or up
+// (ROUND_UP)
 int
 mipLevelCount(int w,
-              int h)
+              int h,
+              bool roundUp = false)
 {
     int nLevels = 1;
-    for (; (w > 1) && (h > 1); w /= 2, h /= 2) {
+    for (; (w > 1) && (h > 1); w = roundUp ? (w + 1) / 2 : w / 2, h = roundUp ? (h + 1) / 2 : h / 2) {
         ++nLevels;
     }
 
@@ -2333,6 +2338,7 @@ testMultiResolution(OfxPlugin* p,
         float par = 1.f; // the PixelAspectRatio attribute
         bool pyramid = false; // the levels are plain subimages (#563)
         int dataX = 0, dataY = 0; // the origin of the data window in the file (y down)
+        bool roundUp = false; // OpenEXR's ROUND_UP: the sizes of the levels are rounded up (else down)
     };
     const Case cases[] = {
         // levels 1 to 3 exact
@@ -2351,6 +2357,9 @@ testMultiResolution(OfxPlugin* p,
         { "exr-datawindow-border", ".exr", 64, 48, 60, 40, 3, 0, false },
         // an odd width: no level (the levels were rounded), level 0 halved
         { "exr-oddwidth", ".exr", 61, 44, 61, 44, 3, 0, false },
+        // the same, rounded up (ROUND_UP): no level either (a stored level of a rounded size is stretched over the
+        // image by the tools that write it, so its pixels are not GenericReader's boxes), level 0 halved
+        { "exr-oddwidth-roundup", ".exr", 61, 44, 61, 44, 3, 0, false, 1.f, false, 0, 0, true },
         // 46 rows: level 1, then level 1 halved (46 is not a multiple of 4)
         { "exr-height46", ".exr", 64, 46, 64, 46, 3, 0, false },
         // a pixel aspect ratio of 2 (#566)
@@ -2362,7 +2371,7 @@ testMultiResolution(OfxPlugin* p,
     const auto levelValue = [](int level, int i, int j, int c) { return floatValue(i, j, c) + ((c == 3) ? 0.f : 10.f * level); };
     for (const Case& c : cases) {
         const std::string path = dir + "/miplevels-" + c.name + c.ext;
-        const int nLevels = mipLevelCount(c.dataW, c.dataH);
+        const int nLevels = mipLevelCount(c.dataW, c.dataH, c.roundUp);
         {
             std::unique_ptr<OIIO::ImageOutput> out(OIIO::ImageOutput::create(path));
             // (else, e.g. TIFF in some OpenImageIO versions: subimages marked as reduced images, as maketx writes them)
@@ -2370,8 +2379,12 @@ testMultiResolution(OfxPlugin* p,
             bool written = out && (mipmap || out->supports("appendsubimage"));
             std::printf("  %s: levels written as %s\n", c.name, mipmap ? "MIP levels" : (c.pyramid ? "plain subimages" : "reduced-image subimages"));
             for (int level = 0; written && (level < nLevels); ++level) {
-                const int w = (std::max)(1, c.dataW >> level), h = (std::max)(1, c.dataH >> level);
+                const int round = c.roundUp ? (1 << level) - 1 : 0;
+                const int w = (std::max)(1, (c.dataW + round) >> level), h = (std::max)(1, (c.dataH + round) >> level);
                 OIIO::ImageSpec spec(w, h, c.nchannels, OIIO::TypeDesc::FLOAT);
+                if (c.roundUp) {
+                    spec.attribute("openexr:roundingmode", 1); // (Imf::ROUND_UP)
+                }
                 if (level == 0) {
                     spec.x = c.dataX;
                     spec.y = c.dataY;
@@ -2410,6 +2423,20 @@ testMultiResolution(OfxPlugin* p,
 
                 continue;
             }
+        }
+        if (c.roundUp) {
+            // the file has ROUND_UP levels (else the case would test ROUND_DOWN again): OpenImageIO reads back the
+            // rounding mode and a level 1 of the rounded-up size
+            std::unique_ptr<OIIO::ImageInput> in(OIIO::ImageInput::open(path));
+            const int rounding = in ? in->spec().get_int_attribute("openexr:roundingmode", -1) : -1;
+            const OIIO::ImageSpec l1 = in ? in->spec_dimensions(0, 1) : OIIO::ImageSpec();
+            const int w1 = (c.dataW + 1) / 2, h1 = (c.dataH + 1) / 2;
+            if (in) {
+                (void)in->geterror();
+            }
+            (void)OIIO::geterror();
+            check((rounding == 1) && (l1.width == w1) && (l1.height == h1), "%s: OpenImageIO reads back openexr:roundingmode %d (expected 1, ROUND_UP) and a %dx%d level 1 (expected %dx%d)",
+                  c.name, rounding, l1.width, l1.height, w1, h1);
         }
         if (c.pyramid) {
             // OpenImageIO reads back the levels written as plain subimages: as many subimages, each half the size of
@@ -2603,18 +2630,21 @@ setReadOIIODefaultConfig(OIIO::ImageSpec* s,
 // Natron's patches (NatronGitHub/Natron#2622, #632) reports the decoded resolutions as MIP levels of an untiled file;
 // others ignore it (a NOTE line says so; $READER_WINDOW_REQUIRE_REDUCED=1 makes it a failure, for the jobs that build
 // against Natron's SDKs). At the render scale 1/2^L, the output is the level m that OpenImageIO gives (the largest m <=
-// L whose size is exactly level 0's divided by 2^m: none for an odd size, the largest exact one for 60x44), read with
-// OpenImageIO with the hint and ReadOIIO's open config, and halved L - m times; m = 0 without the patch (except for
-// DDS, whose levels are stored). The samples of a JPEG 2000 level are on the full-resolution pixels 2^m k, the top-left
-// pixel of each box (#647): the output is the level interpolated bilinearly at the middle of the boxes (the nearest
-// sample at the edges), then halved. RAW's half-size level is read too: with a stock LibRaw, its R and B are half a
-// full-resolution pixel off (Bayer quads) before the colour matrix mixes them, which the tolerance allows for on these
-// gradients (test-reader-window-raw-fringes checks the edges). Where m > 0, the output differs from level 0 halved L
-// times (the decoders' filters are not a 2x2 box), but on these linear gradients it is within 2/255 of it, except on
-// the edge pixels of the output (the decoders' extension at the edges, and the nearest sample): there, within 2/255
-// plus the shift of the level's samples times the image's gradient. The mean brightness at scale 1/2 is that of scale
-// 1, also for flat DNG files, without and with Auto Bright. At scale 1, the output is the file read without the hint.
-// The files are RGB (8-bit, a 16-bit CFA DNG), read Opaque, with an identity OCIO conversion (x1 to x1 of swap.ocio).
+// L whose size is level 0's divided by 2^m, rounded up for a decoded level, exact for DDS's stored levels, with the top
+// edge, y = height in OFX's coordinates, on the 2^m grid: 61x44 has levels 1 and 2, 64x45 none), read with OpenImageIO
+// with the hint and ReadOIIO's open config, and halved L - m times; m = 0 without the patch (except for DDS, whose
+// levels are stored). A decoded level of a size that is not a multiple of 2^m has a last column (or row) that covers
+// the rest of the image, as when GenericReader halves level 0. The samples of a JPEG 2000 level are on the
+// full-resolution pixels 2^m k, the top-left pixel of each box (#647): the output is the level interpolated bilinearly
+// at the middle of the boxes (the nearest sample at the edges), then halved. RAW's half-size level is read too: with a
+// stock LibRaw, its R and B are half a full-resolution pixel off (Bayer quads) before the colour matrix mixes them,
+// which the tolerance allows for on these gradients (test-reader-window-raw-fringes checks the edges). Where m > 0, the
+// output differs from level 0 halved L times (the decoders' filters are not a 2x2 box), but on these linear gradients
+// it is within 2/255 of it, except on the edge pixels of the output (the decoders' extension at the edges, and the
+// nearest sample): there, within 2/255 plus the shift of the level's samples times the image's gradient. The mean
+// brightness at scale 1/2 is that of scale 1, also for flat DNG files, without and with Auto Bright. At scale 1, the
+// output is the file read without the hint. The files are RGB (8-bit, a 16-bit CFA DNG), read Opaque, with an identity
+// OCIO conversion (x1 to x1 of swap.ocio).
 void
 testReducedResolutions(OfxPlugin* p,
                        const std::string& dir)
@@ -2657,8 +2687,12 @@ testReducedResolutions(OfxPlugin* p,
         { "htj2k", ".j2c", 64, 48, Writer::eOIIO, nullptr, Siting::eEven },
         // levels 1 and 2 are exact, level 3 is rounded: level 2, halved at 1/8
         { "jpeg2000-60x44", ".jp2", 60, 44, Writer::eOIIO, nullptr, Siting::eEven },
-        // an odd width: every level is rounded, level 0 halved
+        // an odd width: the levels are rounded up, levels 1 and 2 (44 is not a multiple of 8: level 2 halved at 1/8)
         { "jpeg2000-61x44", ".jp2", 61, 44, Writer::eOIIO, nullptr, Siting::eEven },
+        { "htj2k-61x44", ".j2c", 61, 44, Writer::eOIIO, nullptr, Siting::eEven },
+        { "jpeg-61x48", ".jpg", 61, 48, Writer::eOIIO, "jpeg:100" },
+        // an odd height: the top edge (y = 45) is on no grid, level 0 halved
+        { "jpeg2000-64x45", ".jp2", 64, 45, Writer::eOIIO, nullptr, Siting::eEven },
         { "dds", ".dds", 64, 48, Writer::eDDS, nullptr, Siting::eBox, false },
     };
 #ifdef OFX_IO_USING_LIBRAW
@@ -2668,6 +2702,9 @@ testReducedResolutions(OfxPlugin* p,
             cases.push_back({ names[autoBright][flat ? 1 : 0], ".dng", 64, 48, Writer::eDNG, nullptr, Siting::eCFA, true, autoBright, flat });
         }
     }
+    // an odd width: LibRaw's half size is rounded up, with the cut 2x2 blocks missing colours, and a flip would move
+    // them to the left edge: ReadOIIO uses RAW levels only if they halve exactly, level 0 halved
+    cases.push_back({ "dng-63x48", ".dng", 63, 48, Writer::eDNG, nullptr, Siting::eCFA });
 #else
     std::printf("  SKIP: dng: ReadOIIO is built without LibRaw\n");
 #endif
@@ -2769,13 +2806,24 @@ testReducedResolutions(OfxPlugin* p,
                 }
             }
         }
-        // the mean of each colour channel of the output at scale 1
+        // the mean of each colour channel of the output at scale 1, and the number of file opens of its render
         double mean1[3] = { 0., 0., 0. };
+        unsigned opens1 = 0;
+        bool cfaChecked = false; // (RAW: the CFA was checked, once per file)
         for (int L = 0; L <= 3; ++L) {
             const int pot = 1 << L;
-            // the level m that is read: the largest one up to L whose size is exactly level 0's divided by 2^m
+            // the level m that is read: the largest one up to L whose size is level 0's divided by 2^m (rounded up for
+            // a decoded level, exactly for a stored one and for RAW's), whose top edge (y = c.height) is on the 2^m
+            // grid
             int m = (std::min)(L, (int)nReduced);
-            while ((m > 0) && ((sizes[m].first << m) != c.width || (sizes[m].second << m) != c.height)) {
+            const auto levelFits = [&](int level) {
+                const int n = 1 << level;
+                const bool size = (c.decoded && (c.siting != Siting::eCFA))
+                    ? ((sizes[level].first == (c.width + n - 1) / n) && (sizes[level].second == (c.height + n - 1) / n))
+                                            : (((sizes[level].first << level) == c.width) && ((sizes[level].second << level) == c.height));
+                return size && ((c.height % n) == 0);
+            };
+            while ((m > 0) && !levelFits(m)) {
                 --m;
             }
             const auto pixelOf = [&](int level, int i, int j, int k) {
@@ -2817,10 +2865,23 @@ testReducedResolutions(OfxPlugin* p,
                 continue;
             }
             r.setImage(r.rod, scale, false);
+            const unsigned opensBefore = gReadOIIOFileOpens;
             const OfxStatus rst = r.render(r.rod, scale, false);
+            const unsigned opens = gReadOIIOFileOpens - opensBefore;
             check(ok(rst), "%s, scale 1/%d: render = %d %s", c.name, pot, rst, gPersistentError.c_str());
             if (!ok(rst)) {
                 continue;
+            }
+            // A level is found while the file is open for the frame bounds: a render calls ImageInput::open() on the
+            // file as many times at every scale (#73), except the first one of a RAW file at a level, which also opens
+            // it for its CFA, once per file (ReadOIIO keeps the answer while the file doesn't change).
+            if (L == 0) {
+                opens1 = opens;
+            } else {
+                const unsigned cfaOpen = ((m > 0) && (c.siting == Siting::eCFA) && !cfaChecked) ? 1 : 0;
+                cfaChecked = cfaChecked || (cfaOpen > 0);
+                check(opens == opens1 + cfaOpen, "%s, scale 1/%d: the render calls ImageInput::open() %u times, at scale 1 %u%s", c.name, pot, opens, opens1,
+                      cfaOpen ? " (plus 1 for its CFA)" : "");
             }
             const int bad = compareMip(r, r.rod, b, v);
             check(bad == 0, "%s, scale 1/%d: the pixels of level %d%s (%d wrong)", c.name, pot, m, (m < L) ? ", halved" : "", bad);

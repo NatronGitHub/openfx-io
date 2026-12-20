@@ -33,6 +33,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <map>
 #include <memory> // std::unique_ptr
 #include <mutex>
 #include <new> // std::bad_alloc
@@ -115,6 +116,16 @@ using std::string;
 using std::stringstream;
 using std::vector;
 
+#ifdef READ_OIIO_COUNT_OPENS
+#include <atomic>
+
+// The number of ImageInput::open() calls of ReadOIIO on a file (openImageInput()), which tests/reader_window_test.cpp,
+// built with this macro, reads to check the opens of a render (#73). (The JPEG and RAW readers of OpenImageIO may
+// reopen the file themselves to seek a level, which this doesn't count.)
+extern std::atomic<unsigned> gReadOIIOFileOpens;
+std::atomic<unsigned> gReadOIIOFileOpens(0);
+#endif
+
 OFXS_NAMESPACE_ANONYMOUS_ENTER
 
 #define kPluginName "ReadOIIO"
@@ -135,11 +146,15 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "MIP-mapped OpenEXR files, TIFF textures such as those of maketx or of "            \
     "WriteOIIO's \"Texture Format\", DDS files, and, with an OpenImageIO that "         \
     "decodes reduced resolutions as MIP levels, as Natron's does, JPEG 2000, JPEG "     \
-    "and RAW files with a Bayer or X-Trans CFA), and if each pixel of the "             \
-    "level covers exactly "                                                             \
-    "2x2 pixels of the level above: the width and height halve without rounding, "      \
-    "the left and top edges of the data window are on that grid (a multiple of 2 "      \
-    "at 1/2, of 4 at 1/4...), and the image has no black border from \"Edge "           \
+    "and RAW files with a Bayer or X-Trans CFA), and if each pixel of the level "       \
+    "covers the 2x2 pixels of the level above: the left and top edges of the data "     \
+    "window are on that grid (a multiple of 2 at 1/2, of 4 at 1/4...; for an image "    \
+    "without an offset, its height must be such a multiple), the width and height "     \
+    "halve without rounding, except that for the JPEG and JPEG 2000 levels, which "     \
+    "their decoders make, they may be rounded up (the last pixel of a row or column "   \
+    "then covers what is left of the image; the levels that a file stores are read "    \
+    "only if they halve exactly, since the tools that write them stretch a rounded "    \
+    "level over the image), and the image has no black border from \"Edge "             \
     "Pixels\" (so an OpenEXR file whose data window is smaller than its display "       \
     "window never uses its levels with Edge Pixels set to Auto). Otherwise the "        \
     "largest level that does is read (the full-resolution image at worst), and "        \
@@ -376,6 +391,23 @@ unused(const T&)
 
 static bool gHostSupportsDynamicChoices = false;
 static bool gHostSupportsMultiPlane = false;
+
+// The open hint, and the attribute of level 0's spec, with which an OpenImageIO with Natron's patches reports the
+// reduced resolutions that a decoder makes as MIP levels (getConfig(), mipLevelWindow())
+static const char* const kOIIOReducedResolutions = "oiio:ReducedResolutions";
+
+// ImageInput::open() of a file on disk, the only place where ReadOIIO opens one (counted with READ_OIIO_COUNT_OPENS;
+// the colour-transfer probe opens an image in memory)
+static std::unique_ptr<ImageInput>
+openImageInput(const string& filename,
+               const ImageSpec* config)
+{
+#ifdef READ_OIIO_COUNT_OPENS
+    ++gReadOIIOFileOpens;
+#endif
+
+    return ImageInput::open(filename, config);
+}
 
 struct ReadOIIOTestAccess; // tests/oiio_layers_test.cpp
 
@@ -1562,7 +1594,7 @@ ReadOIIOPlugin::getConfig(ImageSpec* config) const
     // getFrameBoundsAndMipmapLevel() may then read at render scales below 1 (RAW's only for a Bayer or X-Trans CFA,
     // rawFileHasBayerOrXTransCfa(), #647, #704). Level 0 is read as without the hint. Only an OpenImageIO with Natron's
     // patches knows it (NatronGitHub/Natron#2622, openfx-io #632); the others ignore it.
-    config->attribute("oiio:ReducedResolutions", 1);
+    config->attribute(kOIIOReducedResolutions, 1);
 
     if (_rawAutoBright->getValue()) {
         config->attribute("raw:auto_bright", 1);
@@ -1760,7 +1792,7 @@ ReadOIIOPlugin::openWithConfig(const string& filename,
     ImageSpec config;
     getConfig(&config);
 
-    std::unique_ptr<ImageInput> img = ImageInput::open(filename, &config);
+    std::unique_ptr<ImageInput> img = openImageInput(filename, &config);
     if (!img) {
         // (OIIO::geterror() also clears OpenImageIO's pending error, else it would be the message of a later error)
         const string oiioError = OIIO::geterror();
@@ -2288,21 +2320,37 @@ struct MipLevelWindow {
     int fileY2;
 };
 
-// The windows of the MIP level `level` (> 0) of a subimage whose level 0 has the data window level0 (in OFX pixel
-// coordinates, specWindowsInt()), and whose level has the spec levelSpec (#73, see
-// GenericReaderPlugin::getFrameBoundsAndMipmapLevel()). The level's top-left pixel is that of level 0's data window,
-// whatever origin the file gives the level (level 0's in OpenEXR, which has no windows per level, OpenImageIO 3.1.17
-// exrinput.cpp:1020-1036; 0 in the TIFF levels that maketx writes, maketexture.cpp:849-875): only levelSpec's size is
-// used for the windows, and its origin to read the file. The level is used only if its pixels are exactly the boxes of
-// 2^level pixels of level 0 that GenericReader halves into one: the left and top edges of level0 (y up) on multiples
-// of 2^level, and no rounding of the size (the level's size times 2^level is level 0's). A level whose size was rounded
-// (an odd size, in OpenEXR's levels and maketx's) is stretched over the whole image (maketx resizes each level over
-// the data window of the level above): its pixels would be up to half a level pixel off. Else nothing. This also
-// rejects OpenEXR's RIPMAP levels: OpenImageIO reads their diagonal levels, but reports them at the size of level 0
-// (the RIPMAP_LEVELS case of compute_mipres() leaves it, exrinput.cpp:1012-1013), so their size is not known. Only
-// the size and the origin are checked, not where the decoder sites a level's samples (mipLevelSampleOffset()).
+// The windows of the MIP level `level` (> 0) of a subimage whose level 0 has the spec spec0 and the data window level0
+// (in OFX pixel coordinates, specWindowsInt()), and whose level has the spec levelSpec (#73, see
+// GenericReaderPlugin::getFrameBoundsAndMipmapLevel()). The level is used only if its pixels are the boxes of 2^level
+// pixels of level 0 that GenericReader halves into one, from the left and top edges of level0 (y up), which must be on
+// multiples of 2^level. Else nothing. Where the boxes of a level are depends on whether it is stored or decoded:
+// - Stored levels (OpenEXR, TIFF textures, DDS): where the tool that wrote them put them. The level's top-left pixel is
+//   that of level 0's data window, whatever origin the file gives the level (level 0's in OpenEXR, which has no windows
+//   per level, OpenImageIO 3.2.3 exrinput.cpp:1085-1089; 0 in the TIFF levels that maketx writes,
+//   maketexture.cpp:849-875): only levelSpec's size is used for the windows, and its origin to read the file. The size
+//   must not be rounded (the level's size times 2^level is level 0's): the tools stretch a rounded level over the whole
+//   image (maketx resizes each level over the data window of the level above; OpenEXR's exrmaketiled, also with
+//   ROUND_UP, centres its first and last pixels between the first two and the last two pixels of the level above,
+//   OpenEXR 3.4.4 makeTiled.cpp:246-255), so that its pixels would be up to half a level pixel off the boxes (0.48
+//   measured at level 1 of a 61-pixel-wide exrmaketiled -u file, 0.70 at level 2). This also rejects OpenEXR's RIPMAP
+//   levels: OpenImageIO reads their diagonal levels, but reports them at the size of level 0 (the RIPMAP_LEVELS case of
+//   compute_mipres() leaves it, exrinput.cpp:1077-1078), so their size is not known.
+// - Decoded levels (spec0 has oiio:ReducedResolutions, see getConfig(): JPEG 2000, JPEG, RAW; a file whose header has
+//   an attribute of that name is taken for one, its levels misplaced at worst): the decoder's grid of boxes starts at
+//   the origin of the file's coordinates (JPEG 2000's reference grid; JPEG and RAW images start at 0), and its size is
+//   rounded up (OpenImageIO 3.2.3 with Natron's patches: jpeg2000input.cpp:1040-1084, as OpenJPEG and OpenJPH compute
+//   it; libjpeg's scale_denom, jpeginput.cpp:311-326): the last box in x and y may be cut by the edge of the image, as
+//   in GenericReader's halving. So the level's origin times 2^level must be level 0's (the data window's origin on the
+//   level grid, which a JPEG 2000 image offset may not be), and its size must be level 0's divided by 2^level, rounded
+//   up. The origin can be checked only where the decoder reports the image offset: OpenImageIO 3.2.3 does for OpenJPEG
+//   (jpeg2000input.cpp:859-862 and :1075-1080), not for OpenJPH, whose specs start at 0 at every level (:550 and
+//   :1046-1056), so an HTJ2K file whose offset is off the grid is not detected. RAW levels must also halve exactly
+//   (mipmapLevelOfSpecs()).
+// Only the boxes are checked, not where the decoder sites a level's samples in them (mipLevelSampleOffset()).
 static std::optional<MipLevelWindow>
-mipLevelWindow(const OfxRectI& level0,
+mipLevelWindow(const ImageSpec& spec0,
+               const OfxRectI& level0,
                const ImageSpec& levelSpec,
                unsigned int level)
 {
@@ -2310,11 +2358,23 @@ mipLevelWindow(const OfxRectI& level0,
         return std::nullopt;
     }
     const std::int64_t pot = (std::int64_t)1 << level;
-    if ((level0.x1 % pot != 0) || (level0.y2 % pot != 0) || ((std::int64_t)levelSpec.width * pot != (std::int64_t)level0.x2 - level0.x1)
-        || ((std::int64_t)levelSpec.height * pot != (std::int64_t)level0.y2 - level0.y1)) {
+    if ((level0.x1 % pot != 0) || (level0.y2 % pot != 0)) {
         return std::nullopt;
     }
-    // (exact: downscalePowerOfTwoSmallestEnclosing() rounds nothing)
+    const std::int64_t width0 = (std::int64_t)level0.x2 - level0.x1;
+    const std::int64_t height0 = (std::int64_t)level0.y2 - level0.y1;
+    if (spec0.get_int_attribute(kOIIOReducedResolutions, 0) != 0) {
+        // (decoded: rounded up, on the grid of the file's coordinates)
+        if (((std::int64_t)levelSpec.x * pot != spec0.x) || ((std::int64_t)levelSpec.y * pot != spec0.y)
+            || (levelSpec.width != (width0 + pot - 1) / pot) || (levelSpec.height != (height0 + pot - 1) / pot)) {
+            return std::nullopt;
+        }
+    } else if (((std::int64_t)levelSpec.width * pot != width0) || ((std::int64_t)levelSpec.height * pot != height0)) {
+        // (stored: exact)
+        return std::nullopt;
+    }
+    // (the level's size: downscalePowerOfTwoSmallestEnclosing() rounds the right and bottom edges up, the left and top
+    // edges are on the grid)
     const OfxRectI lb = Coords::downscalePowerOfTwoSmallestEnclosing(level0, level);
     const std::int64_t offset = (std::int64_t)lb.x1 - levelSpec.x;
     const std::int64_t y2 = (std::int64_t)levelSpec.y + lb.y2;
@@ -2836,7 +2896,7 @@ ReadOIIOPlugin::decodePlane(const string& filename,
     int fileY2 = subimages[subImageIndex].full_y + subimages[subImageIndex].full_height; // (specWindowsFitInt())
     if (mipLevel > 0) {
         levelSpec = img->spec(fileSubimage, (int)mipLevel); // (an unknown format if there is no such level)
-        const std::optional<MipLevelWindow> lw = mipLevelWindow(specBounds, levelSpec, mipLevel);
+        const std::optional<MipLevelWindow> lw = mipLevelWindow(subimages[subImageIndex], specBounds, levelSpec, mipLevel);
         if (!lw || (levelSpec.nchannels != subimages[subImageIndex].nchannels)) {
             // (getFrameBoundsAndMipmapLevel() found it)
             persistentErrorAndThrow(*this, string("File changed while it was read: ") + filename);
@@ -3201,17 +3261,17 @@ ReadOIIOPlugin::getFrameBounds(const string& filename,
 // OpenImageIO reports the CFA only when it opens the file with "raw:Demosaic" set to "none", in "raw:FilterPattern"
 // (rawinput.cpp:796-813): for a Bayer CFA, the colours of its 2x2 cells from the top left ("RGGB", "RRRR" without a
 // CFA); for X-Trans (LibRaw's filters 9, and a Make of "Fujifilm"), the 6 rows of its 6x6 cells, separated by spaces
-// (rawinput.cpp:272-292), 8 R, 20 G and 8 B. That open reads the metadata only (0.8 ms for an 18 MP CR2).
-static bool
-rawFileHasBayerOrXTransCfa(const string& filename)
+// (rawinput.cpp:272-292), 8 R, 20 G and 8 B. Nothing if the file can't be opened.
+static std::optional<bool>
+rawFileOpenHasBayerOrXTransCfa(const string& filename)
 {
     ImageSpec config;
     config.attribute("raw:Demosaic", "none");
-    std::unique_ptr<ImageInput> img = ImageInput::open(filename, &config);
+    std::unique_ptr<ImageInput> img = openImageInput(filename, &config);
     if (!img) {
         (void)OIIO::geterror();
 
-        return false;
+        return std::nullopt;
     }
     string pattern = img->spec().get_string_attribute("raw:FilterPattern");
     img->close();
@@ -3223,6 +3283,42 @@ rawFileHasBayerOrXTransCfa(const string& filename)
     }
 
     return ((cells == 4) && (count('R') == 1) && (count('B') == 1)) || ((cells == 36) && (count('R') == 8) && (count('B') == 8));
+}
+
+// rawFileOpenHasBayerOrXTransCfa(), which opens the file for its metadata only (0.8 ms for an 18 MP CR2), once per
+// file (#73): the answer is kept with the file's FileStamp (IOUtility.h), so that the later renders of a file that
+// didn't change open it at a scale below 1 as many times as at scale 1 (the first render of each file at a level, e.g.
+// each frame of a sequence, still opens it once more). A failed open is not kept, and gives false (level 0).
+static bool
+rawFileHasBayerOrXTransCfa(const string& filename)
+{
+    // the answers for the last files, by path, with the stamp of the file when it was opened (the stamp is taken
+    // before: a file rewritten during the open is opened again)
+    static std::mutex cacheMutex;
+    static std::map<string, std::pair<FileStamp, bool>> cache;
+    static constexpr std::size_t kCacheSize = 256; // (a few image sequences)
+    const FileStamp stamp = fileStamp(filename);
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        const auto it = cache.find(filename);
+        if (stamp.exists && (it != cache.end()) && (it->second.first == stamp)) {
+            return it->second.second;
+        }
+    }
+    const std::optional<bool> opened = rawFileOpenHasBayerOrXTransCfa(filename);
+    if (!opened) {
+        return false;
+    }
+    const bool cfa = *opened;
+    if (stamp.exists) {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (cache.size() >= kCacheSize) {
+            cache.clear();
+        }
+        cache[filename] = { stamp, cfa };
+    }
+
+    return cfa;
 }
 
 // Where the decoder of img sites the samples of its MIP levels (#647, see
@@ -3294,16 +3390,26 @@ mipmapLevelOfSpecs(const string& filename,
         bool found = true;
         for (std::size_t s = 0; found && (s < specs.size()); ++s) {
             const ImageSpec levelSpec = img.spec_dimensions(fileSubimages[s], (int)m); // (an unknown format if there is no such level)
-            found = (levelSpec.nchannels == specs[s].nchannels) && mipLevelWindow(frameBounds, levelSpec, m).has_value();
+            found = (levelSpec.nchannels == specs[s].nchannels) && mipLevelWindow(specs[s], frameBounds, levelSpec, m).has_value();
         }
         if (found) {
             break;
         }
     }
     (void)img.geterror(); // (the levels that don't exist)
-    if ((m > 0) && !std::strcmp(img.format_name(), "raw") && !rawFileHasBayerOrXTransCfa(filename)) {
-        // (no CFA, or neither a Bayer nor an X-Trans one: level 0, downscaled)
-        return 0;
+    if ((m > 0) && !std::strcmp(img.format_name(), "raw")) {
+        // RAW (a format-specific case, #335, as rawFileHasBayerOrXTransCfa()): the half-size level only if it halves
+        // exactly. LibRaw rounds an odd half size up (LibRaw 0.22.3 raw2image.cpp:55-56), with the cut 2x2 block missing
+        // colours (copy_bayer(), raw2image.cpp:144-145, fills only those it has), and a flip moves that block to the
+        // left or top edge, where the grid of the level no longer starts on GenericReader's. Then only a Bayer or
+        // X-Trans CFA: else (no CFA, or another one) level 0, downscaled.
+        const ImageSpec levelSpec = img.spec_dimensions(fileSubimages[0], (int)m);
+        (void)img.geterror();
+        if ((((std::int64_t)levelSpec.width << m) != (std::int64_t)frameBounds.x2 - frameBounds.x1)
+            || (((std::int64_t)levelSpec.height << m) != (std::int64_t)frameBounds.y2 - frameBounds.y1)
+            || !rawFileHasBayerOrXTransCfa(filename)) {
+            return 0;
+        }
     }
 
     return m;
@@ -3382,7 +3488,7 @@ ReadOIIOPlugin::metadata(const string& filename)
         ImageSpec config;
         getConfig(&config);
 
-        img = ImageInput::open(filename, &config);
+        img = openImageInput(filename, &config);
         if (!img.get()) {
             // (OIIO::geterror() also clears OpenImageIO's pending error)
             const string error = OIIO::geterror();

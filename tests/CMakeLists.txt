@@ -764,8 +764,10 @@ if(TARGET io_tests_ofx)
   # scales 1/2 and 1/4, #371; tiled data windows that end near INT_MAX, #466; windows at the limits of int, #485), not
   # on MS Windows
   set(_io_rw_sanitize ${_io_asan} -fsanitize=signed-integer-overflow -fno-sanitize-recover=signed-integer-overflow)
+  # (READ_OIIO_COUNT_OPENS: ReadOIIO counts the files it opens, which the test checks for a render, #73)
   io_test_program(reader_window_test OFX THREADS SOURCES ${T}/reader_window_test.cpp ${_io_rw_srcs} ${_io_reader_srcs}
-                  DEFINITIONS ${_io_rw_defs} INCLUDES ${S}/PFM ${S}/PNG SANITIZE ${_io_rw_sanitize} LIBS ${_io_rw_libs})
+                  DEFINITIONS ${_io_rw_defs} READ_OIIO_COUNT_OPENS INCLUDES ${S}/PFM ${S}/PNG SANITIZE ${_io_rw_sanitize}
+                  LIBS ${_io_rw_libs})
   io_test(test-reader-window DIR "${B}/.reader_window" ENV "${_io_ocio_env}" "${_io_asan_env}"
           COMMAND $<TARGET_FILE:reader_window_test> "${B}/.reader_window")
   # the 2-part EXR tests (also MIP-mapped parts, #73), in a Natron-like host (the second run of reader_window_test)
