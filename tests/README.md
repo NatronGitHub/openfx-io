@@ -163,7 +163,7 @@ test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs); a 
 test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getFrameBoundsAndMipmapLevel() hooks (#96, #163, #232, #73); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568)
 test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457); the mask weight clamped in version 2, not in version 1
 test-ocio-cdl-gl # the same in a host with OpenGL render: the OpenGL render support follows Mix and the Mask
-test-ocio-gl-render-glctx # the OCIO plug-ins' OpenGL render, in an offscreen OpenGL context, matches their CPU render: OCIOFileTransform's alpha-kept and alpha-processed shaders on a matrix that changes alpha, OCIOCDLTransform (a changed grade, bounds off the origin) and OCIOFileTransform (1D and 3D LUTs) (#753; macOS, and Linux with OpenGL::EGL)
+test-ocio-gl-render-glctx # the OCIO plug-ins' OpenGL render, in an offscreen OpenGL context, matches their CPU render: OCIOFileTransform's alpha-kept and alpha-processed shaders on a matrix that changes alpha, OCIOCDLTransform (a changed grade, bounds off the origin), OCIOFileTransform (1D and 3D LUTs) and OCIONamedTransform (#753, #789; macOS, and Linux with OpenGL::EGL)
 test-ocio-filetransform # OCIOFileTransform's CCC Id param, and an empty File (the identity: a render copies the source, RGBA and RGB), with AddressSanitizer
 test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402); the mask clamp of each masked OCIO plug-in, in both versions
 test-ocio-processor-cache-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
@@ -1404,7 +1404,7 @@ leaves alpha alone). The input is 6x1, with the alphas 0.7 (on a pixel whose R i
   lines, where the description of `v1.ocio`, on two lines, shows on one (OCIOLogConvert showed it as it was;
   OCIONamedTransform's `v2.ocio` has no description).
 
-### 1d7. `test-ocio-gl-render-glctx` — the OCIO plug-ins' OpenGL render (#753)
+### 1d7. `test-ocio-gl-render-glctx` — the OCIO plug-ins' OpenGL render (#753, #789)
 
 `ocio_gl_render_test.cpp` renders with OpenGL, as Natron does, through the code that no other test reaches:
 `OCIOPluginBase::renderGPU()`, `GenericOCIO::applyGL()` (`IOSupport/GenericOCIOOpenGL.cpp`, its fragment shader) and
@@ -1427,7 +1427,9 @@ runner's renderer was not measured, and its results are informative). The cases:
   (the cached shader must be rebuilt), and version 2 with the images and the render window at (-3, 5)-(13, 13): the
   host's projection is the render window's, as in Natron, and the plug-in draws its quad at the source's bounds;
 * OCIOFileTransform version 2 with a 1D LUT (`.spi1d`) and a 3D LUT (`.spi3d`), written by the test, which the shader
-  reads from OCIO's textures.
+  reads from OCIO's textures;
+* OCIONamedTransform (the shader that keeps the source's alpha) with the named transform `both` of
+  `tests/ocio_nt/ntA.ocio`, a matrix, the config given to the test on its command line (#789).
 
 The test also checks the host's own OpenGL setup before each render (so that its errors aren't blamed on the
 plug-in), that the OpenGL render frees the textures it loads, and that it leaves no OpenGL error. It runs on macOS

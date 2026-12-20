@@ -87,7 +87,8 @@ public:
     // changedSrcClip()); with maskMix, the params of ofxsMaskMixDescribeParams().
     static void describeInContextParams(ImageEffectDescriptor& desc, PageParamDescriptor* page, bool maskMix, bool enableGPU);
 
-    // Defines enableGPU param in |desc| and adds it as a child of |page| (a plug-in without it has no OpenGL render).
+    // Defines the enableGPU param in |desc| and adds it as a child of |page| (every OCIO plug-in has it: OCIODisplay
+    // defines it earlier in its page, the others through describeInContextParams()).
     static void defineEnableGPUParam(ImageEffectDescriptor& desc, PageParamDescriptor* page);
 
     virtual void render(const RenderArguments& args) OVERRIDE FINAL;
@@ -310,7 +311,7 @@ private:
     ChoiceParam* _premultChannel;
 
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
-    BooleanParam* _enableGPU; // (nullptr in a plug-in without OpenGL render: no enableGPU param)
+    BooleanParam* _enableGPU;
     OCIOOpenGLContextData* _openGLContextData; // (OpenGL-only) - the single openGL context, in case the host does not support kNatronOfxImageEffectPropOpenGLContextData
 #endif
 };

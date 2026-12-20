@@ -622,12 +622,14 @@ if(TARGET io_tests_ofx)
 
   # test-ocio-gl-render-glctx: the OCIO plug-ins' OpenGL render (GenericOCIOOpenGL.cpp, glsl.cpp) compared with their
   # CPU render, in the offscreen OpenGL context (_io_glctx: macOS, and Linux with OpenGL::EGL), with OCIOCDLTransform
-  # (versions 1 and 2) and OCIOFileTransform (a 1D and a 3D LUT) (#753)
+  # (versions 1 and 2), OCIOFileTransform (a 1D and a 3D LUT) (#753) and OCIONamedTransform (#789)
   if(_io_glctx)
     io_test_program(ocio_gl_render_test OFX SOURCES ${T}/ocio_gl_render_test.cpp ${T}/offscreen_gl_context.cpp
-                    ${S}/OCIO/OCIOFileTransform.cpp ${_io_ocio_cdl_srcs} DEFINITIONS ${_io_gl_defs} ${_io_glctx_defs}
+                    ${S}/OCIO/OCIOFileTransform.cpp ${S}/OCIO/OCIONamedTransform.cpp ${_io_ocio_cdl_srcs}
+                    DEFINITIONS ${_io_gl_defs} ${_io_glctx_defs}
                     INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs} ${_io_glctx_libs})
-    io_test(test-ocio-gl-render-glctx ENV "${_io_ocio_env}" OFX14_GL=1 COMMAND ocio_gl_render_test)
+    io_test(test-ocio-gl-render-glctx ENV "${_io_ocio_env}" OFX14_GL=1
+            COMMAND ocio_gl_render_test "${T}/ocio_nt/ntA.ocio")
   endif()
 
   # test-ocio-filetransform: OCIOFileTransform's CCC Id param, and an empty File (the identity, RGBA and RGB), with

@@ -518,6 +518,9 @@ OCIONamedTransformPluginFactory::describe(ImageEffectDescriptor& desc)
     desc.setSupportsTiles(kOCIOPluginSupportsTiles);
     desc.setSupportsMultiResolution(kSupportsMultiResolution);
     desc.setRenderThreadSafety(kRenderThreadSafety);
+#ifdef OFX_SUPPORTS_OPENGLRENDER
+    desc.setSupportsOpenGLRender(true);
+#endif
 }
 
 void
@@ -595,11 +598,9 @@ OCIONamedTransformPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         }
     }
 
-    // (no enableGPU param: no OpenGL render)
-
     GenericOCIO::describeInContextContext(desc, context, page);
 
-    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/false);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true);
 } // OCIONamedTransformPluginFactory::describeInContext
 
 ImageEffect*

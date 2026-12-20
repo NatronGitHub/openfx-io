@@ -66,8 +66,7 @@ OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle,
     , _premultSet(fetchBooleanParam(kParamPremultSet))
     , _premultChannel(fetchChoiceParam(kParamPremultChannel))
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
-    // (a plug-in without the enableGPU param, OCIONamedTransform, has no OpenGL render)
-    , _enableGPU(paramExists(kParamEnableGPU) ? fetchBooleanParam(kParamEnableGPU) : nullptr)
+    , _enableGPU(fetchBooleanParam(kParamEnableGPU))
     , _openGLContextData(nullptr)
 #endif
 {
@@ -364,9 +363,6 @@ OCIOPluginBase::paramEffectsOpenGLAndTileSupport(const std::string& paramName)
 void
 OCIOPluginBase::setSupportsOpenGLAndTileInfo()
 {
-    if (!_enableGPU) {
-        return; // (no OpenGL render, the descriptor's tiles)
-    }
     // (an animated (Un)premult may be checked at another time: the CPU renders then, as for Mix and Apply Mask)
     setSupportsOpenGLAndTileInfo_internal(_premult->getValue() || (_premult->getNumKeys() > 0), _enableGPU->getValue(), maskMixActive(std::nullopt, /*keyed=*/true));
 }
@@ -374,9 +370,6 @@ OCIOPluginBase::setSupportsOpenGLAndTileInfo()
 void
 OCIOPluginBase::setSupportsOpenGLAndTileInfoAtTime(double time)
 {
-    if (!_enableGPU) {
-        return; // (no OpenGL render, the descriptor's tiles)
-    }
     setSupportsOpenGLAndTileInfo_internal(_premult->getValueAtTime(time) || (_premult->getNumKeys() > 0), _enableGPU->getValueAtTime(time), maskMixActive(time, /*keyed=*/true));
 }
 
@@ -683,10 +676,6 @@ OCIOPluginBase::contextDetached(void* contextData)
 void
 OCIOPluginBase::renderGPU(const RenderArguments& args)
 {
-    if (!_enableGPU) {
-        // (the descriptor never claims OpenGL support: a host that calls it anyway; first, with no side effect)
-        persistentErrorAndThrow(*this, "This plug-in has no GPU render.");
-    }
     std::unique_ptr<Texture> srcImg(_srcClip->loadTexture(args.time));
     if (!srcImg.get()) {
         throwSuiteStatusException(kOfxStatFailed);
