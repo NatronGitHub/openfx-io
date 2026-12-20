@@ -298,6 +298,7 @@ on RB-2.6) tests Natron with the plug-ins of the assets of openfx-io's
 | `openfx-io-build-rocky9-testing.zip` | none yet (Natron's Linux CI runs on `ubuntu-24.04`; Natron's Linux packages are built on Rocky Linux 9, like this bundle) | `linux-natron` (a `rockylinux/rockylinux:9` container, Natron's Linux SDK), `openfx-io-build-rocky9-testing` |
 | `openfx-io-build-ubuntu_24-testing.zip` | Linux, `ubuntu-24.04` (Natron built with Ubuntu's libraries) | `linux-ubuntu24` (`ubuntu-24.04`, Ubuntu's libraries), `openfx-io-build-ubuntu_24-testing` |
 | `openfx-io-build-windows_ucrt64-testing.zip` | Windows, MSYS2 | `windows-natron` (MSYS2 UCRT64, Natron's package repository), `openfx-io-build-windows_ucrt64-testing` |
+| `openfx-io-build-macos_arm64-testing.zip` | none yet (for Natron's macOS Tests job, arm64) | `macos-natron` (macOS 15 for macOS 14.0, Natron's macOS arm64 SDK), `openfx-io-build-macos_arm64-testing` |
 
 Of the two Linux bundles, `rocky9` is for Natron's own Rocky Linux 9 packages: it carries the libraries of Natron's
 Linux SDK that the plug-ins need, including libpng and those that FFmpeg's librsvg pulls in (GLib, cairo, fontconfig).
@@ -353,7 +354,7 @@ is bumped:
 - macOS (arm64 on every run, x86_64 on the weekly, manual and tag runs): macOS 15 targeting macOS 14.0, with Natron's
   pinned macOS SDK of the architecture (the `macos-arm64` and `macos-x86_64` pins: the archive `<id>.tar.zst` of
   Natron's `macos-sdk` release, checked against the pin's SHA-256, downloaded and unpacked into `/opt/local` by
-  Natron's `macos_sdk.sh`). Natron's CI uses no macOS bundle.
+  Natron's `macos_sdk.sh`). Natron's CI uses no macOS bundle yet.
 
 They run on pushes to master, `RB-*` and tags, weekly and on demand, not for pull requests: the per-PR `linux`,
 `windows` and `macos` jobs use Ubuntu's, MSYS2's and MacPorts' packages.
@@ -401,20 +402,20 @@ gives them), which are not every library's own notice (e.g. FFmpeg's, LibRaw's, 
   its `port info`, `PORT-INFO.txt`), and always Natron's texts of its component.
 
 The other artifacts (`openfx-io-build-ubuntu_26-testing` of the `linux` job, which needs Ubuntu 26.04,
-`openfx-io-build-windows_ucrt64-msys2-testing` of the `windows` job, with MSYS2's libraries, and the macOS bundles) are
-not used by Natron.
+`openfx-io-build-windows_ucrt64-msys2-testing` of the `windows` job, with MSYS2's libraries, and the macOS x86_64
+bundle) are not used by Natron.
 
-The weekly CI run publishes the `rocky9`, `ubuntu_24` and `windows_ucrt64` bundles on the `natron_testing` release
-(the `weekly-publish` job, with Natron's
+The weekly CI run publishes the `rocky9`, `ubuntu_24`, `windows_ucrt64` and `macos_arm64` bundles on the
+`natron_testing` release (the `weekly-publish` job, with Natron's
 [`weekly_release.yml`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/.github/workflows/weekly_release.yml)), each
 once its own checks have passed, and only if the run's tests (the `linux`, `linux-sanitizers` and `windows` jobs) have
 passed; a bundle whose job failed keeps its previous assets. Each is uploaded twice: under its stable name above, and
 dated, as `openfx-io-master-<platform>-<YYYYMMDD>-<commit>.zip`, with its `.sha256`, and the build key that the run
 records (`-build-key.txt`, `-build-inputs.txt`: the commits of openfx-io, its submodules and Natron's scripts, the
-`.github` tree of openfx-io, and Natron's Linux SDK), and its test results (`-tests.txt`: the output of the bundle's
-checks, and the address of the run, which has the other jobs' results). The dated assets are deleted after 30 days, except the two newest of each platform; the stable
-names are never deleted. A manual run on master publishes them the same way, e.g. after a merge that Natron's tests
-need:
+`.github` tree of openfx-io, and Natron's Linux and macOS arm64 SDKs), and its test results (`-tests.txt`: the output of
+the bundle's checks, and the address of the run, which has the other jobs' results). The dated assets are deleted after
+30 days, except the two newest of each platform; the stable names are never deleted. A manual run on master publishes
+them the same way, e.g. after a merge that Natron's tests need:
 
 ```sh
 gh workflow run ci.yml -R NatronGitHub/openfx-io --ref master
