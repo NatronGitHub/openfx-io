@@ -2540,7 +2540,7 @@ GenericReaderPlugin::changedFilename(const InstanceChangedArgs& args)
         string colorspace;
 
 #ifdef OFX_IO_USING_OCIO
-        _ocio->getInputColorspaceDefault(colorspace);
+        _ocio->getNewInputColorspace(colorspace);
 #else
         colorspace = "default";
 #endif
@@ -3906,12 +3906,12 @@ void
 GenericReaderDescribeInContextEnd(ImageEffectDescriptor& desc,
                                   ContextEnum context,
                                   PageParamDescriptor* page,
-                                  const char* inputSpaceNameDefault,
-                                  const char* outputSpaceNameDefault)
+                                  const char* newInputSpace,
+                                  const char* newOutputSpace)
 {
 #ifdef OFX_IO_USING_OCIO
     // insert OCIO parameters
-    GenericOCIO::describeInContextInput(desc, context, page, inputSpaceNameDefault, kParamInputSpaceLabel);
+    GenericOCIO::describeInContextInput(desc, context, page, OCIONewColorspace { newInputSpace, false, /*inParam=*/true }, kParamInputSpaceLabel);
     {
         BooleanParamDescriptor* param = desc.defineBooleanParam(kParamInputSpaceSet);
         param->setEvaluateOnChange(false);
@@ -3922,7 +3922,7 @@ GenericReaderDescribeInContextEnd(ImageEffectDescriptor& desc,
             page->addChild(*param);
         }
     }
-    GenericOCIO::describeInContextOutput(desc, context, page, outputSpaceNameDefault);
+    GenericOCIO::describeInContextOutput(desc, context, page, OCIONewColorspace { newOutputSpace, false, /*inParam=*/true });
     GenericOCIO::describeInContextContext(desc, context, page);
     {
         PushButtonParamDescriptor* param = desc.definePushButtonParam(kOCIOHelpButton);

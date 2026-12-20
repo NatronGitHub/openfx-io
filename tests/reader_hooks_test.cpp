@@ -1052,10 +1052,14 @@ testStartingTime(OfxPlugin* pDefault, const std::string& prefix)
             ++gFailures;
         }
     }
-    {
+    for (const bool savedColorspaces : { true, false }) {
         // Project load: the host restores the saved values before createInstance, then may send
         // instanceChanged(filename) with kOfxChangePluginEdited (Natron). The plug-in must not set any param
-        // (this would mark the project as modified), and render must use the saved offset.
+        // (this would mark the project as modified), and render must use the saved offset. The colorspaces, which
+        // depend on the config, have no declared default and are always saved; a project saved when they had one
+        // (Natron 2.5.0) has none if they kept it: the plug-in sets them then, and only them, to the colorspaces of a
+        // new instance (such a project opens as modified)
+        const char* const what = savedColorspaces ? "project load" : "project load without colorspaces (2.5.0)";
         Reader r;
         r.restore = [&](Effect& ctx) {
             auto set = [&](const char* name, std::vector<int> v) {
@@ -1068,6 +1072,10 @@ testStartingTime(OfxPlugin* pDefault, const std::string& prefix)
             set("startingTime", { 101 });
             set("timeOffset", { 100 });
             set(kParamGuessedParamsName, { 1 });
+            if (savedColorspaces) {
+                setOverrideString(&ctx, kOCIOParamInputSpace, "scene_linear");
+                setOverrideString(&ctx, kOCIOParamOutputSpace, "scene_linear");
+            }
         };
         r.fileChangeReason = kOfxChangePluginEdited;
         if (r.create(pDefault, fileAtA(1), fileAtA)) {
@@ -1080,8 +1088,14 @@ testStartingTime(OfxPlugin* pDefault, const std::string& prefix)
                     written += " " + kv.first;
                 }
             }
-            check(written.empty(), "project load: no persistent param set by the plug-in (set:%s)", written.c_str());
-            checkStartingTime(r, "project load, startingTime 101", 1, 10, 101);
+            const char* const expected = savedColorspaces ? "" : " ocioInputSpace ocioOutputSpace";
+            check(written == expected, "%s: the persistent params set by the plug-in are \"%s\" (set:%s)", what, expected, written.c_str());
+            for (const char* name : { kOCIOParamInputSpace, kOCIOParamOutputSpace }) {
+                const ParamRec& rec = r.ctx.params[name];
+                const std::string v = (rec.hasOv && !rec.ov.s.empty()) ? rec.ov.s[0] : std::string();
+                check(v == "scene_linear", "%s: %s is scene_linear (got \"%s\")", what, name, v.c_str());
+            }
+            checkStartingTime(r, (std::string(what) + ", startingTime 101").c_str(), 1, 10, 101);
         } else {
             ++gFailures;
         }

@@ -685,14 +685,18 @@ if(TARGET io_tests_ofx)
   # host, else the config's default role, else its first colorspace (-a: scene_linear and reference differ, -b: no
   # reference, -c1: no scene_linear, -c2: no scene_linear, reference or default, -builtin: OCIO's built-in cg config,
   # OpenColorIO 2.4 and later, else skipped, exit status 77); version 1 keeps reference; no declared default (always
-  # saved); -b-not-natron: in a host that is not Natron
+  # saved); -b-not-natron: in a host that is not Natron; also (#783) the readers and writers (ReadPFM, WritePFM), the
+  # node's own config file (-a), version 1's menu default and OCIOLookTransform's Look (-d: no reference, two looks;
+  # -d-not-natron: its params with the node's own config file in a host that is not Natron)
   io_test_program(ocio_default_test OFX SOURCES ${T}/ocio_default_test.cpp ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp
-                  ${S}/OCIO/OCIOLookTransform.cpp ${_io_ocio_v2_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs}
+                  ${S}/OCIO/OCIOLookTransform.cpp ${S}/PFM/ReadPFM.cpp ${S}/PFM/WritePFM.cpp ${S}/IOSupport/GenericWriter.cpp
+                  ${_io_reader_srcs} ${_io_ocio_v2_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs}
                   LIBS ${_io_gl_libs})
-  foreach(_m a b c1 c2)
+  foreach(_m a b c1 c2 d)
     io_test(test-ocio-default-${_m} ENV "OCIO=${T}/ocio_default/${_m}.ocio" COMMAND ocio_default_test ${_m})
   endforeach()
   io_test(test-ocio-default-b-not-natron ENV "OCIO=${T}/ocio_default/b.ocio" COMMAND ocio_default_test b --not-natron)
+  io_test(test-ocio-default-d-not-natron ENV "OCIO=${T}/ocio_default/d.ocio" COMMAND ocio_default_test d --not-natron)
   io_test(test-ocio-default-builtin ENV "OCIO=ocio://cg-config-v2.2.0_aces-v1.3_ocio-v2.4" COMMAND ocio_default_test builtin)
   set_tests_properties(test-ocio-default-builtin PROPERTIES SKIP_RETURN_CODE 77)
 

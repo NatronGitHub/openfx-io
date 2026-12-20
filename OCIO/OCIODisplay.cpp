@@ -792,7 +792,7 @@ OCIODisplayPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor&
     // insert OCIO parameters
     // (no default: the Input Colorspace of a new instance, ocioNewColorspaceFromMajor(), its Display and its View
     // are always saved, #720)
-    GenericOCIO::describeInContextInput(desc, context, page, NULL, kOCIOParamInputSpaceLabel, OCIOColorspaceMenu::colorspaces,
+    GenericOCIO::describeInContextInput(desc, context, page,
                                         ocioNewColorspaceFromMajor(majorVersion, kPluginVersionMajorSceneLinear));
     AutoSetAndRestoreThreadLocale locale;
     OCIO::ConstConfigRcPtr config = OCIO::GetCurrentConfig();

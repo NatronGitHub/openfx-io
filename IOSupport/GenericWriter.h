@@ -710,14 +710,15 @@ namespace IO {
                                bool isMultiPlanar,
                                bool isMultiView);
 
+    // newInputSpace and newOutputSpace: the colorspaces of a new instance, as in GenericReaderDescribeInContextEnd()
     OFX::PageParamDescriptor* GenericWriterDescribeInContextBegin(OFX::ImageEffectDescriptor& desc,
                                                                   OFX::ContextEnum context,
                                                                   bool supportsRGBA,
                                                                   bool supportsRGB,
                                                                   bool supportsXY,
                                                                   bool supportsAlpha,
-                                                                  const char* inputSpaceNameDefault,
-                                                                  const char* outputSpaceNameDefault,
+                                                                  const char* newInputSpace,
+                                                                  const char* newOutputSpace,
                                                                   bool supportsDisplayWindow);
 
     void GenericWriterDescribeInContextEnd(OFX::ImageEffectDescriptor& desc,

@@ -1,0 +1,47 @@
+ocio_profile_version: 2
+# tests/ocio_default_test.cpp (#783): no role reference, a role default (a version 1 menu reset gives it, not the first
+# colorspace), and two looks (OCIOLookTransform's Look)
+
+search_path: ""
+strictparsing: true
+luma: [0.2126, 0.7152, 0.0722]
+
+roles:
+  scene_linear: SceneLin
+  default: Raw
+  data: Raw
+
+file_rules:
+  - !<Rule> {name: Default, colorspace: Raw}
+
+displays:
+  Disp:
+    - !<View> {name: Std, colorspace: SceneLin}
+    - !<View> {name: Raw, colorspace: Raw}
+
+looks:
+  - !<Look> {name: Half, process_space: SceneLin, transform: !<MatrixTransform> {matrix: [0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1]}}
+  - !<Look> {name: Same, process_space: SceneLin, transform: !<MatrixTransform> {}}
+
+colorspaces:
+  - !<ColorSpace>
+    name: First
+    bitdepth: 32f
+    isdata: false
+    from_scene_reference: !<ExponentTransform> {value: 2.2, direction: inverse}
+
+  - !<ColorSpace>
+    name: SceneLin
+    bitdepth: 32f
+    isdata: false
+    from_scene_reference: !<MatrixTransform> {matrix: [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: RefLin
+    bitdepth: 32f
+    isdata: false
+
+  - !<ColorSpace>
+    name: Raw
+    bitdepth: 32f
+    isdata: true

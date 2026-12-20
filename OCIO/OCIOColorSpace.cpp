@@ -253,8 +253,8 @@ OCIOColorSpacePluginFactory<majorVersion>::describeInContext(ImageEffectDescript
     // insert OCIO parameters
     // (no default: the colorspaces of a new instance, ocioNewColorspaceFromMajor(), are always saved, #720)
     const OCIONewColorspace newColorspace = ocioNewColorspaceFromMajor(majorVersion, kPluginVersionMajorSceneLinear);
-    GenericOCIO::describeInContextInput(desc, context, page, NULL, kOCIOParamInputSpaceLabel, kColorspaceMenu, newColorspace);
-    GenericOCIO::describeInContextOutput(desc, context, page, NULL, kOCIOParamOutputSpaceLabel, kColorspaceMenu, newColorspace);
+    GenericOCIO::describeInContextInput(desc, context, page, newColorspace, kOCIOParamInputSpaceLabel, kColorspaceMenu);
+    GenericOCIO::describeInContextOutput(desc, context, page, newColorspace, kOCIOParamOutputSpaceLabel, kColorspaceMenu);
     GenericOCIO::describeInContextInverseAndSwap(desc, context, page);
     GenericOCIO::describeInContextContext(desc, context, page);
     {

@@ -179,6 +179,8 @@ test-ocio-default-b # the same with b.ocio, without the role reference: version 
 test-ocio-default-b-not-natron # the same with b.ocio, in a host that is not Natron
 test-ocio-default-c1 # the same with c1.ocio, without scene_linear: version 2 takes the config's default role
 test-ocio-default-c2 # the same with c2.ocio, without scene_linear, reference or default: version 2 takes the first colorspace
+test-ocio-default-d # the same with d.ocio, without the role reference but with default: version 1's menu reset gives default (#783); OCIOLookTransform's Look, a saved string param, filled with the first look, version 1's saved menu index, a menu with an expression and an index past the looks; the Look menu, Append and Single Look shown once a config that loads is set (#783)
+test-ocio-default-d-not-natron # OCIOLookTransform in a host that is not Natron: the Look menu, Append and Single Look are hidden with the node's own config file, and shown again with that of $OCIO (#783)
 test-ocio-default-builtin # the same with OCIO's built-in cg config, without the role reference (OpenColorIO 2.4 and later, else skipped)
 test-ocio-static-params # the OCIO colorspace params and the like don't animate: descriptors, keys of an old project, menus, Swap (#544)
 test-runscript # RunScript: stderr line splitting (all systems); on MS Windows, quoting, program/batch/shebang launch, abort, a sorted environment block, WSL's bash.exe skipped or rejected, also through an alias of the system directory, which a Unix-style name skips in the PATH too, stderr that is not UTF-8 read in the OEM code page, the private directory removed with what the script wrote in it (not a junction's target), stale private directories of dead processes removed (only those), and the Windows PowerShell 5.1 option allowlist checked with the real powershell.exe (#131); on POSIX, an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), InstanceChanged and getRegionsOfInterest at scales 0.75 and 0.5 succeed (#194), and a script that can only be written in part (RLIMIT_FSIZE of 64 bytes) fails the render instead of running
@@ -1432,7 +1434,7 @@ plug-in), that the OpenGL render frees the textures it loads, and that it leaves
 and on Linux where CMake finds `OpenGL::EGL` (CI's Linux job checks that it is registered), not on MS Windows, whose
 CI runners have no OpenGL 2 driver.
 
-### 1d8. `test-ocio-default-*` — the colorspaces of a new OCIO node (#720)
+### 1d8. `test-ocio-default-*` — the colorspaces of a new OCIO node, reader or writer (#720, #783)
 
 `ocio_default_test.cpp` creates OCIOColorSpace, OCIOLookTransform and OCIODisplay, versions 1 and 2, in a
 Natron-like host (or, `-not-natron`, another host), with the hand-written configs of [`ocio_default/`](ocio_default),
@@ -1444,7 +1446,7 @@ checks:
 - version 2: the colorspace params, and OCIODisplay's Display and View, have no declared default, so that their names,
   which depend on the config, are always saved; a new instance gets `scene_linear` (`a.ocio`, where it differs from
   `reference`; `b.ocio` and the built-in config, which have no `reference`), else the config's `default` role
-  (`c1.ocio`: Raw), else its first colorspace (`c2.ocio`: First), the config's default display, and the display's
+  (`c1.ocio`: `default`, Raw, under its canonical name, as a menu edit names it), else its first colorspace (`c2.ocio`: First), the config's default display, and the display's
   default view for the Input Colorspace (`a.ocio` has a viewing rule that makes it differ from the display's own); it
   renders; a reset of a param to its empty default, by the user or by a plug-in (`kOfxChangePluginEdited`), sets the
   same value again, and a reset of a colorspace menu gives the same colorspace;
@@ -1452,7 +1454,24 @@ checks:
   didn't save a param left at its default) gets the role `reference`, the declared default of 2.5.0 with a config
   that has that role (with one that lacks it, 2.5.0's was the unresolved role name `scene_linear` or `default`, and
   the unresolved name `reference` is kept), the config's default display and the display's own default view;
-- in both versions, saved values stay.
+- in both versions, saved values stay; a reset of a version 1 colorspace menu, whose string param keeps an unresolved
+  `reference`, gives the colorspace that an unknown name gets, the config's `default` role (`d.ocio`: Raw), else its
+  first colorspace (#783).
+
+In every mode, it also checks the readers and writers (ReadPFM and WritePFM, #783): their colorspace params have no
+declared default either; the colorspaces of a new instance (`scene_linear`) are recorded in secret params that are
+not saved (`ocioInputSpaceNew`, `ocioOutputSpaceNew`), and a new instance, or a project that didn't save them, gets
+them resolved in its config, as the declared default that they replace (without fallback, as before); resets and
+saved values as above. With `a.ocio`, an OCIOColorSpace whose own OCIO Config File is `c1.ocio` gets c1's colorspace,
+and its menus' default entry is that colorspace in c1, not in `$OCIO`. With `d.ocio`, OCIOLookTransform's Look, a
+string param without a declared default, gets the first look (Half), renders it, follows the menu, and gets the first
+look again on a reset; a saved look stays; version 1, whose menu is saved by index as Natron 2.5.0 did, gets the look
+of a saved index when the project has no Look string param, renders the look of the menu's index when the menu has an
+expression (which Natron reports as keys), and fails the render when the saved index is past the looks; an instance
+created without a config shows the Look menu, Append and Single Look once a config file that loads is set; Single Look
+defaults to checked, whatever `$OCIO`. In a host that is not Natron (`test-ocio-default-d-not-natron`), whose menu
+keeps the looks of `$OCIO`, another config file hides the Look menu, Append and Single Look, and the config of `$OCIO`
+shows them again.
 
 `test-ocio-default-builtin` needs OpenColorIO 2.4 (else exit status 77, a ctest skip).
 

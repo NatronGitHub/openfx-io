@@ -264,38 +264,43 @@ fallbackColorspaceName(const OCIO::ConstConfigRcPtr& config)
     return cs ? string(cs->getName()) : string(OCIO::ROLE_DEFAULT);
 }
 
-// The colorspace of an empty colorspace param (OCIONewColorspace): the canonical name of newColorspace.name if the
-// config has it; else, with fallback, fallbackColorspaceName(), and without, the name as it is (it works again with
-// a config that has it). Without a config (a config file that doesn't load), the name as it is: a config that loads
-// later resolves it, or replaces it as any unknown name (fixColorspaceAtTime())
+// The colorspace of an empty colorspace param (OCIONewColorspace): the canonical name of the colorspace of name
+// (colorSpaceName(): a role, a colorspace, or a usual name such as rec709) if the config has it, as the declared
+// default that the readers and writers had in the config of $OCIO; else, with fallback, fallbackColorspaceName(), and
+// without, that name as it is (it works again with a config that has it). Without a config (a config file that
+// doesn't load), the name as it is: a config that loads later resolves it (fixColorspaceAtTime()).
 static string
 newColorspaceName(const OCIO::ConstConfigRcPtr& config,
-                  const OCIONewColorspace& newColorspace)
+                  const string& name,
+                  bool fallback)
 {
-    assert(newColorspace.name);
+    assert(!name.empty());
     if (!config) {
-        return newColorspace.name;
+        return name;
     }
-    if (config->getColorSpace(newColorspace.name)) {
-        return canonicalizeColorSpace(config, newColorspace.name);
+    const string resolved = colorSpaceName(config, name.c_str());
+    if (config->getColorSpace(resolved.c_str())) {
+        return canonicalizeColorSpace(config, resolved);
     }
 
-    return newColorspace.fallback ? fallbackColorspaceName(config) : string(newColorspace.name);
+    // (the canonical name, as a menu edit gives it: one choice is always saved under one name)
+    return fallback ? canonicalizeColorSpace(config, fallbackColorspaceName(config)) : resolved;
 }
 
-// The entry of a colorspace menu that its default selects (buildChoiceMenu() compares names): the colorspace that
-// newColorspace (if it has a name) gives in config, else the colorspace of the string param's default stringDefault
-// (a role is its colorspace's name), so that a reset of the menu gives the string param the same colorspace as a reset
-// of the string param (#720)
+// The entry of a colorspace menu that its default selects (buildChoiceMenu() compares names), with config: the
+// colorspace that an empty param gets (newColorspaceName(), a role is its colorspace's name), so that a reset of the
+// menu gives the string param the same colorspace as a reset of the string param (#720); if the config doesn't have
+// it (no fallback), the one that a user edit gives an unknown name, fallbackColorspaceName() (before, the first
+// colorspace, #783)
 static string
 menuDefault(const OCIO::ConstConfigRcPtr& config,
-            const string& stringDefault,
-            const OCIONewColorspace& newColorspace)
+            const string& name,
+            bool fallback)
 {
-    const string name = newColorspace.name ? newColorspaceName(config, newColorspace) : stringDefault;
-    const OCIO::ConstColorSpaceRcPtr cs = name.empty() ? OCIO::ConstColorSpaceRcPtr() : config->getColorSpace(name.c_str());
+    assert(config);
+    const OCIO::ConstColorSpaceRcPtr cs = name.empty() ? OCIO::ConstColorSpaceRcPtr() : config->getColorSpace(newColorspaceName(config, name, fallback).c_str());
 
-    return cs ? string(cs->getName()) : name;
+    return cs ? string(cs->getName()) : fallbackColorspaceName(config);
 }
 
 // The number of keys of a string or choice param, 0 if the host doesn't animate this type of param (a host may
@@ -322,7 +327,6 @@ GenericOCIO::GenericOCIO(ImageEffect* parent,
     , _instanceChangedDepth(0)
 #ifdef OFX_IO_USING_OCIO
     , _menu(menu)
-    , _newColorspace(newColorspace)
     , _settingColorspaces(false)
     , _ocioConfigFileName()
     , _ocioConfigFile(NULL)
@@ -356,6 +360,14 @@ GenericOCIO::GenericOCIO(ImageEffect* parent,
         side.choice = side.str ? _parent->fetchChoiceParam(i ? kOCIOParamOutputSpaceChoice : kOCIOParamInputSpaceChoice) : NULL;
         side.strExpression.reset();
         side.choiceExpression.reset();
+        // (the readers and writers: recorded by describeInContextInput() and describeInContextOutput(), inParam)
+        const char* const newParam = i ? kOCIOParamOutputSpaceNew : kOCIOParamInputSpaceNew;
+        if (newColorspace.name) {
+            side.newColorspace = newColorspace.name;
+            side.newColorspaceFallback = newColorspace.fallback;
+        } else if (_parent->paramExists(newParam)) {
+            _parent->fetchStringParam(newParam)->getDefault(side.newColorspace);
+        }
     }
 #endif
     loadConfig();
@@ -389,7 +401,8 @@ GenericOCIO::GenericOCIO(ImageEffect* parent,
     // setup the GUI
     // setValue() may be called from createInstance (OFX ofxParameter.rst, "Setting Parameters")
 #if defined(OFX_IO_USING_OCIO) && defined(OFX_OCIO_CHOICE)
-    // a new instance, or a project that didn't save the colorspaces (#720): an empty param gets _newColorspace
+    // a new instance, or a project that didn't save the colorspaces (#720, #783): an empty param gets the colorspace of
+    // its side's NewColorspace
     fillEmptyColorspaces(0.);
 #endif
     // (this only sets the values of the menus, see Side in GenericOCIO.h)
@@ -587,9 +600,12 @@ GenericOCIO::loadConfig()
             // the choice menu can only be modified in Natron
             // Natron supports changing the entries in a choiceparam
             // Nuke (at least up to 8.0v3) does not
+            // (the default entry of each menu is that of the new colorspace in this config, not in that of $OCIO, #783)
             for (int i = 0; i < 2; ++i) {
-                if (_sides[i].choice) {
-                    buildChoiceMenu(menuEntries(), _sides[i].choice, _sides[i].choice->getIsCascading());
+                const Side& side = _sides[i];
+                if (side.choice) {
+                    buildChoiceMenu(menuEntries(), side.choice, side.choice->getIsCascading(),
+                                    side.newColorspace.empty() ? string() : menuDefault(mainConfig(), side.newColorspace, side.newColorspaceFallback));
                 }
             }
             _choiceFileName = _ocioConfigFileName;
@@ -1360,35 +1376,39 @@ GenericOCIO::fixColorspaceAtTime(Side& side,
     if (!has(what, FixColorspace::fallback) || !config || (colorspaceIndex(menuEntries(), colorspace) >= 0)) {
         return;
     }
-    if (colorspace.empty() && _newColorspace.name) {
-        // a param without a default, reset, or empty when the config loads (#720)
-        str->setValue(newColorspaceName(config, _newColorspace));
+    if (!side.newColorspace.empty() && (colorspace.empty() || (colorspace == side.newColorspace))) {
+        // a param without a default, reset, or empty when the config loads (#720); or the name of the new colorspace,
+        // as it is without a config (newColorspaceName()), resolved in the config that loads (#783), else (no
+        // fallback) replaced as an unknown name
+        const string name = newColorspaceName(config, side.newColorspace, side.newColorspaceFallback);
+        if (colorspace.empty() || (colorspaceIndex(menuEntries(), name) >= 0)) {
+            if (name != colorspace) {
+                str->setValue(name);
+            }
 
-        return;
+            return;
+        }
     }
     if (has(what, FixColorspace::warn)) {
         _parent->sendMessage(Message::eMessageWarning, "", string("Unknown OCIO colorspace \"") + colorspace + "\"");
     }
-    str->setValue(fallbackColorspaceName(config));
+    str->setValue(canonicalizeColorSpace(config, fallbackColorspaceName(config))); // (as a menu edit names it)
 }
 
 void
 GenericOCIO::fillEmptyColorspaces(double time)
 {
-    if (!_newColorspace.name) {
-        return;
-    }
     const OCIO::ConstConfigRcPtr config = mainConfig(); // (may be NULL)
     SettingColorspaces setting(this);
     for (int i = 0; i < 2; ++i) {
         Side& side = _sides[i];
-        if (!side.str || strHasExpression(side)) {
+        if (!side.str || side.newColorspace.empty() || strHasExpression(side)) {
             continue;
         }
         string colorspace;
         side.str->getValueAtTime(time, colorspace);
         if (colorspace.empty()) {
-            side.str->setValue(newColorspaceName(config, _newColorspace));
+            side.str->setValue(newColorspaceName(config, side.newColorspace, side.newColorspaceFallback));
         }
     }
 }
@@ -1605,7 +1625,7 @@ GenericOCIO::changedParam(const InstanceChangedArgs& args,
                 // if the colorspace is not a valid one, reset it to the default one (first, canonicalize it)
                 fixColorspaceAtTime(*side, args.time, FixColorspace::canonicalize | FixColorspace::fallback | FixColorspace::warn);
             } else {
-                // (a reset by a plug-in or a script: an empty param gets _newColorspace whatever the reason, #720)
+                // (a reset by a plug-in or a script: an empty param gets its new colorspace whatever the reason, #720)
                 fillEmptyColorspaces(args.time);
             }
             colorspaceCheck(*side, args.time);
@@ -1620,10 +1640,11 @@ GenericOCIO::changedParam(const InstanceChangedArgs& args,
 
 #ifdef OFX_IO_USING_OCIO
 void
-GenericOCIO::getInputColorspaceDefault(string& v) const
+GenericOCIO::getNewInputColorspace(string& v) const
 {
     assert(_inputSpace);
-    _inputSpace->getDefault(v);
+    const Side& side = _sides[0];
+    v = side.newColorspace.empty() ? string() : newColorspaceName(mainConfig(), side.newColorspace, side.newColorspaceFallback);
 }
 
 void
@@ -1639,13 +1660,6 @@ GenericOCIO::getInputColorspaceAtTime(double time,
 {
     assert(_inputSpace);
     _inputSpace->getValueAtTime(time, v);
-}
-
-void
-GenericOCIO::getOutputColorspaceDefault(string& v) const
-{
-    assert(_outputSpace);
-    _outputSpace->getDefault(v);
 }
 
 void
@@ -1979,14 +1993,34 @@ colorspaceHint(const char* base,
 }
 #endif
 
+#ifdef OFX_IO_USING_OCIO
+// the secret param, not saved, whose declared default records the new colorspace of a reader or a writer
+// (OCIONewColorspace)
+static void
+defineNewColorspaceParam(ImageEffectDescriptor& desc,
+                         PageParamDescriptor* page,
+                         const char* name,
+                         const char* newColorspace)
+{
+    StringParamDescriptor* param = desc.defineStringParam(name);
+    param->setDefault(newColorspace);
+    param->setIsSecretAndDisabled(true); // always secret
+    param->setIsPersistent(false);
+    param->setEvaluateOnChange(false);
+    param->setAnimates(false);
+    if (page) {
+        page->addChild(*param);
+    }
+}
+#endif
+
 void
 GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
                                     ContextEnum /*context*/,
                                     PageParamDescriptor* page,
-                                    const char* inputSpaceNameDefault,
+                                    OCIONewColorspace newColorspace,
                                     const char* inputSpaceLabel,
-                                    OCIOColorspaceMenu menu,
-                                    OCIONewColorspace newColorspace)
+                                    OCIOColorspaceMenu menu)
 {
 #ifdef OFX_IO_USING_OCIO
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
@@ -2002,11 +2036,8 @@ GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
         } catch (OCIO::Exception& e) {
         }
     }
-    string inputSpaceName, outputSpaceName;
-    if (config && inputSpaceNameDefault) {
-        inputSpaceName = canonicalizeColorSpace(config, colorSpaceName(config, inputSpaceNameDefault));
-    }
-    const string inputMenuDefault = config ? menuDefault(config, inputSpaceName, newColorspace) : string();
+    assert(!newColorspace.inParam || !newColorspace.fallback); // (the param records only the name)
+    const string inputMenuDefault = (config && newColorspace.name) ? menuDefault(config, newColorspace.name, newColorspace.fallback) : string();
 
     ////////// OCIO config file
     {
@@ -2040,13 +2071,13 @@ GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamInputSpace);
         param->setLabelAndHint(inputSpaceLabel, colorspaceHint(kOCIOParamInputSpaceHint, menu));
         param->setAnimates(false); // (#544, see removeSavedKeys())
-        if (config && inputSpaceNameDefault) {
-            param->setDefault(inputSpaceName);
-        }
-        // (else no default: the instance fills it, OCIONewColorspace; without a config, the constructor disables it)
+        // (no default: the instance fills it, OCIONewColorspace; without a config, the constructor disables it)
         if (page) {
             page->addChild(*param);
         }
+    }
+    if (newColorspace.name && newColorspace.inParam) {
+        defineNewColorspaceParam(desc, page, kOCIOParamInputSpaceNew, newColorspace.name);
     }
 
 #ifdef OFX_OCIO_CHOICE
@@ -2077,10 +2108,9 @@ void
 GenericOCIO::describeInContextOutput(ImageEffectDescriptor& desc,
                                      ContextEnum /*context*/,
                                      PageParamDescriptor* page,
-                                     const char* outputSpaceNameDefault,
+                                     OCIONewColorspace newColorspace,
                                      const char* outputSpaceLabel,
-                                     OCIOColorspaceMenu menu,
-                                     OCIONewColorspace newColorspace)
+                                     OCIOColorspaceMenu menu)
 {
 #ifdef OFX_IO_USING_OCIO
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
@@ -2096,24 +2126,21 @@ GenericOCIO::describeInContextOutput(ImageEffectDescriptor& desc,
         } catch (OCIO::Exception& e) {
         }
     }
-    string outputSpaceName;
-    if (config && outputSpaceNameDefault) {
-        outputSpaceName = canonicalizeColorSpace(config, colorSpaceName(config, outputSpaceNameDefault));
-    }
-    const string outputMenuDefault = config ? menuDefault(config, outputSpaceName, newColorspace) : string();
+    assert(!newColorspace.inParam || !newColorspace.fallback); // (the param records only the name)
+    const string outputMenuDefault = (config && newColorspace.name) ? menuDefault(config, newColorspace.name, newColorspace.fallback) : string();
 
     ///////////Output Color-space
     {
         StringParamDescriptor* param = desc.defineStringParam(kOCIOParamOutputSpace);
         param->setLabelAndHint(outputSpaceLabel, colorspaceHint(kOCIOParamOutputSpaceHint, menu));
         param->setAnimates(false); // (#544, see removeSavedKeys())
-        if (config && outputSpaceNameDefault) {
-            param->setDefault(outputSpaceName);
-        }
-        // (else no default: the instance fills it, OCIONewColorspace; without a config, the constructor disables it)
+        // (no default: the instance fills it, OCIONewColorspace; without a config, the constructor disables it)
         if (page) {
             page->addChild(*param);
         }
+    }
+    if (newColorspace.name && newColorspace.inParam) {
+        defineNewColorspaceParam(desc, page, kOCIOParamOutputSpaceNew, newColorspace.name);
     }
 
 #ifdef OFX_OCIO_CHOICE
