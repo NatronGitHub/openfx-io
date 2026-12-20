@@ -2941,8 +2941,8 @@ GenericWriterDescribeInContextBegin(ImageEffectDescriptor& desc,
                                     bool supportsRGB,
                                     bool supportsXY,
                                     bool supportsAlpha,
-                                    const char* inputSpaceNameDefault,
-                                    const char* outputSpaceNameDefault,
+                                    const char* newInputSpace,
+                                    const char* newOutputSpace,
                                     bool supportsDisplayWindow)
 {
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
@@ -3193,8 +3193,8 @@ GenericWriterDescribeInContextBegin(ImageEffectDescriptor& desc,
 
 #ifdef OFX_IO_USING_OCIO
     // insert OCIO parameters
-    GenericOCIO::describeInContextInput(desc, context, page, inputSpaceNameDefault);
-    GenericOCIO::describeInContextOutput(desc, context, page, outputSpaceNameDefault, kParamOutputSpaceLabel);
+    GenericOCIO::describeInContextInput(desc, context, page, OCIONewColorspace { newInputSpace, false, /*inParam=*/true });
+    GenericOCIO::describeInContextOutput(desc, context, page, OCIONewColorspace { newOutputSpace, false, /*inParam=*/true }, kParamOutputSpaceLabel);
     {
         BooleanParamDescriptor* param = desc.defineBooleanParam(kParamOutputSpaceSet);
         param->setEvaluateOnChange(false);

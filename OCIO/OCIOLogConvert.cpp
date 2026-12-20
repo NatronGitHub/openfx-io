@@ -63,7 +63,6 @@ static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first ma
 #define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
 static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
 
-#define kSupportsTiles 1
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
 #define kRenderThreadSafety eRenderFullySafe
@@ -87,9 +86,8 @@ private:
     /* override is identity */
     virtual bool isIdentity(const IsIdentityArguments& args, Clip*& identityClip, double& identityTime, int& view, std::string& plane) OVERRIDE FINAL;
 
-    /* override changedParam */
-    virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
-
+    // (OCIOPluginBase::changedParam())
+    virtual void changedOCIOParam(const InstanceChangedArgs& args, const string& paramName, ChangedParamMessages& messages) OVERRIDE FINAL;
 
     // override the rod call
     // virtual bool getRegionOfDefinition(const RegionOfDefinitionArguments &args, OfxRectD &rod) OVERRIDE FINAL;
@@ -140,10 +138,6 @@ OCIOLogConvertPlugin::OCIOLogConvertPlugin(OfxImageEffectHandle handle,
     assert(_ocioConfigFile);
     _mode = fetchChoiceParam(kParamOperation);
     assert(_mode);
-
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    setSupportsOpenGLAndTileInfo();
-#endif
 
     loadConfig(0.);
 }
@@ -231,12 +225,10 @@ OCIOLogConvertPlugin::isIdentity(const IsIdentityArguments& args,
 }
 
 void
-OCIOLogConvertPlugin::changedParam(const InstanceChangedArgs& args,
-                                   const string& paramName)
+OCIOLogConvertPlugin::changedOCIOParam(const InstanceChangedArgs& args,
+                                       const string& paramName,
+                                       ChangedParamMessages& /*messages*/)
 {
-    // clears the persistent message, and sets the config error again at the end (#728)
-    const ChangedParamMessages messages(*this);
-    changedPremultParam(args, paramName); // (#457)
     if (paramName == kOCIOParamConfigFile) {
         loadConfig(args.time); // re-load the new OCIO config
         if (!_config.get() && (args.reason == eChangeUserEdit)) {
@@ -289,12 +281,8 @@ OCIOLogConvertPlugin::changedParam(const InstanceChangedArgs& args,
             }
         }
         sendMessage(Message::eMessageMessage, "", msg);
-#ifdef OFX_SUPPORTS_OPENGLRENDER
-    } else if (paramEffectsOpenGLAndTileSupport(paramName)) {
-        setSupportsOpenGLAndTileInfoAtTime(args.time);
-#endif
     }
-} // OCIOLogConvertPlugin::changedParam
+} // OCIOLogConvertPlugin::changedOCIOParam
 
 mDeclarePluginFactoryVersioned(OCIOLogConvertPluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
@@ -317,7 +305,7 @@ OCIOLogConvertPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
     // add supported pixel depths
     desc.addSupportedBitDepth(eBitDepthFloat);
 
-    desc.setSupportsTiles(kSupportsTiles);
+    desc.setSupportsTiles(kOCIOPluginSupportsTiles);
     desc.setSupportsMultiResolution(kSupportsMultiResolution);
     desc.setRenderThreadSafety(kRenderThreadSafety);
 }
@@ -328,30 +316,7 @@ void
 OCIOLogConvertPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
                                                              ContextEnum context)
 {
-    // Source clip only in the filter context
-    // create the mandated source clip
-    ClipDescriptor* srcClip = desc.defineClip(kOfxImageEffectSimpleSourceClipName);
-
-    srcClip->addSupportedComponent(ePixelComponentRGBA);
-    srcClip->addSupportedComponent(ePixelComponentRGB);
-    srcClip->setTemporalClipAccess(false);
-    srcClip->setSupportsTiles(kSupportsTiles);
-    srcClip->setIsMask(false);
-
-    // create the mandated output clip
-    ClipDescriptor* dstClip = desc.defineClip(kOfxImageEffectOutputClipName);
-    dstClip->addSupportedComponent(ePixelComponentRGBA);
-    dstClip->addSupportedComponent(ePixelComponentRGB);
-    dstClip->setSupportsTiles(kSupportsTiles);
-
-    ClipDescriptor* maskClip = (context == eContextPaint) ? desc.defineClip("Brush") : desc.defineClip("Mask");
-    maskClip->addSupportedComponent(ePixelComponentAlpha);
-    maskClip->setTemporalClipAccess(false);
-    if (context != eContextPaint) {
-        maskClip->setOptional(true);
-    }
-    maskClip->setSupportsTiles(kSupportsTiles);
-    maskClip->setIsMask(true);
+    OCIOPluginBase::describeInContextClips(desc, context, /*maskMix=*/true);
 
     char* file = std::getenv("OCIO");
     AutoSetAndRestoreThreadLocale locale;
@@ -416,13 +381,7 @@ OCIOLogConvertPluginFactory<majorVersion>::describeInContext(ImageEffectDescript
         }
     }
 
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    OCIOPluginBase::defineEnableGPUParam(desc, page);
-#endif
-
-    ofxsPremultDescribeParams(desc, page);
-    OCIOPluginBase::definePremultSetParam(desc, page);
-    ofxsMaskMixDescribeParams(desc, page);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true);
 
 #ifdef OFX_SUPPORTS_OPENGLRENDER
     desc.setSupportsOpenGLRender(true);

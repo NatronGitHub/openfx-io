@@ -822,6 +822,7 @@ const ChoiceMayRender kChoiceMayRender[] = {
     { "", "ocioInputSpaceIndex", "the colorspace menu mirrors its string param, which the render uses" },
     { "", "ocioOutputSpaceIndex", "the colorspace menu mirrors its string param, which the render uses" },
     { "", "frameRange", "the writer's time domain: falls back to the time line" },
+    { "fr.inria.openfx.OCIOLookTransform", "lookChoice", "the Look menu mirrors its string param, which the render uses" },
     { "", "frameMode", "the reader's Starting Time or Time Offset param, which the render uses, is shown" },
     { "fr.inria.openfx.ReadOIIO", "rawOutputColor", "a fixed menu that applies only to raw files: its default" },
     { "fr.inria.openfx.ReadOIIO", "rawUseCameraMatrix", "a fixed menu that applies only to raw files: its default" },

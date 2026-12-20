@@ -1272,7 +1272,7 @@ ReadOIIOPlugin::getPersistentWarning(const string& filename,
         spec = subimages[0];
     }
     string defaultColorspace;
-    _ocio->getInputColorspaceDefault(defaultColorspace);
+    _ocio->getNewInputColorspace(defaultColorspace);
     const ColorspaceGuess guess = guessColorspace(filename, spec, defaultColorspace);
     if (guess.unconverted.empty()) {
         return string();

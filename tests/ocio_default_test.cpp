@@ -30,15 +30,26 @@
  *   builtin: OCIO's built-in ocio://cg-config-v2.2.0_aces-v1.3_ocio-v2.4 (OpenColorIO 2.4 and later, else exit
  *     status 77, a ctest skip), without the role reference: scene_linear
  *
- * Usage: ocio_default_test <a | b | c1 | c2 | builtin> [--not-natron]
+ *   d: scene_linear and a role default, no role reference: scene_linear (version 1: reference, whose menu's default
+ *     entry is then the role default, Raw, as for an unknown name, not the first colorspace); and OCIOLookTransform's
+ *     Look (testLook())
+ *
+ * The readers and writers (ReadPFM, WritePFM: their colorspaces of a new instance, scene_linear, are recorded in secret
+ * params; no declared default either, so that the colorspaces are always saved; as before, no fallback), and with
+ * mode a, the node's own OCIO config file (c1.ocio): the default entry of a colorspace menu comes from it, not from
+ * $OCIO (#783).
+ *
+ * Usage: ocio_default_test <a | b | c1 | c2 | d | builtin> [--not-natron]
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
 
 #include <OpenColorIO/OpenColorIO.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace OCIO = OCIO_NAMESPACE;
@@ -56,9 +67,19 @@ const char* const kOutputSpaceChoice = "ocioOutputSpaceIndex";
 const char* const kDisplay = "display";
 const char* const kView = "view";
 
+const char* const kInputSpaceNew = "ocioInputSpaceNew";
+const char* const kOutputSpaceNew = "ocioOutputSpaceNew";
+const char* const kConfigFile = "ocioConfigFile";
+const char* const kLook = "look";
+const char* const kLookChoice = "lookChoice";
+const char* const kSingleLook = "singleLook";
+const char* const kLookAppend = "append";
+
 const char* const kColorSpace = "fr.inria.openfx.OCIOColorSpace";
 const char* const kLookTransform = "fr.inria.openfx.OCIOLookTransform";
 const char* const kDisplayPlugin = "fr.inria.openfx.OCIODisplay";
+const char* const kReadPFM = "fr.inria.openfx.ReadPFM";
+const char* const kWritePFM = "fr.inria.openfx.WritePFM";
 
 ParamRec&
 param(Effect& ctx,
@@ -84,6 +105,18 @@ declaredDefault(Effect& ctx,
     return v;
 }
 
+// an int property of the param name (e.g. the default of a choice param, which the instance may set)
+int
+intProp(Effect& ctx,
+        const char* name,
+        const char* prop)
+{
+    int v = -1;
+    pGetInt(PH(param(ctx, name).props), prop, 0, &v);
+
+    return v;
+}
+
 // an instance of major version major of a plug-in, in the filter context, with its source and output images
 struct Instance {
     OfxPlugin* p = nullptr; // (non-null: loaded, to be unloaded)
@@ -92,24 +125,27 @@ struct Instance {
     std::string what;
 
     Instance(const char* id,
-             int major)
+             int major,
+             const char* context = kOfxImageEffectContextFilter)
         : what(std::string(id + std::strlen("fr.inria.openfx.")) + " " + std::to_string(major))
     {
         OfxPlugin* plugin = findPlugin(id, major);
-        if (!plugin || (loadAndDescribe(plugin, describe, ctx, kOfxImageEffectContextFilter) != 0)) {
+        if (!plugin || (loadAndDescribe(plugin, describe, ctx, context) != 0)) {
             check(false, "%s: load and describe", what.c_str());
 
             return;
         }
         p = plugin;
         inst.delegate = &ctx;
-        setInstanceProps(inst, kW, kH, 1, kOfxImageEffectContextFilter);
-        Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
-        Clip* dst = ctx.clips[kOfxImageEffectOutputClipName];
-        src->connected = true;
-        dst->connected = true;
-        setupClipImage(src, kW, kH, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
-        setupClipImage(dst, kW, kH, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+        setInstanceProps(inst, kW, kH, 1, context);
+        for (const char* name : { kOfxImageEffectSimpleSourceClipName, kOfxImageEffectOutputClipName }) {
+            // (a reader has no source clip)
+            auto it = ctx.clips.find(name);
+            if ((it != ctx.clips.end()) && it->second) {
+                it->second->connected = true;
+                setupClipImage(it->second, kW, kH, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+            }
+        }
     }
 
     // create the instance; then the plug-in's setValue() sends kOfxActionInstanceChanged, as in Natron
@@ -209,6 +245,21 @@ colorspaceOf(const OCIO::ConstConfigRcPtr& config,
     return cs ? std::string(cs->getName()) : name;
 }
 
+// the colorspace of the default entry of a colorspace menu, whose string param gets name: that of name; if the config
+// doesn't have it (version 1's reference, or a reader's or writer's colorspace, which have no fallback), the one that
+// an unknown name gets, the config's default role, else its first colorspace (#783: before, the first colorspace)
+std::string
+menuColorspace(const OCIO::ConstConfigRcPtr& config,
+               const std::string& name)
+{
+    if (config->getColorSpace(name.c_str())) {
+        return colorspaceOf(config, name);
+    }
+    const OCIO::ConstColorSpaceRcPtr def = config->getColorSpace("default");
+
+    return def ? std::string(def->getName()) : std::string(config->getColorSpaceNameByIndex(0));
+}
+
 // the value of each param that a new instance of major version major of plug-in id gets, by name: the colorspace of
 // version 2 (or the role reference), the config's default display, and its default view: for version 2, that of the
 // display for the Input Colorspace (the viewing rules), for version 1, the display's own
@@ -257,10 +308,9 @@ testNewInstance(const char* id,
         check(in.value(name) == expected(name), "%s: a new instance's %s (also that of a project that didn't save it) is %s (got %s)",
               in.what.c_str(), name, expected(name).c_str(), in.value(name).c_str());
     }
-    if (major < 2) {
-        return;
+    if (major >= 2) {
+        check(in.renders(), "%s: a new instance renders", in.what.c_str());
     }
-    check(in.renders(), "%s: a new instance renders", in.what.c_str());
     for (const char* reason : { kOfxChangeUserEdited, kOfxChangePluginEdited }) {
         for (const char* name : params) {
             in.reset(name, reason);
@@ -272,8 +322,8 @@ testNewInstance(const char* id,
         // (the user resets the menu, which shows the colorspace in a Natron-like host and in the other hosts, whose
         // menu is that of $OCIO: the menu's entry is a colorspace's name, which the string param gets canonicalized)
         in.resetChoice(menuOf(name));
-        check(colorspaceOf(config, in.value(name)) == colorspaceOf(config, expected(name)), "%s: the menu of %s reset to its default is %s (got %s)",
-              in.what.c_str(), name, colorspaceOf(config, expected(name)).c_str(), in.value(name).c_str());
+        check(colorspaceOf(config, in.value(name)) == menuColorspace(config, expected(name)), "%s: the menu of %s reset to its default is %s (got %s)",
+              in.what.c_str(), name, menuColorspace(config, expected(name)).c_str(), in.value(name).c_str());
     }
 }
 
@@ -302,6 +352,248 @@ testSaved(const char* id,
     }
 }
 
+// A reader or a writer (ReadPFM, WritePFM, #783): its colorspace params have no declared default either; the
+// colorspaces of a new instance (both scene_linear, a role, here) are recorded in secret params that are not saved; a
+// new instance gets them in its config, as the declared default that they replace (also without the role: no
+// fallback, as before), a reset gets them again, a reset of a menu gives the colorspace of menuColorspace(), and saved
+// colorspaces stay.
+void
+testReaderWriter(const char* id,
+                 const char* context,
+                 const OCIO::ConstConfigRcPtr& config)
+{
+    const std::string expected = "scene_linear";
+    {
+        Instance in(id, 1, context);
+        if (!in.p) {
+            return;
+        }
+        for (const char* name : { kInputSpace, kOutputSpace }) {
+            check(declaredDefault(in.ctx, name).empty(), "%s: %s has no default (got \"%s\")", in.what.c_str(), name, declaredDefault(in.ctx, name).c_str());
+        }
+        for (const char* name : { kInputSpaceNew, kOutputSpaceNew }) {
+            check(declaredDefault(in.ctx, name) == expected, "%s: %s records %s (got \"%s\")", in.what.c_str(), name, expected.c_str(), declaredDefault(in.ctx, name).c_str());
+            check(intProp(in.ctx, name, kOfxParamPropPersistant) == 0, "%s: %s is not saved", in.what.c_str(), name);
+            check(intProp(in.ctx, name, kOfxParamPropSecret) == 1, "%s: %s is secret", in.what.c_str(), name);
+        }
+        if (!in.create()) {
+            return;
+        }
+        for (const char* name : { kInputSpace, kOutputSpace }) {
+            check(in.value(name) == expected, "%s: a new instance's %s (also that of a project that didn't save it) is %s (got %s)", in.what.c_str(), name,
+                  expected.c_str(), in.value(name).c_str());
+            for (const char* reason : { kOfxChangeUserEdited, kOfxChangePluginEdited }) {
+                in.reset(name, reason);
+                check(in.value(name) == expected, "%s: %s reset to its default (%s) is %s (got %s)", in.what.c_str(), name, reason, expected.c_str(),
+                      in.value(name).c_str());
+            }
+            in.resetChoice(menuOf(name));
+            check(colorspaceOf(config, in.value(name)) == menuColorspace(config, expected), "%s: the menu of %s reset to its default is %s (got %s)",
+                  in.what.c_str(), name, menuColorspace(config, expected).c_str(), in.value(name).c_str());
+        }
+    }
+    {
+        Instance in(id, 1, context);
+        for (const char* name : { kInputSpace, kOutputSpace }) {
+            setOverrideString(&in.ctx, name, "Raw");
+        }
+        if (!in.create()) {
+            return;
+        }
+        for (const char* name : { kInputSpace, kOutputSpace }) {
+            check(in.value(name) == "Raw", "%s: a saved %s stays, Raw (got %s)", in.what.c_str(), name, in.value(name).c_str());
+        }
+    }
+}
+
+// The node's own OCIO Config File (#783): the default entry of a colorspace menu is the colorspace of a new instance
+// in that config (before, in the config of $OCIO), in a Natron-like host, which rebuilds the menus. With $OCIO a.ocio
+// and the config file c1.ocio, which has no scene_linear: OCIOColorSpace 2 gets c1's default role, "default" (Raw),
+// under the name that a menu edit gives it.
+void
+testNodeConfig(const std::string& nodeConfig)
+{
+    Instance in(kColorSpace, 2);
+    if (!in.p) {
+        return;
+    }
+    setOverrideString(&in.ctx, kConfigFile, nodeConfig);
+    if (!in.create()) {
+        return;
+    }
+    OCIO::ConstConfigRcPtr config;
+    try {
+        config = OCIO::Config::CreateFromFile(nodeConfig.c_str());
+    } catch (const OCIO::Exception& e) {
+        check(false, "the config %s: %s", nodeConfig.c_str(), e.what());
+
+        return;
+    }
+    const int raw = config->getIndexForColorSpace("Raw");
+    for (const char* name : colorspaceParams(kColorSpace)) {
+        check(in.value(name) == "default", "%s with its own config: %s is default (got %s)", in.what.c_str(), name, in.value(name).c_str());
+        check(intProp(in.ctx, menuOf(name), kOfxParamPropDefault) == raw, "%s with its own config: the default entry of the menu of %s is Raw, %d (got %d)",
+              in.what.c_str(), name, raw, intProp(in.ctx, menuOf(name), kOfxParamPropDefault));
+        setOverrideString(&in.ctx, name, "First");
+        check(ok(instanceChanged(in.p, in.inst, name, kOfxChangeUserEdited)), "%s: set %s", in.what.c_str(), name);
+        in.resetChoice(menuOf(name));
+        check(in.value(name) == "default", "%s with its own config: the menu of %s reset to its default is default (got %s)", in.what.c_str(), name,
+              in.value(name).c_str());
+    }
+}
+
+// the red value of the output of an instance that renders a source of 1
+float
+renderedRed(Instance& in)
+{
+    Clip* src = in.ctx.clips[kOfxImageEffectSimpleSourceClipName];
+    Clip* dst = in.ctx.clips[kOfxImageEffectOutputClipName];
+    for (size_t i = 0; i + sizeof(float) <= src->buffer.size(); i += sizeof(float)) {
+        const float one = 1.f;
+        std::memcpy(src->buffer.data() + i, &one, sizeof(float));
+    }
+    if (!in.renders()) {
+        return -1.f;
+    }
+    float r = -1.f;
+    std::memcpy(&r, dst->buffer.data(), sizeof(float));
+
+    return r;
+}
+
+// OCIOLookTransform's Look (#783, with d.ocio, whose looks are Half and Same): a string param without a declared
+// default, which a new instance fills with the first look, so that it is always saved; its menu is saved only by
+// version 1 (by index, as Natron 2.5.0 did): a version 1 project without the string param gets the look of its index.
+// A reset of the string param gives the first look again, the menu sets it, a saved look stays, and the render applies
+// it. Single Look's default no longer depends on $OCIO (checked).
+void
+testLook()
+{
+    for (int major : { 2, 1 }) {
+        {
+            Instance in(kLookTransform, major);
+            if (!in.p) {
+                return;
+            }
+            check(declaredDefault(in.ctx, kLook).empty(), "%s: %s has no default", in.what.c_str(), kLook);
+            check(intProp(in.ctx, kLookChoice, kOfxParamPropPersistant) == ((major < 2) ? 1 : 0), "%s: %s is saved only by version 1", in.what.c_str(),
+                  kLookChoice);
+            check(intProp(in.ctx, kSingleLook, kOfxParamPropDefault) == 1, "%s: %s defaults to checked", in.what.c_str(), kSingleLook);
+            if (!in.create()) {
+                return;
+            }
+            check(in.value(kLook) == "Half", "%s: a new instance's look is the first one, Half (got %s)", in.what.c_str(), in.value(kLook).c_str());
+            if (major >= 2) {
+                const float r = renderedRed(in);
+                check(std::fabs(r - 0.5f) < 1e-5f, "%s: renders Half (0.5, got %g)", in.what.c_str(), r);
+            }
+            setOverrideInt(&in.ctx, kLookChoice, 1);
+            check(ok(instanceChanged(in.p, in.inst, kLookChoice, kOfxChangeUserEdited)), "%s: choose a look", in.what.c_str());
+            check(in.value(kLook) == "Same", "%s: the menu sets the look, Same (got %s)", in.what.c_str(), in.value(kLook).c_str());
+            if (major >= 2) {
+                const float r = renderedRed(in);
+                check(std::fabs(r - 1.f) < 1e-5f, "%s: renders Same (1, got %g)", in.what.c_str(), r);
+            }
+            for (const char* reason : { kOfxChangeUserEdited, kOfxChangePluginEdited }) {
+                in.reset(kLook, reason);
+                check(in.value(kLook) == "Half", "%s: the look reset to its default (%s) is Half (got %s)", in.what.c_str(), reason, in.value(kLook).c_str());
+            }
+        }
+        {
+            // a saved look stays, and the menu shows it
+            Instance in(kLookTransform, major);
+            setOverrideString(&in.ctx, kLook, "Same");
+            if (!in.create()) {
+                return;
+            }
+            check(in.value(kLook) == "Same", "%s: a saved look stays, Same (got %s)", in.what.c_str(), in.value(kLook).c_str());
+            const ParamRec& r = param(in.ctx, kLookChoice);
+            check(r.hasOv && !r.ov.i.empty() && (r.ov.i[0] == 1), "%s: the menu shows the saved look", in.what.c_str());
+        }
+    }
+    {
+        // a version 1 project saved by Natron 2.5.0: no Look string param, the menu's index
+        Instance in(kLookTransform, 1);
+        setOverrideInt(&in.ctx, kLookChoice, 1);
+        if (!in.create()) {
+            return;
+        }
+        check(in.value(kLook) == "Same", "%s: a 2.5.0 project's look is that of its saved index, Same (got %s)", in.what.c_str(), in.value(kLook).c_str());
+    }
+    {
+        // a version 1 project whose menu has an expression (restored after the instance is created, as Natron does;
+        // Natron reports it as keys): the render follows the menu's index at time, as version 1 did
+        Instance in(kLookTransform, 1);
+        setOverrideInt(&in.ctx, kLookChoice, 0);
+        for (const char* name : { kInputSpace, kOutputSpace }) {
+            setOverrideString(&in.ctx, name, "SceneLin"); // (version 1's new reference: d.ocio has no such role)
+        }
+        if (!in.create()) {
+            return;
+        }
+        ParamRec& menu = param(in.ctx, kLookChoice);
+        menu.numKeys = 2;
+        menu.numberAtTime = [](double) { return 1.; };
+        const float r = renderedRed(in);
+        check(std::fabs(r - 1.f) < 1e-5f, "%s: a menu with an expression renders the look of its index, Same (1, got %g; error \"%s\")", in.what.c_str(), r,
+              persistentError().c_str());
+    }
+    {
+        // a version 1 project whose saved index is past the config's looks: the render fails, as version 1 did
+        Instance in(kLookTransform, 1);
+        setOverrideInt(&in.ctx, kLookChoice, 5);
+        if (!in.create()) {
+            return;
+        }
+        check(!in.renders(), "%s: a saved index past the looks fails the render", in.what.c_str());
+        check(persistentError().find("No OCIO look is selected") != std::string::npos, "%s: the error of an empty look (\"%s\")", in.what.c_str(),
+              persistentError().c_str());
+    }
+}
+
+// In Natron, an instance created with a config file that doesn't load has the Look menu, Append and Single Look
+// hidden; once a config file that loads is set, they are shown.
+void
+testLookConfigLoads(const std::string& config)
+{
+    Instance in(kLookTransform, 2);
+    if (!in.p) {
+        return;
+    }
+    setOverrideString(&in.ctx, kConfigFile, config + ".nosuch");
+    if (!in.create()) {
+        return;
+    }
+    auto secret = [&](const char* name) { return intProp(in.ctx, name, kOfxParamPropSecret) == 1; };
+    check(secret(kLookChoice) && secret(kLookAppend) && secret(kSingleLook), "%s: without a config, the menu, Append and Single Look are hidden",
+          in.what.c_str());
+    setOverrideString(&in.ctx, kConfigFile, config);
+    check(ok(instanceChanged(in.p, in.inst, kConfigFile, kOfxChangeUserEdited)), "%s: set a config file that loads", in.what.c_str());
+    check(!secret(kLookChoice) && !secret(kLookAppend) && !secret(kSingleLook), "%s: with a config that loads, the menu, Append and Single Look are shown",
+          in.what.c_str());
+    check(in.value(kLook) == "Half", "%s: the look of the config that loads is its first one, Half (got %s)", in.what.c_str(), in.value(kLook).c_str());
+}
+
+// In a host that is not Natron, whose Look menu keeps the looks of $OCIO: with another config file, the menu, Append
+// and Single Look are hidden (and Single Look checked); back to the config of $OCIO, they are shown again.
+void
+testLookNotNatron(const std::string& otherConfig)
+{
+    Instance in(kLookTransform, 2);
+    if (!in.p || !in.create()) {
+        return;
+    }
+    auto secret = [&](const char* name) { return intProp(in.ctx, name, kOfxParamPropSecret) == 1; };
+    setOverrideString(&in.ctx, kConfigFile, otherConfig);
+    check(ok(instanceChanged(in.p, in.inst, kConfigFile, kOfxChangeUserEdited)), "%s: set another config file", in.what.c_str());
+    check(secret(kLookChoice) && secret(kLookAppend) && secret(kSingleLook), "%s: with another config file, the menu, Append and Single Look are hidden",
+          in.what.c_str());
+    setOverrideString(&in.ctx, kConfigFile, std::getenv("OCIO"));
+    check(ok(instanceChanged(in.p, in.inst, kConfigFile, kOfxChangeUserEdited)), "%s: back to the config of $OCIO", in.what.c_str());
+    check(!secret(kLookChoice) && !secret(kLookAppend) && !secret(kSingleLook), "%s: back to the config of $OCIO, the menu, Append and Single Look are shown",
+          in.what.c_str());
+}
+
 } // namespace
 
 int
@@ -310,10 +602,10 @@ main(int argc,
 {
     const std::string mode = (argc >= 2) ? argv[1] : "";
     const bool notNatron = (argc == 3) && (std::string(argv[2]) == "--not-natron");
-    const char* colorspace = (mode == "c1") ? "Raw" : ((mode == "c2") ? "First" : "scene_linear");
-    if (!((mode == "a") || (mode == "b") || (mode == "c1") || (mode == "c2") || (mode == "builtin")) || ((argc == 3) && !notNatron) || (argc > 3)
-        || !std::getenv("OCIO")) {
-        std::printf("FAIL: usage: ocio_default_test <a | b | c1 | c2 | builtin> [--not-natron], with $OCIO set (see tests/CMakeLists.txt)\n");
+    const char* colorspace = (mode == "c1") ? "default" : ((mode == "c2") ? "First" : "scene_linear");
+    if (!((mode == "a") || (mode == "b") || (mode == "c1") || (mode == "c2") || (mode == "d") || (mode == "builtin")) || ((argc == 3) && !notNatron)
+        || (argc > 3) || !std::getenv("OCIO")) {
+        std::printf("FAIL: usage: ocio_default_test <a | b | c1 | c2 | d | builtin> [--not-natron], with $OCIO set (see tests/CMakeLists.txt)\n");
 
         return 1;
     }
@@ -344,6 +636,23 @@ main(int argc,
         for (int major : { 2, 1 }) {
             testNewInstance(id, major, colorspace, config);
             testSaved(id, major, config);
+        }
+    }
+    testReaderWriter(kReadPFM, kOfxImageEffectContextReader, config);
+    testReaderWriter(kWritePFM, kOfxImageEffectContextWriter, config);
+    if ((mode == "a") && !notNatron) {
+        // (c1.ocio, next to a.ocio)
+        const std::string ocio = std::getenv("OCIO");
+        testNodeConfig(ocio.substr(0, ocio.size() - std::strlen("a.ocio")) + "c1.ocio");
+    }
+    if (mode == "d") {
+        if (notNatron) {
+            // (c1.ocio, next to d.ocio)
+            const std::string ocio = std::getenv("OCIO");
+            testLookNotNatron(ocio.substr(0, ocio.size() - std::strlen("d.ocio")) + "c1.ocio");
+        } else {
+            testLook();
+            testLookConfigLoads(std::getenv("OCIO"));
         }
     }
 

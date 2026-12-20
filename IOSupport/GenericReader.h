@@ -774,7 +774,10 @@ void GenericReaderDescribe(OFX::ImageEffectDescriptor& desc,
                            bool supportsTiles, bool multiPlanar);
 
 OFX::PageParamDescriptor* GenericReaderDescribeInContextBegin(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, bool isVideoStreamPlugin, bool supportsRGBA, bool supportsRGB, bool supportsXY, bool supportsAlpha, bool supportsTiles, bool addSeparatorAfterLastParameter);
-void GenericReaderDescribeInContextEnd(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* inputSpaceNameDefault, const char* outputSpaceNameDefault);
+// newInputSpace and newOutputSpace: the colorspaces of a new instance (a role, a colorspace, or a usual name such as
+// rec709 or sRGB), resolved in its config; the colorspace params have no declared default, so that they are always
+// saved (OCIONewColorspace in GenericOCIO.h)
+void GenericReaderDescribeInContextEnd(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* newInputSpace, const char* newOutputSpace);
 
 #define mDeclareReaderPluginFactory(CLASS, UNLOADFUNCDEF, ISVIDEOSTREAM)                                 \
     class CLASS                                                                                          \

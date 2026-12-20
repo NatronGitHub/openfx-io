@@ -92,7 +92,6 @@ static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first ma
 #define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
 static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
 
-#define kSupportsTiles 1
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
 #define kRenderThreadSafety eRenderFullySafe
@@ -235,8 +234,8 @@ public:
     /* override is identity */
     virtual bool isIdentity(const IsIdentityArguments& args, Clip*& identityClip, double& identityTime, int& view, std::string& plane) OVERRIDE FINAL;
 
-    /* override changedParam */
-    virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
+    // (OCIOPluginBase::changedParam())
+    virtual void changedOCIOParam(const InstanceChangedArgs& args, const string& paramName, ChangedParamMessages& messages) OVERRIDE FINAL;
     void exportCDL(double time, const string& exportName);
 
     // The error of the CDL file, which a param change must not clear (#755): ChangedParamMessages sets it at the end
@@ -366,10 +365,6 @@ OCIOCDLTransformPlugin::OCIOCDLTransformPlugin(OfxImageEffectHandle handle,
     _cccid = fetchStringParam(kParamCCCID);
     _export = fetchStringParam(kParamExport);
     assert(_slope && _offset && _power && _saturation && _direction && _readFromFile && _file && _version && _cccid && _export);
-
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    setSupportsOpenGLAndTileInfo();
-#endif
 
     // Only the enabled state of the params is set here: the constructor neither reads the CDL file nor sets a param.
     // - It must never fail because of the file: on kOfxStatFailed from kOfxActionCreateInstance, "the host should
@@ -518,7 +513,7 @@ OCIOCDLTransformPlugin::isIdentity(const IsIdentityArguments& args,
         try {
             // (the processor is cached: render() then uses the same one)
             if (processorForGrade(*result.grade, directioni)->isNoOp()) {
-                identityClip = _srcClip;
+                identityClip = srcClip();
 
                 return true;
             }
@@ -661,13 +656,10 @@ OCIOCDLTransformPlugin::exportCDL(double time,
 } // OCIOCDLTransformPlugin::exportCDL
 
 void
-OCIOCDLTransformPlugin::changedParam(const InstanceChangedArgs& args,
-                                     const string& paramName)
+OCIOCDLTransformPlugin::changedOCIOParam(const InstanceChangedArgs& args,
+                                         const string& paramName,
+                                         ChangedParamMessages& messages)
 {
-    // clears the persistent message, and sets the config error again at the end (#728)
-    ChangedParamMessages messages(*this);
-    changedPremultParam(args, paramName); // (#457)
-
     if ((paramName == kParamReadFromFile) || (paramName == kParamFile) || (paramName == kParamCCCID) || (paramName == kParamReload)) {
         if (paramName == kParamReload) {
             OCIO::ClearAllCaches();
@@ -700,12 +692,8 @@ OCIOCDLTransformPlugin::changedParam(const InstanceChangedArgs& args,
         // stop rendering), and the param is always reset to its default (empty: exportCDL() refuses to export, see #302)
         exportCDL(args.time, exportName);
         _export->setValue(string());
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    } else if (paramEffectsOpenGLAndTileSupport(paramName)) {
-        setSupportsOpenGLAndTileInfoAtTime(args.time);
-#endif
     }
-} // OCIOCDLTransformPlugin::changedParam
+} // OCIOCDLTransformPlugin::changedOCIOParam
 
 mDeclarePluginFactoryVersioned(OCIOCDLTransformPluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
@@ -729,7 +717,7 @@ OCIOCDLTransformPluginFactory<majorVersion>::describe(ImageEffectDescriptor& des
     // add supported pixel depths
     desc.addSupportedBitDepth(eBitDepthFloat);
 
-    desc.setSupportsTiles(kSupportsTiles);
+    desc.setSupportsTiles(kOCIOPluginSupportsTiles);
     desc.setSupportsMultiResolution(kSupportsMultiResolution);
     desc.setRenderThreadSafety(kRenderThreadSafety);
 
@@ -745,29 +733,7 @@ OCIOCDLTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescri
                                                                ContextEnum context)
 {
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
-    // Source clip only in the filter context
-    // create the mandated source clip
-    ClipDescriptor* srcClip = desc.defineClip(kOfxImageEffectSimpleSourceClipName);
-    srcClip->addSupportedComponent(ePixelComponentRGBA);
-    srcClip->addSupportedComponent(ePixelComponentRGB);
-    srcClip->setTemporalClipAccess(false);
-    srcClip->setSupportsTiles(kSupportsTiles);
-    srcClip->setIsMask(false);
-
-    // create the mandated output clip
-    ClipDescriptor* dstClip = desc.defineClip(kOfxImageEffectOutputClipName);
-    dstClip->addSupportedComponent(ePixelComponentRGBA);
-    dstClip->addSupportedComponent(ePixelComponentRGB);
-    dstClip->setSupportsTiles(kSupportsTiles);
-
-    ClipDescriptor* maskClip = (context == eContextPaint) ? desc.defineClip("Brush") : desc.defineClip("Mask");
-    maskClip->addSupportedComponent(ePixelComponentAlpha);
-    maskClip->setTemporalClipAccess(false);
-    if (context != eContextPaint) {
-        maskClip->setOptional(true);
-    }
-    maskClip->setSupportsTiles(kSupportsTiles);
-    maskClip->setIsMask(true);
+    OCIOPluginBase::describeInContextClips(desc, context, /*maskMix=*/true);
 
     // make some pages and to things in
     PageParamDescriptor* page = desc.definePageParam("Controls");
@@ -889,13 +855,7 @@ OCIOCDLTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescri
         }
     }
 
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    OCIOPluginBase::defineEnableGPUParam(desc, page);
-#endif
-
-    ofxsPremultDescribeParams(desc, page);
-    OCIOPluginBase::definePremultSetParam(desc, page);
-    ofxsMaskMixDescribeParams(desc, page);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true);
 } // OCIOCDLTransformPluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */

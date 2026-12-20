@@ -622,15 +622,18 @@ if(TARGET io_tests_ofx)
 
   # test-ocio-gl-render-glctx: the OCIO plug-ins' OpenGL render (GenericOCIOOpenGL.cpp, glsl.cpp) compared with their
   # CPU render, in the offscreen OpenGL context (_io_glctx: macOS, and Linux with OpenGL::EGL), with OCIOCDLTransform
-  # (versions 1 and 2) and OCIOFileTransform (a 1D and a 3D LUT) (#753)
+  # (versions 1 and 2), OCIOFileTransform (a 1D and a 3D LUT) (#753) and OCIONamedTransform (#789)
   if(_io_glctx)
     io_test_program(ocio_gl_render_test OFX SOURCES ${T}/ocio_gl_render_test.cpp ${T}/offscreen_gl_context.cpp
-                    ${S}/OCIO/OCIOFileTransform.cpp ${_io_ocio_cdl_srcs} DEFINITIONS ${_io_gl_defs} ${_io_glctx_defs}
+                    ${S}/OCIO/OCIOFileTransform.cpp ${S}/OCIO/OCIONamedTransform.cpp ${_io_ocio_cdl_srcs}
+                    DEFINITIONS ${_io_gl_defs} ${_io_glctx_defs}
                     INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs} ${_io_glctx_libs})
-    io_test(test-ocio-gl-render-glctx ENV "${_io_ocio_env}" OFX14_GL=1 COMMAND ocio_gl_render_test)
+    io_test(test-ocio-gl-render-glctx ENV "${_io_ocio_env}" OFX14_GL=1
+            COMMAND ocio_gl_render_test "${T}/ocio_nt/ntA.ocio")
   endif()
 
-  # test-ocio-filetransform: OCIOFileTransform's CCC Id param, with AddressSanitizer
+  # test-ocio-filetransform: OCIOFileTransform's CCC Id param, and an empty File (the identity, RGBA and RGB), with
+  # AddressSanitizer
   set(_io_srcs ${_io_ocio_cdl_srcs})
   list(REMOVE_ITEM _io_srcs ${S}/OCIO/OCIOCDLTransform.cpp)
   io_test_program(ocio_filetransform_test OFX SOURCES ${T}/ocio_filetransform_test.cpp ${S}/OCIO/OCIOFileTransform.cpp
@@ -685,14 +688,18 @@ if(TARGET io_tests_ofx)
   # host, else the config's default role, else its first colorspace (-a: scene_linear and reference differ, -b: no
   # reference, -c1: no scene_linear, -c2: no scene_linear, reference or default, -builtin: OCIO's built-in cg config,
   # OpenColorIO 2.4 and later, else skipped, exit status 77); version 1 keeps reference; no declared default (always
-  # saved); -b-not-natron: in a host that is not Natron
+  # saved); -b-not-natron: in a host that is not Natron; also (#783) the readers and writers (ReadPFM, WritePFM), the
+  # node's own config file (-a), version 1's menu default and OCIOLookTransform's Look (-d: no reference, two looks;
+  # -d-not-natron: its params with the node's own config file in a host that is not Natron)
   io_test_program(ocio_default_test OFX SOURCES ${T}/ocio_default_test.cpp ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp
-                  ${S}/OCIO/OCIOLookTransform.cpp ${_io_ocio_v2_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs}
+                  ${S}/OCIO/OCIOLookTransform.cpp ${S}/PFM/ReadPFM.cpp ${S}/PFM/WritePFM.cpp ${S}/IOSupport/GenericWriter.cpp
+                  ${_io_reader_srcs} ${_io_ocio_v2_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs}
                   LIBS ${_io_gl_libs})
-  foreach(_m a b c1 c2)
+  foreach(_m a b c1 c2 d)
     io_test(test-ocio-default-${_m} ENV "OCIO=${T}/ocio_default/${_m}.ocio" COMMAND ocio_default_test ${_m})
   endforeach()
   io_test(test-ocio-default-b-not-natron ENV "OCIO=${T}/ocio_default/b.ocio" COMMAND ocio_default_test b --not-natron)
+  io_test(test-ocio-default-d-not-natron ENV "OCIO=${T}/ocio_default/d.ocio" COMMAND ocio_default_test d --not-natron)
   io_test(test-ocio-default-builtin ENV "OCIO=ocio://cg-config-v2.2.0_aces-v1.3_ocio-v2.4" COMMAND ocio_default_test builtin)
   set_tests_properties(test-ocio-default-builtin PROPERTIES SKIP_RETURN_CODE 77)
 

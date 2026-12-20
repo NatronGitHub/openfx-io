@@ -20,9 +20,12 @@
  *     must be rebuilt), and version 2 with the image and the render window off the origin (the host's projection is
  *     the render window's, as in Natron, and the plug-in draws at the source's bounds);
  *   - OCIOFileTransform version 2 with a 1D LUT (.spi1d) and with a 3D LUT (.spi3d), which the shader reads from
- *     textures (OCIO's LUT textures, after the source's).
+ *     textures (OCIO's LUT textures, after the source's);
+ *   - OCIONamedTransform (the shader that keeps the source's alpha), with the named transform "both" of
+ *     tests/ocio_nt/ntA.ocio (a matrix), given as its OCIO config file.
  *
- * Usage: ocio_gl_render_test   ($OCIO and OFX14_GL=1, see tests/CMakeLists.txt; macOS, and Linux with EGL)
+ * Usage: ocio_gl_render_test <tests/ocio_nt/ntA.ocio>   ($OCIO and OFX14_GL=1, see tests/CMakeLists.txt; macOS, and
+ * Linux with EGL)
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
@@ -52,6 +55,7 @@ namespace {
 
 const char* const kCDLIdentifier = "fr.inria.openfx.OCIOCDLTransform";
 const char* const kFileTransformIdentifier = "fr.inria.openfx.OCIOFileTransform";
+const char* const kNamedTransformIdentifier = "fr.inria.openfx.OCIONamedTransform";
 
 constexpr int kW = 16;
 constexpr int kH = 8;
@@ -486,8 +490,14 @@ checkVersionsDiffer(const std::vector<float>& v2, const std::vector<float>& v1)
 } // namespace
 
 int
-main(int, char**)
+main(int argc, char** argv)
 {
+    if (argc != 2) {
+        std::printf("FAIL: usage: ocio_gl_render_test <tests/ocio_nt/ntA.ocio>\n");
+
+        return 1;
+    }
+    const std::string namedTransformConfig = argv[1];
     if (!std::getenv("OCIO")) {
         std::printf("FAIL: $OCIO is not set (see tests/CMakeLists.txt)\n");
 
@@ -568,6 +578,12 @@ main(int, char**)
              [&lut1d](Effect& ctx) { setOverrideString(&ctx, "file", lut1d); }, kLutTolerance);
     testCase("OCIOFileTransform, 3D LUT", findPlugin(kFileTransformIdentifier, 2),
              [&lut3d](Effect& ctx) { setOverrideString(&ctx, "file", lut3d); }, kLutTolerance);
+    testCase("OCIONamedTransform, a matrix, alpha kept", findPlugin(kNamedTransformIdentifier, 1),
+             [&namedTransformConfig](Effect& ctx) {
+                 setOverrideString(&ctx, "ocioConfigFile", namedTransformConfig);
+                 setOverrideString(&ctx, "namedTransform", "both");
+             },
+             kLutTolerance);
 
     std::filesystem::remove_all(dirPath, ec);
     glDeleteFramebuffers(1, &gFramebuffer);

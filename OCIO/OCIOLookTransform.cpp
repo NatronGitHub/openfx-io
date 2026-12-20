@@ -75,15 +75,22 @@ static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first ma
 static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
 #define kPluginVersionMajorSceneLinear 2 // the first major version whose colorspaces default to scene_linear (ocioNewColorspaceFromMajor)
 static_assert(kPluginVersionMajorSceneLinear <= kPluginVersionMajor, "the first major version that defaults to scene_linear must exist");
+#define kPluginVersionMajorLookMenuNotSaved 2 // the first major version whose Look menu is not saved (its Look string param is)
+static_assert(kPluginVersionMajorLookMenuNotSaved <= kPluginVersionMajor, "the first major version whose Look menu is not saved must exist");
 
-#define kSupportsTiles 1
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
 #define kRenderThreadSafety eRenderFullySafe
 
+#define kParamLook "look"
+#define kParamLookLabel "Look"
+#define kParamLookHint "Look to apply (if \"Single Look\" is checked) or append to the Look Combination (when the \"Append\" button is pressed)."
+
+// the menu of the Look string param (version 1 saves it, as Natron 2.5.0 did: a project that has no Look string param
+// gets the look of its index)
 #define kParamLookChoice "lookChoice"
-#define kParamLookChoiceLabel "Look"
-#define kParamLookChoiceHint "Look to apply (if \"Single Look\" is checked) or append to the Look Combination (when the \"Append\" button is pressed)."
+#define kParamLookChoiceLabel kParamLookLabel
+#define kParamLookChoiceHint kParamLookHint
 
 #define kParamLookAppend "append"
 #define kParamLookAppendLabel "Append Look to Combination"
@@ -145,7 +152,9 @@ buildLookChoiceMenu(OCIO::ConstConfigRcPtr config,
 class OCIOLookTransformPlugin
     : public OCIOPluginBase {
 public:
-    OCIOLookTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha, OCIONewColorspace newColorspace);
+    // lookMenuSaved: the Look menu is saved (version 1)
+    OCIOLookTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha, OCIONewColorspace newColorspace,
+                            bool lookMenuSaved);
 
     virtual ~OCIOLookTransformPlugin();
 
@@ -153,9 +162,10 @@ private:
     /* override is identity */
     virtual bool isIdentity(const IsIdentityArguments& args, Clip*& identityClip, double& identityTime, int& view, std::string& plane) OVERRIDE FINAL;
 
-    /* override changedParam */
-    virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
-
+    // (OCIOPluginBase::changedParam())
+    virtual void changedOCIOParam(const InstanceChangedArgs& args, const string& paramName, ChangedParamMessages& messages) OVERRIDE FINAL;
+    // (#549: changedParam() ignores the changes while _ocio is NULL)
+    virtual bool instanceIsReady() const OVERRIDE FINAL { return (bool)_ocio; }
 
     // the host purges its caches: read the LUT files of the config again (#402)
     virtual void purgeCaches() OVERRIDE FINAL { _ocio->purgeCaches(); }
@@ -175,12 +185,22 @@ private:
     // the processor of the look at time, or NULL if it is the identity
     virtual OCIO::ConstProcessorRcPtr getProcessor(OfxTime time) OVERRIDE FINAL;
 
+    // a new instance (or a project that didn't save the look, such as one of version 1 that Natron 2.5.0 saved): the
+    // look of index of the instance's config, set by the plug-in, so that the host saves it
+    void fillEmptyLook(double time, int index);
+    // shows the menu at the look of the string param, if the menu has it, else the string param
+    void refreshLookMenu(double time);
+    // the menu's entries are the looks of the instance's config
+    bool lookMenuIsOk() const;
+
     // do not need to delete these, the ImageEffect is managing them for us
-    ChoiceParam* _lookChoice;
+    StringParam* _look; //< the saved and rendered look (#783)
+    ChoiceParam* _lookChoice; //< its menu
     PushButtonParam* _lookAppend;
     BooleanParam* _singleLook;
     StringParam* _lookCombination;
     ChoiceParam* _direction;
+    const bool _lookMenuSaved; //< version 1 (see the constructor)
 
     std::unique_ptr<GenericOCIO> _ocio;
 
@@ -202,31 +222,32 @@ private:
 OCIOLookTransformPlugin::OCIOLookTransformPlugin(OfxImageEffectHandle handle,
                                                  MaskClampEnum maskClamp,
                                                  OCIOAlphaEnum alpha,
-                                                 OCIONewColorspace newColorspace)
+                                                 OCIONewColorspace newColorspace,
+                                                 bool lookMenuSaved)
     : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha)
+    , _look(NULL)
     , _lookChoice(NULL)
     , _lookAppend(NULL)
     , _singleLook(NULL)
     , _lookCombination(NULL)
     , _direction(NULL)
+    , _lookMenuSaved(lookMenuSaved)
     , _ocio() // (set in the constructor body, #549)
 {
+    _look = fetchStringParam(kParamLook);
     _lookChoice = fetchChoiceParam(kParamLookChoice);
     _lookAppend = fetchPushButtonParam(kParamLookAppend);
     _singleLook = fetchBooleanParam(kParamSingleLook);
     _lookCombination = fetchStringParam(kParamLookCombination);
-    assert(_lookChoice && _lookAppend && _singleLook && _lookCombination);
-    GenericOCIO::removeSavedKeys(_lookChoice); // (#544)
+    assert(_look && _lookChoice && _lookAppend && _singleLook && _lookCombination);
+    GenericOCIO::removeSavedKeys(_look); // (#544)
+    GenericOCIO::removeSavedKeys(_lookChoice);
     GenericOCIO::removeSavedKeys(_lookCombination);
     _direction = fetchChoiceParam(kParamDirection);
     assert(_direction);
 
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    setSupportsOpenGLAndTileInfo();
-#endif
-
     bool singleLook = _singleLook->getValue();
-    _lookChoice->setEvaluateOnChange(singleLook);
+    _look->setEvaluateOnChange(singleLook);
     _lookCombination->setEnabled(!singleLook);
     _lookCombination->setEvaluateOnChange(!singleLook);
 
@@ -255,10 +276,65 @@ OCIOLookTransformPlugin::OCIOLookTransformPlugin(OfxImageEffectHandle handle,
             _singleLook->setIsSecretAndDisabled(true);
         }
     }
+    // (the menu's index: that of a version 1 project saved by Natron 2.5.0, else its default, the first look)
+    fillEmptyLook(0., _lookChoice->getValue());
+    refreshLookMenu(0.);
 }
 
 OCIOLookTransformPlugin::~OCIOLookTransformPlugin()
 {
+}
+
+bool
+OCIOLookTransformPlugin::lookMenuIsOk() const
+{
+    // (Natron rebuilds the menu from the instance's config; another host keeps that of $OCIO, the default config file)
+    return _ocio->getConfig() && (gHostIsNatron || _ocio->configIsDefault());
+}
+
+void
+OCIOLookTransformPlugin::fillEmptyLook(double time,
+                                       int index)
+{
+    AutoSetAndRestoreThreadLocale locale;
+    const OCIO::ConstConfigRcPtr config = _ocio->getConfig();
+    if (!config || GenericOCIO::stringHasExpression(_look)) {
+        return;
+    }
+    string look;
+    _look->getValueAtTime(time, look);
+    const char* name = config->getLookNameByIndex(index); // ("" out of range)
+    if (look.empty() && name && *name) {
+        _look->setValue(string(name));
+    }
+}
+
+void
+OCIOLookTransformPlugin::refreshLookMenu(double time)
+{
+    int index = -1;
+    if (lookMenuIsOk()) {
+        AutoSetAndRestoreThreadLocale locale;
+        const OCIO::ConstConfigRcPtr config = _ocio->getConfig();
+        string look;
+        _look->getValueAtTime(time, look);
+        for (int i = 0; i < config->getNumLooks(); ++i) {
+            if (look == config->getLookNameByIndex(i)) {
+                index = i;
+                break;
+            }
+        }
+    }
+    // (only if it differs: to avoid an infinite loop on hosts that report the plug-in's edits as user edits)
+    if ((index >= 0) && (_lookChoice->getValueAtTime(time) != index)) {
+        _lookChoice->setValue(index);
+    }
+    // the menu if it shows the look, else the string param (no config, a menu of another config, a look that is not
+    // in the config)
+    _look->setIsSecretAndDisabled(index >= 0);
+    if (lookMenuIsOk()) {
+        _lookChoice->setIsSecretAndDisabled(index < 0);
+    }
 }
 
 OCIO::ConstProcessorRcPtr
@@ -280,15 +356,25 @@ OCIOLookTransformPlugin::getProcessor(OfxTime time)
     string inputSpace;
     _ocio->getInputColorspaceAtTime(time, inputSpace);
     string look;
-    // (the render fails on a Choice value out of range, rather than apply another option)
     if (singleLook) {
-        const int lookChoice_i = _lookChoice->getValueAtTime(time);
-        checkChoiceValue(*this, *_lookChoice, lookChoice_i);
-        look = config->getLookNameByIndex(lookChoice_i);
+        if (_lookMenuSaved && (_lookChoice->getNumKeys() > 0) && !GenericOCIO::stringHasExpression(_look)) {
+            // version 1, a menu that varies (an expression of a Natron 2.5.0 project, which Natron reports as keys,
+            // Engine/OfxParamInstance.cpp getOfxKeyFrames(); or keys that the host kept): the look of its index at
+            // time, as version 1 rendered it (a link to a menu without keys has none: the Look string set at load)
+            const char* name = config->getLookNameByIndex(_lookChoice->getValueAtTime(time)); // ("" out of range)
+            look = name ? name : "";
+        } else {
+            _look->getValueAtTime(time, look);
+        }
+        // (no look selected, or a saved index out of range: an error rather than no look, if the config has looks)
+        if (look.empty() && (config->getNumLooks() > 0)) {
+            persistentErrorAndThrow(*this, "No OCIO look is selected, or the look is not in the OCIO config.");
+        }
     } else {
         look = lookCombination;
     }
     const int directioni = _direction->getValueAtTime(time);
+    // (the render fails on a Choice value out of range, rather than apply another option)
     checkChoiceValue(*this, *_direction, directioni);
     string outputSpace;
     _ocio->getOutputColorspaceAtTime(time, outputSpace);
@@ -334,7 +420,7 @@ OCIOLookTransformPlugin::isIdentity(const IsIdentityArguments& args,
             string lookCombination;
             _lookCombination->getValueAtTime(args.time, lookCombination);
             if (lookCombination.empty()) {
-                identityClip = _srcClip;
+                identityClip = srcClip();
 
                 return true;
             }
@@ -345,20 +431,10 @@ OCIOLookTransformPlugin::isIdentity(const IsIdentityArguments& args,
 }
 
 void
-OCIOLookTransformPlugin::changedParam(const InstanceChangedArgs& args,
-                                      const string& paramName)
+OCIOLookTransformPlugin::changedOCIOParam(const InstanceChangedArgs& args,
+                                          const string& paramName,
+                                          ChangedParamMessages& /*messages*/)
 {
-    if (!_ocio) {
-        // #549: a host sent kOfxActionInstanceChanged for a setValue of the GenericOCIO constructor, during
-        // kOfxActionCreateInstance, which is beyond the spec ("kOfxActionCreateInstance has been called on the
-        // instance handle", ofxCore.h). Nothing is lost: GenericOCIO::changedParam() ignores its own setValues of the
-        // menus (SettingColorspaces)
-        return;
-    }
-
-    // clears the persistent message, and sets the config error again at the end (#728)
-    const ChangedParamMessages messages(*this);
-    changedPremultParam(args, paramName); // (#457)
     if (paramName == kParamLookAppend) {
         AutoSetAndRestoreThreadLocale locale;
         OCIO::ConstConfigRcPtr config = _ocio->getConfig();
@@ -367,10 +443,9 @@ OCIOLookTransformPlugin::changedParam(const InstanceChangedArgs& args,
             return;
         }
         string lookCombination;
-        int lookChoice;
+        string look;
         _lookCombination->getValueAtTime(args.time, lookCombination);
-        _lookChoice->getValueAtTime(args.time, lookChoice);
-        string look = config->getLookNameByIndex(lookChoice);
+        _look->getValueAtTime(args.time, look);
         if (!look.empty()) {
             if (lookCombination.empty()) {
                 lookCombination = look;
@@ -380,38 +455,67 @@ OCIOLookTransformPlugin::changedParam(const InstanceChangedArgs& args,
             }
             _lookCombination->setValue(lookCombination);
         }
+    } else if ((paramName == kParamLookChoice) && (args.reason == eChangeUserEdit)) {
+        // the user chose an entry of the menu: its look, if the menu has the instance's looks (not if the string param
+        // has an expression)
+        AutoSetAndRestoreThreadLocale locale;
+        const OCIO::ConstConfigRcPtr config = _ocio->getConfig();
+        if (lookMenuIsOk() && !GenericOCIO::stringHasExpression(_look)) {
+            const char* name = config->getLookNameByIndex(_lookChoice->getValueAtTime(args.time)); // ("" out of range)
+            string old;
+            _look->getValueAtTime(args.time, old);
+            if (name && *name && (old != name)) {
+                _look->setValue(string(name));
+            }
+        }
+        refreshLookMenu(args.time);
+    } else if (paramName == kParamLook) {
+        // (reset to its empty default: the first look, as a new instance)
+        fillEmptyLook(args.time, 0);
+        refreshLookMenu(args.time);
     } else if ((paramName == kParamSingleLook) && (args.reason == eChangeUserEdit)) {
         bool singleLook;
         _singleLook->getValueAtTime(args.time, singleLook);
-        _lookChoice->setEvaluateOnChange(singleLook);
+        _look->setEvaluateOnChange(singleLook);
         _lookCombination->setEnabled(!singleLook);
         _lookCombination->setEvaluateOnChange(!singleLook);
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    } else if (paramEffectsOpenGLAndTileSupport(paramName)) {
-        setSupportsOpenGLAndTileInfoAtTime(args.time);
-#endif
     } else {
         _ocio->changedParam(args, paramName);
     }
     // this must be done after handling by GenericOCIO (to make sure the new config is loaded)
-    if ((paramName == kOCIOParamConfigFile) && (args.reason == eChangeUserEdit)) {
-        if (!_ocio->configIsDefault()) {
-            if (gHostIsNatron) {
-                // the choice menu can only be modified in Natron
-                // Natron supports changing the entries in a choiceparam
-                // Nuke (at least up to 8.0v3) does not
-                AutoSetAndRestoreThreadLocale locale;
-                OCIO::ConstConfigRcPtr config = _ocio->getConfig();
-                buildLookChoiceMenu(config, _lookChoice);
-            } else {
-                _lookChoice->setIsSecretAndDisabled(true);
-                _lookAppend->setIsSecretAndDisabled(true);
-                _singleLook->setValue(true);
-                _singleLook->setIsSecretAndDisabled(true);
+    if ((paramName == kOCIOParamConfigFile) && (args.reason != eChangeTime)) {
+        if (gHostIsNatron) {
+            // the choice menu can only be modified in Natron
+            // Natron supports changing the entries in a choiceparam
+            // Nuke (at least up to 8.0v3) does not
+            // (also back to the default config: before, the menu kept the looks of the previous config, #783)
+            AutoSetAndRestoreThreadLocale locale;
+            OCIO::ConstConfigRcPtr config = _ocio->getConfig();
+            buildLookChoiceMenu(config, _lookChoice);
+            if (config) {
+                // (an instance created without a config has them hidden, see the constructor; refreshLookMenu() shows
+                // the menu)
+                _lookAppend->setIsSecretAndDisabled(false);
+                _singleLook->setIsSecretAndDisabled(false);
             }
+        } else if (!_ocio->configIsDefault()) {
+            // (the menu has the looks of $OCIO, not those of the node's config: only Single Look, with the string
+            // param)
+            _lookChoice->setIsSecretAndDisabled(true);
+            _lookAppend->setIsSecretAndDisabled(true);
+            _singleLook->setValue(true);
+            _singleLook->setIsSecretAndDisabled(true);
+        } else if (_ocio->getConfig()) {
+            // back to the default config, whose looks the menu has (refreshLookMenu() shows it): Append and Single
+            // Look again (Single Look keeps its value, which the user may uncheck)
+            _lookAppend->setIsSecretAndDisabled(false);
+            _singleLook->setIsSecretAndDisabled(false);
         }
+        // (an empty look, e.g. of an instance created without a config: the first look of the new one)
+        fillEmptyLook(args.time, 0);
+        refreshLookMenu(args.time);
     }
-} // OCIOLookTransformPlugin::changedParam
+} // OCIOLookTransformPlugin::changedOCIOParam
 
 mDeclarePluginFactoryVersioned(OCIOLookTransformPluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
@@ -434,7 +538,7 @@ OCIOLookTransformPluginFactory<majorVersion>::describe(ImageEffectDescriptor& de
     // add supported pixel depths
     desc.addSupportedBitDepth(eBitDepthFloat);
 
-    desc.setSupportsTiles(kSupportsTiles);
+    desc.setSupportsTiles(kOCIOPluginSupportsTiles);
     desc.setSupportsMultiResolution(kSupportsMultiResolution);
     desc.setRenderThreadSafety(kRenderThreadSafety);
 
@@ -449,30 +553,7 @@ void
 OCIOLookTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
                                                                 ContextEnum context)
 {
-    // Source clip only in the filter context
-    // create the mandated source clip
-    ClipDescriptor* srcClip = desc.defineClip(kOfxImageEffectSimpleSourceClipName);
-
-    srcClip->addSupportedComponent(ePixelComponentRGBA);
-    srcClip->addSupportedComponent(ePixelComponentRGB);
-    srcClip->setTemporalClipAccess(false);
-    srcClip->setSupportsTiles(kSupportsTiles);
-    srcClip->setIsMask(false);
-
-    // create the mandated output clip
-    ClipDescriptor* dstClip = desc.defineClip(kOfxImageEffectOutputClipName);
-    dstClip->addSupportedComponent(ePixelComponentRGBA);
-    dstClip->addSupportedComponent(ePixelComponentRGB);
-    dstClip->setSupportsTiles(kSupportsTiles);
-
-    ClipDescriptor* maskClip = (context == eContextPaint) ? desc.defineClip("Brush") : desc.defineClip("Mask");
-    maskClip->addSupportedComponent(ePixelComponentAlpha);
-    maskClip->setTemporalClipAccess(false);
-    if (context != eContextPaint) {
-        maskClip->setOptional(true);
-    }
-    maskClip->setSupportsTiles(kSupportsTiles);
-    maskClip->setIsMask(true);
+    OCIOPluginBase::describeInContextClips(desc, context, /*maskMix=*/true);
 
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
 
@@ -481,19 +562,27 @@ OCIOLookTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
     // insert OCIO parameters
     // (no default: the colorspaces of a new instance, ocioNewColorspaceFromMajor(), are always saved, #720)
     const OCIONewColorspace newColorspace = ocioNewColorspaceFromMajor(majorVersion, kPluginVersionMajorSceneLinear);
-    GenericOCIO::describeInContextInput(desc, context, page, NULL, kOCIOParamInputSpaceLabel, OCIOColorspaceMenu::colorspaces, newColorspace);
+    GenericOCIO::describeInContextInput(desc, context, page, newColorspace);
     AutoSetAndRestoreThreadLocale locale;
     OCIO::ConstConfigRcPtr config = OCIO::GetCurrentConfig();
     {
         BooleanParamDescriptor* param = desc.defineBooleanParam(kParamSingleLook);
         param->setLabel(kParamSingleLookLabel);
         param->setHint(kParamSingleLookHint);
-        if (config) {
-            param->setDefault(true);
-        } else {
-            param->setDefault(false);
-            // param->setEnabled(false); // done in constructor
+        // (not a default that depends on whether $OCIO has a config, #783: without one, the constructor disables it)
+        param->setDefault(true);
+        if (page) {
+            page->addChild(*param);
         }
+    }
+    {
+        StringParamDescriptor* param = desc.defineStringParam(kParamLook);
+        param->setLabel(kParamLookLabel);
+        param->setHint(kParamLookHint);
+        // no default (empty): a new instance gets the first look of its config from the plug-in (fillEmptyLook()), so
+        // that the name, which depends on the config, is always saved: a host saves a param only if it differs from
+        // its default (#783)
+        param->setAnimates(false); // (a look of the config, like the colorspaces, #544)
         if (page) {
             page->addChild(*param);
         }
@@ -508,6 +597,9 @@ OCIOLookTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
             // param->setEnabled(false); // done in constructor
         }
         param->setAnimates(false); // (a look of the config, like the colorspaces, #544)
+        param->setEvaluateOnChange(false); // evaluate only when the StringParam is changed
+        // (version 1: saved by index, as Natron 2.5.0 did, for its projects, which have no Look string param)
+        param->setIsPersistent(majorVersion < kPluginVersionMajorLookMenuNotSaved);
         if (page) {
             page->addChild(*param);
         }
@@ -543,7 +635,7 @@ OCIOLookTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
             page->addChild(*param);
         }
     }
-    GenericOCIO::describeInContextOutput(desc, context, page, NULL, kOCIOParamOutputSpaceLabel, OCIOColorspaceMenu::colorspaces, newColorspace);
+    GenericOCIO::describeInContextOutput(desc, context, page, newColorspace);
     GenericOCIO::describeInContextContext(desc, context, page);
     {
         PushButtonParamDescriptor* param = desc.definePushButtonParam(kOCIOHelpLooksButton);
@@ -554,13 +646,7 @@ OCIOLookTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
         }
     }
 
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    OCIOPluginBase::defineEnableGPUParam(desc, page);
-#endif
-
-    ofxsPremultDescribeParams(desc, page);
-    OCIOPluginBase::definePremultSetParam(desc, page);
-    ofxsMaskMixDescribeParams(desc, page);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true);
 } // OCIOLookTransformPluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */
@@ -571,7 +657,8 @@ OCIOLookTransformPluginFactory<majorVersion>::createInstance(OfxImageEffectHandl
 {
     return new OCIOLookTransformPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
                                        ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept),
-                                       ocioNewColorspaceFromMajor(this->getMajorVersion(), kPluginVersionMajorSceneLinear));
+                                       ocioNewColorspaceFromMajor(this->getMajorVersion(), kPluginVersionMajorSceneLinear),
+                                       this->getMajorVersion() < kPluginVersionMajorLookMenuNotSaved);
 }
 
 static OCIOLookTransformPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);
