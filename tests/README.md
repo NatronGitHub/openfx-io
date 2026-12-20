@@ -34,7 +34,8 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
 * `IO_TESTS_SANITIZERS` (OFF): also `test-ofx14-scan-asan` (and `-full`), `test-exr-tsan`, `test-exr-ubsan`,
   `test-exr-multiplanar-tsan`, `test-exr-multiplanar-ubsan`, `test-writer-input-connect-ubsan-debug`, `test-oiio-layer-menu-tsan`, `test-oiio-threads-tsan`,
   `test-ocio-processor-cache-tsan` (and `-renders-tsan`), `test-exr-tsan-debug`, `test-reader-hooks-tsan-debug`,
-  `test-readffmpeg-views-concurrent-tsan`, `test-writeffmpeg-codec-edit-during-begin-tsan`, and on Linux
+  `test-readffmpeg-views-concurrent-tsan`, `test-writeffmpeg-codec-edit-during-begin-tsan`, `test-seexpr-ubsan` (with
+  SeExpr), and on Linux
   `test-ffmpeg-leaks-asan` (it needs a compiler with
   `-fsanitize=address,thread,undefined`, and does nothing on MS Windows, where MinGW has no sanitizer runtime):
   `ctest --test-dir build -R '[-](a|t|ub)san([-]|$)'` (`[-]`: a value of `-R` can't start with `-`).
@@ -205,6 +206,7 @@ test-ofx14-scan-asan # the same, built with AddressSanitizer
 test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow and enum checks (#456)
 test-ofx14-choices # every Choice param of every plug-in out of its range (-1, its number of options, INT_MAX), with ASan and UBSan's enum check: no crash; the render fails with an error where the option selects what is rendered or written (WritePNG's Bit Depth crashed, #299)
 test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, SeGrain 1's output unchanged (#653), SeGrain 2's PAR and size 0 (#777); SeNoise 2's X Rotate, Y Rotate and sample position as NoiseOFX's, SeNoise 1's kept (#731); SeNoise's Reset Center at a scale near DBL_MAX (#714); SeNoise's noise 0 where its coordinates would overflow SeExpr's lattice index (#779)
+test-seexpr-ubsan # the same, built with UBSan (IO_TESTS_SANITIZERS; libSeExpr's own conversions only with a libSeExpr built with UBSan)
 test-time-domain # the time domain of SeExpr, SeExprSimple, SeNoise and RunScript (all non-mask inputs optional): the union of the connected non-mask inputs in the general context (an infinite start or end stays infinite), not trapped without inputs or in the other contexts (Natron#3010)
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
@@ -2201,9 +2203,12 @@ with the SeExpr of the CMake build), in the Filter context:
   irregularities 0, 0.3 and 1, Black, Minimum and Correlation, is the output of the code before #653
   (`seexpr_test_segrain_v1.inc`, printed by `SEEXPR_TEST_PRINT_SEGRAIN_V1=1 seexpr_test`), within 4 ulp.
 
-It also passes when built with `-O3 -ffast-math` and with `-fsanitize=undefined,float-cast-overflow`. That checks
-the plug-ins and the test, not the conversions inside libSeExpr (its noise, FBM and Voronoi), which only a libSeExpr
-built with the same flags would check.
+It also passes when built with `-O3 -ffast-math`. `test-seexpr-ubsan` (with `IO_TESTS_SANITIZERS`) runs it built with
+`-fsanitize=undefined -fsanitize=float-cast-overflow -fno-sanitize-recover=all`, stopping at the first error. That
+instruments the plug-ins and the test only: the conversions inside libSeExpr (the lattice indices of its noise, fbm,
+cellnoise and voronoi) are checked only with a libSeExpr built with UBSan too, as CI's `linux-sanitizers` job builds it
+(`SEEXPR_CXX_FLAGS_RELEASE` in `.github/workflows/ci.yml`). The out-of-range checks of the test catch a regression of
+SeNoise's and SeGrain's range checks without UBSan.
 
 ### 1m. `test-time-domain` — the time domain of the plug-ins whose non-mask inputs are all optional (Natron#3010)
 
@@ -3055,7 +3060,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ofx_actions_test.cpp`      | In-process OFX host + action-dispatch integration test (all plugins). |
 | `ofx_test_host.h`           | Minimal in-process OFX host (suites, param values, image clips) and test helpers (`check()`, `instanceChanged()`...) shared by the test programs that link the plug-ins; its property and param suite calls lock the host's data (reads shared, writes exclusive), so that render threads may read params while the main thread sets them. |
 | `ofx_render_test.cpp`       | Full WriteFFmpeg encode -> ReadFFmpeg decode round-trip through the plugins, and the tests of WriteOIIO, WritePFM, ReadPFM, WritePNG and GenericWriter (with a test writer). |
-| `seexpr_test.cpp`           | SeExpr's frames needed, `cpixel()` domain and parameter variables at the render time, SeNoise and SeGrain with degenerate params, SeGrain 2's noise transform and alpha mask, SeGrain 1's unchanged output (`test-seexpr`); `seexpr_test_pre176.inc`: the frames needed before #176 for the review corpus; `seexpr_test_segrain_v1.inc`: SeGrain 1's output before #653. |
+| `seexpr_test.cpp`           | SeExpr's frames needed, `cpixel()` domain and parameter variables at the render time, SeNoise and SeGrain with degenerate params, SeGrain 2's noise transform and alpha mask, SeGrain 1's unchanged output (`test-seexpr`, `test-seexpr-ubsan`); `seexpr_test_pre176.inc`: the frames needed before #176 for the review corpus; `seexpr_test_segrain_v1.inc`: SeGrain 1's output before #653. |
 | `time_domain_test.cpp`      | The time domain of SeExpr, SeExprSimple, SeNoise and RunScript, whose non-mask inputs are all optional, in the general context and the others (`test-time-domain`, Natron#3010). |
 | `reader_hooks_test.cpp`     | GenericReader's `isOutputFrameVarying()`, `getRenderTime()`, `refreshFrameBounds()`, `clipToFile()` and `getFrameBoundsAndMipmapLevel()` hooks, on test readers. |
 | `sequence_parsing_utf8_test.cpp` | SequenceParsing on UTF-8 file names, the cases that SequenceParsing's own test (built as `sequence_parsing_test`) doesn't cover: 3-byte characters, `%v` of an empty view name, `%V` (`test-sequence-parsing`). With UBSan except on MS Windows, for SequenceParsing's arithmetic: UBSan can't detect #357. |

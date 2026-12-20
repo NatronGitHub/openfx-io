@@ -459,9 +459,11 @@ jobs:
     # The sanitizer variants of the tests (IO_TESTS_SANITIZERS: ThreadSanitizer, AddressSanitizer and UBSan builds of
     # the test programs, e.g. the race tests of #319 and #250), which no other job runs (#399). A job of its own, run
     # when the "linux" job runs and in parallel with it, so that the required jobs don't wait for it, and nothing waits
-    # for it (macos needs linux and windows only). It builds the plug-ins and the tests (without SeExpr, which no
-    # sanitizer test uses: no SeExpr build) and runs only the sanitizer tests (not all of them: see below). Ubuntu
-    # runners are not the scarce ones (macOS and Windows are).
+    # for it (macos needs linux and windows only). It builds the plug-ins and the tests, with a SeExpr 2.11 built with
+    # UBSan (SEEXPR_CXX_FLAGS_RELEASE), so that test-seexpr-ubsan also checks the conversions inside libSeExpr (its
+    # noise, fbm, cellnoise and voronoi lattice indices), which a sanitizer flag on the plug-ins can't instrument, and
+    # runs only the sanitizer tests (not all of them: see below). Ubuntu runners are not the scarce ones (macOS and
+    # Windows are).
     name: Linux sanitizers (Ubuntu 26.04)
     # (as linux: no CI for draft pull requests, nor for those labelled ci:skip)
     # It needs changes (full: false for a pull request labelled ci:skip, or a pull request or merge group that changes
@@ -478,6 +480,11 @@ jobs:
       # sanitizer
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 1G
+      # the compile and link flags of libSeExpr (all of them in its cache key): GCC's default for its Release build type
+      # (-O3 -DNDEBUG), -g for UBSan's stack traces, and the UBSan flags of test-seexpr-ubsan (tests/CMakeLists.txt),
+      # stopping at the first error, in the test that reaches it. No comma: actions/cache rejects a key that has one
+      # (repeated -fsanitize= flags add up).
+      SEEXPR_CXX_FLAGS_RELEASE: -O3 -DNDEBUG -g -fsanitize=undefined -fsanitize=float-cast-overflow -fno-sanitize-recover=all
     defaults:
       run:
         shell: bash -eo pipefail {0}
@@ -492,8 +499,9 @@ jobs:
           # ffmpeg: test-readffmpeg-views-concurrent-tsan makes its clip with the ffmpeg CLI, and test-ffmpeg-leaks-asan
           # (tests/run_ffmpeg_leak_test.sh) reads clips that it makes; openimageio-tools: the
           # imported targets of OpenImageIO's CMake package (OpenImageIO::iconvert...) need its programs;
-          # fonts-freefont-ttf: OIIOText's default font (test-ofx14-scan-asan renders it), as in the "linux" job
-          sudo apt-get install -y cmake ninja-build libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
+          # fonts-freefont-ttf: OIIOText's default font (test-ofx14-scan-asan renders it), as in the "linux" job;
+          # bison, flex: SeExpr's parser
+          sudo apt-get install -y cmake ninja-build bison flex libopencolorio-dev libopenimageio-dev openimageio-tools libfmt-dev libopenexr-dev libimath-dev \
             libgl-dev libegl-dev liblcms2-dev libraw-dev libpng-dev libavcodec-dev libavformat-dev libavutil-dev \
             libswscale-dev libexpat1-dev ffmpeg fonts-freefont-ttf ccache
       - name: Restore the compiler cache (ccache)
@@ -504,12 +512,26 @@ jobs:
           path: .ccache
           key: ccache-linux-sanitizers-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           restore-keys: ccache-linux-sanitizers-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache SeExpr (UBSan)
+        id: cache-seexpr
+        uses: actions/cache@v6.1.0
+        with:
+          path: SeExprBuild
+          key: seexpr-2.11-ubuntu-26.04-LinuxSDK-ubsan-${{ hashFiles('.github/workflows/seexpr211_build.sh') }}-${{ env.NATRON_SEEXPR_COMMIT }}-${{ env.NATRON_SEEXPR_PATCHES }}-${{ env.SEEXPR_CXX_FLAGS_RELEASE }}
+      - name: Build SeExpr 2.11 (UBSan)
+        if: steps.cache-seexpr.outputs.cache-hit != 'true'
+        run: |
+          # as in the "linux" job, with UBSan: SeExpr's CMakeLists.txt sets CMAKE_CXX_FLAGS itself, so the flags go in
+          # those of its Release build type, and in the link of libSeExpr.so (which then needs GCC's libubsan; the
+          # driver ignores -O3, -DNDEBUG and -g there)
+          .github/workflows/seexpr211_build.sh "$GITHUB_WORKSPACE/SeExprBuild" LinuxSDK \
+            "-DCMAKE_CXX_FLAGS_RELEASE=$SEEXPR_CXX_FLAGS_RELEASE" "-DCMAKE_SHARED_LINKER_FLAGS=$SEEXPR_CXX_FLAGS_RELEASE"
       - name: Build (C++17, CMake, IO_TESTS_SANITIZERS)
         id: build
         run: |
           ccache -z
           # OFX_IO_REQUIRE_ALL: a missing library fails here, instead of silently dropping its sanitizer tests
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DOFX_IO_WITH_SEEXPR=OFF \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME="$PWD/SeExprBuild" \
             -DIO_TESTS_SANITIZERS=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build -j"$(nproc)"
           ccache -s

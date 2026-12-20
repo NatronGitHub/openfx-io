@@ -1186,13 +1186,23 @@ if(TARGET io_tests_ofx)
 
   # test-seexpr: SeExpr, SeNoise and SeGrain, with the SeExpr of this build
   if(_io_t_seexpr)
-    io_test_program(seexpr_test OFX SOURCES ${T}/seexpr_test.cpp
+    set(_io_seexpr_test_srcs ${T}/seexpr_test.cpp
       ${S}/SeExpr/SeExpr.cpp ${S}/SeExpr/SeNoise.cpp ${S}/SeExpr/SeGrain.cpp
       ${S}/SupportExt/ofxsRectangleInteract.cpp ${S}/SupportExt/ofxsTransformInteract.cpp ${S}/SupportExt/ofxsRamp.cpp
       ${S}/SupportExt/ofxsOGLTextRenderer.cpp ${S}/SupportExt/ofxsOGLFontData.cpp
-      ${S}/SupportExt/ofxsThreadSuite.cpp
+      ${S}/SupportExt/ofxsThreadSuite.cpp)
+    io_test_program(seexpr_test OFX SOURCES ${_io_seexpr_test_srcs}
       INCLUDES ${S}/openfx/Support/Plugins/include LIBS SeExpr::SeExpr OpenGL::GL)
     io_test(test-seexpr COMMAND seexpr_test)
+    if(IO_TESTS_SANITIZERS AND NOT WIN32)
+      # test-seexpr-ubsan: the same with UBSan, stopping at the first error. It instruments the plug-ins and the test;
+      # the conversions inside libSeExpr (its noise, fbm, cellnoise and voronoi lattice indices) are only checked when
+      # libSeExpr is built with UBSan too, as CI's linux-sanitizers job builds it
+      io_test_program(seexpr_test_ubsan OFX SOURCES ${_io_seexpr_test_srcs}
+        INCLUDES ${S}/openfx/Support/Plugins/include LIBS SeExpr::SeExpr OpenGL::GL
+        SANITIZE -fsanitize=undefined -fsanitize=float-cast-overflow -fno-sanitize-recover=all)
+      io_test(test-seexpr-ubsan ENV "UBSAN_OPTIONS=print_stacktrace=1 $ENV{UBSAN_OPTIONS}" COMMAND seexpr_test_ubsan)
+    endif()
     # test-time-domain: the time domain of the plug-ins whose non-mask inputs are all optional (SeExpr, SeExprSimple,
     # SeNoise, and RunScript if it is built) in the general context, and in their other contexts (Natron#3010)
     set(_io_time_domain_srcs)
