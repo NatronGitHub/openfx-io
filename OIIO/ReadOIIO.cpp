@@ -2507,6 +2507,13 @@ readFlattenedDeep(ImageEffect& effect,
     const int xe = tiled ? (int)(std::min)(tileGridEnd(spec.x, w.xend - spec.x, spec.tile_width), (std::int64_t)spec.x + spec.width) : spec.x + spec.width;
     const int blockLines = tiled ? spec.tile_height : kDeepBlockLines;
 
+    // The samples are decoded in this thread: OpenImageIO's OpenEXR reader decodes the tiles of one read in parallel
+    // into one DeepData (read_native_deep_tiles(), OpenImageIO 2.5.19.1 exrinput_c.cpp:1943-1969), whose data the
+    // first thread to reach it allocates behind a plain bool that the others test without the lock
+    // (DeepData::Impl::alloc(), deepdata.cpp:88-103; unchanged in 3.2.3 and on main). That is a data race, undefined
+    // behaviour, which may give a thread the sample offsets before they are set. Decoding a tiled deep file is slower
+    // in one thread (about 2.5x): remove this when OpenImageIO fixes alloc() (openfx-io #788).
+    img.threads(1);
     DeepData dd;
     vector<float> val(nc);
     struct Sample {
