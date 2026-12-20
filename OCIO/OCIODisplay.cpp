@@ -61,6 +61,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 static_assert(kPluginVersionMajorSceneLinear <= kPluginVersionMajor, "the first major version that defaults to scene_linear must exist");
 #define kPluginVersionMajorViewRules 2 // the first major version whose new View is the default view of the Input Colorspace's viewing rules
 static_assert(kPluginVersionMajorViewRules <= kPluginVersionMajor, "the first major version whose new View follows the viewing rules must exist");
+#define kPluginVersionMajorFeatures 2 // the first major version with Direction, Saturation and the Matte overlay channel view
+static_assert(kPluginVersionMajorFeatures <= kPluginVersionMajor, "the first major version with Direction, Saturation and the Matte overlay channel view must exist");
 
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
@@ -84,16 +86,35 @@ static_assert(kPluginVersionMajorViewRules <= kPluginVersionMajor, "the first ma
 #define kParamGammaLabel "Gamma"
 #define kParamGammaHint "Gamma correction applied after the display transform."
 
+// (the reference host's "saturation": "Set the amount of saturation adjustment applied before the display transform",
+// https://learn.foundry.com/nuke/content/reference_guide/color_nodes/ociodisplay.html)
+#define kParamSaturation "saturation"
+#define kParamSaturationLabel "Saturation"
+#define kParamSaturationHint "Saturation adjustment, in scene-linear, prior to the display transform: 0 gives the luma of the image (with the luma coefficients of the OCIO config), 1 leaves it as it is."
+
+// (the reference host's "invert direction": "Select invert direction to invert the transform", same page)
+#define kParamDirection "direction"
+#define kParamDirectionLabel "Direction"
+#define kParamDirectionHint "Transform direction. Inverse converts a display image back to the input colorspace: it undoes the gamma, the display transform, the saturation and the gain, in that order. The render fails if one of them can't be inverted (for example a Gain or a Saturation of 0). The channel view, which can't be undone, is then applied to the result."
+#define kParamDirectionOptionForward "Forward", "", "forward"
+#define kParamDirectionOptionInverse "Inverse", "", "inverse"
+enum DirectionEnum {
+    eDirectionForward,
+    eDirectionInverse,
+};
+
 #define kParamChannelSelector "channelSelector"
 #define kParamChannelSelectorLabel "Channel View"
 #define kParamChannelSelectorHint "Specify which channels to view (prior to the display transform)."
+#define kParamChannelSelectorHintFeatures \
+    "Specify which channels to view (prior to the display transform). Matte overlay is applied after the display transform, to the unpremultiplied colours when (Un)premult is checked. In the Inverse direction, every channel view is applied after the inverse."
 #define kParamChannelSelectorOptionRGB "RGB", "Color.", "rgb"
 #define kParamChannelSelectorOptionR "R", "Red.", "r"
 #define kParamChannelSelectorOptionG "G", "Green.", "g"
 #define kParamChannelSelectorOptionB "B", "Blue.", "b"
 #define kParamChannelSelectorOptionA "A", "Alpha.", "a"
 #define kParamChannelSelectorOptionLuminance "Luminance", "Luma", "l"
-#define kParamChannelSelectorOptionMatteOverlay "Matte overlay", "Channel overlay mode. Do RGB, and then swizzle later.", "m"
+#define kParamChannelSelectorOptionMatteOverlay "Matte overlay", "Color, tinted red where the alpha is (half the alpha's weight).", "m"
 enum ChannelSelectorEnum {
     eChannelSelectorRGB,
     eChannelSelectorR,
@@ -101,7 +122,7 @@ enum ChannelSelectorEnum {
     eChannelSelectorB,
     eChannelSelectorA,
     eChannelSelectorLuminance,
-    // eChannelSelectorMatteOverlay,
+    eChannelSelectorMatteOverlay, // (version 2: see OCIOOverlayEnum, GenericOCIO.h)
 };
 
 namespace OCIO = OCIO_NAMESPACE;
@@ -271,6 +292,12 @@ private:
 
     virtual OCIO::ConstProcessorRcPtr getProcessor(OfxTime time) OVERRIDE FINAL;
 
+    // the Matte overlay channel view
+    virtual OCIOOverlayEnum overlayAtTime(double time) OVERRIDE FINAL;
+
+    // the Channel View at time (the render fails on a value out of range, checkChoiceValue())
+    ChannelSelectorEnum channelAtTime(double time);
+
     // do not need to delete these, the ImageEffect is managing them for us
     const bool _viewRules; //< see the constructor
     StringParam* _display;
@@ -283,6 +310,8 @@ private:
     DoubleParam* _gain;
     DoubleParam* _gamma;
     ChoiceParam* _channel;
+    DoubleParam* _saturation; //< (version 2; NULL in version 1)
+    ChoiceParam* _direction; //< (version 2; NULL in version 1)
 
     std::unique_ptr<GenericOCIO> _ocio;
 
@@ -295,8 +324,10 @@ private:
         string view;
         double gain = -1.;
         double gamma = -1.;
+        double saturation = -1.;
+        bool inverse = false;
 
-        auto tie() const { return std::tie(configContext, inputSpace, channel, display, view, gain, gamma); }
+        auto tie() const { return std::tie(configContext, inputSpace, channel, display, view, gain, gamma, saturation, inverse); }
         friend bool operator==(const ProcKey& a, const ProcKey& b) { return a.tie() == b.tie(); }
     };
     OCIOProcessorCache<ProcKey> _procCache; // (render threads)
@@ -315,6 +346,8 @@ OCIODisplayPlugin::OCIODisplayPlugin(OfxImageEffectHandle handle,
     , _gain(NULL)
     , _gamma(NULL)
     , _channel(NULL)
+    , _saturation(NULL)
+    , _direction(NULL)
     , _ocio() // (set in the constructor body, #549)
 {
     _display = fetchStringParam(kParamDisplay);
@@ -324,6 +357,10 @@ OCIODisplayPlugin::OCIODisplayPlugin(OfxImageEffectHandle handle,
     _gamma = fetchDoubleParam(kParamGamma);
     _channel = fetchChoiceParam(kParamChannelSelector);
     assert(_display && _view && _gain && _gamma && _channel);
+    if (paramExists(kParamSaturation)) {
+        _saturation = fetchDoubleParam(kParamSaturation);
+        _direction = fetchChoiceParam(kParamDirection);
+    }
     // (#544; before _ocio is set, so that changedParam() ignores the changes that a host may report, #549)
     GenericOCIO::removeSavedKeys(_view);
     if (gHostIsNatron) {
@@ -508,16 +545,23 @@ OCIODisplayPlugin::getProcessor(OfxTime time)
     string inputSpace;
 
     _ocio->getInputColorspaceAtTime(time, inputSpace);
-    // (the render fails on a Choice value out of range, rather than apply another option)
-    const int channel_i = _channel->getValueAtTime(time);
-    checkChoiceValue(*this, *_channel, channel_i);
-    const ChannelSelectorEnum channel = ofxsChoiceToEnum(channel_i, eChannelSelectorLuminance).value_or(eChannelSelectorRGB);
+    // (the Matte overlay views the color: OCIOPluginBase applies it after the processor, overlayAtTime())
+    const ChannelSelectorEnum channelView = channelAtTime(time);
+    const ChannelSelectorEnum channel = (channelView == eChannelSelectorMatteOverlay) ? eChannelSelectorRGB : channelView;
     string display;
     _display->getValueAtTime(time, display);
     string view;
     _view->getValueAtTime(time, view);
     double gain = _gain->getValueAtTime(time);
     double gamma = _gamma->getValueAtTime(time);
+    const double saturation = _saturation ? _saturation->getValueAtTime(time) : 1.;
+    bool inverse = false;
+    if (_direction) {
+        // (the render fails on a Choice value out of range, rather than apply another option)
+        const int direction_i = _direction->getValueAtTime(time);
+        checkChoiceValue(*this, *_direction, direction_i);
+        inverse = (ofxsChoiceToEnum(direction_i, eDirectionInverse) == eDirectionInverse);
+    }
 
     AutoSetAndRestoreThreadLocale locale;
     const OCIO::ConstConfigRcPtr config = _ocio->getConfig();
@@ -527,7 +571,7 @@ OCIODisplayPlugin::getProcessor(OfxTime time)
 
     return processorOrFail([&] {
         const OCIO::ConstContextRcPtr context = _ocio->getLocalContext(config, time);
-        const ProcKey key { OCIOConfigContextKey(config, context), inputSpace, channel, display, view, gain, gamma };
+        const ProcKey key { OCIOConfigContextKey(config, context), inputSpace, channel, display, view, gain, gamma, saturation, inverse };
 
         return _procCache.get(key, [&]() -> OCIO::ConstProcessorRcPtr {
             auto displayViewTransform = OCIO::DisplayViewTransform::Create();
@@ -540,18 +584,35 @@ OCIODisplayPlugin::getProcessor(OfxTime time)
             auto transform = OCIO::LegacyViewingPipeline::Create();
             transform->setDisplayViewTransform(displayViewTransform);
 
-            // Specify an (optional) linear color correction
-            if (gain != 1.) {
-                double m44[16];
-                double offset4[4];
-                const double slope4d[] = { gain, gain, gain, gain };
-                OCIO::MatrixTransform::Scale(m44, offset4, slope4d);
+            // Specify an (optional) linear color correction: the gain, then the saturation (the luma of the gain's
+            // output, with the config's luma coefficients), in scene_linear (LegacyViewingPipeline's linear CC)
+            if ((gain != 1.) || (saturation != 1.)) {
+                OCIO::GroupTransformRcPtr linearCC = OCIO::GroupTransform::Create();
+                if (gain != 1.) {
+                    double m44[16];
+                    double offset4[4];
+                    const double slope4d[] = { gain, gain, gain, gain };
+                    OCIO::MatrixTransform::Scale(m44, offset4, slope4d);
 
-                OCIO::MatrixTransformRcPtr mtx = OCIO::MatrixTransform::Create();
-                mtx->setMatrix(m44);
-                mtx->setOffset(offset4);
+                    OCIO::MatrixTransformRcPtr mtx = OCIO::MatrixTransform::Create();
+                    mtx->setMatrix(m44);
+                    mtx->setOffset(offset4);
+                    linearCC->appendTransform(mtx);
+                }
+                if (saturation != 1.) {
+                    double lumacoef[3];
+                    config->getDefaultLumaCoefs(lumacoef);
+                    double m44[16];
+                    double offset4[4];
+                    OCIO::MatrixTransform::Sat(m44, offset4, saturation, lumacoef);
 
-                transform->setLinearCC(mtx);
+                    OCIO::MatrixTransformRcPtr mtx = OCIO::MatrixTransform::Create();
+                    mtx->setMatrix(m44);
+                    mtx->setOffset(offset4);
+                    linearCC->appendTransform(mtx);
+                }
+
+                transform->setLinearCC(linearCC);
             }
 
             // Specify an (optional) post-display transform.
@@ -563,7 +624,8 @@ OCIODisplayPlugin::getProcessor(OfxTime time)
                 transform->setDisplayCC(cc);
             }
 
-            // Add Channel swizzling
+            // Add Channel swizzling (inverse: after the inverse of the rest of the pipeline, below)
+            OCIO::MatrixTransformRcPtr swizzle;
             if (channel != eChannelSelectorRGB) {
                 int channelHot[4] = { 0, 0, 0, 0 };
 
@@ -573,13 +635,7 @@ OCIODisplayPlugin::getProcessor(OfxTime time)
                     channelHot[1] = 1;
                     channelHot[2] = 1;
                     break;
-                // case eChannelSelectorMatteOverlay: //  Channel overlay mode. Do rgb, and then swizzle later
-                //     channelHot[0] = 1;
-                //     channelHot[1] = 1;
-                //     channelHot[2] = 1;
-                //     channelHot[3] = 1;
-                //     break;
-                case eChannelSelectorRGB: // RGB
+                case eChannelSelectorRGB: // RGB (and Matte overlay, see above)
                     channelHot[0] = 1;
                     channelHot[1] = 1;
                     channelHot[2] = 1;
@@ -606,16 +662,47 @@ OCIODisplayPlugin::getProcessor(OfxTime time)
                 double m44[16];
                 double offset[4];
                 OCIO::MatrixTransform::View(m44, offset, channelHot, lumacoef);
-                OCIO::MatrixTransformRcPtr swizzle = OCIO::MatrixTransform::Create();
+                swizzle = OCIO::MatrixTransform::Create();
                 swizzle->setMatrix(m44);
                 swizzle->setOffset(offset);
-                transform->setChannelView(swizzle);
+                if (!inverse) {
+                    transform->setChannelView(swizzle);
+                }
             }
 
-            return transform->getProcessor(config, context);
+            if (!inverse) {
+                return transform->getProcessor(config, context);
+            }
+            // the inverse of the processor's transforms (the colorspaces of the pipeline are resolved in the context),
+            // then the channel view, which a matrix of rank 1 (one channel, the luminance) can't undo
+            OCIO::GroupTransformRcPtr inverseGroup = transform->getProcessor(config, context)->createGroupTransform();
+            inverseGroup->setDirection(OCIO::TRANSFORM_DIR_INVERSE);
+            OCIO::GroupTransformRcPtr group = OCIO::GroupTransform::Create();
+            group->appendTransform(inverseGroup);
+            if (swizzle) {
+                group->appendTransform(swizzle);
+            }
+
+            return config->getProcessor(context, group, OCIO::TRANSFORM_DIR_FORWARD);
         });
     });
 } // OCIODisplayPlugin::getProcessor
+
+ChannelSelectorEnum
+OCIODisplayPlugin::channelAtTime(double time)
+{
+    // (the render fails on a Choice value out of range, rather than apply another option)
+    const int channel_i = _channel->getValueAtTime(time);
+    checkChoiceValue(*this, *_channel, channel_i);
+
+    return ofxsChoiceToEnum(channel_i, eChannelSelectorMatteOverlay).value_or(eChannelSelectorRGB);
+}
+
+OCIOOverlayEnum
+OCIODisplayPlugin::overlayAtTime(double time)
+{
+    return (channelAtTime(time) == eChannelSelectorMatteOverlay) ? OCIOOverlayEnum::eOverlayMatte : OCIOOverlayEnum::eOverlayNone;
+}
 
 void
 OCIODisplayPlugin::changedOCIOParam(const InstanceChangedArgs& args,
@@ -823,6 +910,22 @@ OCIODisplayPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor&
         }
     }
 
+    // direction (version 2)
+    if (majorVersion >= kPluginVersionMajorFeatures) {
+        ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamDirection);
+        param->setLabel(kParamDirectionLabel);
+        param->setHint(kParamDirectionHint);
+        assert(param->getNOptions() == eDirectionForward);
+        param->appendOption(kParamDirectionOptionForward);
+        assert(param->getNOptions() == eDirectionInverse);
+        param->appendOption(kParamDirectionOptionInverse);
+        param->setDefault(eDirectionForward);
+        param->setAnimates(false);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+
     // gain
     {
         DoubleParamDescriptor* param = desc.defineDoubleParam(kParamGain);
@@ -830,6 +933,20 @@ OCIODisplayPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor&
         param->setHint(kParamGainHint);
         param->setRange(0., DBL_MAX);
         param->setDisplayRange(1. / 64., 64.);
+        param->setDefault(1.);
+        param->setAnimates(true);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+
+    // saturation (version 2)
+    if (majorVersion >= kPluginVersionMajorFeatures) {
+        DoubleParamDescriptor* param = desc.defineDoubleParam(kParamSaturation);
+        param->setLabel(kParamSaturationLabel);
+        param->setHint(kParamSaturationHint);
+        param->setRange(0., DBL_MAX);
+        param->setDisplayRange(0., 4.);
         param->setDefault(1.);
         param->setAnimates(true);
         if (page) {
@@ -855,7 +972,7 @@ OCIODisplayPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor&
     {
         ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamChannelSelector);
         param->setLabel(kParamChannelSelectorLabel);
-        param->setHint(kParamChannelSelectorHint);
+        param->setHint((majorVersion >= kPluginVersionMajorFeatures) ? kParamChannelSelectorHintFeatures : kParamChannelSelectorHint);
         assert(param->getNOptions() == eChannelSelectorRGB);
         param->appendOption(kParamChannelSelectorOptionRGB);
         assert(param->getNOptions() == eChannelSelectorR);
@@ -868,8 +985,10 @@ OCIODisplayPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor&
         param->appendOption(kParamChannelSelectorOptionA);
         assert(param->getNOptions() == eChannelSelectorLuminance);
         param->appendOption(kParamChannelSelectorOptionLuminance);
-        // assert(param->getNOptions() == eChannelSelectorMatteOverlay);
-        // param->appendOption(kParamChannelSelectorOptionMatteOverlay);
+        if (majorVersion >= kPluginVersionMajorFeatures) {
+            assert(param->getNOptions() == eChannelSelectorMatteOverlay);
+            param->appendOption(kParamChannelSelectorOptionMatteOverlay);
+        }
         param->setAnimates(false);
         if (page) {
             page->addChild(*param);

@@ -76,6 +76,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "they are not clamped.\n\n"                                                                                          \
     "The grade can be loaded from an ASC .ccc (Color Correction Collection), .cc (Color Correction) or .cdl (Color " \
     "Decision List) file."
+// (version 2)
+#define kPluginDescriptionWorkingSpace "\n\nThe Working Space param applies the grade in another colorspace."
 #define kPluginDescriptionLinks                                                                                                \
     "\n\nSee the CDLTransform of OpenColorIO (https://opencolorio.readthedocs.io/en/latest/api/transforms.html#cdltransform) " \
     "and the ASC CDL (https://en.wikipedia.org/wiki/ASC_CDL)."
@@ -91,6 +93,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 #define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
 static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
+#define kPluginVersionMajorWorkingSpace 2 // the first major version with the Working Space param
+static_assert(kPluginVersionMajorWorkingSpace <= kPluginVersionMajor, "the first major version with a working space must exist");
 
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
@@ -236,6 +240,10 @@ public:
 
     // (OCIOPluginBase::changedParam())
     virtual void changedOCIOParam(const InstanceChangedArgs& args, const string& paramName, ChangedParamMessages& messages) OVERRIDE FINAL;
+    // (#549: changedParam() ignores the changes while _ocio is NULL)
+    virtual bool instanceIsReady() const OVERRIDE FINAL { return (bool)_ocio; }
+    // the host purges its caches: the LUT files of the working space are read again (GenericOCIO::purgeCaches())
+    virtual void purgeCaches() OVERRIDE FINAL { _ocio->purgeCaches(); }
     void exportCDL(double time, const string& exportName);
 
     // The error of the CDL file, which a param change must not clear (#755): ChangedParamMessages sets it at the end
@@ -254,8 +262,9 @@ private:
     // Render-safe (no paramSetValue).
     virtual OCIO::ConstProcessorRcPtr getProcessor(OfxTime time) OVERRIDE FINAL;
 
-    // The processor of grade in direction directioni, from _procCache. Throws an OCIO::Exception on error.
-    OCIO::ConstProcessorRcPtr processorForGrade(const CDLGrade& grade, int directioni);
+    // The processor of grade in direction directioni, in the working space at time, from _procCache. Throws an
+    // OCIO::Exception on error.
+    OCIO::ConstProcessorRcPtr processorForGrade(const CDLGrade& grade, int directioni, double time);
 
     // Enable the grade params, unless they are read from the file. Sets no param value.
     void refreshKnobEnabledState(bool readFromFile);
@@ -296,6 +305,9 @@ private:
     IntParam* _version;
     StringParam* _cccid;
     StringParam* _export;
+    // the Working Space param (version 2, GenericOCIO::describeInContextWorkingSpace(); none in version 1), and the
+    // current config, in which it is (always set, once constructed)
+    std::unique_ptr<GenericOCIO> _ocio;
 
     // The last CDL file that getFileGradeAtTime() read successfully, and its grade. Failures are not cached: a file
     // that is missing for a while (e.g. at the start of a NatronRenderer batch, which has no Reload button) is read
@@ -329,11 +341,12 @@ private:
 
     // everything that the processor depends on
     struct ProcKey {
-        OCIOConfigContextKey configContext; // OCIO::GetCurrentConfig(), its current context
+        OCIOConfigContextKey configContext; // the current config of _ocio, its current context
         CDLGrade grade;
         int direction = -1;
+        string workingSpace;
 
-        auto tie() const { return std::tie(configContext, grade, direction); }
+        auto tie() const { return std::tie(configContext, grade, direction, workingSpace); }
         friend bool operator==(const ProcKey& a, const ProcKey& b) { return a.tie() == b.tie(); }
     };
     OCIOProcessorCache<ProcKey> _procCache;
@@ -353,6 +366,7 @@ OCIOCDLTransformPlugin::OCIOCDLTransformPlugin(OfxImageEffectHandle handle,
     , _version(NULL)
     , _cccid(NULL)
     , _export(NULL)
+    , _ocio()
 {
     _slope = fetchRGBParam(kParamSlope);
     _offset = fetchRGBParam(kParamOffset);
@@ -366,7 +380,8 @@ OCIOCDLTransformPlugin::OCIOCDLTransformPlugin(OfxImageEffectHandle handle,
     _export = fetchStringParam(kParamExport);
     assert(_slope && _offset && _power && _saturation && _direction && _readFromFile && _file && _version && _cccid && _export);
 
-    // Only the enabled state of the params is set here: the constructor neither reads the CDL file nor sets a param.
+    // Only the enabled state of the grade params is set here: the constructor neither reads the CDL file nor sets a
+    // grade param (only GenericOCIO's Working Space, below).
     // - It must never fail because of the file: on kOfxStatFailed from kOfxActionCreateInstance, "the host should
     //   destroy the instanace handle and not attempt to proceed further" (ofxCore.h), so Natron would drop the node
     //   when it loads a project whose CDL file is missing.
@@ -378,6 +393,10 @@ OCIOCDLTransformPlugin::OCIOCDLTransformPlugin(OfxImageEffectHandle handle,
     // So render() reads the file itself, and changedParam() loads it into the params. By design, opening the UI
     // doesn't load the file into the params either: Reload does.
     refreshKnobEnabledState(_readFromFile->getValue());
+    // (version 2: GenericOCIO's constructor gives an empty Working Space the role scene_linear, a new instance, as the
+    // colorspaces of the other OCIO plug-ins, #720.) Assigned only once constructed: a host may send instanceChanged for
+    // that change during kOfxActionCreateInstance (#549), which changedParam() ignores while _ocio is NULL.
+    _ocio.reset(new GenericOCIO(this, OCIOColorspaceMenu::colorspaces, OCIONewColorspace { OCIO::ROLE_SCENE_LINEAR }));
 }
 
 OCIOCDLTransformPlugin::~OCIOCDLTransformPlugin()
@@ -484,18 +503,21 @@ OCIOCDLTransformPlugin::getProcessor(OfxTime time)
     const int directioni = _direction->getValueAtTime(time);
     checkChoiceValue(*this, *_direction, directioni);
 
-    return processorOrFail([&] { return processorForGrade(*result.grade, directioni); });
+    return processorOrFail([&] { return processorForGrade(*result.grade, directioni, time); });
 } // OCIOCDLTransformPlugin::getProcessor
 
 OCIO::ConstProcessorRcPtr
 OCIOCDLTransformPlugin::processorForGrade(const CDLGrade& grade,
-                                          int directioni)
+                                          int directioni,
+                                          double time)
 {
     AutoSetAndRestoreThreadLocale locale;
-    const OCIO::ConstConfigRcPtr config = OCIO::GetCurrentConfig(); // (never null)
-    const ProcKey key { OCIOConfigContextKey(config), grade, directioni };
+    const OCIOWorkingSpace ws = ocioWorkingSpaceAtTime(*_ocio, time);
+    const ProcKey key { OCIOConfigContextKey(ws.config), grade, directioni, ws.name };
 
-    return _procCache.get(key, [&] { return config->getProcessor(createCDLTransform(grade, directioni)); });
+    return _procCache.get(key, [&] {
+        return ws.config->getProcessor(ocioInWorkingSpace(ws.config, ws.name, createCDLTransform(grade, directioni)));
+    });
 }
 
 bool
@@ -512,7 +534,7 @@ OCIOCDLTransformPlugin::isIdentity(const IsIdentityArguments& args,
         const int directioni = _direction->getValueAtTime(time);
         try {
             // (the processor is cached: render() then uses the same one)
-            if (processorForGrade(*result.grade, directioni)->isNoOp()) {
+            if (processorForGrade(*result.grade, directioni, time)->isNoOp()) {
                 identityClip = srcClip();
 
                 return true;
@@ -621,7 +643,14 @@ OCIOCDLTransformPlugin::exportCDL(double time,
     string xml; // the grade, as a ColorCorrection XML file
     try {
         AutoSetAndRestoreThreadLocale locale;
-        const OCIO::ConstConfigRcPtr config = OCIO::GetCurrentConfig(); // (never null)
+        const OCIOWorkingSpace ws = ocioWorkingSpaceAtTime(*_ocio, time);
+        const OCIO::ConstConfigRcPtr& config = ws.config;
+        if (!ocioWorkingSpaceIsSceneLinear(config, ws.name)) {
+            // the .cc format has no colorspace: the file would apply the grade in scene_linear
+            sendMessage(Message::eMessageError, "", "The ColorCorrection (.cc) format cannot express a working space: set Working Space to scene_linear to export this grade.");
+
+            return;
+        }
         const OCIO::CDLTransformRcPtr cc = createCDLTransform(*result.grade, 0); // forward
         // the same ColorCorrection XML (.cc) as OCIO 1's CDLTransform::getXML()
         OCIO::GroupTransformRcPtr g = OCIO::GroupTransform::Create();
@@ -662,7 +691,9 @@ OCIOCDLTransformPlugin::changedOCIOParam(const InstanceChangedArgs& args,
 {
     if ((paramName == kParamReadFromFile) || (paramName == kParamFile) || (paramName == kParamCCCID) || (paramName == kParamReload)) {
         if (paramName == kParamReload) {
-            OCIO::ClearAllCaches();
+            // OCIO's file caches, and a copy of the config, whose processor cache is empty: the LUT files of the
+            // working space are read again too
+            _ocio->purgeCaches();
             // invalidate the node cache and _cdlFileCache (before loading the file: the version change clears the
             // persistent message)
             _version->setValue(_version->getValue() + 1);
@@ -685,6 +716,8 @@ OCIOCDLTransformPlugin::changedOCIOParam(const InstanceChangedArgs& args,
                 setGradeParams(*result.grade);
             }
         }
+    } else if ((paramName == kOCIOParamInputSpace) || (paramName == kOCIOParamInputSpaceChoice)) {
+        _ocio->changedParam(args, paramName); // (the working space)
     } else if ((paramName == kParamExport) && (args.reason == eChangeUserEdit)) {
         string exportName;
         _export->getValueAtTime(args.time, exportName);
@@ -706,8 +739,8 @@ OCIOCDLTransformPluginFactory<majorVersion>::describe(ImageEffectDescriptor& des
     // basic labels
     desc.setLabel(kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
-    desc.setPluginDescription((majorVersion >= kPluginVersionMajorAlphaKept) ? kPluginDescription kOCIOPluginDescriptionAlphaKept kPluginDescriptionLinks
-                                                                             : kPluginDescription kPluginDescriptionLinks);
+    desc.setPluginDescription(string(kPluginDescription) + ((majorVersion >= kPluginVersionMajorWorkingSpace) ? kPluginDescriptionWorkingSpace : "")
+                              + ((majorVersion >= kPluginVersionMajorAlphaKept) ? kOCIOPluginDescriptionAlphaKept : "") + kPluginDescriptionLinks);
 
     // add the supported contexts
     desc.addSupportedContext(eContextGeneral);
@@ -793,6 +826,10 @@ OCIOCDLTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescri
         if (page) {
             page->addChild(*param);
         }
+    }
+    if (majorVersion >= kPluginVersionMajorWorkingSpace) {
+        // (no default: a new instance gets the role scene_linear, and the param is always saved, #720)
+        GenericOCIO::describeInContextWorkingSpace(desc, context, page, kOCIOParamWorkingSpaceLabel, kOCIOParamWorkingSpaceHint);
     }
     {
         BooleanParamDescriptor* param = desc.defineBooleanParam(kParamReadFromFile);

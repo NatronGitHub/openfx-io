@@ -51,19 +51,27 @@ NAMESPACE_OFX_IO_ENTER
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
 
 // The fragment shader. Without keepAlpha, OCIO processes the RGBA pixels; with keepAlpha, OCIO sees an alpha of 1, and
-// the output alpha is the source's.
+// the output alpha is the source's. Then the overlay (OCIOOverlayEnum, in GenericOCIO.h).
 static string
-fragShaderText(bool keepAlpha)
+fragShaderText(bool keepAlpha,
+               OCIOOverlayEnum overlay)
 {
-    return string("\n"
-                  "uniform sampler2D tex1;\n"
-                  "\n"
-                  "void main()\n"
-                  "{\n"
-                  "    vec4 col = texture2D(tex1, gl_TexCoord[0].st);\n")
-        + (keepAlpha ? "    gl_FragColor = vec4(OCIODisplay(vec4(col.rgb, 1.0)).rgb, col.a);\n"
-                     : "    gl_FragColor = OCIODisplay(col);\n")
-        + "}\n";
+    string text = string("\n"
+                         "uniform sampler2D tex1;\n"
+                         "\n"
+                         "void main()\n"
+                         "{\n"
+                         "    vec4 col = texture2D(tex1, gl_TexCoord[0].st);\n")
+        + (keepAlpha ? "    vec4 outCol = vec4(OCIODisplay(vec4(col.rgb, 1.0)).rgb, col.a);\n"
+                     : "    vec4 outCol = OCIODisplay(col);\n");
+    if (overlay == OCIOOverlayEnum::eOverlayMatte) {
+        // the same lerp form as OCIOPluginBase::applyMatteOverlay()
+        text += "    float h = 0.5 * outCol.a;\n"
+                "    outCol.rgb = outCol.rgb * (1.0 - h) + vec3(h, 0.0, 0.0);\n";
+    }
+
+    return text + "    gl_FragColor = outCol;\n"
+                  "}\n";
 }
 
 OCIOOpenGLContextData::OCIOOpenGLContextData()
@@ -85,15 +93,17 @@ void
 GenericOCIO::applyGL(const Texture* srcImg,
                      const OCIO::ConstProcessorRcPtr& processor,
                      OCIOOpenGLContextData* contextData,
-                     bool keepAlpha)
+                     bool keepAlpha,
+                     OCIOOverlayEnum overlay)
 {
     // See https://github.com/imageworks/OpenColorIO/blob/master/src/apps/ociodisplay/main.cpp
 
     // Create an OpenGL helper, this should be done only once
     OCIO::OpenGLBuilderRcPtr glBuilder;
     if (contextData) {
-        // (keepAlpha needs no key: the context data belongs to one instance, whose keepAlpha doesn't change)
-        if (contextData->processorCacheID != processor->getCacheID()) {
+        // (keepAlpha needs no key: the context data belongs to one instance, whose keepAlpha doesn't change; the overlay
+        // may change without the processor, e.g. OCIODisplay's RGB and Matte overlay channel views)
+        if ((contextData->processorCacheID != processor->getCacheID()) || (contextData->overlay != overlay)) {
             contextData->glBuilder.reset();
         }
         glBuilder = contextData->glBuilder;
@@ -119,6 +129,7 @@ GenericOCIO::applyGL(const Texture* srcImg,
         glBuilder = OCIO::OpenGLBuilder::Create(shaderDesc);
         if (contextData) {
             contextData->processorCacheID = processor->getCacheID();
+            contextData->overlay = overlay;
             contextData->glBuilder = glBuilder;
         }
 
@@ -130,7 +141,7 @@ GenericOCIO::applyGL(const Texture* srcImg,
         glBuilder->allocateAllTextures(1);
 
         // Step 5: Build the fragment shader program
-        glBuilder->buildProgram(fragShaderText(keepAlpha), false);
+        glBuilder->buildProgram(fragShaderText(keepAlpha, overlay), false);
     }
 
     glEnable(GL_TEXTURE_2D);

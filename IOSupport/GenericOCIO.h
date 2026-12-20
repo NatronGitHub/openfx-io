@@ -147,10 +147,27 @@ has(E set,
 #define kOCIOParamContextKey4 "key4"
 #define kOCIOParamContextValue4 "value4"
 
+// What the render of an OCIO plug-in does after the processor (OCIOPluginBase::overlayAtTime()): nothing, or OCIODisplay's
+// Matte overlay channel view, which tints the processed image red where its alpha is (half the alpha's weight):
+//   h = a / 2,  r' = r * (1 - h) + h,  g' = g * (1 - h),  b' = b * (1 - h),  a' = a
+// the same values, for finite inputs, as the "Channel overlay mode" of the OCIODisplay node of OpenColorIO 1.1.1's Nuke
+// plug-ins (BSD-3-Clause, the origin of the reference host's node), r' = r + (1 - r) * h, g' = g - g * h, b' = b - b * h,
+// src/nuke/OCIODisplay/OCIODisplay.cpp:442-451
+// (https://github.com/AcademySoftwareFoundation/OpenColorIO/blob/v1.1.1/src/nuke/OCIODisplay/OCIODisplay.cpp#L442-L451),
+// whose form turns an infinite colour into NaN; this lerp form keeps it infinite. In float, on the CPU (OCIOPluginBase)
+// and in the OpenGL render's shader (GenericOCIO::applyGL()). With (Un)premult checked (CPU only: the OpenGL render
+// refuses it), the overlay is applied to the unpremultiplied colours, which are then premultiplied: the tint is
+// composited on the colour of the pixel, and the output is a * (r_u * (1 - h) + h) for the unpremultiplied red r_u.
+enum class OCIOOverlayEnum {
+    eOverlayNone,
+    eOverlayMatte,
+};
+
 #if defined(OFX_IO_USING_OCIO)
 class OCIOOpenGLContextData {
 public:
     std::string processorCacheID;
+    OCIOOverlayEnum overlay = OCIOOverlayEnum::eOverlayNone; //< the overlay of the shader of glBuilder
     OCIO_NAMESPACE::OpenGLBuilderRcPtr glBuilder;
 
 public:
@@ -189,6 +206,9 @@ struct OCIONewColorspace {
 struct OCIOMenuEntries; // (GenericOCIO.cpp)
 #endif
 
+// The OCIO params of an effect (its colorspaces, its context variables) and their config: that of its OCIO Config File
+// param (describeInContextInput()), or, for an effect without it (describeInContextWorkingSpace()), the current config
+// (OCIO::GetCurrentConfig(), from $OCIO), loaded once.
 class GenericOCIO {
     friend class OCIOProcessor;
 
@@ -198,12 +218,13 @@ public:
     bool isIdentity(double time) const;
 
 #if defined(OFX_IO_USING_OCIO) && defined(OFX_SUPPORTS_OPENGLRENDER)
-    // Draws srcImg through processor. keepAlpha: the shader gives OCIO an alpha of 1, and the output alpha is the
-    // source's (as OCIOProcessor::setKeepAlpha() on the CPU); else OCIO processes the RGBA pixels.
+    // Draws srcImg through processor, then overlay. keepAlpha: the shader gives OCIO an alpha of 1, and the output alpha
+    // is the source's (as OCIOProcessor::setKeepAlpha() on the CPU); else OCIO processes the RGBA pixels.
     static void applyGL(const OFX::Texture* srcImg,
                         const OCIO_NAMESPACE::ConstProcessorRcPtr& processor,
                         OCIOOpenGLContextData* contextData,
-                        bool keepAlpha);
+                        bool keepAlpha,
+                        OCIOOverlayEnum overlay = OCIOOverlayEnum::eOverlayNone);
 #endif
 
     void apply(double time, const OfxRectI& renderWindow, const OfxPointD& renderScale, float* pixelData, const OfxRectI& bounds, OFX::PixelComponentEnum pixelComponents, int pixelComponentCount, int rowBytes);
@@ -221,6 +242,8 @@ public:
     void getNewInputColorspace(std::string& v) const;
     void getInputColorspace(std::string& v) const;
     void getInputColorspaceAtTime(double time, std::string& v) const;
+    // the effect has the input colorspace param (getInputColorspace*() assert it)
+    bool hasInputColorspace() const { return _inputSpace != NULL; }
     void getOutputColorspace(std::string& v) const;
     void getOutputColorspaceAtTime(double time, std::string& v) const;
     bool hasColorspace(const char* name) const;
@@ -303,6 +326,11 @@ public:
     // (OCIONewColorspace), and in the config of $OCIO the default entry of the menu (a reset of the menu then sets it).
     static void describeInContextInput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, OCIONewColorspace newColorspace, const char* inputSpaceLabel = kOCIOParamInputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);
     static void describeInContextOutput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, OCIONewColorspace newColorspace, const char* outputSpaceLabel = kOCIOParamOutputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);
+    // The working space of OCIOCDLTransform and OCIOFileTransform: the input colorspace params (kOCIOParamInputSpace and
+    // its menu), with label and hint, for an effect without the OCIO Config File param of describeInContextInput(),
+    // whose GenericOCIO then uses the current config (OCIO::GetCurrentConfig(), from $OCIO), and whose new instances
+    // get the role scene_linear (newColorspace is not used: OCIONewColorspace { scene_linear }).
+    static void describeInContextWorkingSpace(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* label, const char* hint);
     static void describeInContextContext(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page);
 
     // update the choice menus (and their state) from the string params, at time
@@ -421,7 +449,7 @@ private:
     const OCIOColorspaceMenu _menu; //< the entries of the colorspace menus
     bool _settingColorspaces; //< see SettingColorspaces
     std::string _ocioConfigFileName;
-    OFX::StringParam* _ocioConfigFile; //< filepath of the OCIO config file
+    OFX::StringParam* _ocioConfigFile; //< filepath of the OCIO config file (NULL: the current config)
     OFX::StringParam* _inputSpace;
     OFX::StringParam* _outputSpace;
     OFX::BooleanParam* _inverse; //< optional: swap input and output colorspaces when processing

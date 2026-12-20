@@ -9,9 +9,8 @@ same configuration and params. Its fields:
   "nd", its nuke-default configuration, or "ctx", ocio.CTX_OCIO;
 - "node" and "knobs": the reference's node class and its knobs, set in
   that order ([knob, value] pairs);
-- "ours": (the plug-in identifier, its (param, value) pairs, as
-  ocio_parity_render parses them), or None for a case that the plug-in
-  can't set up, because it lacks the feature;
+- "ours": the plug-in identifier and its (param, value) pairs, as
+  ocio_parity_render parses them;
 - "mask": the Mask input is connected to ocio.MASK (the reference's mask
   input, with its default mask channel, the mask's alpha);
 - "error": both sides must fail to render (a missing file, an unknown
@@ -25,13 +24,10 @@ same configuration and params. Its fields:
   failure;
 - "bound": {check: its twin's bound} for each known difference: the "<case>/
   <check>, bound" twin must pass with it (test_ocio_parity.py), or None for
-  a difference without a twin: a case the plug-in can't set up, or one
-  whose compared values all fail.
+  a difference without a twin, one whose compared values all fail.
 
-The checks: "rgb" (red, green and blue) and "alpha" of every case, "error"
-for the "error" cases, and "rgba" for the cases that the plug-in can't set
-up (which always fails: the plug-in that gets the feature gives the case
-its "ours" side, and then the case gets "rgb" and "alpha"). The standard
+The checks: "rgb" (red, green and blue) and "alpha" of every case, and
+"error" for the "error" cases. The standard
 tolerance, STANDARD, is relative above 1: the reference and the plug-ins
 use different OpenColorIO libraries (the reference 2.4.2, ours 2.6 here),
 whose CPU paths round differently; all the cases that match differ by less
@@ -42,17 +38,22 @@ where one side is NaN, which no tolerance bounds, or about 1e16 and the
 other 0), and "outliers" with "outlier_tolerance" (how many more values
 may pass at that looser tolerance only).
 
-The reference's features that the plug-ins lack are cases without "ours":
-OCIODisplay's invert, saturation and Matte overlay channel view, the
-working space of OCIOCDLTransform and OCIOFileTransform, and
-OCIOLookTransform's ignore errors. Their sources are the reference's
-docs, its node pages:
+The cases d_sat, d_inv, d_matte, cdl_ws, ft_ws and lt_ignore_errors are
+the reference's features that the plug-ins follow (OCIODisplay's invert,
+saturation and Matte overlay channel view, the working space of
+OCIOCDLTransform and OCIOFileTransform, and OCIOLookTransform's ignore
+errors), from the reference's docs, its node pages:
 https://learn.foundry.com/nuke/content/reference_guide/color_nodes/ociodisplay.html
 https://learn.foundry.com/nuke/content/reference_guide/color_nodes/ociocdltransform.html
 https://learn.foundry.com/nuke/content/reference_guide/color_nodes/ociofiletransform.html
 https://learn.foundry.com/nuke/content/reference_guide/color_nodes/ociolooktransform.html
 (Matte overlay, which the OCIODisplay page doesn't list: its
-channel_selector knob, which the reference script sets and reads back).
+channel_selector knob, which the reference script sets and reads back;
+the plug-in follows the open-source OCIODisplay node of OpenColorIO
+1.1.1's Nuke plug-ins, src/nuke/OCIODisplay/OCIODisplay.cpp:442-451).
+A run of the reference host found the differences of d_inv (the
+libraries) and d_matte (the reference's first pixel), and the NaN alphas
+of d_sat; cdl_ws, ft_ws and lt_ignore_errors match.
 
 OpenColorIO 2 renders a LUT's nearest interpolation as linear (1D: the
 OpenColorIO v2.6.0 source, src/OpenColorIO/ops/lut1d/Lut1DOpData.cpp:223;
@@ -129,7 +130,7 @@ INF_GAMUT = (
     " 1033 and 1062)")
 VIEW_ALPHA = (
     "an infinite or NaN red gives a NaN alpha on both sides: the plug-in's"
-    " channel view is a 4x4 matrix (OCIO/OCIODisplay.cpp:556-564,"
+    " channel view is a 4x4 matrix (OCIO/OCIODisplay.cpp:654-664,"
     " OCIO::MatrixTransform::View), whose alpha row multiplies red by 0,"
     " and 0 times an infinite or NaN value is NaN (the same view without a"
     " channel selector, d_sdr, keeps alpha 1); the reference gives the same"
@@ -138,6 +139,31 @@ P3_ALPHA = (
     "an infinite or NaN red gives a NaN alpha on both sides, from the view"
     " itself: the reference's bundled PyOpenColorIO 2.4.2, run black box on"
     " the same display and view outside the node, gives it too")
+# (the cases of the reference's features, measured with the reference host
+# 17.1v3 on macOS arm64, black box: the renders of these cases, and its
+# bundled PyOpenColorIO for INVERSE_PEAK)
+SAT_ALPHA = (
+    "an infinite or NaN red gives a NaN alpha on both sides: the plug-in's"
+    " saturation is a 4x4 matrix (OCIO::MatrixTransform::Sat), whose alpha"
+    " row multiplies red by 0, and 0 times an infinite or NaN value is NaN;"
+    " the reference gives the same NaN alpha, black box")
+INVERSE_PEAK = (
+    "the inverse of the display view at and above the display's peak (the"
+    " pixels 1, 1.5, 4, 16 and big, whose colour is 1 or more): the"
+    " reference gives (127.9997, 127.9996, 127.9996), the plug-in"
+    " (127.947, 128.0146, 128.0019); the reference's bundled"
+    " PyOpenColorIO 2.4.2 gives the reference's values outside the node,"
+    " and OpenColorIO 2.6.0 the plug-in's (DisplayViewTransform inverse,"
+    " black box): a difference of the libraries, the 15 values within"
+    " 4.2e-4 (relative)")
+MATTE_FIRST_PIXEL = (
+    "Channel View Matte overlay: the reference shows 0 at the first pixel"
+    " of the row (-1, whose display colour is 0), where the overlay gives"
+    " 0.5 in red, as its Channel View A does (ALPHA_VIEW); the other values"
+    " match")
+MATTE_NAN = (
+    "a NaN alpha gives a NaN colour on both sides: the overlay mixes the"
+    " colour with red by half the alpha")
 NAN_CDL = {"rgb": (("inf",), INF_CDL)}
 NAN_GAMUT = {"rgb": (("inf",), INF_GAMUT)}
 NAN_VIEW = {"alpha": (("inf", "nan"), VIEW_ALPHA)}
@@ -186,14 +212,6 @@ def _file(name, path, knobs=(), params=(), **fields):
     return case(name, "aces", "OCIOFileTransform",
                 [["file", DATA + path]] + list(knobs),
                 (FT, [("file", DATA + path)] + list(params)), **fields)
-
-
-def _missing(name, config, node, knobs, feature, **fields):
-    """A case that the plug-in can't set up: it lacks the feature."""
-    return case(name, config, node, knobs, None,
-                known={"rgba": "the plug-in has no %s (a feature of the"
-                       " reference's node, its docs)" % feature},
-                bound={"rgba": None}, **fields)
 
 
 CASES = [
@@ -260,16 +278,21 @@ CASES = [
                  "outliers": 16, "outlier_tolerance": .7}}),
     # (the defaults: the role scene_linear, as the reference, openfx-io#720)
     case("d_default", "aces", "OCIODisplay", [], (DI, [])),
-    _missing("d_sat", "aces", "OCIODisplay",
-             [["colorspace", "ACEScg"], ["display", "sRGB - Display"],
-              ["view", SDR], ["saturation", .5]], "Saturation"),
-    _missing("d_inv", "aces", "OCIODisplay",
-             [["colorspace", "ACEScg"], ["display", "sRGB - Display"],
-              ["view", SDR], ["invert", True]], "inverse direction"),
-    _missing("d_matte", "aces", "OCIODisplay",
-             [["colorspace", "ACEScg"], ["display", "sRGB - Display"],
-              ["view", SDR], ["channel_selector", "Matte overlay"]],
-             "Matte overlay channel view"),
+    _display("d_sat", "ACEScg", "sRGB - Display", SDR, [["saturation", .5]],
+             [("saturation", "0.5")],
+             nan={"alpha": (("inf", "nan"), SAT_ALPHA)}),
+    _display("d_inv", "ACEScg", "sRGB - Display", SDR, [["invert", True]],
+             [("direction", "1")],
+             known={"rgb": INVERSE_PEAK}, bound={"rgb": {
+                 "tolerance": STANDARD, "outliers": 15,
+                 "outlier_tolerance": 4.2e-4}}),
+    _display("d_matte", "ACEScg", "sRGB - Display", SDR,
+             [["channel_selector", "Matte overlay"]],
+             [("channelSelector", "6")],
+             nan={"rgb": (("aNaN",), MATTE_NAN)},
+             known={"rgb": MATTE_FIRST_PIXEL}, bound={"rgb": {
+                 "tolerance": STANDARD, "outliers": 1,
+                 "outlier_tolerance": .501}}),
     # OCIOCDLTransform
     case("cdl_fwd", "aces", "OCIOCDLTransform", GRADE, (CDL, OURS_GRADE),
          nan=NAN_CDL),
@@ -284,8 +307,10 @@ CASES = [
           ["cccid", "shot2"]],
          (CDL, [("readFromFile", "1"), ("file", DATA + "grade.ccc"),
                 ("cccId", "shot2")]), nan=NAN_CDL),
-    _missing("cdl_ws", "aces", "OCIOCDLTransform",
-             GRADE + [["working_space", "ACEScct"]], "working space"),
+    # (the working space: GenericOCIO's input colorspace param)
+    case("cdl_ws", "aces", "OCIOCDLTransform",
+         GRADE + [["working_space", "ACEScct"]],
+         (CDL, OURS_GRADE + [("ocioInputSpace", "ACEScct")])),
     # OCIOFileTransform
     _file("ft_1d", "gamma1d.cube", params=[("interpolation", "1")]),
     _file("ft_1d_nearest", "gamma1d.cube", [["interpolation", "nearest"]],
@@ -304,9 +329,8 @@ CASES = [
           [("interpolation", "1"), ("direction", "1")]),
     _file("ft_ccc", "grade.ccc", [["cccid", "shot2"]], [("cccId", "shot2")],
           nan=NAN_CDL),
-    _missing("ft_ws", "aces", "OCIOFileTransform",
-             [["file", DATA + "gamma1d.cube"], ["working_space", "ACEScct"]],
-             "working space"),
+    _file("ft_ws", "gamma1d.cube", [["working_space", "ACEScct"]],
+          [("interpolation", "1"), ("ocioInputSpace", "ACEScct")]),
     # OCIOLogConvert
     case("lc_lin2log", "aces", "OCIOLogConvert",
          [["operation", "lin to log"]], (LC, [("operation", "1")])),
@@ -337,10 +361,8 @@ CASES = [
           error=True),
     case("lt_default", "aces", "OCIOLookTransform", [], (LT, []),
          nan=NAN_GAMUT),
-    _missing("lt_ignore_errors", "ctx", "OCIOLookTransform",
-             [["in_colorspace", "lin"], ["out_colorspace", "lin"],
-              ["look", "missinglook"], ["ignore_errors", True]],
-             "ignore errors"),
+    _look("lt_ignore_errors", "lin", "lin", "missinglook",
+          [["ignore_errors", True]], [("ignoreErrors", "1")], config="ctx"),
     # OCIONamedTransform
     case("nt_srgb", "aces", "OCIONamedTransform",
          [["named_transform", "sRGB - Curve"]],
