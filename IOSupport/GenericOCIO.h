@@ -207,6 +207,14 @@ public:
 #endif
 
     void apply(double time, const OfxRectI& renderWindow, const OfxPointD& renderScale, float* pixelData, const OfxRectI& bounds, OFX::PixelComponentEnum pixelComponents, int pixelComponentCount, int rowBytes);
+#ifdef OFX_IO_USING_OCIO
+    // Applies processor to the render window of the float RGBA or RGB image pixelData, in place, on the threads of
+    // effect (OCIOProcessor; keepAlpha: see OCIOProcessor::setKeepAlpha()): the processing of apply() and of the OCIO
+    // plug-ins (OCIOPluginBase).
+    static void applyProcessor(OFX::ImageEffect& effect, const OCIO_NAMESPACE::ConstProcessorRcPtr& processor, bool keepAlpha,
+                               const OfxRectI& renderWindow, const OfxPointD& renderScale, float* pixelData, const OfxRectI& bounds,
+                               OFX::PixelComponentEnum pixelComponents, int pixelComponentCount, int rowBytes);
+#endif
     void changedParam(const OFX::InstanceChangedArgs& args, const std::string& paramName);
     void purgeCaches();
     // the colorspace that an empty input colorspace param gets in the instance's config (OCIONewColorspace), or ""

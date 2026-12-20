@@ -630,7 +630,8 @@ if(TARGET io_tests_ofx)
     io_test(test-ocio-gl-render-glctx ENV "${_io_ocio_env}" OFX14_GL=1 COMMAND ocio_gl_render_test)
   endif()
 
-  # test-ocio-filetransform: OCIOFileTransform's CCC Id param, with AddressSanitizer
+  # test-ocio-filetransform: OCIOFileTransform's CCC Id param, and an empty File (the identity, RGBA and RGB), with
+  # AddressSanitizer
   set(_io_srcs ${_io_ocio_cdl_srcs})
   list(REMOVE_ITEM _io_srcs ${S}/OCIO/OCIOCDLTransform.cpp)
   io_test_program(ocio_filetransform_test OFX SOURCES ${T}/ocio_filetransform_test.cpp ${S}/OCIO/OCIOFileTransform.cpp

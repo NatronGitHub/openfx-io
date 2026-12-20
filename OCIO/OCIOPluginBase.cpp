@@ -54,8 +54,8 @@ OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle,
                                MaskClampEnum maskClamp,
                                OCIOAlphaEnum alpha)
     : ImageEffect(handle)
-    , _dstClip(nullptr)
     , _srcClip(nullptr)
+    , _dstClip(nullptr)
     , _maskClip(nullptr)
     , _mix(nullptr)
     , _maskApply(nullptr)
@@ -84,6 +84,9 @@ OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle,
         _maskInvert = fetchBooleanParam(kParamMaskInvert);
         assert(_mix && _maskInvert);
     }
+#if defined(OFX_SUPPORTS_OPENGLRENDER)
+    setSupportsOpenGLAndTileInfo();
+#endif
 }
 
 OCIOPluginBase::~OCIOPluginBase() { }
@@ -195,9 +198,53 @@ OCIOPluginBase::defineEnableGPUParam(ImageEffectDescriptor& desc, PageParamDescr
 
 // static
 void
-OCIOPluginBase::definePremultSetParam(ImageEffectDescriptor& desc, PageParamDescriptor* page)
+OCIOPluginBase::describeInContextClips(ImageEffectDescriptor& desc,
+                                       ContextEnum context,
+                                       bool maskMix)
 {
+    ClipDescriptor* srcClip = desc.defineClip(kOfxImageEffectSimpleSourceClipName);
+    srcClip->addSupportedComponent(ePixelComponentRGBA);
+    srcClip->addSupportedComponent(ePixelComponentRGB);
+    srcClip->setTemporalClipAccess(false);
+    srcClip->setSupportsTiles(kOCIOPluginSupportsTiles);
+    srcClip->setIsMask(false);
+
+    ClipDescriptor* dstClip = desc.defineClip(kOfxImageEffectOutputClipName);
+    dstClip->addSupportedComponent(ePixelComponentRGBA);
+    dstClip->addSupportedComponent(ePixelComponentRGB);
+    dstClip->setSupportsTiles(kOCIOPluginSupportsTiles);
+
+    if (maskMix) {
+        ClipDescriptor* maskClip = (context == eContextPaint) ? desc.defineClip("Brush") : desc.defineClip("Mask");
+        maskClip->addSupportedComponent(ePixelComponentAlpha);
+        maskClip->setTemporalClipAccess(false);
+        if (context != eContextPaint) {
+            maskClip->setOptional(true);
+        }
+        maskClip->setSupportsTiles(kOCIOPluginSupportsTiles);
+        maskClip->setIsMask(true);
+    }
+}
+
+// static
+void
+OCIOPluginBase::describeInContextParams(ImageEffectDescriptor& desc,
+                                        PageParamDescriptor* page,
+                                        bool maskMix,
+                                        bool enableGPU)
+{
+#if defined(OFX_SUPPORTS_OPENGLRENDER)
+    if (enableGPU) {
+        defineEnableGPUParam(desc, page);
+    }
+#else
+    (void)enableGPU;
+#endif
+    ofxsPremultDescribeParams(desc, page);
     ofxsPremultDescribeParamChanged(desc, kParamPremultSet, page);
+    if (maskMix) {
+        ofxsMaskMixDescribeParams(desc, page);
+    }
 }
 
 void
@@ -288,6 +335,26 @@ OCIOPluginBase::changedClip(const InstanceChangedArgs& args,
 #endif
 }
 
+void
+OCIOPluginBase::changedParam(const InstanceChangedArgs& args,
+                             const std::string& paramName)
+{
+    if (!instanceIsReady()) {
+        // (#549: nothing is lost, see instanceIsReady())
+        return;
+    }
+    // clears the persistent message, and sets the config error again at the end (#728)
+    ChangedParamMessages messages(*this);
+    changedPremultParam(args, paramName); // (#457)
+#if defined(OFX_SUPPORTS_OPENGLRENDER)
+    if (paramEffectsOpenGLAndTileSupport(paramName)) {
+        setSupportsOpenGLAndTileInfoAtTime(args.time);
+    }
+#endif
+    changedOCIOParam(args, paramName, messages);
+}
+
+// static
 bool
 OCIOPluginBase::paramEffectsOpenGLAndTileSupport(const std::string& paramName)
 {
@@ -546,18 +613,8 @@ OCIOPluginBase::apply(double time,
         return; // the identity
     }
 
-    OCIOProcessor processor(*this);
-    // set the images
-    processor.setDstImg(pixelData, bounds, pixelComponents, pixelComponentCount, eBitDepthFloat, rowBytes);
-
-    processor.setProcessor(proc);
-    processor.setKeepAlpha(_alpha == OCIOAlphaEnum::eAlphaKept);
-
-    // set the render window
-    processor.setRenderWindow(renderWindow, renderScale);
-
-    // Call the base class process member, this will call the derived templated process code
-    processor.process();
+    GenericOCIO::applyProcessor(*this, proc, _alpha == OCIOAlphaEnum::eAlphaKept, renderWindow, renderScale, pixelData, bounds, pixelComponents,
+                                pixelComponentCount, rowBytes);
 }
 
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
@@ -765,7 +822,7 @@ OCIOPluginBase::render(const RenderArguments& args)
     size_t memSize = (size_t)(args.renderWindow.y2 - args.renderWindow.y1) * (size_t)tmpRowBytes;
     ImageMemory mem(memSize, this);
     float* tmpPixelData = (float*)mem.lock();
-    bool premult = getPremultValueAtTime(args.time);
+    bool premult = _premult->getValueAtTime(args.time);
 
     // copy renderWindow to the temporary image
     copyPixelData(premult, false, nullptr, args.time, args.renderWindow, args.renderScale, srcPixelData, bounds, pixelComponents, pixelComponentCount, bitDepth, srcRowBytes, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, bitDepth, tmpRowBytes);

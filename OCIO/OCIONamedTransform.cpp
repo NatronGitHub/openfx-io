@@ -63,7 +63,6 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
 
-#define kSupportsTiles 1
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
 #define kRenderThreadSafety eRenderFullySafe
@@ -137,7 +136,8 @@ public:
 private:
     virtual bool isIdentity(const IsIdentityArguments& args, Clip*& identityClip, double& identityTime, int& view, std::string& plane) OVERRIDE FINAL;
 
-    virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
+    // (OCIOPluginBase::changedParam())
+    virtual void changedOCIOParam(const InstanceChangedArgs& args, const string& paramName, ChangedParamMessages& messages) OVERRIDE FINAL;
 
     // the host purges its caches: read the LUT files of the config again (as GenericOCIO::purgeCaches())
     virtual void purgeCaches() OVERRIDE FINAL;
@@ -436,7 +436,7 @@ OCIONamedTransformPlugin::isIdentity(const IsIdentityArguments& args,
     }
     // (fails as the render does: an unknown name, or a processor that can't be built)
     if (!getProcessor(args.time)) {
-        identityClip = _srcClip;
+        identityClip = srcClip();
 
         return true;
     }
@@ -445,12 +445,10 @@ OCIONamedTransformPlugin::isIdentity(const IsIdentityArguments& args,
 }
 
 void
-OCIONamedTransformPlugin::changedParam(const InstanceChangedArgs& args,
-                                       const string& paramName)
+OCIONamedTransformPlugin::changedOCIOParam(const InstanceChangedArgs& args,
+                                           const string& paramName,
+                                           ChangedParamMessages& /*messages*/)
 {
-    // clears the persistent message, and sets the config error again at the end (#728)
-    const ChangedParamMessages messages(*this);
-    changedPremultParam(args, paramName); // (#457)
     if (paramName == kOCIOParamConfigFile) {
         loadConfig(); // re-load the new OCIO config, and rebuild the menu
         if (args.reason == eChangeUserEdit) {
@@ -497,7 +495,7 @@ OCIONamedTransformPlugin::changedParam(const InstanceChangedArgs& args,
     }
     // (after any param, since the message was cleared: also one that doesn't make the host render again)
     errorIfEmpty(args.time);
-} // OCIONamedTransformPlugin::changedParam
+} // OCIONamedTransformPlugin::changedOCIOParam
 
 mDeclarePluginFactory(OCIONamedTransformPluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
@@ -517,7 +515,7 @@ OCIONamedTransformPluginFactory::describe(ImageEffectDescriptor& desc)
     // add supported pixel depths
     desc.addSupportedBitDepth(eBitDepthFloat);
 
-    desc.setSupportsTiles(kSupportsTiles);
+    desc.setSupportsTiles(kOCIOPluginSupportsTiles);
     desc.setSupportsMultiResolution(kSupportsMultiResolution);
     desc.setRenderThreadSafety(kRenderThreadSafety);
 }
@@ -526,28 +524,7 @@ void
 OCIONamedTransformPluginFactory::describeInContext(ImageEffectDescriptor& desc,
                                                    ContextEnum context)
 {
-    // create the mandated source clip
-    ClipDescriptor* srcClip = desc.defineClip(kOfxImageEffectSimpleSourceClipName);
-    srcClip->addSupportedComponent(ePixelComponentRGBA);
-    srcClip->addSupportedComponent(ePixelComponentRGB);
-    srcClip->setTemporalClipAccess(false);
-    srcClip->setSupportsTiles(kSupportsTiles);
-    srcClip->setIsMask(false);
-
-    // create the mandated output clip
-    ClipDescriptor* dstClip = desc.defineClip(kOfxImageEffectOutputClipName);
-    dstClip->addSupportedComponent(ePixelComponentRGBA);
-    dstClip->addSupportedComponent(ePixelComponentRGB);
-    dstClip->setSupportsTiles(kSupportsTiles);
-
-    ClipDescriptor* maskClip = (context == eContextPaint) ? desc.defineClip("Brush") : desc.defineClip("Mask");
-    maskClip->addSupportedComponent(ePixelComponentAlpha);
-    maskClip->setTemporalClipAccess(false);
-    if (context != eContextPaint) {
-        maskClip->setOptional(true);
-    }
-    maskClip->setSupportsTiles(kSupportsTiles);
-    maskClip->setIsMask(true);
+    OCIOPluginBase::describeInContextClips(desc, context, /*maskMix=*/true);
 
     // the config of $OCIO: the default of the config file param, and the entries of the menu
     const char* file = std::getenv("OCIO");
@@ -622,9 +599,7 @@ OCIONamedTransformPluginFactory::describeInContext(ImageEffectDescriptor& desc,
 
     GenericOCIO::describeInContextContext(desc, context, page);
 
-    ofxsPremultDescribeParams(desc, page);
-    OCIOPluginBase::definePremultSetParam(desc, page);
-    ofxsMaskMixDescribeParams(desc, page);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/false);
 } // OCIONamedTransformPluginFactory::describeInContext
 
 ImageEffect*

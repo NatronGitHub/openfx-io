@@ -14,6 +14,9 @@
  * short-string buffer follows its pointer and size), which ASan doesn't report: there, only libc++ (macOS) catches the
  * old bug. The test still checks which files show the param.
  *
+ * And an empty File (a new instance): the identity (kOfxImageEffectActionIsIdentity gives the source), and a render
+ * (which a host may do anyway) copies the source, RGBA and RGB images (#683).
+ *
  * The plug-in is linked directly and driven through the OFX actions by the in-process host of ofx_test_host.h.
  * Usage: ocio_filetransform_test   (needs $OCIO, see tests/CMakeLists.txt)
  * Exit status: 0 = all checks passed.
@@ -22,6 +25,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -44,6 +48,57 @@ isSecret(Effect& ctx,
     pGetInt(PH(it->second.props), kOfxParamPropSecret, 0, &v);
 
     return v != 0;
+}
+
+const int kW = 8;
+const int kH = 8;
+
+// an empty File: the identity, and a render copies the source, an image of comps (RGBA or RGB); the number of failures
+int
+testEmptyFile(OfxPlugin* p,
+              Effect& ctx,
+              Effect& inst,
+              const char* comps)
+{
+    int failures = 0;
+    setOverrideString(&ctx, kParamFile, "");
+    (void)instanceChanged(p, inst, kParamFile);
+    Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
+    Clip* dst = ctx.clips[kOfxImageEffectOutputClipName];
+    src->connected = true;
+    dst->connected = true;
+    setupClipImage(src, kW, kH, comps, kOfxBitDepthFloat, true);
+    setupClipImage(dst, kW, kH, comps, kOfxBitDepthFloat, true);
+    {
+        PropSet a;
+        OfxPropertySetHandle ap = PH(&a);
+        pSetDouble(ap, kOfxPropTime, 0, 1.);
+        pSetString(ap, kOfxImageEffectPropFieldToRender, 0, kOfxImageFieldNone);
+        int win[4] = { 0, 0, kW, kH };
+        pSetIntN(ap, kOfxImageEffectPropRenderWindow, 4, win);
+        double rs[2] = { 1., 1. };
+        pSetDoubleN(ap, kOfxImageEffectPropRenderScale, 2, rs);
+        PropSet o;
+        const OfxStatus st = p->mainEntry(kOfxImageEffectActionIsIdentity, EH(inst), PH(&a), PH(&o));
+        const char* clip = "";
+        pGetString(PH(&o), kOfxPropName, 0, &clip);
+        const bool pass = (st == kOfxStatOK) && !std::strcmp(clip, kOfxImageEffectSimpleSourceClipName);
+        std::printf("  %s: empty file (%s): the identity of the source (status %d, clip \"%s\")\n", pass ? "PASS" : "FAIL", comps, st, clip);
+        failures += pass ? 0 : 1;
+    }
+    // (a source whose every float is a different value)
+    const size_t n = src->buffer.size() / sizeof(float);
+    for (size_t i = 0; i < n; ++i) {
+        const float v = 0.125f + 0.01f * (float)i;
+        std::memcpy(src->buffer.data() + i * sizeof(float), &v, sizeof(float));
+    }
+    PropSet a = makeRenderInArgs(1., kW, kH);
+    const OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+    const bool pass = ok(st) && (src->buffer == dst->buffer);
+    std::printf("  %s: empty file (%s): a render copies the source (status %d)\n", pass ? "PASS" : "FAIL", comps, st);
+    failures += pass ? 0 : 1;
+
+    return failures;
 }
 
 } // namespace
@@ -75,7 +130,7 @@ main(int, char**)
         return 1;
     }
     inst.delegate = &ctx;
-    setInstanceProps(inst, 8, 8, 1, kOfxImageEffectContextFilter);
+    setInstanceProps(inst, kW, kH, 1, kOfxImageEffectContextFilter);
     // (the constructor calls updateCCCId() with the default, empty, file name)
     if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
         std::printf("FAIL: createInstance\n");
@@ -104,6 +159,9 @@ main(int, char**)
         if (!pass) {
             ++failures;
         }
+    }
+    for (const char* comps : { kOfxImageComponentRGBA, kOfxImageComponentRGB }) {
+        failures += testEmptyFile(p, ctx, inst, comps);
     }
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);

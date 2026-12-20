@@ -78,7 +78,6 @@ static_assert(kPluginVersionMajorSceneLinear <= kPluginVersionMajor, "the first 
 #define kPluginVersionMajorLookMenuNotSaved 2 // the first major version whose Look menu is not saved (its Look string param is)
 static_assert(kPluginVersionMajorLookMenuNotSaved <= kPluginVersionMajor, "the first major version whose Look menu is not saved must exist");
 
-#define kSupportsTiles 1
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
 #define kRenderThreadSafety eRenderFullySafe
@@ -163,9 +162,10 @@ private:
     /* override is identity */
     virtual bool isIdentity(const IsIdentityArguments& args, Clip*& identityClip, double& identityTime, int& view, std::string& plane) OVERRIDE FINAL;
 
-    /* override changedParam */
-    virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
-
+    // (OCIOPluginBase::changedParam())
+    virtual void changedOCIOParam(const InstanceChangedArgs& args, const string& paramName, ChangedParamMessages& messages) OVERRIDE FINAL;
+    // (#549: changedParam() ignores the changes while _ocio is NULL)
+    virtual bool instanceIsReady() const OVERRIDE FINAL { return (bool)_ocio; }
 
     // the host purges its caches: read the LUT files of the config again (#402)
     virtual void purgeCaches() OVERRIDE FINAL { _ocio->purgeCaches(); }
@@ -245,10 +245,6 @@ OCIOLookTransformPlugin::OCIOLookTransformPlugin(OfxImageEffectHandle handle,
     GenericOCIO::removeSavedKeys(_lookCombination);
     _direction = fetchChoiceParam(kParamDirection);
     assert(_direction);
-
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    setSupportsOpenGLAndTileInfo();
-#endif
 
     bool singleLook = _singleLook->getValue();
     _look->setEvaluateOnChange(singleLook);
@@ -424,7 +420,7 @@ OCIOLookTransformPlugin::isIdentity(const IsIdentityArguments& args,
             string lookCombination;
             _lookCombination->getValueAtTime(args.time, lookCombination);
             if (lookCombination.empty()) {
-                identityClip = _srcClip;
+                identityClip = srcClip();
 
                 return true;
             }
@@ -435,20 +431,10 @@ OCIOLookTransformPlugin::isIdentity(const IsIdentityArguments& args,
 }
 
 void
-OCIOLookTransformPlugin::changedParam(const InstanceChangedArgs& args,
-                                      const string& paramName)
+OCIOLookTransformPlugin::changedOCIOParam(const InstanceChangedArgs& args,
+                                          const string& paramName,
+                                          ChangedParamMessages& /*messages*/)
 {
-    if (!_ocio) {
-        // #549: a host sent kOfxActionInstanceChanged for a setValue of the GenericOCIO constructor, during
-        // kOfxActionCreateInstance, which is beyond the spec ("kOfxActionCreateInstance has been called on the
-        // instance handle", ofxCore.h). Nothing is lost: GenericOCIO::changedParam() ignores its own setValues of the
-        // menus (SettingColorspaces)
-        return;
-    }
-
-    // clears the persistent message, and sets the config error again at the end (#728)
-    const ChangedParamMessages messages(*this);
-    changedPremultParam(args, paramName); // (#457)
     if (paramName == kParamLookAppend) {
         AutoSetAndRestoreThreadLocale locale;
         OCIO::ConstConfigRcPtr config = _ocio->getConfig();
@@ -493,10 +479,6 @@ OCIOLookTransformPlugin::changedParam(const InstanceChangedArgs& args,
         _look->setEvaluateOnChange(singleLook);
         _lookCombination->setEnabled(!singleLook);
         _lookCombination->setEvaluateOnChange(!singleLook);
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    } else if (paramEffectsOpenGLAndTileSupport(paramName)) {
-        setSupportsOpenGLAndTileInfoAtTime(args.time);
-#endif
     } else {
         _ocio->changedParam(args, paramName);
     }
@@ -533,7 +515,7 @@ OCIOLookTransformPlugin::changedParam(const InstanceChangedArgs& args,
         fillEmptyLook(args.time, 0);
         refreshLookMenu(args.time);
     }
-} // OCIOLookTransformPlugin::changedParam
+} // OCIOLookTransformPlugin::changedOCIOParam
 
 mDeclarePluginFactoryVersioned(OCIOLookTransformPluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
@@ -556,7 +538,7 @@ OCIOLookTransformPluginFactory<majorVersion>::describe(ImageEffectDescriptor& de
     // add supported pixel depths
     desc.addSupportedBitDepth(eBitDepthFloat);
 
-    desc.setSupportsTiles(kSupportsTiles);
+    desc.setSupportsTiles(kOCIOPluginSupportsTiles);
     desc.setSupportsMultiResolution(kSupportsMultiResolution);
     desc.setRenderThreadSafety(kRenderThreadSafety);
 
@@ -571,30 +553,7 @@ void
 OCIOLookTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
                                                                 ContextEnum context)
 {
-    // Source clip only in the filter context
-    // create the mandated source clip
-    ClipDescriptor* srcClip = desc.defineClip(kOfxImageEffectSimpleSourceClipName);
-
-    srcClip->addSupportedComponent(ePixelComponentRGBA);
-    srcClip->addSupportedComponent(ePixelComponentRGB);
-    srcClip->setTemporalClipAccess(false);
-    srcClip->setSupportsTiles(kSupportsTiles);
-    srcClip->setIsMask(false);
-
-    // create the mandated output clip
-    ClipDescriptor* dstClip = desc.defineClip(kOfxImageEffectOutputClipName);
-    dstClip->addSupportedComponent(ePixelComponentRGBA);
-    dstClip->addSupportedComponent(ePixelComponentRGB);
-    dstClip->setSupportsTiles(kSupportsTiles);
-
-    ClipDescriptor* maskClip = (context == eContextPaint) ? desc.defineClip("Brush") : desc.defineClip("Mask");
-    maskClip->addSupportedComponent(ePixelComponentAlpha);
-    maskClip->setTemporalClipAccess(false);
-    if (context != eContextPaint) {
-        maskClip->setOptional(true);
-    }
-    maskClip->setSupportsTiles(kSupportsTiles);
-    maskClip->setIsMask(true);
+    OCIOPluginBase::describeInContextClips(desc, context, /*maskMix=*/true);
 
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
 
@@ -687,13 +646,7 @@ OCIOLookTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
         }
     }
 
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    OCIOPluginBase::defineEnableGPUParam(desc, page);
-#endif
-
-    ofxsPremultDescribeParams(desc, page);
-    OCIOPluginBase::definePremultSetParam(desc, page);
-    ofxsMaskMixDescribeParams(desc, page);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true);
 } // OCIOLookTransformPluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */

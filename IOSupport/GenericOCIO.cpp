@@ -1307,19 +1307,38 @@ GenericOCIO::apply(double time,
         persistentErrorAndThrow(*_parent, "Cannot create OCIO processor");
     }
 
-    OCIOProcessor processor(*_parent);
-    // set the images
-    processor.setDstImg(pixelData, bounds, pixelComponents, pixelComponentCount, eBitDepthFloat, rowBytes);
-
-    processor.setProcessor(proc);
-
-    // set the render window
-    processor.setRenderWindow(renderWindow, renderScale);
-
-    // Call the base class process member, this will call the derived templated process code
-    processor.process();
+    applyProcessor(*_parent, proc, /*keepAlpha=*/false, renderWindow, renderScale, pixelData, bounds, pixelComponents, pixelComponentCount, rowBytes);
 #endif
 }
+
+#ifdef OFX_IO_USING_OCIO
+// static
+void
+GenericOCIO::applyProcessor(ImageEffect& effect,
+                            const OCIO::ConstProcessorRcPtr& processor,
+                            bool keepAlpha,
+                            const OfxRectI& renderWindow,
+                            const OfxPointD& renderScale,
+                            float* pixelData,
+                            const OfxRectI& bounds,
+                            PixelComponentEnum pixelComponents,
+                            int pixelComponentCount,
+                            int rowBytes)
+{
+    OCIOProcessor ocioProcessor(effect);
+    // set the images
+    ocioProcessor.setDstImg(pixelData, bounds, pixelComponents, pixelComponentCount, eBitDepthFloat, rowBytes);
+
+    ocioProcessor.setProcessor(processor);
+    ocioProcessor.setKeepAlpha(keepAlpha);
+
+    // set the render window
+    ocioProcessor.setRenderWindow(renderWindow, renderScale);
+
+    // Call the base class process member, this will call the derived templated process code
+    ocioProcessor.process();
+}
+#endif
 
 #if defined(OFX_IO_USING_OCIO) && defined(OFX_OCIO_CHOICE)
 // Set the string param of a side from its menu, after a user edit of the menu at time, if the menu's colorspace

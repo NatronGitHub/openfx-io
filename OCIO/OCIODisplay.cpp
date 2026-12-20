@@ -62,7 +62,6 @@ static_assert(kPluginVersionMajorSceneLinear <= kPluginVersionMajor, "the first 
 #define kPluginVersionMajorViewRules 2 // the first major version whose new View is the default view of the Input Colorspace's viewing rules
 static_assert(kPluginVersionMajorViewRules <= kPluginVersionMajor, "the first major version whose new View follows the viewing rules must exist");
 
-#define kSupportsTiles 1
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
 #define kRenderThreadSafety eRenderFullySafe
@@ -238,9 +237,10 @@ private:
         return false;
     }
 
-    /* override changedParam */
-    virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
-
+    // (OCIOPluginBase::changedParam())
+    virtual void changedOCIOParam(const InstanceChangedArgs& args, const string& paramName, ChangedParamMessages& messages) OVERRIDE FINAL;
+    // (#549: changedParam() ignores the changes while _ocio is NULL)
+    virtual bool instanceIsReady() const OVERRIDE FINAL { return (bool)_ocio; }
 
     // the host purges its caches: read the LUT files of the config again (#402)
     virtual void purgeCaches() OVERRIDE FINAL { _ocio->purgeCaches(); }
@@ -331,10 +331,6 @@ OCIODisplayPlugin::OCIODisplayPlugin(OfxImageEffectHandle handle,
         _viewChoice = fetchChoiceParam(kParamViewChoice);
         GenericOCIO::removeSavedKeys(_viewChoice);
     }
-
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    setSupportsOpenGLAndTileInfo();
-#endif
 
     // assigned only once constructed: its constructor sets the colorspace menus, and a host may send instanceChanged
     // for them during kOfxActionCreateInstance (#549), which changedParam() ignores while _ocio is NULL (not last: the
@@ -622,21 +618,10 @@ OCIODisplayPlugin::getProcessor(OfxTime time)
 } // OCIODisplayPlugin::getProcessor
 
 void
-OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
-                                const string& paramName)
+OCIODisplayPlugin::changedOCIOParam(const InstanceChangedArgs& args,
+                                    const string& paramName,
+                                    ChangedParamMessages& /*messages*/)
 {
-    if (!_ocio) {
-        // #549: a host sent kOfxActionInstanceChanged for a setValue of the GenericOCIO constructor, during
-        // kOfxActionCreateInstance, which is beyond the spec ("kOfxActionCreateInstance has been called on the
-        // instance handle", ofxCore.h). Nothing is lost: GenericOCIO::changedParam() ignores its own setValues of the
-        // menus (SettingColorspaces), and the constructor refreshes the display and view menus after it
-        return;
-    }
-
-    // clears the persistent message, and sets the config error again at the end (#728)
-    const ChangedParamMessages messages(*this);
-    changedPremultParam(args, paramName); // (#457)
-
     AutoSetAndRestoreThreadLocale locale;
     OCIO::ConstConfigRcPtr config = _ocio->getConfig();
 
@@ -719,10 +704,6 @@ OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
         if (view != viewOld) {
             _view->setValue(view);
         }
-#ifdef OFX_SUPPORTS_OPENGLRENDER
-    } else if (paramEffectsOpenGLAndTileSupport(paramName)) {
-        setSupportsOpenGLAndTileInfoAtTime(args.time);
-#endif
     } else {
         _ocio->changedParam(args, paramName);
         if ((paramName == kOCIOParamInputSpace) || (paramName == kOCIOParamInputSpaceChoice)) {
@@ -731,7 +712,7 @@ OCIODisplayPlugin::changedParam(const InstanceChangedArgs& args,
             refreshViewMenu(args.time, _ocio->isUserInputColorspaceEdit(args, paramName));
         }
     }
-} // OCIODisplayPlugin::changedParam
+} // OCIODisplayPlugin::changedOCIOParam
 
 mDeclarePluginFactoryVersioned(OCIODisplayPluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
@@ -754,7 +735,7 @@ OCIODisplayPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
     // add supported pixel depths
     desc.addSupportedBitDepth(eBitDepthFloat);
 
-    desc.setSupportsTiles(kSupportsTiles);
+    desc.setSupportsTiles(kOCIOPluginSupportsTiles);
     desc.setSupportsMultiResolution(kSupportsMultiResolution);
     desc.setRenderThreadSafety(kRenderThreadSafety);
 
@@ -769,21 +750,7 @@ void
 OCIODisplayPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& desc,
                                             ContextEnum context)
 {
-    // Source clip only in the filter context
-    // create the mandated source clip
-    ClipDescriptor* srcClip = desc.defineClip(kOfxImageEffectSimpleSourceClipName);
-
-    srcClip->addSupportedComponent(ePixelComponentRGBA);
-    srcClip->addSupportedComponent(ePixelComponentRGB);
-    srcClip->setTemporalClipAccess(false);
-    srcClip->setSupportsTiles(kSupportsTiles);
-    srcClip->setIsMask(false);
-
-    // create the mandated output clip
-    ClipDescriptor* dstClip = desc.defineClip(kOfxImageEffectOutputClipName);
-    dstClip->addSupportedComponent(ePixelComponentRGBA);
-    dstClip->addSupportedComponent(ePixelComponentRGB);
-    dstClip->setSupportsTiles(kSupportsTiles);
+    OCIOPluginBase::describeInContextClips(desc, context, /*maskMix=*/false);
 
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
 
@@ -923,8 +890,7 @@ OCIODisplayPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor&
         }
     }
 
-    ofxsPremultDescribeParams(desc, page);
-    OCIOPluginBase::definePremultSetParam(desc, page);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/false, /*enableGPU=*/false);
 } // OCIODisplayPluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */

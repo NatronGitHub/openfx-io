@@ -32,6 +32,9 @@
 NAMESPACE_OFX_ENTER
 NAMESPACE_OFX_IO_ENTER
 
+// The tiles support of the OCIO plug-ins' descriptors and of their clips (OCIOPluginBase::describeInContextClips())
+#define kOCIOPluginSupportsTiles 1
+
 // What the render of an OCIO plug-in does with alpha (#723)
 enum class OCIOAlphaEnum {
     eAlphaProcessed, // OCIO processes the RGBA pixels (a transform may change alpha), also in the OpenGL render
@@ -75,17 +78,27 @@ ocioNewColorspaceFromMajor(unsigned int major,
 // output alpha is then the source's); or, with OpenGL, the processor is applied by GenericOCIO::applyGL().
 class OCIOPluginBase : public ImageEffect {
 public:
+    // Defines the clips of describeInContext(): the Source and Output clips, RGBA or RGB, and with maskMix the Mask
+    // clip (Brush in the paint context, where it is not optional), all with tiles.
+    static void describeInContextClips(ImageEffectDescriptor& desc, ContextEnum context, bool maskMix);
+
+    // Defines the params of the base, last in |page|: with enableGPU, the enableGPU param (defineEnableGPUParam());
+    // the premult params and the secret premultSet param (was the premult checkbox set by the user?, see
+    // changedSrcClip()); with maskMix, the params of ofxsMaskMixDescribeParams().
+    static void describeInContextParams(ImageEffectDescriptor& desc, PageParamDescriptor* page, bool maskMix, bool enableGPU);
+
     // Defines enableGPU param in |desc| and adds it as a child of |page| (a plug-in without it has no OpenGL render).
     static void defineEnableGPUParam(ImageEffectDescriptor& desc, PageParamDescriptor* page);
-
-    // Defines the secret premultSet param (was the premult checkbox set by the user?, see changedSrcClip()) in |desc|
-    // and adds it as a child of |page|.
-    static void definePremultSetParam(ImageEffectDescriptor& desc, PageParamDescriptor* page);
 
     virtual void render(const RenderArguments& args) OVERRIDE FINAL;
 
     // sets the premult checkbox from the source (see changedSrcClip()), and the OpenGL render support from the mask
     virtual void changedClip(const InstanceChangedArgs& args, const std::string& clipName) OVERRIDE FINAL;
+
+    // The params of the base, then changedOCIOParam(): clears the persistent message and sets that of configMessage()
+    // again at the end (ChangedParamMessages), records a user edit of the premult checkbox, and sets the OpenGL render
+    // support after a change of a param that it depends on. Nothing while instanceIsReady() is false.
+    virtual void changedParam(const InstanceChangedArgs& args, const std::string& paramName) OVERRIDE FINAL;
 
 protected:
     // maskMix: the plug-in has a Mask clip (Brush in the paint context) and the params of ofxsMaskMixDescribeParams().
@@ -96,31 +109,22 @@ protected:
                    OCIOAlphaEnum alpha = OCIOAlphaEnum::eAlphaProcessed);
     virtual ~OCIOPluginBase() override;
 
+    // A param changed (see changedParam()): messages is its ChangedParamMessages.
+    class ChangedParamMessages;
+    virtual void changedOCIOParam(const InstanceChangedArgs& args, const std::string& paramName, ChangedParamMessages& messages) = 0;
+
+    // false while changedParam() must ignore the changes: a host may report a change of a param that the constructor
+    // of the effect makes during kOfxActionCreateInstance (#549), beyond the spec ("kOfxActionCreateInstance has been
+    // called on the instance handle", ofxCore.h), before the effect is complete.
+    virtual bool instanceIsReady() const { return true; }
+
     // The processor that render() applies at time, or a null pointer if the transform is the identity there (the
     // source is then copied). On error, sets a persistent message and throws kOfxStatFailed. Called on render threads.
     virtual OCIO_NAMESPACE::ConstProcessorRcPtr getProcessor(double time) = 0;
 
-    bool getPremultValueAtTime(double time) { return _premult->getValueAtTime(time); }
-    void getPremultAndPremultChannelAtTime(double time, bool& premult, int& premultChannel);
-
     // The identity of isIdentity() that comes from the mix and the mask (always false without maskMix): mix 0, or a
     // mask that is not inverted and doesn't intersect the render window. Sets identityClip to the source then.
     bool isMaskMixIdentity(const IsIdentityArguments& args, Clip*& identityClip) const;
-
-    // Returns true if |paramName| is the name of a parameter that influences the
-    // value of the SupportsOpenGLRender & SupportsTiles properties.
-    bool paramEffectsOpenGLAndTileSupport(const std::string& paramName);
-
-    // Sets SupportsOpenGLRender & SupportsTiles properties based on the
-    // values of premult and enableGPU parameters, the mix and the mask (renderGPU() applies neither).
-    void setSupportsOpenGLAndTileInfo();
-    void setSupportsOpenGLAndTileInfoAtTime(double time);
-
-    // Sets the premult checkbox from the premultiplication of the input, unless the user set it (#457).
-    void changedSrcClip(Clip* srcClip);
-
-    // To call from changedParam(): records that the user set the premult checkbox.
-    void changedPremultParam(const InstanceChangedArgs& args, const std::string& paramName);
 
     // A persistent message: its type, and its text ("": none)
     struct PersistentMessage {
@@ -134,9 +138,9 @@ protected:
     // Called on the main thread.
     virtual PersistentMessage configMessage() const { return PersistentMessage(); }
 
-    // The first statement of changedParam(): clears the persistent message (else Nuke doesn't call render() after an
-    // error), and sets the message of configMessage() again when it goes out of scope, after any param change (also
-    // one that doesn't make the host render again, such as a Help button, #728).
+    // Made by changedParam() first: clears the persistent message (else Nuke doesn't call render() after an error),
+    // and sets the message of configMessage() again when it goes out of scope, after any param change (also one that
+    // doesn't make the host render again, such as a Help button, #728).
     class ChangedParamMessages {
     public:
         explicit ChangedParamMessages(OCIOPluginBase& effect);
@@ -152,6 +156,49 @@ protected:
         OCIOPluginBase& _effect;
         bool _send = false;
     };
+
+    // The processor that makeProcessor() returns, or, if it throws a std::runtime_error (an OCIO::Exception is one;
+    // not OFX::Exception::Suite), persistentErrorAndThrow() with its message.
+    template <typename F>
+    auto processorOrFail(F&& makeProcessor) -> decltype(makeProcessor())
+    {
+        try {
+            return makeProcessor();
+        } catch (const std::runtime_error& e) {
+            persistentErrorAndThrow(*this, e.what());
+        }
+    }
+
+    // the Source clip (nullptr in the generator context)
+    Clip* srcClip() const { return _srcClip; }
+
+private:
+    // do not need to delete these, the ImageEffect is managing them for us
+    Clip* _srcClip; // (nullptr in the generator context)
+    Clip* _dstClip;
+    Clip* _maskClip; // (nullptr without maskMix)
+    DoubleParam* _mix; // (nullptr without maskMix)
+    BooleanParam* _maskApply; // (nullptr without maskMix, or if the host has no kParamMaskApply)
+    BooleanParam* _maskInvert; // (nullptr without maskMix)
+    const MaskClampEnum _maskClamp;
+    const OCIOAlphaEnum _alpha;
+
+    void getPremultAndPremultChannelAtTime(double time, bool& premult, int& premultChannel);
+
+    // Returns true if |paramName| is the name of a parameter that influences the
+    // value of the SupportsOpenGLRender & SupportsTiles properties.
+    static bool paramEffectsOpenGLAndTileSupport(const std::string& paramName);
+
+    // Sets SupportsOpenGLRender & SupportsTiles properties based on the
+    // values of premult and enableGPU parameters, the mix and the mask (renderGPU() applies neither).
+    void setSupportsOpenGLAndTileInfo();
+    void setSupportsOpenGLAndTileInfoAtTime(double time);
+
+    // Sets the premult checkbox from the premultiplication of the input, unless the user set it (#457).
+    void changedSrcClip(Clip* srcClip);
+
+    // Records that the user set the premult checkbox (changedParam()).
+    void changedPremultParam(const InstanceChangedArgs& args, const std::string& paramName);
 
     // The checks of the images of the plug-ins (#494). Each fails the render with persistentErrorAndThrow():
     // kOfxStatFailed and a message, "something wrong, but no error code appropriate, plugin to post message", the code
@@ -175,29 +222,6 @@ protected:
                          PixelComponentEnum dstComponents);
     void checkRenderWindow(const OfxRectI& renderWindow, const OfxRectI& bounds);
 
-    // The processor that makeProcessor() returns, or, if it throws a std::runtime_error (an OCIO::Exception is one;
-    // not OFX::Exception::Suite), persistentErrorAndThrow() with its message.
-    template <typename F>
-    auto processorOrFail(F&& makeProcessor) -> decltype(makeProcessor())
-    {
-        try {
-            return makeProcessor();
-        } catch (const std::runtime_error& e) {
-            persistentErrorAndThrow(*this, e.what());
-        }
-    }
-
-    // do not need to delete these, the ImageEffect is managing them for us
-    Clip* _dstClip;
-    Clip* _srcClip; // (nullptr in the generator context)
-    Clip* _maskClip; // (nullptr without maskMix)
-    DoubleParam* _mix; // (nullptr without maskMix)
-    BooleanParam* _maskApply; // (nullptr without maskMix, or if the host has no kParamMaskApply)
-    BooleanParam* _maskInvert; // (nullptr without maskMix)
-    const MaskClampEnum _maskClamp;
-    const OCIOAlphaEnum _alpha;
-
-private:
     void setSupportsOpenGLAndTileInfo_internal(bool premult, bool enableGPU, bool maskMix);
 
     // Is the mask applied (connected, and "Apply mask" checked, if the host has it), at time, or now without a time?

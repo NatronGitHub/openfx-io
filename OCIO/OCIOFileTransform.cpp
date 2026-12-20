@@ -78,7 +78,6 @@ static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first ma
 #define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
 static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
 
-#define kSupportsTiles 1
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
 #define kRenderThreadSafety eRenderFullySafe
@@ -126,9 +125,8 @@ private:
     /* override is identity */
     virtual bool isIdentity(const IsIdentityArguments& args, Clip*& identityClip, double& identityTime, int& view, std::string& plane) OVERRIDE FINAL;
 
-    /* override changedParam */
-    virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
-
+    // (OCIOPluginBase::changedParam())
+    virtual void changedOCIOParam(const InstanceChangedArgs& args, const string& paramName, ChangedParamMessages& messages) OVERRIDE FINAL;
 
     // override the rod call
     // virtual bool getRegionOfDefinition(const RegionOfDefinitionArguments &args, OfxRectD &rod) OVERRIDE FINAL;
@@ -180,9 +178,6 @@ OCIOFileTransformPlugin::OCIOFileTransformPlugin(OfxImageEffectHandle handle,
     _direction = fetchChoiceParam(kParamDirection);
     _interpolation = fetchChoiceParam(kParamInterpolation);
     assert(_file && _version && _cccid && _direction && _interpolation);
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    setSupportsOpenGLAndTileInfo();
-#endif
 
     updateCCCId();
 }
@@ -266,7 +261,7 @@ OCIOFileTransformPlugin::isIdentity(const IsIdentityArguments& args,
     string file;
     _file->getValueAtTime(args.time, file);
     if (file.empty()) {
-        identityClip = _srcClip;
+        identityClip = srcClip();
 
         return true;
     }
@@ -288,12 +283,10 @@ OCIOFileTransformPlugin::updateCCCId()
 }
 
 void
-OCIOFileTransformPlugin::changedParam(const InstanceChangedArgs& args,
-                                      const string& paramName)
+OCIOFileTransformPlugin::changedOCIOParam(const InstanceChangedArgs& args,
+                                          const string& paramName,
+                                          ChangedParamMessages& /*messages*/)
 {
-    // clears the persistent message, and sets the config error again at the end (#728)
-    const ChangedParamMessages messages(*this);
-    changedPremultParam(args, paramName); // (#457)
     // Only show the cccid knob when loading a .cdl/.cc/.ccc file. Set
     // hidden state when the src is changed, or the node properties
     // are shown
@@ -304,10 +297,6 @@ OCIOFileTransformPlugin::changedParam(const InstanceChangedArgs& args,
         // in between would cache the old file contents under the new version
         OCIO::ClearAllCaches();
         _version->setValue(_version->getValue() + 1); // invalidate the node cache
-#ifdef OFX_SUPPORTS_OPENGLRENDER
-    } else if (paramEffectsOpenGLAndTileSupport(paramName)) {
-        setSupportsOpenGLAndTileInfoAtTime(args.time);
-#endif
     }
 }
 
@@ -345,7 +334,7 @@ OCIOFileTransformPluginFactory<majorVersion>::describe(ImageEffectDescriptor& de
     // add supported pixel depths
     desc.addSupportedBitDepth(eBitDepthFloat);
 
-    desc.setSupportsTiles(kSupportsTiles);
+    desc.setSupportsTiles(kOCIOPluginSupportsTiles);
     desc.setSupportsMultiResolution(kSupportsMultiResolution);
     desc.setRenderThreadSafety(kRenderThreadSafety);
 
@@ -361,29 +350,7 @@ OCIOFileTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
                                                                 ContextEnum context)
 {
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
-    // Source clip only in the filter context
-    // create the mandated source clip
-    ClipDescriptor* srcClip = desc.defineClip(kOfxImageEffectSimpleSourceClipName);
-    srcClip->addSupportedComponent(ePixelComponentRGBA);
-    srcClip->addSupportedComponent(ePixelComponentRGB);
-    srcClip->setTemporalClipAccess(false);
-    srcClip->setSupportsTiles(kSupportsTiles);
-    srcClip->setIsMask(false);
-
-    // create the mandated output clip
-    ClipDescriptor* dstClip = desc.defineClip(kOfxImageEffectOutputClipName);
-    dstClip->addSupportedComponent(ePixelComponentRGBA);
-    dstClip->addSupportedComponent(ePixelComponentRGB);
-    dstClip->setSupportsTiles(kSupportsTiles);
-
-    ClipDescriptor* maskClip = (context == eContextPaint) ? desc.defineClip("Brush") : desc.defineClip("Mask");
-    maskClip->addSupportedComponent(ePixelComponentAlpha);
-    maskClip->setTemporalClipAccess(false);
-    if (context != eContextPaint) {
-        maskClip->setOptional(true);
-    }
-    maskClip->setSupportsTiles(kSupportsTiles);
-    maskClip->setIsMask(true);
+    OCIOPluginBase::describeInContextClips(desc, context, /*maskMix=*/true);
 
     // make some pages and to things in
     PageParamDescriptor* page = desc.definePageParam("Controls");
@@ -448,13 +415,7 @@ OCIOFileTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
         }
     }
 
-#if defined(OFX_SUPPORTS_OPENGLRENDER)
-    OCIOPluginBase::defineEnableGPUParam(desc, page);
-#endif
-
-    ofxsPremultDescribeParams(desc, page);
-    OCIOPluginBase::definePremultSetParam(desc, page);
-    ofxsMaskMixDescribeParams(desc, page);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true);
 } // OCIOFileTransformPluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */
