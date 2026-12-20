@@ -71,6 +71,7 @@ typedef SeVec3d Vec3d;
 #endif // defined(_WIN32) || defined(__WIN32__) || defined(WIN32)
 
 #include "IOUtility.h" // validRenderScale()
+#include "SeExprNoiseRange.h" // seexprFBMOctavesInRange()
 #include "ofxsCoords.h"
 #include "ofxsMaskMix.h"
 #include "ofxsMatrix2D.h"
@@ -124,6 +125,11 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //              of those development builds render differently. Also changed before any release (#777): the width
 //              is in square pixels (it counts the pixel aspect ratio, as openfx-misc's Grain), and a width or height
 //              of 0 gives no grain in that channel (it was clamped to 0.001, a grain smaller than a pixel)
+// versions 1.0 and 2.0, since Natron 2.5.0 (#781, #779): no grain where a noise coordinate of either octave would
+//              overflow SeExpr's integer lattice index (SeExprNoiseRange.h), i.e. a coordinate p, of the plane of a
+//              seed or a frame near 1.07e9, below -(2^30 + 616.5) or from 2^30 - 618 on; 2.5.0 called the noise
+//              there, undefined behaviour from -(2^30 + 617) and from 2^30 - 617.5 on (the two half units between
+//              are the bounds' spare unit, against a fused multiply-add)
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
 #define kPluginVersionMinorV1 0 // the minor version of version 1
@@ -152,13 +158,6 @@ static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first ma
 #define kParamPresetsOptionOther "Other"
 
 #define kSizeMin 0.001 // minimum grain size (a size of 0 gives no grain in version 2)
-// The largest noise coordinate: SeExpr's noise converts the floor of each coordinate to an int, and its FBM's second
-// octave samples it at 2 p + 1234 (SeExpr 2.11, src/SeExpr/SeNoise.cpp:109-110 and :207-210), so outside
-// [-(2^30 + 617), 2^30 - 617.5) the lattice index would overflow. The grain is 0 where |p| >= 2^30 - 1234 (as
-// SupportExt's noise beyond kMaxCoord), a round margin that also takes it away where the old code was defined, in
-// [2^30 - 1234, 2^30 - 617.5) and (-(2^30 + 617), -(2^30 - 1234)] (about 600 and 1850 wide, near +-1.07e9), which
-// only a seed or a frame near 1e9 reaches (in both versions)
-#define kMaxNoiseCoord (1073741824. - 1234.)
 
 struct PresetStruct {
     // Size:
@@ -486,9 +485,11 @@ public:
                     }
                     Point3D pc = _invtransform[c] * p;
                     double args[3] = { pc.x, pc.y, pc.z };
-                    if (!(std::fabs(args[0]) < kMaxNoiseCoord) || !(std::fabs(args[1]) < kMaxNoiseCoord) ||
-                        !(std::fabs(args[2]) < kMaxNoiseCoord)) {
-                        result[c] = 0.; // (also for NaN)
+                    // the grain is 0 where an octave's coordinates would overflow SeExpr's lattice index (or are NaN),
+                    // in both versions, which only a seed or a frame near 1.07e9 reaches (SeExprNoiseRange.h, and the
+                    // History above)
+                    if (OFX::IO::seexprFBMOctavesInRange(args, octaves, lacunarity) < octaves) {
+                        result[c] = 0.;
                         continue;
                     }
                     // process the pixel (the actual computation goes here)

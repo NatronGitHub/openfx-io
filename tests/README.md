@@ -170,7 +170,7 @@ test-ocio-processor-cache-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZ
 test-ocio-v2 # OCIO 2 features (tests/v2.ocio): OCIODisplay's View menu follows the viewing rules, a view transform renders, named transforms in OCIOColorSpace's menus; the Display menu follows a new config (#354)
 test-ocio-v2-cascading # the same program, in a host with cascading menus: the named transforms' entries are family/name (#354); a "/" in a name is not a submenu (#724)
 test-ocio-v2-not-natron # the same program, in a host that is not Natron: OCIODisplay's display and view follow a new config (#718)
-test-ocio-plugin-base # the OCIO plug-ins' shared render and messages (tests/v1.ocio): version 2 keeps alpha bit for bit, version 1 hands it to OCIO (#723); a param change keeps a config's error (#728)
+test-ocio-plugin-base # the OCIO plug-ins' shared render and messages (tests/v1.ocio): version 2 keeps alpha bit for bit, version 1 hands it to OCIO (#723); a param change keeps a config's error (#728); the Help message's header (GenericOCIO::helpHeader())
 test-ocio-named-transform # OCIONamedTransform (tests/ocio_nt): menu, renders, name lookup, errors, context, mask/mix/premult, alpha kept bit for bit, config changes and loaded projects
 test-ocio-named-transform-not-natron # the same in a host that is not Natron, without cascading menus
 test-ocio-named-transform-builtin # OCIONamedTransform with a built-in OCIO config (OpenColorIO 2.4 and later, else skipped)
@@ -204,7 +204,7 @@ test-ofx14-scan # the same after a plug-in scan (Load, Describe, then Unload of 
 test-ofx14-scan-asan # the same, built with AddressSanitizer
 test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow and enum checks (#456)
 test-ofx14-choices # every Choice param of every plug-in out of its range (-1, its number of options, INT_MAX), with ASan and UBSan's enum check: no crash; the render fails with an error where the option selects what is rendered or written (WritePNG's Bit Depth crashed, #299)
-test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, SeGrain 1's output unchanged (#653), SeGrain 2's PAR and size 0 (#777); SeNoise 2's X Rotate, Y Rotate and sample position as NoiseOFX's, SeNoise 1's kept (#731); SeNoise's Reset Center at a scale near DBL_MAX (#714)
+test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, SeGrain 1's output unchanged (#653), SeGrain 2's PAR and size 0 (#777); SeNoise 2's X Rotate, Y Rotate and sample position as NoiseOFX's, SeNoise 1's kept (#731); SeNoise's Reset Center at a scale near DBL_MAX (#714); SeNoise's noise 0 where its coordinates would overflow SeExpr's lattice index (#779)
 test-time-domain # the time domain of SeExpr, SeExprSimple, SeNoise and RunScript (all non-mask inputs optional): the union of the connected non-mask inputs in the general context (an infinite start or end stays infinite), not trapped without inputs or in the other contexts (Natron#3010)
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
@@ -1398,6 +1398,9 @@ leaves alpha alone). The input is 6x1, with the alphas 0.7 (on a pixel whose R i
   persistent error (OCIOLogConvert, which then uses the current config: a persistent warning that says so), which
   the Help button, a param change that doesn't render, no longer clears; once the config file loads again, the
   message is gone. OCIOCDLTransform and OCIOFileTransform use the current config, which always loads.
+- The Help message: in the same plug-ins, with a config that loads, it starts with `GenericOCIO::helpHeader()`'s
+  lines, where the description of `v1.ocio`, on two lines, shows on one (OCIOLogConvert showed it as it was;
+  OCIONamedTransform's `v2.ocio` has no description).
 
 ### 1d7. `test-ocio-gl-render-glctx` — the OCIO plug-ins' OpenGL render (#753)
 
@@ -2168,6 +2171,14 @@ with the SeExpr of the CMake build), in the Filter context:
   rotation, skew and scale, d the move of the center) at Scale 2, and stays as it was at Scale DBL_MAX / 2, where M d
   would overflow to infinity and the noise would be NaN
   ([#714](https://github.com/NatronGitHub/openfx-io/issues/714)).
+* **SeNoise out of range**, versions 2 and 1: where a noise coordinate would overflow SeExpr's int lattice index
+  (`SeExpr/SeExprNoiseRange.h`), the noise is 0, so a Z0 of 1e15 renders the Noise type as 0.5 everywhere, and FBM
+  sums only the octaves in range: with 1000 octaves (gain 1) on the 8x8 image of noise size 3, it renders as with 21
+  octaves, the octave k being at 2^k p + 1234 (2^k - 1), and 21 octaves differ from 20; Voronoi at a Z0 of 1e15,
+  with FBM Scale 0 and 0.5, is 0. The bounds themselves are checked at their edges: the lattice index is in range
+  for -2^31 + 1 <= x < 2^31 - 2, the cell index for -2^31 + 1 <= x < 2^32 - 1 (one unit spare on each side, against a
+  fused multiply-add in SeExpr), NaN is out of range, and SeGrain's two octaves are in range up to p = 2^30 - 618
+  and from -(2^30 + 616.5) on.
 * **mask clamp**: SeExpr and SeExprSimple 3, SeGrain and SeNoise 2, with Mix 0.5 and a mask of 1, 2, 0.5, 4, 0.25,
   0, -1 and 0.75, give the source plus the effect (the output with Mix 1 and no mask, minus the source) times Mix
   times the mask clamped to [0, 1], as the reference host; SeExpr and SeExprSimple 2, SeGrain and SeNoise 1, kept for
@@ -2190,7 +2201,9 @@ with the SeExpr of the CMake build), in the Filter context:
   irregularities 0, 0.3 and 1, Black, Minimum and Correlation, is the output of the code before #653
   (`seexpr_test_segrain_v1.inc`, printed by `SEEXPR_TEST_PRINT_SEGRAIN_V1=1 seexpr_test`), within 4 ulp.
 
-It also passes when built with `-O3 -ffast-math` and with `-fsanitize=undefined,float-cast-overflow`.
+It also passes when built with `-O3 -ffast-math` and with `-fsanitize=undefined,float-cast-overflow`. That checks
+the plug-ins and the test, not the conversions inside libSeExpr (its noise, FBM and Voronoi), which only a libSeExpr
+built with the same flags would check.
 
 ### 1m. `test-time-domain` — the time domain of the plug-ins whose non-mask inputs are all optional (Natron#3010)
 

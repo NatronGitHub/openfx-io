@@ -3,6 +3,8 @@
 # alpha NaN (0 x inf) when OCIO sees the source's alpha. (A diagonal matrix is applied as a scale, which leaves alpha
 # alone.) With a version 1 config, OCIO also clamps the four channels of a CDL with a power other than 1.
 ocio_profile_version: 1
+# (a description on two lines: the Help button shows it on one, GenericOCIO::helpHeader())
+description: "The config\nof test-ocio-plugin-base"
 search_path: ""
 strictparsing: true
 roles:

@@ -255,6 +255,9 @@ public:
     // text (e.g. a description of the config) on one line, for a menu hint or a help message: trimmed, with its tabs
     // and line breaks as spaces
     static std::string oneLine(const std::string& text);
+    // The first lines of the Help button's message of the OCIO plug-ins: where the config comes from, the OpenColorIO
+    // versions, and the description of config (if it has one; on one line)
+    static std::string helpHeader(const OCIO_NAMESPACE::ConstConfigRcPtr& config);
     // The menu label of a colorspace or named transform name: with cascading menus, "family/name" (the top level if
     // the family is empty), where familySeparator, the config's Config::getFamilySeparator() ('/' by default, '\0' for
     // none), splits the family into submenus (#754), and any other '/', which OCIO allows in a family or a name, shows

@@ -239,6 +239,18 @@ testConfigError(const std::string& dir)
         if (!help) {
             continue;
         }
+        // the Help message starts with GenericOCIO::helpHeader(): the config's description on one line (v1.ocio's)
+        {
+            std::lock_guard<std::mutex> lock(gMessagesMutex);
+            gMessages.clear();
+        }
+        check(ok(instanceChanged(in.p, in.inst, help, kOfxChangeUserEdited)), in.what + ": press Help with a config that loads");
+        {
+            std::lock_guard<std::mutex> lock(gMessagesMutex);
+            const bool header = gMessages.find("OpenColorIO Help\nThe OCIO configuration file can be set using") != std::string::npos;
+            const bool description = (valid != std::string(std::getenv("OCIO"))) || (gMessages.find("\nThis OCIO configuration is The config of test-ocio-plugin-base\n") != std::string::npos);
+            check(header && description, "%s: the Help message has the header and the config's description (\"%s\")", in.what.c_str(), gMessages.c_str());
+        }
         check(ok(in.editString(kConfigFile, dir + "/missing.ocio")), in.what + ": set the OCIO config file to a missing file");
         (void)in.render(); // (the render fails with the error, or the config change set it)
         const std::string error = message();
