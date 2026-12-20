@@ -3376,8 +3376,39 @@ FramePixelsDiffer(const AVFrame* a,
     return false;
 }
 
-// The probesize of avformat_find_stream_info() (see the constructor)
-static const int64_t kStreamInfoProbeSize = 100000000;
+// Opens the demuxer of filename in *context (null on failure) and returns avformat_open_input()'s result. The
+// constructor and scanFilmGrain() both open the file with it, so that the scan finds the constructor's streams.
+static int
+OpenDemuxer(const string& filename,
+            AVFormatContext** context)
+{
+    // Bug 51016: the most data, in bytes, that avformat_find_stream_info() reads to determine the frame information.
+    // It must be large enough to read both video tracks of a stereo QuickTime file, otherwise the streams could be
+    // reported with different properties when they are the same. FFmpeg's default is 5 MB; 100 MB is enough for large
+    // stereo QuickTime files.
+    constexpr int64_t kProbeSize = 100000000;
+
+    AVDictionary* demuxerOptions = nullptr;
+    // QuickTime reference files: read the external tracks (an option of mov/mp4/3gp only,
+    // https://ffmpeg.org/ffmpeg-formats.html#Options-1)
+    av_dict_set(&demuxerOptions, "enable_drefs", "1", 0);
+    // Scan every program map table, as ffmpeg, ffprobe and ffplay do (FFmpeg n9.0.2 fftools/ffmpeg_demux.c:2163-2166,
+    // fftools/ffprobe.c:2574-2577, fftools/ffplay.c:2916-2919; an option of MPEG-TS only). Otherwise
+    // avformat_find_stream_info() may leave the average frame rate unknown (e.g. MPEG-1 video in MPEG-TS), and
+    // av_guess_frame_rate() cannot tell a field rate from a frame rate.
+    av_dict_set(&demuxerOptions, "scan_all_pmts", "1", 0);
+    // (the demuxers that do not have an option ignore it)
+    const int openError = avformat_open_input(context, filename.c_str(), nullptr, &demuxerOptions);
+    // On success, demuxerOptions is replaced with a dict of the options that were not found; on failure,
+    // avformat_open_input() leaves it as is (libavformat/demux.c, avformat_open_input(), "fail:" frees only its copy).
+    // Free it in both cases.
+    av_dict_free(&demuxerOptions);
+    if (openError >= 0) {
+        (*context)->probesize = kProbeSize;
+    }
+
+    return openError;
+}
 
 // Owners of a demuxer, a decoder and a frame (R.1)
 struct FormatContextClose {
@@ -3475,7 +3506,7 @@ private:
     std::deque<FramePtr> _applied; // the frames of the second decoder, not paired yet
 };
 
-// (see FFmpegFile.h) On a demuxer of its own (avformat_open_input() with the options of the constructor), so that the
+// (see FFmpegFile.h) On a demuxer of its own (OpenDemuxer(), as the constructor's), so that the
 // demuxer and the decoders of decode() are not used, and _lock is held only to read the stream parameters: renders go
 // on during the scan. Seeking decode()'s demuxer back to the start may read much of a file (e.g. a Matroska file
 // without cues), which the open of the file must not do. A demuxer that creates its streams while it reads
@@ -3520,18 +3551,13 @@ FFmpegFile::scanFilmGrain(int streamIndex,
     }
     scan->streamFrames = int(stream->_frames);
     AVFormatContext* opened = nullptr;
-    AVDictionary* demuxerOptions = nullptr;
-    av_dict_set(&demuxerOptions, "enable_drefs", "1", 0);
-    av_dict_set(&demuxerOptions, "scan_all_pmts", "1", 0);
-    const int openError = avformat_open_input(&opened, _filename.c_str(), nullptr, &demuxerOptions);
-    av_dict_free(&demuxerOptions);
+    const int openError = OpenDemuxer(_filename, &opened);
     char err[AV_ERROR_MAX_STRING_SIZE] = { 0 };
     if (openError < 0) {
         *error = string("cannot open the file again (") + av_make_error_string(err, sizeof(err), openError) + ")";
         return false;
     }
     const std::unique_ptr<AVFormatContext, FormatContextClose> fmt(opened);
-    fmt->probesize = kStreamInfoProbeSize;
     if ((fmt->ctx_flags & AVFMTCTX_NOHEADER) && (avformat_find_stream_info(fmt.get(), nullptr) < 0)) {
         *error = "cannot find the streams of the file again";
         return false;
@@ -3732,32 +3758,8 @@ FFmpegFile::FFmpegFile(const string& filename,
 #endif
 
     assert(!_filename.empty());
-    AVDictionary* demuxerOptions = nullptr;
-    // enabling drefs to allow reading from external tracks
-    // this enables quicktime reference files demuxing
-    av_dict_set(&demuxerOptions, "enable_drefs", "1", 0);
-    // Scan all the program map tables, as ffmpeg, ffprobe and ffplay do (FFmpeg n9.0.2 fftools/ffmpeg_demux.c:
-    // 2163-2166, fftools/ffprobe.c:2574-2577, fftools/ffplay.c:2916-2919): otherwise avformat_find_stream_info()
-    // may leave the average frame rate unknown (e.g. MPEG-1 video in MPEG-TS), and av_guess_frame_rate() (see
-    // below) cannot tell a field rate from a frame rate. Like enable_drefs, the option is ignored by the demuxers
-    // that do not have it.
-    av_dict_set(&demuxerOptions, "scan_all_pmts", "1", 0);
-    const int openError = avformat_open_input(&_context, _filename.c_str(), nullptr, &demuxerOptions);
-    // On success, demuxerOptions is destroyed and replaced with a dict containing the options that were not found
-    // (this is OK: enable_drefs is a valid option only for mov/mp4/3gp,
-    // https://ffmpeg.org/ffmpeg-formats.html#Options-1, and scan_all_pmts only for MPEG-TS).
-    // On failure, avformat_open_input leaves it as is (libavformat/demux.c, avformat_open_input(), "fail:" frees only
-    // its copy). Free it in both cases.
-    av_dict_free(&demuxerOptions);
-    CHECK(openError);
+    CHECK(OpenDemuxer(_filename, &_context));
     assert(_context);
-    // Bug 51016 - probesize is the maximum amount of data, in bytes, which is read to determine
-    // frame information in avformat_find_stream_info. It's important that when reading
-    // stereo quicktimes that the probe size be large enough to read data from both video tracks.
-    // Otherwise the streams could be reported as having different properties, when really they're
-    // the same but due to an insufficient probesize the second stream didn't have all the relevant data
-    // loaded. This defaults to 5meg. 100meg should be enough for large stereo quicktimes.
-    _context->probesize = kStreamInfoProbeSize;
 
     CHECK(avformat_find_stream_info(_context, nullptr));
     const std::vector<std::vector<uint8_t>> firstPalettes = readFirstPalettes();

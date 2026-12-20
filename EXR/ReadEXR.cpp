@@ -741,11 +741,11 @@ public:
     explicit OpenFile(const string& filename, const Args&... args)
     {
 #if (defined(_WIN32) || defined(__WIN32__) || defined(WIN32)) && !defined(__MINGW32__)
-        _inputStr.reset(new std::ifstream(s2ws(filename), std::ios_base::binary));
-        _inputStdStream.reset(new Imf_::StdIFStream(*_inputStr, filename.c_str()));
-        _file.reset(new F(*_inputStdStream, args...));
+        _inputStr = std::make_unique<std::ifstream>(s2ws(filename), std::ios_base::binary);
+        _inputStdStream = std::make_unique<Imf_::StdIFStream>(*_inputStr, filename.c_str());
+        _file = std::make_unique<F>(*_inputStdStream, args...);
 #else
-        _file.reset(new F(filename.c_str(), args...));
+        _file = std::make_unique<F>(filename.c_str(), args...);
 #endif
     }
 
@@ -947,7 +947,7 @@ readLumaChroma(const string& filename,
     const bool uintAlpha = (image.nComps == 4) && alphaChan && (alphaChan->type == Imf_::UINT);
     std::unique_ptr<InputFile> alphaIn;
     if (uintAlpha) {
-        alphaIn.reset(new InputFile(filename));
+        alphaIn = std::make_unique<InputFile>(filename);
     }
     // the EXR lines of the OFX lines read.y2 - 1..read.y1, in blocks of kBlockLines lines aligned on the top of the
     // data window (RgbaInputFile also decodes the lines around a block that its chroma filter needs)
