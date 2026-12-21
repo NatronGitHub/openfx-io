@@ -63,6 +63,8 @@ static_assert(kPluginVersionMajorSceneLinear <= kPluginVersionMajor, "the first 
 static_assert(kPluginVersionMajorViewRules <= kPluginVersionMajor, "the first major version whose new View follows the viewing rules must exist");
 #define kPluginVersionMajorFeatures 2 // the first major version with Direction, Saturation and the Matte overlay channel view
 static_assert(kPluginVersionMajorFeatures <= kPluginVersionMajor, "the first major version with Direction, Saturation and the Matte overlay channel view must exist");
+#define kPluginVersionMajorReferencePremult 2 // the first major version with the Reference (un)premult rule (ofxsPremultRuleFromMajor)
+static_assert(kPluginVersionMajorReferencePremult <= kPluginVersionMajor, "the first major version with the Reference (un)premult rule must exist");
 
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
@@ -243,7 +245,7 @@ class OCIODisplayPlugin
 public:
     // viewRules: a new View is the default view of the display for the Input Colorspace (its viewing rules), as the
     // plug-in's other defaults; else the display's default view, the declared default of version 1
-    OCIODisplayPlugin(OfxImageEffectHandle handle, OCIONewColorspace newColorspace, bool viewRules);
+    OCIODisplayPlugin(OfxImageEffectHandle handle, OCIONewColorspace newColorspace, bool viewRules, PremultRuleEnum premultRule);
 
     virtual ~OCIODisplayPlugin();
 
@@ -336,8 +338,9 @@ private:
 
 OCIODisplayPlugin::OCIODisplayPlugin(OfxImageEffectHandle handle,
                                      OCIONewColorspace newColorspace,
-                                     bool viewRules)
-    : OCIOPluginBase(handle, /*maskMix=*/false, MaskClampEnum::eMaskClampNone)
+                                     bool viewRules,
+                                     PremultRuleEnum premultRule)
+    : OCIOPluginBase(handle, /*maskMix=*/false, MaskClampEnum::eMaskClampNone, OCIOAlphaEnum::eAlphaProcessed, premultRule)
     , _viewRules(viewRules)
     , _display(NULL)
     , _view(NULL)
@@ -1009,7 +1012,10 @@ OCIODisplayPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor&
         }
     }
 
-    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/false, /*enableGPU=*/false);
+    // (no Invert param: the reference host's OCIODisplay has no (un)premult at all, and this one follows SupportExt's
+    // Reference rule, the rule of its other OCIO nodes)
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/false, /*enableGPU=*/false, /*premultInvert=*/false,
+                                            ofxsPremultRuleFromMajor(majorVersion, kPluginVersionMajorReferencePremult));
 } // OCIODisplayPluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */
@@ -1019,7 +1025,8 @@ OCIODisplayPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle hand
                                                        ContextEnum /*context*/)
 {
     return new OCIODisplayPlugin(handle, ocioNewColorspaceFromMajor(this->getMajorVersion(), kPluginVersionMajorSceneLinear),
-                                 this->getMajorVersion() >= kPluginVersionMajorViewRules);
+                                 this->getMajorVersion() >= kPluginVersionMajorViewRules,
+                                 ofxsPremultRuleFromMajor(this->getMajorVersion(), kPluginVersionMajorReferencePremult));
 }
 
 static OCIODisplayPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);

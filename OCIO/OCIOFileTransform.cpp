@@ -73,13 +73,16 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginIdentifier "fr.inria.openfx.OCIOFileTransform"
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
-// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight) and leaves alpha as it is
-// (OCIOAlphaEnum::eAlphaKept); version 1 (obsolete, kept so that old projects render as before) does neither.
+// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight), leaves alpha as it is
+// (OCIOAlphaEnum::eAlphaKept) and (un)premultiplies by the Reference rule (PremultRuleEnum::ePremultRuleReference);
+// version 1 (obsolete, kept so that old projects render as before) does none of these.
 #define kPluginVersionMinorV1 2 // the minor version of version 1
 #define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 #define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
 static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
+#define kPluginVersionMajorReferencePremult 2 // the first major version with the Reference (un)premult rule (ofxsPremultRuleFromMajor)
+static_assert(kPluginVersionMajorReferencePremult <= kPluginVersionMajor, "the first major version with the Reference (un)premult rule must exist");
 #define kPluginVersionMajorWorkingSpace 2 // the first major version with the Working Space param
 static_assert(kPluginVersionMajorWorkingSpace <= kPluginVersionMajor, "the first major version with a working space must exist");
 
@@ -122,7 +125,7 @@ static bool gHostIsNatron = false; // TODO: generate a CCCId choice param kParam
 class OCIOFileTransformPlugin
     : public OCIOPluginBase {
 public:
-    OCIOFileTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha);
+    OCIOFileTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha, PremultRuleEnum premultRule);
 
     virtual ~OCIOFileTransformPlugin();
 
@@ -177,8 +180,9 @@ private:
 
 OCIOFileTransformPlugin::OCIOFileTransformPlugin(OfxImageEffectHandle handle,
                                                  MaskClampEnum maskClamp,
-                                                 OCIOAlphaEnum alpha)
-    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha)
+                                                 OCIOAlphaEnum alpha,
+                                                 PremultRuleEnum premultRule)
+    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha, premultRule)
     , _file(NULL)
     , _version(NULL)
     , _cccid(NULL)
@@ -442,7 +446,10 @@ OCIOFileTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
         GenericOCIO::describeInContextWorkingSpace(desc, context, page, kOCIOParamWorkingSpaceLabel, kOCIOParamWorkingSpaceHint);
     }
 
-    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true);
+    // (the Invert param with the Reference rule only: the released versions have none)
+    const PremultRuleEnum premultRule = ofxsPremultRuleFromMajor(majorVersion, kPluginVersionMajorReferencePremult);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true,
+                                            /*premultInvert=*/premultRule == PremultRuleEnum::ePremultRuleReference, premultRule);
 } // OCIOFileTransformPluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */
@@ -452,7 +459,8 @@ OCIOFileTransformPluginFactory<majorVersion>::createInstance(OfxImageEffectHandl
                                                              ContextEnum /*context*/)
 {
     return new OCIOFileTransformPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
-                                       ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept));
+                                       ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept),
+                                       ofxsPremultRuleFromMajor(this->getMajorVersion(), kPluginVersionMajorReferencePremult));
 }
 
 static OCIOFileTransformPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);

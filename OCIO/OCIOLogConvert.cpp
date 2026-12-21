@@ -55,13 +55,16 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginIdentifier "fr.inria.openfx.OCIOLogConvert"
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
-// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight) and leaves alpha as it is
-// (OCIOAlphaEnum::eAlphaKept); version 1 (obsolete, kept so that old projects render as before) does neither.
+// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight), leaves alpha as it is
+// (OCIOAlphaEnum::eAlphaKept) and (un)premultiplies by the Reference rule (PremultRuleEnum::ePremultRuleReference);
+// version 1 (obsolete, kept so that old projects render as before) does none of these.
 #define kPluginVersionMinorV1 2 // the minor version of version 1
 #define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 #define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
 static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
+#define kPluginVersionMajorReferencePremult 2 // the first major version with the Reference (un)premult rule (ofxsPremultRuleFromMajor)
+static_assert(kPluginVersionMajorReferencePremult <= kPluginVersionMajor, "the first major version with the Reference (un)premult rule must exist");
 
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
@@ -78,7 +81,7 @@ static bool gWasOCIOEnvVarFound = false;
 class OCIOLogConvertPlugin
     : public OCIOPluginBase {
 public:
-    OCIOLogConvertPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha);
+    OCIOLogConvertPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha, PremultRuleEnum premultRule);
 
     virtual ~OCIOLogConvertPlugin();
 
@@ -128,8 +131,9 @@ private:
 
 OCIOLogConvertPlugin::OCIOLogConvertPlugin(OfxImageEffectHandle handle,
                                            MaskClampEnum maskClamp,
-                                           OCIOAlphaEnum alpha)
-    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha)
+                                           OCIOAlphaEnum alpha,
+                                           PremultRuleEnum premultRule)
+    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha, premultRule)
     , _ocioConfigFileName()
     , _ocioConfigFile(NULL)
     , _mode(NULL)
@@ -381,7 +385,10 @@ OCIOLogConvertPluginFactory<majorVersion>::describeInContext(ImageEffectDescript
         }
     }
 
-    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true);
+    // (the Invert param with the Reference rule only: the released versions have none)
+    const PremultRuleEnum premultRule = ofxsPremultRuleFromMajor(majorVersion, kPluginVersionMajorReferencePremult);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true,
+                                            /*premultInvert=*/premultRule == PremultRuleEnum::ePremultRuleReference, premultRule);
 
 #ifdef OFX_SUPPORTS_OPENGLRENDER
     desc.setSupportsOpenGLRender(true);
@@ -395,7 +402,8 @@ OCIOLogConvertPluginFactory<majorVersion>::createInstance(OfxImageEffectHandle h
                                                           ContextEnum /*context*/)
 {
     return new OCIOLogConvertPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
-                                    ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept));
+                                    ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept),
+                                    ofxsPremultRuleFromMajor(this->getMajorVersion(), kPluginVersionMajorReferencePremult));
 }
 
 static OCIOLogConvertPluginFactory<kPluginVersionMajor> p(kPluginIdentifier, kPluginVersionMinor);

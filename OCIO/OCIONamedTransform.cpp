@@ -204,8 +204,10 @@ private:
 };
 
 OCIONamedTransformPlugin::OCIONamedTransformPlugin(OfxImageEffectHandle handle)
-    // (a new plug-in: the weight of the mask is clamped to [0, 1], ofxsMaskMix.h)
-    : OCIOPluginBase(handle, /*maskMix=*/true, MaskClampEnum::eMaskClampWeight, OCIOAlphaEnum::eAlphaKept)
+    // (a new plug-in: the weight of the mask is clamped to [0, 1] and the (un)premult has the Reference rule,
+    // ofxsMaskMix.h)
+    : OCIOPluginBase(handle, /*maskMix=*/true, MaskClampEnum::eMaskClampWeight, OCIOAlphaEnum::eAlphaKept,
+                     PremultRuleEnum::ePremultRuleReference)
     , _ocioConfigFile(fetchStringParam(kOCIOParamConfigFile))
     , _namedTransform(fetchStringParam(kParamNamedTransform))
     , _namedTransformChoice(fetchChoiceParam(kParamNamedTransformChoice))
@@ -600,7 +602,8 @@ OCIONamedTransformPluginFactory::describeInContext(ImageEffectDescriptor& desc,
 
     GenericOCIO::describeInContextContext(desc, context, page);
 
-    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true, /*premultInvert=*/true,
+                                            PremultRuleEnum::ePremultRuleReference);
 } // OCIONamedTransformPluginFactory::describeInContext
 
 ImageEffect*
