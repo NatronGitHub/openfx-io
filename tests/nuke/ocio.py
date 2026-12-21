@@ -29,6 +29,7 @@ and ctx.ocio, written by write_data() with the LUT and CDL files of the
 cases, for the context variables and looks.
 """
 
+import inspect
 import json
 import math
 import os
@@ -72,8 +73,8 @@ BATCH = 7
 REFERENCE_TIMEOUT = 300  # seconds, per batch
 RENDER_TIMEOUT = 300  # seconds, per configuration
 # the reference's configuration files of CONFIGS, by name: in its
-# installation's OCIOConfigs/configs, a .ocio file or a directory with a
-# config.ocio
+# installation's OCIOConfigs/configs (find_shipped()), a .ocio file or a
+# directory with a config.ocio
 SHIPPED = {"aces": "fn-nuke_cg-config-v3.0.0_aces-v2.0_ocio-v2.4",
            "nd": "nuke-default"}
 CONFIGS = ("aces", "nd", "ctx")
@@ -175,6 +176,68 @@ def write_data(data):
             f.write(text)
 
 
+def find_shipped(exe_path, name, depth=4):
+    """Finds a configuration file that the reference host ships.
+
+    It assumes no install layout. It tries the two places that have a
+    source, then looks below the executable's directory:
+    - <install_dir>/plugins/OCIOConfigs/configs/, which the reference's
+      docs give ("Using OCIO Config Files",
+      https://learn.foundry.com/nuke/17.1/content/comp_environment/configuring_nuke/using_ocio_config_files.html),
+      where <install_dir> is the executable's directory;
+    - Contents/Resources/OCIOConfigs/configs, where its macOS bundle has
+      them (a listing of the installed 17.1v3 bundle), next to
+      Contents/MacOS, the executable's directory;
+    - then any OCIOConfigs/configs at most depth levels below the
+      executable's directory, in sorted order.
+    The only place outside the executable's directory is that Resources
+    directory of the bundle, so another installed version is never found.
+    It runs in the reference's Python too
+    (REFERENCE_SCRIPT has its source), so it uses only os.
+
+    Args:
+        exe_path: the reference's executable (nuke.EXE_PATH).
+        name: the configuration: a name.ocio file, or a name directory with a
+            config.ocio.
+        depth: how many levels below the executable's directory the last
+            step looks.
+
+    Returns:
+        The configuration file's path.
+
+    Raises:
+        RuntimeError: no such configuration; the message lists the paths
+            tried.
+    """
+    exe_dir = os.path.dirname(os.path.abspath(exe_path))
+
+    def candidates():
+        yield os.path.join(exe_dir, "plugins", "OCIOConfigs", "configs")
+        yield os.path.join(os.path.dirname(exe_dir), "Resources",
+                           "OCIOConfigs", "configs")
+        top = exe_dir.rstrip(os.sep).count(os.sep)
+        for root, subdirs, _ in os.walk(exe_dir):
+            subdirs.sort()
+            if root.count(os.sep) - top >= depth:
+                subdirs[:] = []
+            if (os.path.basename(root) == "configs" and os.path.basename(
+                    os.path.dirname(root)) == "OCIOConfigs"):
+                yield root
+
+    tried = []
+    for d in candidates():
+        for path in (os.path.join(d, name + ".ocio"),
+                     os.path.join(d, name, "config.ocio")):
+            if path in tried:
+                continue
+            if os.path.isfile(path):
+                return path
+            tried.append(path)
+    raise RuntimeError("no OCIO configuration %s, tried %s and every"
+                       " OCIOConfigs/configs up to %d levels below %s"
+                       % (name, ", ".join(tried), depth, exe_dir))
+
+
 # The script of the reference, after a line that sets ARGS (refhost.run()
 # gives a script no arguments): {"config": the configuration file, or None
 # to find SHIPPED[name] in the installation, "name", "input", "mask",
@@ -189,24 +252,7 @@ import os
 import nuke
 
 
-def shipped(name):
-    # (the macOS layout, Contents/Resources/OCIOConfigs/configs next to
-    # Contents/MacOS; the reference's docs don't give the layout, so the
-    # other platforms' may need another entry here)
-    exe = os.path.dirname(nuke.EXE_PATH)
-    tried = []
-    for base in (exe, os.path.dirname(exe)):
-        for sub in (("Resources", "OCIOConfigs", "configs"),
-                    ("OCIOConfigs", "configs")):
-            d = os.path.join(base, *sub)
-            for path in (os.path.join(d, name + ".ocio"),
-                         os.path.join(d, name, "config.ocio")):
-                if os.path.isfile(path):
-                    return path
-                tried.append(path)
-    raise RuntimeError("no OCIO configuration %s, tried %s"
-                       % (name, ", ".join(tried)))
-
+""" + inspect.getsource(find_shipped) + """
 
 def same(got, value):
     # (a float knob returns the nearest double of a value set as a float)
@@ -217,7 +263,7 @@ def same(got, value):
     return got == value
 
 
-config = ARGS["config"] or shipped(ARGS["name"])
+config = ARGS["config"] or find_shipped(nuke.EXE_PATH, ARGS["name"])
 root = nuke.root()
 root["colorManagement"].setValue("OCIO")
 root["OCIO_config"].setValue("custom")
