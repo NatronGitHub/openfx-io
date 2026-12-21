@@ -75,6 +75,11 @@ to checkout a given tag.
 - [libpng](http://www.libpng.org/pub/png/libpng.html)
 - [SeExpr](https://github.com/wdas/SeExpr) [2.11](https://github.com/wdas/SeExpr/releases/tag/v2.11), which has the SeExpr 1 API (`SeExpression.h`); SeExpr 3.x
   (the SeExpr2 API) does not work
+- [pocketfft](https://github.com/mreineck/pocketfft) (its header-only C++ version, BSD-3-Clause), for SeGrain's
+  Analyze Sample: SupportExt's grain fit compiles it into IO.ofx. CMake downloads it at configure time, at the commit
+  that [`SupportExt/cmake/pocketfft.cmake`](https://github.com/NatronGitHub/openfx-supportext/blob/master/cmake/pocketfft.cmake)
+  pins; an offline build gives it with `-DSUPPORTEXT_POCKETFFT=<path to pocketfft_hdronly.h>`. Its licence notice is
+  installed in `IO.ofx.bundle/Contents/Resources/Licenses/pocketfft`
 
 The [CI workflow](.github/workflows/ci.yml) builds and tests the plug-ins on Linux (Ubuntu packages),
 on Windows with [MSYS2](https://www.msys2.org) [UCRT64](https://www.msys2.org/docs/environments/), and on macOS with
@@ -206,7 +211,7 @@ libraries are not found, unless `OFX_IO_REQUIRE_ALL` is ON. Options:
 | `OFX_IO_SDK_RPATH` | OFF | Builds against an SDK outside the system, e.g. Natron's Linux SDK: put the library directories of FFmpeg and LibRaw and of their dependencies into the rpath of the build-tree and installed `IO.ofx` (Linux and FreeBSD: DT_RPATH; ignored elsewhere), so that they load without the SDK's `LD_LIBRARY_PATH`. See [Builds against an SDK](#builds-against-an-sdk). |
 | `OFX_X86_64_V2` | ON | x86-64 builds (Linux, MS Windows, macOS x86_64): compile the plug-ins and the OFX Support library with `-march=x86-64-v2`, so the bundle requires a processor with SSE4.2, as Natron 2.6 does. An `-march` (or `/arch:`) that the builder already chose is kept: in the C or C++ flags (`CMAKE_CXX_FLAGS`, which starts from `CXXFLAGS`), in those of the configuration built, or in an `add_compile_options()` made before openfx is added. Other architectures and universal macOS builds are unchanged. It needs GCC 11 or Clang 12 or later: configuring fails with an older or unknown compiler, which needs `-DOFX_X86_64_V2=OFF` (the compiler's default). |
 | `OFX_USE_OPENMP` | ON | Link [OpenMP](https://www.openmp.org) when LibRaw's pkg-config file asks for it. |
-| `BUILD_TESTING` | ON | Build the test programs of [`tests/`](tests) ([`tests/CMakeLists.txt`](tests/CMakeLists.txt)), with this build's compiler, C++ standard and FFmpeg, and run them with `ctest` (`test-*`, besides `io-load`, `io-icons`, `io-majors` (no plug-in's major is more than 1 above its highest major in the previous release, [`tests/released-versions.txt`](tests/released-versions.txt), and a plug-in that the release did not ship is major 1), `io-plugin-unload` (not on Windows: IO.ofx is really unloaded by `dlclose()`, and has no thread-local variables; openfx's `plugin-unload-test`), `io-load-installed`, and `io-cmake-unknown-arch`: configuring for a system without an OFX bundle folder, `ARCHDIR`, must fail). See [tests/README.md](tests/README.md). |
+| `BUILD_TESTING` | ON | Build the test programs of [`tests/`](tests) ([`tests/CMakeLists.txt`](tests/CMakeLists.txt)), with this build's compiler, C++ standard and FFmpeg, and run them with `ctest` (`test-*`, besides `io-load`, `io-icons`, `io-licences` (the bundle carries pocketfft's licence notice), `io-majors` (no plug-in's major is more than 1 above its highest major in the previous release, [`tests/released-versions.txt`](tests/released-versions.txt), and a plug-in that the release did not ship is major 1), `io-plugin-unload` (not on Windows: IO.ofx is really unloaded by `dlclose()`, and has no thread-local variables; openfx's `plugin-unload-test`), `io-load-installed`, and `io-cmake-unknown-arch`: configuring for a system without an OFX bundle folder, `ARCHDIR`, must fail). See [tests/README.md](tests/README.md). |
 | `IO_TESTS_*` | see [tests/README.md](tests/README.md) | The options of the tests (`IO_TESTS_WITH_LIBRAW`, `IO_TESTS_TIMEOUT`, `IO_TESTS_SANITIZERS`, `IO_TESTS_TSAN_SUPPRESSIONS`): see [tests/README.md](tests/README.md). |
 | `IO_HOSTDEMO_TESTS` | OFF | Build openfx's [Python host](https://github.com/NatronGitHub/openfx/tree/master/HostSupport/examples/python) (the ofxh module: needs Python >= 3.10, [nanobind](https://github.com/wjakob/nanobind) and [NumPy](https://numpy.org); `Python_EXECUTABLE` chooses the Python); `ctest` renders every plug-in of the installed bundle with its hostDemo command line, `ofxhost.hostdemo` (`io-hostdemo`, [`tests/hostdemo/run.sh`](tests/hostdemo/run.sh)), and again in an OFX 1.4-only host, `--ofx14` (`io-hostdemo-ofx14`), and in an OFX 1.1 host, with openfx's C++ hostDemo (`BUILD_EXAMPLE_HOSTS`, which it turns on) and `--ofx11` (`io-hostdemo-ofx11`); it also renders the readers of the installed bundle with render windows partly or entirely out of their RoD (`io-reader-window`, [`tests/hostdemo/reader_window.sh`](tests/hostdemo/reader_window.sh)). Needs `BUILD_TESTING`. |
 
@@ -371,6 +376,9 @@ openfx-io is licensed under the GPL 2.0 or later, so it can be distributed under
 also carries libraries under licences that are compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO:
 Apache 2.0; libheif: LGPL 3.0; a LibRaw with the AMaZE demosaic pack: GPL 3.0), so each bundle is distributed under the
 GPL 3.0 as a whole, and says so in its `README.txt`.
+A bundle built with SeExpr (whose SeGrain compiles pocketfft), testing or not, also carries in
+`IO.ofx.bundle/Contents/Resources/Licenses` the notice that pocketfft's licence requires in binary distributions:
+`pocketfft/LICENSE_pocketfft.txt` (BSD-3-Clause), which CMake installs and `io-licences` checks.
 Each testing bundle carries the licences of its libraries in `IO.ofx.bundle/Contents/Resources/Licenses`, where
 `LIBRARIES.txt` gives the package and version of each library. Natron's
 [`collect_bundled_licenses.sh`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/.github/workflows/collect_bundled_licenses.sh)
