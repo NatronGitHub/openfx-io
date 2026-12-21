@@ -22,9 +22,18 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cfloat> // DBL_MAX
 #include <cmath>
+#include <cstdio> // std::snprintf
+#include <cstdint>
+#include <functional>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
 //#include <iostream>
 #if defined(_WIN32) || defined(__WIN32__) || defined(WIN32)
 #define NOMINMAX 1
@@ -73,10 +82,13 @@ typedef SeVec3d Vec3d;
 #include "IOUtility.h" // validRenderScale()
 #include "SeExprNoiseRange.h" // seexprFBMOctavesInRange()
 #include "ofxsCoords.h"
+#include "ofxsGrainAnalyze.h" // GrainFit::analyzeSample() (Analyze Sample)
+#include "ofxsGrainFit.h" // GrainFit::Model, GrainFit::planeStats()
 #include "ofxsMaskMix.h"
 #include "ofxsMatrix2D.h"
 #include "ofxsNoise.h" // Noise::noisePlane()
 #include "ofxsProcessing.H"
+#include "ofxsRectangleInteract.h" // the sample rectangle
 #include "ofxsThreadSuite.h"
 
 using namespace OFX;
@@ -89,8 +101,17 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginGrouping "Draw"
 #define kPluginDescriptionCommon \
     "Adds synthetic grain.\n" \
-    "Push \"presets\" to get predefined types of grain, these are the correct size for 2K scans.\n" \
-    "Note that some presets require applying per-channel Blur to the output (see the Presets documentation).\n" \
+    "Push \"Presets\" to get predefined types of grain. Their sizes are for 35 mm film scanned at 2K, 2048 pixels " \
+    "across the film's width. For an image of another width, set Size > All to its width divided by 2048: 2 for a 4K " \
+    "scan (4096), 0.94 for HD (1920), after choosing the preset, which resets it to 1. Size > All doesn't change the " \
+    "grain's strength, but a scan of the same film at another resolution may have stronger or weaker grain per pixel: " \
+    "match the intensities to the plate. Proxy and render scales are handled automatically.\n" \
+    "Note that some presets require applying per-channel Blur to the output (see the Presets documentation).\n"
+// (version 2: the width is in square pixels)
+#define kPluginDescriptionAnamorphic \
+    "The presets' grain is round in square pixels: on an anamorphic image, multiply the width of each size by the " \
+    "image's pixel aspect ratio after choosing the preset.\n"
+#define kPluginDescriptionByHand \
     "\n" \
     "You can also adjust the sliders to match a sample piece of grain. Find a sample with a rather constant background, blur it to remove the grain, and use as input to this. View with a wipe in the viewer so you can make a match. It helps to view and match each of the red, green, blue separately.\n"
 #define kPluginDescriptionGrain \
@@ -109,9 +130,16 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "symmetric about its mean, where that node's is slightly skewed (its tail is longer above the mean). At even " \
     "irregularities (0, 2...), the plane is parallel to the planes of the noise lattice, which shows the lattice; " \
     "avoid these values.\n"
+#define kPluginDescriptionAnalyze \
+    "\n" \
+    "Analyze Sample sets the sizes, intensities, Black and Correlation from a sample of grain: connect the plate to " \
+    "the Sample input (and, if there is one, its clean, degrained version to Sample Clean), place the sample " \
+    "rectangle on a part of it without detail or clipping, choose the frames, and press Analyze Sample. The " \
+    "irregularities, the seed and Minimum are kept: the fit uses the current irregularities.\n"
 #define kPluginDescriptionSeeAlso "See also https://web.archive.org/web/20210728000722/opticalenquiry.com/nuke/index.php?title=Integration"
-#define kPluginDescription kPluginDescriptionCommon kPluginDescriptionGrain kPluginDescriptionSeeAlso
-#define kPluginDescriptionV1 kPluginDescriptionCommon kPluginDescriptionSeeAlso
+// version 2: Analyze Sample in place of matching the sliders by hand
+#define kPluginDescription kPluginDescriptionCommon kPluginDescriptionAnamorphic kPluginDescriptionAnalyze kPluginDescriptionGrain kPluginDescriptionSeeAlso
+#define kPluginDescriptionV1 kPluginDescriptionCommon kPluginDescriptionByHand kPluginDescriptionSeeAlso
 
 #define kPluginIdentifier "net.sf.openfx.SeGrain"
 // History:
@@ -124,7 +152,10 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //              presets are fitted to the reference's renders on SeGrain's noise (tools/segrain_presets.py); projects
 //              of those development builds render differently. Also changed before any release (#777): the width
 //              is in square pixels (it counts the pixel aspect ratio, as openfx-misc's Grain), and a width or height
-//              of 0 gives no grain in that channel (it was clamped to 0.001, a grain smaller than a pixel)
+//              of 0 gives no grain in that channel (it was clamped to 0.001, a grain smaller than a pixel).
+//              Also before any release: the Sample and Sample Clean inputs, the sample rectangle and Analyze Sample,
+//              which set the sizes, intensities, Black and Correlation from a sample of grain (SupportExt's grain fit).
+//              They don't change the render's output: old projects render the same.
 // versions 1.0 and 2.0, since Natron 2.5.0 (#781, #779): no grain where a noise coordinate of either octave would
 //              overflow SeExpr's integer lattice index (SeExprNoiseRange.h), i.e. a coordinate p, of the plane of a
 //              seed or a frame near 1.07e9, below -(2^30 + 616.5) or from 2^30 - 618 on; 2.5.0 called the noise
@@ -224,23 +255,23 @@ static const PresetStruct gPresets[NUMPRESETS] = {
 
 #define kParamSizeAll "grainSizeAll"
 #define kParamSizeAllLabel "All"
-#define kParamSizeAllHint "Global factor on grain size. Useful if working with scans which are not 2K (the preset sizes are computed for 2K scans)."
+#define kParamSizeAllHint "Global factor on the grain sizes. The presets' sizes are for 35 mm film scanned at 2K (2048 pixels across the film's width): for an image of another width, set this to its width divided by 2048 (2 for a 4K scan, 0.94 for HD), after choosing the preset, which resets this to 1. It doesn't change the grain's strength, but a scan at another resolution may need other intensities. Proxy and render scales are handled automatically."
 #define kParamSizeAllDefault 1.
 
 #define kParamSizeRed "grainSizeRed"
 #define kParamSizeRedLabel "Red"
-#define kParamSizeRedHint "Red grain size (in pixels)."
-#define kParamSizeRedHint2D "Red grain size, its width and height, in pixels at full resolution (canonical: the width counts the pixel aspect ratio). 0 gives no grain."
+#define kParamSizeRedHint "Red grain size, in pixels at full resolution. The presets' sizes are for a 2K scan (see All)."
+#define kParamSizeRedHint2D "Red grain size, its width and height, in pixels at full resolution (canonical: the width counts the pixel aspect ratio). 0 gives no grain. The presets' sizes are for a 2K scan with square pixels (see All): on an anamorphic image, multiply the width by the pixel aspect ratio."
 
 #define kParamSizeGreen "grainSizeGreen"
 #define kParamSizeGreenLabel "Green"
-#define kParamSizeGreenHint "Green grain size (in pixels)."
-#define kParamSizeGreenHint2D "Green grain size, its width and height, in pixels at full resolution (canonical: the width counts the pixel aspect ratio). 0 gives no grain."
+#define kParamSizeGreenHint "Green grain size, in pixels at full resolution. The presets' sizes are for a 2K scan (see All)."
+#define kParamSizeGreenHint2D "Green grain size, its width and height, in pixels at full resolution (canonical: the width counts the pixel aspect ratio). 0 gives no grain. The presets' sizes are for a 2K scan with square pixels (see All): on an anamorphic image, multiply the width by the pixel aspect ratio."
 
 #define kParamSizeBlue "grainSizeBlue"
 #define kParamSizeBlueLabel "Blue"
-#define kParamSizeBlueHint "Blue grain size (in pixels)."
-#define kParamSizeBlueHint2D "Blue grain size, its width and height, in pixels at full resolution (canonical: the width counts the pixel aspect ratio). 0 gives no grain."
+#define kParamSizeBlueHint "Blue grain size, in pixels at full resolution. The presets' sizes are for a 2K scan (see All)."
+#define kParamSizeBlueHint2D "Blue grain size, its width and height, in pixels at full resolution (canonical: the width counts the pixel aspect ratio). 0 gives no grain. The presets' sizes are for a 2K scan with square pixels (see All): on an anamorphic image, multiply the width by the pixel aspect ratio."
 
 #define kParamGroupIrregularity "grainIrregularity"
 #define kParamGroupIrregularityLabel "Irregularity"
@@ -298,6 +329,29 @@ static const PresetStruct gPresets[NUMPRESETS] = {
 #define kParamMaskGrainInvertLabel "Invert Alpha"
 #define kParamMaskGrainInvertHint "With Apply Only Through Alpha, weight the grain by one minus the Source's alpha (clamped to [0, 1]) instead."
 
+// Analyze Sample (version 2): the grain fit of SupportExt's ofxsGrainFit.h, with SeGrain's model (segrainModel())
+#define kClipSample "Sample"
+#define kClipSampleHint "The plate whose grain Analyze Sample measures (RGB or RGBA). Its pixels with an alpha below 1, and those with a channel at 0 or at the largest value of an 8-bit or 16-bit image (clipped), are left out. It isn't rendered: only Analyze Sample reads it."
+#define kClipSampleClean "SampleClean"
+#define kClipSampleCleanLabel "Sample Clean"
+#define kClipSampleCleanHint "Optional: the Sample without its grain (degrained, or the clean plate that the grain was added to), read at each frame analyzed. Without it, the level of each pixel is estimated by a local mean, which makes the fitted sizes and intensities approximate (the sizes come out smaller), and the rectangle must then cover flat areas only: a local mean across an edge takes the edge for grain."
+
+#define kParamGroupAnalyze "analyzeGroup"
+#define kParamGroupAnalyzeLabel "Analyze"
+#define kParamGroupAnalyzeHint "Fit the grain's parameters to a sample of grain."
+
+#define kParamSampleBtmLeftHint "The bottom left corner of the sample rectangle, in the Sample's coordinates. Its overlay is shown when the Sample input is connected."
+#define kParamSampleSizeHint "The width and height of the sample rectangle: at least 16 pixels each, the larger the better (256 x 256 or more). It should hold no detail, no edge and no clipped pixel; several flat areas of different brightness let the fit tell Intensity from Black."
+#define kParamSampleSizeDefault 256.
+
+#define kParamSampleFrameRange "sampleFrameRange"
+#define kParamSampleFrameRangeLabel "Frame Range"
+#define kParamSampleFrameRangeHint "The first and last frames analyzed (both included, within the Sample's frame range). When the Sample input is connected while this is 1-1 (its default), it is set to the Sample's frame range. A host that can't fetch other frames than the current one gives only the current frame."
+
+#define kParamAnalyzeSample "analyzeSample"
+#define kParamAnalyzeSampleLabel "Analyze Sample"
+#define kParamAnalyzeSampleHint "Measure the grain of the Sample in the sample rectangle over the frame range, and set the sizes (width and height), the intensities, Black and Correlation to the values that give the same grain with the current irregularities; Size > All is set to 1 and Presets to Other. Run it at full resolution (render scale 1) for the best fit. A message tells what was measured and what the sample could not tell (grain finer than the sample can resolve, Black with a single brightness level, a grain that doesn't get stronger with the brightness, whose Intensity is then 0)."
+
 static bool gHostIsNatron = false;
 
 // The version of the grain: version 1 (obsolete) keeps its transform and its sampling at the pixel centres
@@ -305,6 +359,41 @@ enum class GrainVersionEnum {
     eGrainVersion1,
     eGrainVersion2,
 };
+
+// SeGrain's noise, shared by the render (both versions) and the model of Analyze Sample, which is only right if it is
+// exactly the render's: SeExpr's fBm of 2 octaves (lacunarity 2, gain 0.5), its octaves mixed with the Rec. 709
+// luminance of the three channels by Correlation.
+constexpr int kNoiseOctaves = 2;
+constexpr double kNoiseLacunarity = 2.;
+constexpr double kNoiseGain = 0.5;
+constexpr double kRec709[3] = { 0.2126, 0.7152, 0.0722 }; // the weights of Correlation's luminance
+
+// The depth of the plane of channel c: the frame (left out with Static Seed) plus the seed times the channel number
+// (1 to 3) plus half the irregularity
+inline double
+segrainPlaneZ(int c,
+              double irregularity,
+              double seed,
+              bool staticSeed,
+              double time)
+{
+    return (staticSeed ? 0. : time) + (1 + c) * seed + irregularity / 2.;
+}
+
+// The noise at the point p of the 3-D noise: 0 where an octave's coordinates would overflow SeExpr's lattice index (or
+// are NaN), which only a seed or a frame near 1.07e9 reaches (SeExprNoiseRange.h, and the History above)
+inline double
+segrainNoise(const double (&p)[3])
+{
+    if (OFX::IO::seexprFBMOctavesInRange(p, kNoiseOctaves, kNoiseLacunarity) < kNoiseOctaves) {
+        return 0.;
+    }
+    // double fbm(int n, const SeVec3d* args) in SeExprBuiltins.cpp
+    double result = 0.;
+    SeExpr2::FBM<3, 1, false>(p, &result, kNoiseOctaves, kNoiseLacunarity, kNoiseGain);
+
+    return result;
+}
 
 // The weight of the grain (version 2): 1, the Source's alpha (Apply Only Through Alpha), or one minus it (Invert
 // Alpha), the alpha clamped to [0, 1]
@@ -410,7 +499,7 @@ public:
             _minimum[c] = minimum[c];
 
             // the y axis is scaled by the y render scale (it was the x render scale)
-            const double z = (staticSeed ? 0. : _time) + (1 + c) * seed + irregularity[c] / 2.;
+            const double z = segrainPlaneZ(c, irregularity[c], seed, staticSeed, _time);
             // version 2: no grain for a width or height of 0 (or NaN, from the host), and the width in square
             // pixels, par / (rs.x width); both versions clamp the other sizes to kSizeMin
             _noGrain[c] = !legacy && ((size[c][0] == 0.) || (size[c][1] == 0.) || OFX::IsNaN(size[c][0]) || OFX::IsNaN(size[c][1]));
@@ -460,9 +549,6 @@ public:
     {
         // renderScale is handled upstream, see sizeMat
         unused(rs);
-        const int octaves = 2;
-        const double lacunarity = 2.;
-        const double gain = 0.5;
         const double offset = _pixelCentres ? 0.5 : 0.;
         float unpPix[4];
 
@@ -484,22 +570,13 @@ public:
                         continue;
                     }
                     Point3D pc = _invtransform[c] * p;
-                    double args[3] = { pc.x, pc.y, pc.z };
-                    // the grain is 0 where an octave's coordinates would overflow SeExpr's lattice index (or are NaN),
-                    // in both versions, which only a seed or a frame near 1.07e9 reaches (SeExprNoiseRange.h, and the
-                    // History above)
-                    if (OFX::IO::seexprFBMOctavesInRange(args, octaves, lacunarity) < octaves) {
-                        result[c] = 0.;
-                        continue;
-                    }
-                    // process the pixel (the actual computation goes here)
-                    // double fbm(int n, const SeVec3d* args) in SeExprBuiltins.cpp
-                    SeExpr2::FBM<3, 1, false>(args, &result[c], octaves, lacunarity, gain);
+                    const double args[3] = { pc.x, pc.y, pc.z };
+                    result[c] = segrainNoise(args);
                 }
                 if (_colorCorr != 0.) {
                     // apply color correction:
                     // "The value represents how closely the grain in each channel overlaps. This means that negative color correlation values decrease the amount of overlap, which increases the apparent color of the grain, while positive values decrease its colorfulness."
-                    double l = 0.2126 * result[0] + 0.7152 * result[1] + 0.0722 * result[2]; // Rec709 color math
+                    double l = kRec709[0] * result[0] + kRec709[1] * result[1] + kRec709[2] * result[2]; // Rec709 color math
                     // double l = (result[0] + result[1] + result[2])/3; // average color math
                     for (int c = 0; c < 3; ++c) {
                         // (a channel without grain stays without grain)
@@ -527,6 +604,135 @@ public:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+// Analyze Sample (version 2): SeGrain's model for SupportExt's grain fit (ofxsGrainFit.h), and the function that
+// fetches the sample and runs the fit
+
+// SeGrain's model (the noise of #653's option (c), SeExpr's): in channel c, the render adds
+// noise_c * (v * Intensity_c + Black_c), the noise being SeExpr's 2-octave fBm (lacunarity 2, gain 0.5) on the plane
+// of setValues(), mixed with the Rec. 709 luminance of the three by Correlation (multiThreadProcessImages()). The
+// plane of a channel is noisePlane() of the pixel (x par / width, y / height) at render scale 1, at the depth
+// z = (Static Seed ? 0 : frame) + (1 + c) * seed + irregularity / 2, turned by 45 irregularity degrees about x and y,
+// and sampled at the integer pixel. So the model's plane is that one with a size of 1 (the identity: one noise unit
+// per pixel, pixelsPerSize 1), and the fit's sizes are the widths and heights; the width is in square pixels, so the
+// fit's render scale along x is the sample's over its pixel aspect ratio (GrainFit::analyzeSample()).
+//
+// The depth matters to the statistics of the noise on a plane only through its fractional part. At an even
+// irregularity (0, 2...), the turned plane is parallel to planes of SeExpr's lattice, and the depth's integer part
+// moves it by whole lattice cells, whose gradients have the same distribution; at the others, the plane cuts the
+// lattice at every phase, and any depth gives the same statistics, up to their estimation noise. So the model's plane
+// of channel c is at the fractional part of the render's depth, and the model is cached on the irregularities and those
+// fractional parts: a change of frame (an integer) doesn't rebuild it, and the model's depth, in [0, 1), is inside
+// SeExpr's lattice whatever the seed and frame (segrainNoiseInRange() checks the render's own depths).
+struct SeGrainModelKey
+{
+    std::array<double, 3> irregularity{};
+    std::array<double, 3> zFraction{};
+
+    bool operator==(const SeGrainModelKey& o) const { return irregularity == o.irregularity && zFraction == o.zFraction; }
+};
+
+// The plane of channel c at depth z, with a size of 1 (the identity: noise units)
+OFX::Noise::NoisePlane
+segrainUnitPlane(double irregularity,
+                 double z)
+{
+    const Matrix3x3 unitSize(1., 0., 0.,
+                             0., 1., 0.,
+                             0., 0., z);
+
+    return OFX::Noise::noisePlane(unitSize, z, irregularity * 45., irregularity * 45.);
+}
+
+// The statistics of SeGrain's noise on the plane of an irregularity at depth z, in noise units (about 0.5 s; throws
+// std::invalid_argument if the noise is constant there)
+GrainFit::PlaneStats
+segrainPlaneStats(double irregularity,
+                  double z)
+{
+    const OFX::Noise::NoisePlane plane = segrainUnitPlane(irregularity, z);
+
+    return GrainFit::planeStats([&](double X, double Y) {
+        double p[3];
+        plane.point(X, Y, p);
+
+        return segrainNoise(p);
+    });
+}
+
+// Whether the render's noise of channel c at depth z is in SeExpr's lattice (else the grain is 0 there: a seed or a
+// frame near 1.07e9), at the plane's origin; the sample's pixels add coordinates of the order of the image's size
+// over the grain's, far from the bounds
+bool
+segrainNoiseInRange(double irregularity,
+                    double z)
+{
+    double p[3];
+    segrainUnitPlane(irregularity, z).point(0., 0., p);
+
+    return OFX::IO::seexprFBMOctavesInRange(p, kNoiseOctaves, kNoiseLacunarity) == kNoiseOctaves;
+}
+
+// The model of key: the planes, Rec. 709 weights with a mix (Correlation), one noise unit per size pixel. progress is
+// called before each plane; false stops it (std::nullopt)
+std::optional<GrainFit::Model>
+segrainModel(const SeGrainModelKey& key,
+             const std::function<bool()>& progress)
+{
+    GrainFit::Model model;
+    for (int c = 0; c < 3; ++c) {
+        if (!progress()) {
+            return std::nullopt;
+        }
+        model.planes[c] = segrainPlaneStats(key.irregularity[c], key.zFraction[c]);
+    }
+    model.mixWeights = { kRec709[0], kRec709[1], kRec709[2] }; // as the render's Correlation
+    model.hasMix = true;
+    model.pixelsPerSize = 1.;
+
+    return model;
+}
+
+// The fit's intensities with SeGrain's range, Intensity >= 0. SupportExt's GrainFit::fit() fits the line of the
+// amplitude against the level without a constraint, and a grain of about constant amplitude (digital noise, or a scan
+// whose grain is a bit stronger in the shadows) gives a negative slope, which the param's range would clamp to 0, with
+// the line's intercept as Black: a grain too strong at the sample's levels. With Intensity >= 0, the least-squares
+// line is then Intensity 0 and Black the pixel-weighted mean amplitude, which the unconstrained line goes through
+// (Black + Intensity times the pixel-weighted mean level). Returns the channels changed. Kept small, to move into
+// GrainFit::FitOptions (a non-negative intensity) once GrainOFX needs it too.
+std::array<bool, 3>
+segrainNonNegativeIntensities(const GrainFit::SampleStats& stats,
+                              GrainFit::Fit* fit)
+{
+    std::array<bool, 3> changed{};
+    for (int c = 0; c < 3; ++c) {
+        if (!(fit->intensity[c] < 0.)) {
+            continue;
+        }
+        double levels = 0., pixels = 0.;
+        for (const GrainFit::LevelStats& l : stats.levels) {
+            levels += double(l.pixelCount) * l.level[c];
+            pixels += double(l.pixelCount);
+        }
+        const double meanLevel = (pixels > 0.) ? levels / pixels : 0.;
+        fit->black[c] += fit->intensity[c] * meanLevel;
+        fit->intensity[c] = 0.;
+        changed[c] = true;
+    }
+
+    return changed;
+}
+
+// v with %g
+std::string
+formatG(double v)
+{
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%g", v);
+
+    return buf;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 /** @brief The plugin that does our work */
 class SeGrainPlugin
     : public ImageEffect {
@@ -543,6 +749,11 @@ public:
         , _maskClamp(ofxsMaskClampFromMajor(majorVersion, kPluginVersionMajorMaskClamp))
         , _legacy(majorVersion < 2)
         , _presetTable(majorVersion < 2 ? gReferenceGrainPresets : gPresets)
+        , _sampleClip(nullptr)
+        , _sampleCleanClip(nullptr)
+        , _sampleBtmLeft(nullptr)
+        , _sampleSize(nullptr)
+        , _sampleFrameRange(nullptr)
     {
 
         _dstClip = fetchClip(kOfxImageEffectOutputClipName);
@@ -585,6 +796,15 @@ public:
         assert(_seed && _staticSeed && _presets && _sizeAll && _irregularity[0] && _irregularity[1] && _irregularity[2] && _intensity[0] && _intensity[1] && _intensity[2] && _colorCorr && _intensityBlack && _intensityMinimum);
         _sublabel = fetchStringParam(kNatronOfxParamStringSublabelName);
         assert(_sublabel);
+        if (!_legacy) {
+            // Analyze Sample
+            _sampleClip = fetchClip(kClipSample);
+            _sampleCleanClip = fetchClip(kClipSampleClean);
+            _sampleBtmLeft = fetchDouble2DParam(kParamRectangleInteractBtmLeft);
+            _sampleSize = fetchDouble2DParam(kParamRectangleInteractSize);
+            _sampleFrameRange = fetchInt2DParam(kParamSampleFrameRange);
+            assert(_sampleClip && _sampleCleanClip && _sampleBtmLeft && _sampleSize && _sampleFrameRange);
+        }
 
         int preset;
         _presets->getValue(preset);
@@ -610,6 +830,16 @@ private:
 
     virtual bool isIdentity(const IsIdentityArguments& args, Clip*& identityClip, double& identityTime, int& view, std::string& plane) OVERRIDE FINAL;
     virtual void changedParam(const InstanceChangedArgs& args, const string& paramName) OVERRIDE FINAL;
+    virtual void changedClip(const InstanceChangedArgs& args, const string& clipName) OVERRIDE FINAL;
+    // the Sample inputs are only read by Analyze Sample: a render needs none of their pixels
+    virtual void getRegionsOfInterest(const RegionsOfInterestArguments& args, RegionOfInterestSetter& rois) OVERRIDE FINAL;
+
+    // Analyze Sample (version 2): fits the grain's params to the Sample, and sets them
+    void analyzeSample(const InstanceChangedArgs& args);
+    // the model of the grain fit at time (see SeGrainModelKey), used for every frame analyzed; null if progress
+    // returned false; throws std::invalid_argument if the noise is constant on a plane
+    const GrainFit::Model* model(double time,
+                                 const std::function<bool()>& progress);
 
     /* Override the clip preferences, we need to say we are setting the frame varying flag */
     virtual void getClipPreferences(ClipPreferencesSetter& clipPreferences) OVERRIDE FINAL
@@ -647,6 +877,14 @@ private:
     RGBParam* _intensityBlack;
     RGBParam* _intensityMinimum;
     StringParam* _sublabel;
+    // Analyze Sample (version 2)
+    Clip* _sampleClip;
+    Clip* _sampleCleanClip;
+    Double2DParam* _sampleBtmLeft;
+    Double2DParam* _sampleSize;
+    Int2DParam* _sampleFrameRange;
+    std::optional<GrainFit::Model> _model; // the model of _modelKey
+    SeGrainModelKey _modelKey;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -851,6 +1089,12 @@ SeGrainPlugin::changedParam(const InstanceChangedArgs& args,
 {
     const double time = args.time;
 
+    // (images may be fetched in kOfxActionInstanceChanged on a user edit only, ofxImageClip.rst)
+    if ((paramName == kParamAnalyzeSample) && (args.reason == eChangeUserEdit) && !_legacy) {
+        analyzeSample(args);
+
+        return;
+    }
     if ((paramName == kParamPresets) && (args.reason == eChangeUserEdit)) {
         int preset;
         _presets->getValueAtTime(time, preset);
@@ -882,6 +1126,303 @@ SeGrainPlugin::changedParam(const InstanceChangedArgs& args,
     }
 }
 
+void
+SeGrainPlugin::changedClip(const InstanceChangedArgs& args,
+                           const string& clipName)
+{
+    // the Sample connected by the user: the frame range and the rectangle, if they still have their defaults
+    if (_legacy || (clipName != kClipSample) || (args.reason != eChangeUserEdit) || !_sampleClip->isConnected()) {
+        return;
+    }
+    ParamSet::EditBlock eb(*this, "Sample connected"); // (one undo step with the connection)
+    int first, last;
+    _sampleFrameRange->getValue(first, last);
+    if ((first == 1) && (last == 1) && (_sampleFrameRange->getNumKeys() == 0)) {
+        const OfxRangeD range = _sampleClip->getFrameRange();
+        // (a range of ints: not an infinite or huge one, e.g. a generator's)
+        if ((range.min <= range.max) && (std::fabs(range.min) < 1e9) && (std::fabs(range.max) < 1e9)) {
+            _sampleFrameRange->setValue((int)std::ceil(range.min), (int)std::floor(range.max));
+        }
+    }
+    double x, y, w, h;
+    _sampleBtmLeft->getValue(x, y);
+    _sampleSize->getValue(w, h);
+    if ((x == 0.) && (y == 0.) && (w == kParamSampleSizeDefault) && (h == kParamSampleSizeDefault) && (_sampleBtmLeft->getNumKeys() == 0) &&
+        (_sampleSize->getNumKeys() == 0)) {
+        // a square of the default size (at most the RoD's) at the centre of the Sample's RoD
+        const OfxRectD rod = _sampleClip->getRegionOfDefinition(args.time);
+        if (!Coords::rectIsEmpty(rod) && !Coords::rectIsInfinite(rod)) {
+            const double side = (std::min)(kParamSampleSizeDefault, (std::min)(rod.x2 - rod.x1, rod.y2 - rod.y1));
+            _sampleBtmLeft->setValue(std::floor((rod.x1 + rod.x2 - side) / 2.), std::floor((rod.y1 + rod.y2 - side) / 2.));
+            _sampleSize->setValue(side, side);
+        }
+    }
+}
+
+void
+SeGrainPlugin::getRegionsOfInterest(const RegionsOfInterestArguments& /*args*/,
+                                    RegionOfInterestSetter& rois)
+{
+    // the other inputs keep the host's default, the render window
+    if (!_legacy) {
+        const OfxRectD none = { 0., 0., 0., 0. };
+        rois.setRegionOfInterest(*_sampleClip, none);
+        rois.setRegionOfInterest(*_sampleCleanClip, none);
+    }
+}
+
+const GrainFit::Model*
+SeGrainPlugin::model(double time,
+                     const std::function<bool()>& progress)
+{
+    SeGrainModelKey key;
+    const double seed = _seed->getValueAtTime(time);
+    const bool staticSeed = _staticSeed->getValueAtTime(time);
+    for (int c = 0; c < 3; ++c) {
+        key.irregularity[c] = _irregularity[c]->getValueAtTime(time);
+        const double z = segrainPlaneZ(c, key.irregularity[c], seed, staticSeed, time);
+        key.zFraction[c] = z - std::floor(z);
+    }
+    if (!_model || !(key == _modelKey)) {
+        _model.reset();
+        std::optional<GrainFit::Model> m = segrainModel(key, progress);
+        if (!m) {
+            return nullptr;
+        }
+        _model = std::move(m);
+        _modelKey = key;
+    }
+
+    return &*_model;
+}
+
+// Sets param to value, at time if it is animated
+template <class Param, class... Values>
+void
+setAnalyzedValue(Param* param,
+                 double time,
+                 Values... values)
+{
+    if (param->getNumKeys() > 0) {
+        param->setValueAtTime(time, values...);
+    } else {
+        param->setValue(values...);
+    }
+}
+
+void
+SeGrainPlugin::analyzeSample(const InstanceChangedArgs& args)
+{
+    const double time = args.time;
+    if (!_sampleClip->isConnected()) {
+        sendMessage(Message::eMessageError, "", "Analyze Sample: connect the Sample input to the plate whose grain is to be matched.");
+
+        return;
+    }
+    GrainFit::SampleRequest request;
+    double x, y, w, h;
+    _sampleBtmLeft->getValueAtTime(time, x, y);
+    _sampleSize->getValueAtTime(time, w, h);
+    request.rect = { x, y, x + w, y + h };
+    request.time = time;
+    request.renderScale = args.renderScale;
+    _sampleFrameRange->getValueAtTime(time, request.firstFrame, request.lastFrame);
+
+    GrainFit::MeasureOptions measureOptions;
+    measureOptions.frameLags = { 1 }; // (SeExpr's noise has no period along z)
+    double minimum[3];
+    _intensityMinimum->getValueAtTime(time, minimum[0], minimum[1], minimum[2]);
+    measureOptions.minimum = { minimum[0], minimum[1], minimum[2] }; // the pixels at the clamp are left out
+    GrainFit::FitOptions fitOptions;
+    fitOptions.identifyBlur = false; // SeGrain renders no blur
+
+    const auto fail = [this](const std::string& message) { sendMessage(Message::eMessageError, "", "Analyze Sample: " + message + "."); };
+
+    // the cheap checks, before the model (about 1.5 s when the irregularities change); the driver makes them again,
+    // with the image's bounds and the render scale
+    if (!(w > 0.) || !(h > 0.)) {
+        fail("the sample rectangle is empty");
+
+        return;
+    }
+    // the frame of the Sample's RoD: the first one analyzed, inside the Sample's frame range (a host may give another
+    // RoD, or none, at a current frame outside it), or the current frame without temporal access
+    double rodTime = time;
+    if (getImageEffectHostDescription()->temporalClipAccess) {
+        const OfxRangeD range = _sampleClip->getFrameRange();
+        if (((std::max)(request.firstFrame, request.lastFrame) < std::ceil(range.min)) ||
+            ((std::min)(request.firstFrame, request.lastFrame) > std::floor(range.max))) {
+            fail("no frame of the frame range is in the Sample input's frame range");
+
+            return;
+        }
+        rodTime = (std::max)(double((std::min)(request.firstFrame, request.lastFrame)), std::ceil(range.min));
+    }
+    OfxRectD inSample;
+    if (!Coords::rectIntersection(request.rect, _sampleClip->getRegionOfDefinition(rodTime), &inSample)) {
+        fail("the sample rectangle is outside the Sample input's image");
+
+        return;
+    }
+    {
+        const double seed = _seed->getValueAtTime(time);
+        const bool staticSeed = _staticSeed->getValueAtTime(time);
+        for (int c = 0; c < 3; ++c) {
+            const double irregularity = _irregularity[c]->getValueAtTime(time);
+            if (!segrainNoiseInRange(irregularity, segrainPlaneZ(c, irregularity, seed, staticSeed, time))) {
+                fail("SeGrain renders no grain at this Seed and frame (they are too large for its noise): choose a smaller Seed");
+
+                return;
+            }
+        }
+    }
+
+    GrainFit::SampleResult result;
+    std::string modelError; // posted after the progress ends
+    progressStart("Analyzing the grain sample...", "segrain-analyze");
+    {
+        // (progressEnd() however this scope is left)
+        struct EndProgress
+        {
+            ImageEffect& effect;
+            ~EndProgress() { effect.progressEnd(); }
+        } endProgress { *this };
+        // the user's cancel: before each plane of the model (which can't be cancelled within a plane, about 0.5 s),
+        // then after each frame fetched
+        const auto proceed = [this](double fraction) { return progressUpdate(fraction) && !abort(); };
+        const GrainFit::Model* fitModel = nullptr;
+        try {
+            fitModel = model(time, [&] { return proceed(0.); });
+        } catch (const std::invalid_argument&) {
+            modelError = "SeGrain's noise can't be modelled at these irregularities: choose other irregularities";
+        }
+        if (fitModel) {
+            request.progress = proceed;
+            result = GrainFit::analyzeSample(*_sampleClip, _sampleCleanClip->isConnected() ? _sampleCleanClip : nullptr, request, *fitModel,
+                                             measureOptions, fitOptions);
+        } else if (modelError.empty()) {
+            result.cancelled = true; // in the model
+        }
+    }
+    if (!modelError.empty()) {
+        fail(modelError);
+
+        return;
+    }
+    if (result.cancelled) {
+        return; // a cancel is not an error
+    }
+    if (!result.ok) {
+        // (the fit's own errors start with "GrainFit:" or a function's name, "GrainFit::...": not for the user)
+        fail((result.error.compare(0, 9, "GrainFit:") == 0) ? std::string("the grain fit failed on this sample: try a larger or flatter rectangle, or more frames")
+                                                              : result.error);
+
+        return;
+    }
+
+    GrainFit::Fit& fit = result.fit;
+    // (not with a single level, where Black is fixed at 0 and only the intensity is fitted)
+    const std::array<bool, 3> intensityZero = fit.blackFixed ? std::array<bool, 3>{} : segrainNonNegativeIntensities(result.stats, &fit);
+    {
+        ParamSet::EditBlock eb(*this, "Analyze Sample");
+        // the fitted sizes are absolute: Size > All is 1, and Presets is Other
+        setAnalyzedValue(_presets, time, NUMPRESETS);
+        _sublabel->setValue("");
+        setAnalyzedValue(_sizeAll, time, 1.);
+        for (int c = 0; c < 3; ++c) {
+            setAnalyzedValue(_size2D[c], time, fit.sizeX[c], fit.sizeY[c]);
+            setAnalyzedValue(_intensity[c], time, fit.intensity[c]);
+        }
+        setAnalyzedValue(_intensityBlack, time, fit.black[0], fit.black[1], fit.black[2]);
+        setAnalyzedValue(_colorCorr, time, fit.mix);
+    }
+
+    // what was measured, and what the sample could not tell
+    const char* const channels[3] = { "red", "green", "blue" };
+    const std::size_t nFrames = result.frames.size();
+    const std::string frames = (nFrames == 1) ? "1 frame (frame " + formatG(result.frames.front()) + ")"
+                                              : std::to_string(nFrames) + " frames (frames " + formatG(result.frames.front()) + " to " +
+                                                    formatG(result.frames.back()) + ")";
+    std::string msg = "Analyze Sample measured " + std::to_string(result.pixelCount) + " pixels in " + frames + ", at " +
+                      std::to_string(result.stats.levels.size()) +
+                      (result.stats.levels.size() == 1 ? " brightness level" : " brightness levels") +
+                      ", and set the sizes, the intensities, Black and Correlation. The RMS misfit of the grain's autocorrelations is " +
+                      formatG(fit.residual) + ".";
+    for (int c = 0; c < 3; ++c) {
+        if (fit.belowLimit[c]) {
+            msg += std::string("\nThe ") + channels[c] + " grain is finer than the sample can resolve: its size is set to the finest that it can tell, and it may be smaller.";
+        }
+        if (intensityZero[c]) {
+            msg += std::string("\nThe ") + channels[c] + " grain doesn't get stronger with the brightness in the sample: its Intensity is set to 0, and Black to its mean amplitude.";
+        }
+    }
+    if (fit.blackFixed) {
+        msg += "\nThe sample has a single brightness level, which can't tell Intensity from Black: Black is set to 0. A sample with darker and brighter areas fits both.";
+    }
+    if (fit.mixFixed) {
+        msg += "\nThe sample can't tell Correlation: it is set to " + formatG(fit.mix) + ".";
+    }
+    if (!_sampleCleanClip->isConnected()) {
+        msg += "\nWithout Sample Clean, the levels are estimated by a local mean, which takes away part of the grain: the sizes and intensities are approximate (the sizes come out smaller), and edges in the rectangle are taken for grain.";
+    }
+    if ((args.renderScale.x != 1.) || (args.renderScale.y != 1.)) {
+        msg += "\nThe sample was measured at render scale " + formatG(args.renderScale.x) + " x " + formatG(args.renderScale.y) +
+               " (proxy or a reduced resolution), which filters the grain: analyze at full resolution for the best fit.";
+    }
+    if (result.onlyCurrentFrame) {
+        msg += "\nThe host can only give the current frame: only that frame was measured.";
+    }
+    sendMessage(Message::eMessageMessage, "", msg);
+} // SeGrainPlugin::analyzeSample
+
+// The sample rectangle's overlay (version 2): shown, and active, when the Sample input is connected
+class SeGrainInteract
+    : public RectangleInteract {
+public:
+    SeGrainInteract(OfxInteractHandle handle,
+                    ImageEffect* effect)
+        : RectangleInteract(handle, effect)
+        , _sampleClip(effect->fetchClip(kClipSample))
+    {
+        assert(_sampleClip);
+    }
+
+    virtual bool draw(const DrawArgs& args) OVERRIDE FINAL { return active() && RectangleInteract::draw(args); }
+    virtual bool penMotion(const PenArgs& args) OVERRIDE FINAL
+    {
+        if (!active()) {
+            abandonDrag(); // (and the cursor, as RectangleInteract::releaseCursor() asks)
+
+            return false;
+        }
+
+        return RectangleInteract::penMotion(args);
+    }
+    virtual bool penDown(const PenArgs& args) OVERRIDE FINAL { return active() && RectangleInteract::penDown(args); }
+    virtual bool penUp(const PenArgs& args) OVERRIDE FINAL
+    {
+        if (!active()) {
+            abandonDrag(); // the Sample was disconnected during the drag
+
+            return false;
+        }
+
+        return RectangleInteract::penUp(args);
+    }
+    virtual bool keyDown(const KeyArgs& args) OVERRIDE FINAL { return active() && RectangleInteract::keyDown(args); }
+    virtual bool keyUp(const KeyArgs& args) OVERRIDE FINAL { return active() && RectangleInteract::keyUp(args); }
+
+private:
+    bool active() const { return _sampleClip->isConnected(); }
+
+    Clip* _sampleClip;
+};
+
+// Draws with the DrawSuite when the host provides it, as RectangleOverlayDescriptorV2
+class SeGrainOverlayDescriptorV2
+    : public DefaultEffectOverlayDescriptorV2<SeGrainOverlayDescriptorV2, SeGrainInteract> {
+};
+
 mDeclarePluginFactoryVersioned(SeGrainPluginFactory, { ofxsThreadSuiteCheck(); }, {});
 
 template <unsigned int majorVersion>
@@ -907,13 +1448,19 @@ SeGrainPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
     desc.setHostFrameThreading(false);
     desc.setSupportsMultiResolution(kSupportsMultiResolution);
     desc.setSupportsTiles(kSupportsTiles);
-    desc.setTemporalClipAccess(false);
+    // version 2: Analyze Sample reads the Sample at the frames of its frame range, which needs the host's temporal clip
+    // access ("it is an error for a plugin to attempt random temporal image access if the host does not support it",
+    // ofxImageClip.rst); the render reads the current frame only
+    desc.setTemporalClipAccess((majorVersion >= 2) && getImageEffectHostDescription()->temporalClipAccess);
     desc.setRenderTwiceAlways(false);
     desc.setSupportsMultipleClipPARs(kSupportsMultipleClipPARs);
     desc.setSupportsMultipleClipDepths(kSupportsMultipleClipDepths);
     desc.setRenderThreadSafety(kRenderThreadSafety);
-    // no overlay: SeGrain has no transform or ramp param (an overlay with the transform and ramp interacts of SeNoise
-    // failed to be created, because it fetches their params)
+    // version 2: the overlay of the sample rectangle (version 1 has no overlay: it has no rectangle, and SeNoise's
+    // transform and ramp interacts would fail to fetch their params)
+    if (majorVersion >= 2) {
+        ofxsSetOverlayInteractDescriptorV2(desc, new SeGrainOverlayDescriptorV2);
+    }
 
 #ifdef OFX_EXTENSIONS_NATRON
     desc.setChannelSelector(ePixelComponentNone); // we have our own channel selector
@@ -958,6 +1505,25 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
     maskClip->setSupportsTiles(kSupportsTiles);
     maskClip->setIsMask(true);
 
+    const bool legacy = (majorVersion < 2);
+    if (!legacy) {
+        // the inputs of Analyze Sample, never rendered (getRegionsOfInterest())
+        const bool temporal = getImageEffectHostDescription()->temporalClipAccess; // (see describe())
+        ClipDescriptor* sampleClip = desc.defineClip(kClipSample);
+        sampleClip->setHint(kClipSampleHint);
+        ClipDescriptor* sampleCleanClip = desc.defineClip(kClipSampleClean);
+        sampleCleanClip->setLabel(kClipSampleCleanLabel);
+        sampleCleanClip->setHint(kClipSampleCleanHint);
+        for (ClipDescriptor* clip : { sampleClip, sampleCleanClip }) {
+            clip->addSupportedComponent(ePixelComponentRGBA);
+            clip->addSupportedComponent(ePixelComponentRGB);
+            clip->setTemporalClipAccess(temporal);
+            clip->setSupportsTiles(kSupportsTiles);
+            clip->setIsMask(false);
+            clip->setOptional(true);
+        }
+    }
+
     // make some pages and to things in
     PageParamDescriptor* page = desc.definePageParam("Controls");
 
@@ -986,7 +1552,6 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
 
     // version 1 has the original presets and ranges, version 2 the fitted presets, whose intensities and
     // irregularities may be above 1 (as some of the original presets): the ranges are only display ranges
-    const bool legacy = (majorVersion < 2);
     const PresetStruct* const presets = legacy ? gReferenceGrainPresets : gPresets;
     {
         ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamPresets);
@@ -1185,6 +1750,84 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
             if (page) {
                 page->addChild(*param);
             }
+        }
+    }
+
+    if (!legacy) {
+        // Analyze Sample: the rectangle (with the overlay of SeGrainInteract), the frame range and the button
+        GroupParamDescriptor* group = desc.defineGroupParam(kParamGroupAnalyze);
+        if (group) {
+            group->setLabel(kParamGroupAnalyzeLabel);
+            group->setHint(kParamGroupAnalyzeHint);
+            group->setOpen(false);
+        }
+        {
+            Double2DParamDescriptor* param = desc.defineDouble2DParam(kParamRectangleInteractBtmLeft);
+            param->setLabel(kParamRectangleInteractBtmLeftLabel);
+            param->setHint(kParamSampleBtmLeftHint);
+            param->setDoubleType(eDoubleTypeXYAbsolute);
+            param->setDefault(0., 0.);
+            param->setRange(-DBL_MAX, -DBL_MAX, DBL_MAX, DBL_MAX);
+            param->setDisplayRange(-10000., -10000., 10000., 10000.);
+            param->setIncrement(1.);
+            param->setDigits(0);
+            param->setEvaluateOnChange(false); // (the render doesn't use it)
+            param->setAnimates(false);
+            if (group) {
+                param->setParent(*group);
+            }
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            Double2DParamDescriptor* param = desc.defineDouble2DParam(kParamRectangleInteractSize);
+            param->setLabel(kParamRectangleInteractSizeLabel);
+            param->setHint(kParamSampleSizeHint);
+            param->setDoubleType(eDoubleTypeXY);
+            param->setDimensionLabels(kParamRectangleInteractSizeDim1, kParamRectangleInteractSizeDim2);
+            param->setDefault(kParamSampleSizeDefault, kParamSampleSizeDefault);
+            param->setRange(0., 0., DBL_MAX, DBL_MAX);
+            param->setDisplayRange(0., 0., 10000., 10000.);
+            param->setIncrement(1.);
+            param->setDigits(0);
+            param->setEvaluateOnChange(false);
+            param->setAnimates(false);
+            if (group) {
+                param->setParent(*group);
+            }
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            Int2DParamDescriptor* param = desc.defineInt2DParam(kParamSampleFrameRange);
+            param->setLabel(kParamSampleFrameRangeLabel);
+            param->setHint(kParamSampleFrameRangeHint);
+            param->setDimensionLabels("first", "last");
+            param->setDefault(1, 1);
+            param->setEvaluateOnChange(false);
+            param->setAnimates(false);
+            if (group) {
+                param->setParent(*group);
+            }
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        {
+            PushButtonParamDescriptor* param = desc.definePushButtonParam(kParamAnalyzeSample);
+            param->setLabel(kParamAnalyzeSampleLabel);
+            param->setHint(kParamAnalyzeSampleHint);
+            if (group) {
+                param->setParent(*group);
+            }
+            if (page) {
+                page->addChild(*param);
+            }
+        }
+        if (page && group) {
+            page->addChild(*group);
         }
     }
 

@@ -118,6 +118,9 @@ struct Clip {
     int rows = 0;
     bool connected = false;
     bool noImage = false;     // clipGetImage fails with kOfxStatFailed ("assume black and transparent")
+    // if set, the image that clipGetImage returns at a time (the image props of another clip of setupClipImage(), owned
+    // by the test), instead of image: a clip whose frames differ; nullptr fails with kOfxStatFailed (no image there)
+    std::function<PropSet*(double)> imageAtTime;
     // the clips that hold the image and RoD of other views in the plane suite V2 (owned by the test), by view; a view
     // that is not there has those of this clip
     std::map<int, Clip*> views;
@@ -439,7 +442,15 @@ struct ThreadImageGuard {
     ThreadImageGuard(const ThreadImageGuard&) = delete;
     ThreadImageGuard& operator=(const ThreadImageGuard&) = delete;
 };
-OfxStatus ieClipGetImage(OfxImageClipHandle c, OfxTime, const OfxRectD*, OfxPropertySetHandle* out) { if (reinterpret_cast<Clip*>(c)->noImage) return kOfxStatFailed; if (out) *out = PH(tThreadImage ? tThreadImage : &reinterpret_cast<Clip*>(c)->image); return kOfxStatOK; }
+OfxStatus ieClipGetImage(OfxImageClipHandle c, OfxTime t, const OfxRectD*, OfxPropertySetHandle* out)
+{
+    Clip* clip = reinterpret_cast<Clip*>(c);
+    if (clip->noImage) return kOfxStatFailed;
+    PropSet* image = tThreadImage ? tThreadImage : (clip->imageAtTime ? clip->imageAtTime(t) : &clip->image);
+    if (!image) return kOfxStatFailed;
+    if (out) *out = PH(image);
+    return kOfxStatOK;
+}
 OfxStatus ieClipReleaseImage(OfxPropertySetHandle) { return kOfxStatOK; }
 OfxStatus ieClipGetRoD(OfxImageClipHandle c, OfxTime, OfxRectD* rod)
 {
@@ -660,12 +671,14 @@ OfxInteractSuiteV1 gInteractSuite = { itSwap, itRedraw, itGetPropSet };
 int gProgressSuite = 0; // 0: none, 1: V1, 2: V1 and V2
 int gProgressCancelAt = -1;
 int gProgressStarts = 0, gProgressUpdates = 0, gProgressEnds = 0;
+double gProgressLast = -1.; // the fraction of the last update
 OfxStatus progStart(void* instance, const char*) { if (!instance) return kOfxStatErrBadHandle; ++gProgressStarts; return kOfxStatOK; }
 OfxStatus progStartV2(void* instance, const char* label, const char*) { return progStart(instance, label); }
-OfxStatus progUpdate(void* instance, double)
+OfxStatus progUpdate(void* instance, double fraction)
 {
     if (!instance) return kOfxStatErrBadHandle;
     ++gProgressUpdates;
+    gProgressLast = fraction;
     return ((gProgressCancelAt >= 0) && (gProgressUpdates >= gProgressCancelAt)) ? kOfxStatReplyNo : kOfxStatOK;
 }
 OfxStatus progEnd(void* instance) { if (!instance) return kOfxStatErrBadHandle; ++gProgressEnds; return kOfxStatOK; }

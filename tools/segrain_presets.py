@@ -205,6 +205,8 @@ def segrain_plane(gradients, irregularity, channel):
 
     The plane of SeGrain 2 (SupportExt's noisePlane()): Rx(-a) Ry(-a)
     (X, Y, z) in noise units, a = 45 irregularity degrees.
+    Its C++ twin is SeGrain.cpp's segrainPlaneStats() (Analyze Sample's
+    model), at the plane's own frame and seed.
     """
     a = math.radians(45. * irregularity)
     ca, sa = math.cos(a), math.sin(a)

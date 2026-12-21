@@ -53,6 +53,16 @@
  *    Correlation (red against the model), a width of 1e-9 renders as 0.001, and a seed of 1e15 (past SeExpr's int
  *    lattice index) gives no grain and no NaN (#777). Version 1's output is unchanged: compared with the output of the
  *    code before #653 (seexpr_test_segrain_v1.inc, printed by SEEXPR_TEST_PRINT_SEGRAIN_V1=1 seexpr_test).
+ *  - SeGrain 2's Analyze Sample: on SeGrain's own grain (two 512 x 512 frames of four flat levels, in another order in
+ *    the second frame, with a Sample Clean for each),
+ *    it sets the sizes, intensities, Black and Correlation back within the grain fit's accuracy (sizes 2.5 %,
+ *    Correlation 0.03, intensities 3 %, Black 0.005), Size > All to 1 and Presets to Other, and keeps the
+ *    irregularities and the seed; without Sample Clean, the sizes are approximate and the message says so; a sample it
+ *    can't analyze (an alpha below 1 included) gives an error message and sets nothing; a cancel sets nothing, says
+ *    nothing and stops the fetches; the progress is updated before each plane of the model and after each frame; the
+ *    params are set in one edit block; a grain of about constant amplitude gets Intensity 0 and Black its mean
+ *    amplitude; on a Sample of pixel aspect ratio 2, the widths come back in square pixels; connecting the Sample sets Frame Range to its frame range
+ *    and centres the sample rectangle; a render needs no region of the Sample inputs.
  *  - render: in the filter and generator contexts, where the host chooses the Output components, SeExpr and SeExprSimple
  *    render into the components the host gives, the channels that Output Components does not select being the
  *    Source's, alpha 1 for Output Components RGB without a Source (#692: the render failed when they were not those
@@ -1604,6 +1614,453 @@ testSeGrain()
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 }
 
+// SeGrain 2's Analyze Sample: a render of SeGrain at known params on a flat Source of four levels, over two frames
+// whose levels are in different orders, is the Sample (and each frame's flat Source its Sample Clean); pressing Analyze Sample must set the params back within the
+// accuracy that SupportExt's grain fit reports for such a sample (openfx-supportext#442: the sizes within 2.5 % on a
+// 512 x 512 sample, the mix within 0.03; the intensities within a few %). Also: the progress and a cancel, the messages
+// and the params left alone when the sample can't be analyzed, the frame range and rectangle set when the Sample is connected, and no region of
+// the Sample inputs needed by a render.
+void
+testSeGrainAnalyze()
+{
+    OfxPlugin* p = findPlugin(kPluginIdentifierSeGrain, 2);
+    Effect describeEffect;
+    if (!p) {
+        check(false, "SeGrain 2 not found");
+
+        return;
+    }
+    // the progress suite (fetched at load), for Analyze Sample's progress and cancel; none for the other tests
+    struct ProgressSuite
+    {
+        ProgressSuite() { gProgressSuite = 2; gProgressCancelAt = -1; }
+        ~ProgressSuite() { gProgressSuite = 0; gProgressCancelAt = -1; }
+    } progressSuite;
+    p->setHost(&gOfxHost);
+    if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(describeEffect), nullptr, nullptr))) {
+        check(false, "SeGrain 2: load/describe");
+
+        return;
+    }
+
+    const int W = 512, H = 512;
+    const int kFrames = 2;
+    const int kPresetOther = 11; // SeGrain's NUMPRESETS: the "Other" entry of Presets, after the 11 presets
+    const double sizes[3][2] = { { 3.2, 2.6 }, { 2.4, 2.4 }, { 4.0, 3.4 } };
+    const double irregularity[3] = { 0.6, 0.35, 0.8 };
+    const double intensity[3] = { 0.5, 0.6, 0.9 };
+    const double black[3] = { 0.02, 0.01, 0.03 };
+    const double colorCorr = 0.3, seed = 134.;
+    const char* const names[3][3] = { { "grainSizeRed", "grainIrregularityRed", "grainIntensityRed" },
+                                      { "grainSizeGreen", "grainIrregularityGreen", "grainIntensityGreen" },
+                                      { "grainSizeBlue", "grainIrregularityBlue", "grainIntensityBlue" } };
+    // four horizontal bands, the levels of the fit's line through the amplitudes; in the second frame, in the reverse
+    // order (a moving plate, whose Sample Clean differs at each frame)
+    const auto flatAt = [](int frame) -> GrainSource {
+        return [frame](int, int y, int c) {
+            const int band = (frame == 0) ? (y * 4 / H) : (3 - y * 4 / H);
+            return (c == 3) ? 1.f : 0.15f + 0.2f * (float)band + 0.02f * c;
+        };
+    };
+    const GrainSource flat = flatAt(0);
+    // the params that the analysis keeps: the irregularities, the seed, and a Minimum that clamps nothing
+    const GrainParams kept = [&](Effect& ctx) {
+        for (int c = 0; c < 3; ++c) {
+            ctx.params[names[c][1]].hasOv = true;
+            ctx.params[names[c][1]].ov.d = { irregularity[c] };
+        }
+        ctx.params["grainSeed"].hasOv = true;
+        ctx.params["grainSeed"].ov.d = { seed };
+        ctx.params["grainMinimum"].hasOv = true;
+        ctx.params["grainMinimum"].ov.d = { -10., -10., -10. };
+    };
+    const GrainParams rendered = [&](Effect& ctx) {
+        kept(ctx);
+        for (int c = 0; c < 3; ++c) {
+            ctx.params[names[c][0]].hasOv = true;
+            ctx.params[names[c][0]].ov.d = { sizes[c][0], sizes[c][1] };
+            ctx.params[names[c][2]].hasOv = true;
+            ctx.params[names[c][2]].ov.d = { intensity[c] };
+        }
+        ctx.params["grainBlack"].hasOv = true;
+        ctx.params["grainBlack"].ov.d = { black[0], black[1], black[2] };
+        ctx.params["colorCorr"].hasOv = true;
+        ctx.params["colorCorr"].ov.d = { colorCorr };
+    };
+    std::vector<std::vector<float>> frames(kFrames);
+    for (int f = 0; f < kFrames; ++f) {
+        if (!ok(renderGrain(p, kOfxImageComponentRGB, W, H, flatAt(f), rendered, 1. + f, 1., &frames[f]))) {
+            check(false, "SeGrain 2: render of the sample at frame %d", 1 + f);
+            p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+
+            return;
+        }
+    }
+
+    // the instance that analyzes: Source and Sample Clean are the flat image, the Sample the renders (by frame)
+    Effect ctx;
+    PropSet inArgs;
+    pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
+    if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
+        check(false, "SeGrain 2: describeInContext");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+
+        return;
+    }
+    for (const char* name : { "Sample", "SampleClean", "bottomLeft", "size", "sampleFrameRange", "analyzeSample" }) {
+        const bool found = ctx.clips.count(name) || ctx.params.count(name);
+        check(found, "SeGrain 2 has %s", name);
+        if (!found) {
+            p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+
+            return;
+        }
+    }
+    kept(ctx);
+    Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
+    Clip* out = ctx.clips[kOfxImageEffectOutputClipName];
+    Clip* sample = ctx.clips["Sample"];
+    Clip* clean = ctx.clips["SampleClean"];
+    std::vector<std::unique_ptr<Clip>> sampleFrames;
+    for (Clip* c : { src, out, sample, clean }) {
+        c->connected = true;
+        setupClipImage(c, W, H, kOfxImageComponentRGB, kOfxBitDepthFloat, true);
+    }
+    const auto fill = [&](Clip* c, const GrainSource& source) {
+        float* px = reinterpret_cast<float*>(c->buffer.data());
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                for (int k = 0; k < 3; ++k) {
+                    px[(y * W + x) * 3 + k] = source(x, y, k);
+                }
+            }
+        }
+    };
+    fill(src, flat);
+    fill(clean, flat);
+    std::vector<std::unique_ptr<Clip>> cleanFrames;
+    for (int f = 0; f < kFrames; ++f) {
+        sampleFrames.emplace_back(new Clip);
+        setupClipImage(sampleFrames.back().get(), W, H, kOfxImageComponentRGB, kOfxBitDepthFloat, true);
+        std::memcpy(sampleFrames.back()->buffer.data(), frames[f].data(), frames[f].size() * sizeof(float));
+        cleanFrames.emplace_back(new Clip);
+        setupClipImage(cleanFrames.back().get(), W, H, kOfxImageComponentRGB, kOfxBitDepthFloat, true);
+        fill(cleanFrames.back().get(), flatAt(f));
+    }
+    // (the frame of t, or -1)
+    const auto frameOf = [&](double t) {
+        const int f = (int)t - 1;
+        return ((f >= 0) && (f < kFrames) && (t == (double)(f + 1))) ? f : -1;
+    };
+    int sampleFetches = 0; // the Sample images fetched
+    sample->imageAtTime = [&](double t) -> PropSet* {
+        ++sampleFetches;
+        return (frameOf(t) >= 0) ? &sampleFrames[frameOf(t)]->image : nullptr;
+    };
+    clean->imageAtTime = [&](double t) -> PropSet* { return (frameOf(t) >= 0) ? &cleanFrames[frameOf(t)]->image : nullptr; };
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, W, H, 100, kOfxImageEffectContextFilter);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+        check(false, "SeGrain 2: createInstance");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+
+        return;
+    }
+    auto setD = [&](const char* name, std::vector<double> v) {
+        ctx.params[name].hasOv = true;
+        ctx.params[name].ov.d = v;
+    };
+    auto value = [&](const char* name, int i) { return paramDouble(&ctx.params[name], i); };
+    // (the plug-in reads the clip's kOfxImageClipPropConnected)
+    auto connect = [](Clip* c, bool connected) {
+        c->connected = connected;
+        pSetInt(PH(&c->props), kOfxImageClipPropConnected, 0, connected ? 1 : 0);
+    };
+
+    {
+        std::printf("==== SeGrain 2: connecting the Sample sets the frame range and centres the sample rectangle ====\n");
+        check(ok(instanceChanged(p, inst, "Sample", kOfxChangeUserEdited, kOfxTypeClip)), "instanceChanged(Sample)");
+        const ParamRec& range = ctx.params["sampleFrameRange"];
+        check(range.hasOv && (range.ov.i == std::vector<int> { 1, 1000 }), "Frame Range is the Sample's, 1-1000 (%d-%d)",
+              paramInt(&ctx.params["sampleFrameRange"], 0), paramInt(&ctx.params["sampleFrameRange"], 1));
+        check((value("bottomLeft", 0) == 128.) && (value("bottomLeft", 1) == 128.) && (value("size", 0) == 256.) && (value("size", 1) == 256.),
+              "the rectangle is the 256 x 256 square at the centre of the Sample (%g %g, %g x %g)", value("bottomLeft", 0),
+              value("bottomLeft", 1), value("size", 0), value("size", 1));
+    }
+
+    {
+        std::printf("==== SeGrain 2: a render needs no region of the Sample inputs ====\n");
+        PropSet a;
+        pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
+        const double rs[2] = { 1., 1. };
+        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
+        const double roi[4] = { 0., 0., (double)W, (double)H };
+        pSetDoubleN(PH(&a), kOfxImageEffectPropRegionOfInterest, 4, roi);
+        PropSet o;
+        check(ok(p->mainEntry(kOfxImageEffectActionGetRegionsOfInterest, EH(inst), PH(&a), PH(&o))), "getRegionsOfInterest");
+        for (const char* clip : { "Sample", "SampleClean" }) {
+            double r[4] = { -1., -1., -1., -1. };
+            const OfxStatus st = pGetDoubleN(PH(&o), (std::string("OfxImageClipPropRoI_") + clip).c_str(), 4, r);
+            check(ok(st) && (r[0] == 0.) && (r[1] == 0.) && (r[2] == 0.) && (r[3] == 0.), "the RoI of %s is empty (%g %g %g %g)", clip, r[0], r[1], r[2], r[3]);
+        }
+    }
+
+    // the whole renders, over the two frames
+    setD("bottomLeft", { 0., 0. });
+    setD("size", { (double)W, (double)H });
+    ctx.params["sampleFrameRange"].hasOv = true;
+    ctx.params["sampleFrameRange"].ov.i = { 1, kFrames };
+
+    {
+        std::printf("==== SeGrain 2: Analyze Sample recovers the params of the grain it rendered ====\n");
+        // (the second frame's levels differ from the first's: a Sample Clean read at the first frame only would fail)
+        gMessages.clear();
+        const int starts = gProgressStarts, updates = gProgressUpdates, ends = gProgressEnds;
+        // the params set, inside and outside an edit block (one undo step)
+        const OfxParameterSuiteV1 saved = gParamSuite;
+        gParamSuite.paramEditBegin = recEditBegin;
+        gParamSuite.paramEditEnd = recEditEnd;
+        gParamSuite.paramSetValue = recSetValue;
+        gSetInsideEdit.clear();
+        gSetOutsideEdit.clear();
+        const auto start = std::chrono::steady_clock::now();
+        const OfxStatus st = instanceChanged(p, inst, "analyzeSample");
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        gParamSuite = saved;
+        std::printf("  (%.1f s)\n", seconds);
+        check(ok(st), "instanceChanged(analyzeSample) = %d", st);
+        check(gMessages.find("OfxMessageMessage: Analyze Sample measured 524288 pixels in 2 frames (frames 1 to 2), at 4 brightness levels") !=
+                  std::string::npos && gMessages.find("The RMS misfit of the grain's autocorrelations is ") != std::string::npos,
+              "the message of the analysis: %s", gMessages.c_str());
+        check(gMessages.find(kOfxMessageError) == std::string::npos, "no error: %s", gMessages.c_str());
+        // the model's three planes (built at this first press), then one update after each frame, the last at 1
+        check((gProgressStarts == starts + 1) && (gProgressEnds == ends + 1) && (gProgressUpdates == updates + 3 + kFrames) && (gProgressLast == 1.),
+              "one progress, updated before each plane of the model and after each frame (%d starts, %d updates, the last at %g, %d ends)",
+              gProgressStarts - starts, gProgressUpdates - updates, gProgressLast, gProgressEnds - ends);
+        check(gEditDepth == 0, "paramEditBegin and paramEditEnd are balanced (depth %d)", gEditDepth);
+        bool inside = true, outside = false;
+        for (const char* name : { "grainPresets", "grainSizeAll", "grainSizeRed", "grainSizeGreen", "grainSizeBlue", "grainIntensityRed",
+                                  "grainIntensityGreen", "grainIntensityBlue", "grainBlack", "colorCorr" }) {
+            inside = inside && (std::find(gSetInsideEdit.begin(), gSetInsideEdit.end(), name) != gSetInsideEdit.end());
+            outside = outside || (std::find(gSetOutsideEdit.begin(), gSetOutsideEdit.end(), name) != gSetOutsideEdit.end());
+        }
+        check(inside && !outside && gSetOutsideEdit.empty(), "the params are set in one edit block (%zu set outside it)", gSetOutsideEdit.size());
+        // openfx-supportext#442: the sizes within 2.5 %, the mix within 0.03; the intensities and Black, with four
+        // levels, within 3 % and 0.005
+        for (int c = 0; c < 3; ++c) {
+            for (int d = 0; d < 2; ++d) {
+                const double v = value(names[c][0], d);
+                check(std::fabs(v / sizes[c][d] - 1.) <= 0.025, "%s[%d] = %.4g (rendered %g, %+.2f %%)", names[c][0], d, v, sizes[c][d],
+                      100. * (v / sizes[c][d] - 1.));
+            }
+            const double m = value(names[c][2], 0);
+            check(std::fabs(m / intensity[c] - 1.) <= 0.03, "%s = %.4g (rendered %g, %+.2f %%)", names[c][2], m, intensity[c],
+                  100. * (m / intensity[c] - 1.));
+            const double b = value("grainBlack", c);
+            check(std::fabs(b - black[c]) <= 0.005, "grainBlack[%d] = %.4g (rendered %g)", c, b, black[c]);
+            check(value(names[c][1], 0) == irregularity[c], "%s is kept", names[c][1]);
+        }
+        const double mix = value("colorCorr", 0);
+        check(std::fabs(mix - colorCorr) <= 0.03, "colorCorr = %.4g (rendered %g)", mix, colorCorr);
+        check(value("grainSizeAll", 0) == 1., "grainSizeAll = 1");
+        check(paramInt(&ctx.params["grainPresets"], 0) == kPresetOther, "grainPresets is Other (%d)", paramInt(&ctx.params["grainPresets"], 0));
+        check(value("grainSeed", 0) == seed, "grainSeed is kept");
+    }
+
+    {
+        std::printf("==== SeGrain 2: a cancel of Analyze Sample sets nothing, says nothing, and stops the fetches ====\n");
+        const int before = ctx.params["grainSizeRed"].nSet;
+        // after the first frame (the model is cached): the second frame isn't fetched
+        gMessages.clear();
+        int starts = gProgressStarts, ends = gProgressEnds;
+        sampleFetches = 0;
+        gProgressCancelAt = gProgressUpdates + 1;
+        check(ok(instanceChanged(p, inst, "analyzeSample")), "after the first frame: instanceChanged(analyzeSample)");
+        gProgressCancelAt = -1;
+        check(sampleFetches == 1, "after the first frame: the Sample is fetched once (%d), not at the frames after the cancel", sampleFetches);
+        check(gMessages.empty(), "after the first frame: no message (%s)", gMessages.c_str());
+        check((gProgressStarts == starts + 1) && (gProgressEnds == ends + 1), "after the first frame: the progress is ended (%d starts, %d ends)",
+              gProgressStarts - starts, gProgressEnds - ends);
+        // while the model is built (another irregularity): nothing is fetched
+        setD("grainIrregularityRed", { irregularity[0] + 0.1 });
+        gMessages.clear();
+        starts = gProgressStarts, ends = gProgressEnds;
+        sampleFetches = 0;
+        gProgressCancelAt = gProgressUpdates + 1;
+        check(ok(instanceChanged(p, inst, "analyzeSample")), "in the model: instanceChanged(analyzeSample)");
+        gProgressCancelAt = -1;
+        setD("grainIrregularityRed", { irregularity[0] });
+        check(sampleFetches == 0, "in the model: the Sample isn't fetched (%d)", sampleFetches);
+        check(gMessages.empty(), "in the model: no message (%s)", gMessages.c_str());
+        check((gProgressStarts == starts + 1) && (gProgressEnds == ends + 1), "in the model: the progress is ended (%d starts, %d ends)",
+              gProgressStarts - starts, gProgressEnds - ends);
+        check(ctx.params["grainSizeRed"].nSet == before, "no param set");
+    }
+
+    {
+        std::printf("==== SeGrain 2: Analyze Sample without Sample Clean (a local mean), on one frame ====\n");
+        connect(clean, false);
+        ctx.params["sampleFrameRange"].ov.i = { 2, 2 };
+        // inside the second band, away from its edges by more than the local mean's radius (8): a local mean
+        // across a step between levels would take the step for grain
+        setD("bottomLeft", { 0., H / 4 + 12. });
+        setD("size", { (double)W, H / 4 - 24. });
+        gMessages.clear();
+        check(ok(instanceChanged(p, inst, "analyzeSample")), "instanceChanged(analyzeSample)");
+        check(gMessages.find("in 1 frame (frame 2),") != std::string::npos && gMessages.find("Without Sample Clean") != std::string::npos,
+              "the message says that the fit is approximate: %s", gMessages.c_str());
+        // (the local mean takes away part of the grain: the sizes come out smaller, here by 1.7 % to 5.6 %)
+        for (int c = 0; c < 3; ++c) {
+            const double v = value(names[c][0], 0);
+            check((v > 0.94 * sizes[c][0]) && (v <= sizes[c][0]), "%s[0] = %.4g (rendered %g, %+.1f %%)", names[c][0], v, sizes[c][0],
+                  100. * (v / sizes[c][0] - 1.));
+        }
+        connect(clean, true);
+        ctx.params["sampleFrameRange"].ov.i = { 1, kFrames };
+        setD("bottomLeft", { 0., 0. });
+        setD("size", { (double)W, (double)H });
+    }
+
+    // Analyze Sample on one frame of another grain, rendered by SeGrain with params and the pixel aspect ratio par on
+    // frame 1's flat levels (its Sample Clean), the sample rectangle over the whole image; what is the test's name
+    const auto analyzeRender = [&](const GrainParams& params, double par, const char* what) {
+        std::vector<float> rendered1;
+        if (!ok(renderGrain(p, kOfxImageComponentRGB, W, H, flat, params, 1., 1., &rendered1, GrainMask(), true, par))) {
+            check(false, "%s: render", what);
+
+            return false;
+        }
+        Clip sampleImage, cleanImage;
+        setupClipImage(&sampleImage, W, H, kOfxImageComponentRGB, kOfxBitDepthFloat, true);
+        std::memcpy(sampleImage.buffer.data(), rendered1.data(), rendered1.size() * sizeof(float));
+        setupClipImage(&cleanImage, W, H, kOfxImageComponentRGB, kOfxBitDepthFloat, true);
+        fill(&cleanImage, flat);
+        const double rod[4] = { 0., 0., W * par, (double)H };
+        for (Clip* c : { &sampleImage, &cleanImage, sample, clean }) {
+            pSetDouble(PH(&c->image), kOfxImagePropPixelAspectRatio, 0, par);
+            pSetDouble(PH(&c->props), kOfxImagePropPixelAspectRatio, 0, par);
+            pSetDoubleN(PH(&c->props), kOfxImageEffectPropRegionOfDefinition, 4, rod);
+        }
+        const std::function<PropSet*(double)> sampleAt = sample->imageAtTime, cleanAt = clean->imageAtTime;
+        sample->imageAtTime = [&](double t) -> PropSet* { return (t == 1.) ? &sampleImage.image : nullptr; };
+        clean->imageAtTime = [&](double t) -> PropSet* { return (t == 1.) ? &cleanImage.image : nullptr; };
+        ctx.params["sampleFrameRange"].ov.i = { 1, 1 };
+        setD("size", { W * par, (double)H });
+        gMessages.clear();
+        const OfxStatus st = instanceChanged(p, inst, "analyzeSample");
+        sample->imageAtTime = sampleAt;
+        clean->imageAtTime = cleanAt;
+        const double rod1[4] = { 0., 0., (double)W, (double)H };
+        for (Clip* c : { sample, clean }) {
+            pSetDouble(PH(&c->props), kOfxImagePropPixelAspectRatio, 0, 1.);
+            pSetDoubleN(PH(&c->props), kOfxImageEffectPropRegionOfDefinition, 4, rod1);
+        }
+        ctx.params["sampleFrameRange"].ov.i = { 1, kFrames };
+        setD("size", { (double)W, (double)H });
+        check(ok(st) && (gMessages.find(kOfxMessageError) == std::string::npos), "%s: instanceChanged(analyzeSample) = %d, no error (%s)", what, st,
+              gMessages.c_str());
+
+        return ok(st);
+    };
+
+    {
+        std::printf("==== SeGrain 2: a grain that doesn't get stronger with the brightness gets Intensity 0 and Black its mean amplitude ====\n");
+        // the amplitude v * Intensity + Black falls a little with the level v: the unconstrained line's slope is
+        // negative, which Intensity's range (>= 0) would clamp away, leaving the intercept as Black
+        const double kIntensity = -0.02, kBlack = 0.059;
+        const GrainParams flatAmplitude = [&](Effect& ctx) {
+            rendered(ctx);
+            for (int c = 0; c < 3; ++c) {
+                ctx.params[names[c][2]].ov.d = { kIntensity };
+            }
+            ctx.params["grainBlack"].ov.d = { kBlack, kBlack, kBlack };
+        };
+        if (analyzeRender(flatAmplitude, 1., "Intensity 0")) {
+            check(gMessages.find("grain doesn't get stronger with the brightness in the sample: its Intensity is set to 0") != std::string::npos,
+                  "the message says so: %s", gMessages.c_str());
+            for (int c = 0; c < 3; ++c) {
+                // the mean amplitude: Black plus Intensity times the mean level (0.45 + 0.02 c), about 0.05
+                const double mean = kBlack + kIntensity * (0.45 + 0.02 * c);
+                check(value(names[c][2], 0) == 0., "%s = %g (0)", names[c][2], value(names[c][2], 0));
+                check(std::fabs(value("grainBlack", c) - mean) <= 0.002, "grainBlack[%d] = %.5g (the mean amplitude %.5g)", c, value("grainBlack", c), mean);
+            }
+        }
+    }
+
+    {
+        std::printf("==== SeGrain 2: Analyze Sample on a Sample of pixel aspect ratio 2 gives the widths in square pixels ====\n");
+        // the render's width is in square pixels (x par / width), the driver's renderScale.x / par: the same widths come
+        // back. The widths are twice the others, so that the grain has the same size in the image's pixels
+        const double kPar = 2.;
+        const GrainParams anamorphic = [&](Effect& ctx) {
+            rendered(ctx);
+            for (int c = 0; c < 3; ++c) {
+                ctx.params[names[c][0]].ov.d = { kPar * sizes[c][0], sizes[c][1] };
+            }
+        };
+        if (analyzeRender(anamorphic, kPar, "pixel aspect ratio 2")) {
+            for (int c = 0; c < 3; ++c) {
+                const double expected[2] = { kPar * sizes[c][0], sizes[c][1] };
+                for (int d = 0; d < 2; ++d) {
+                    const double v = value(names[c][0], d);
+                    check(std::fabs(v / expected[d] - 1.) <= 0.025, "%s[%d] = %.4g (rendered %g, %+.2f %%)", names[c][0], d, v, expected[d],
+                          100. * (v / expected[d] - 1.));
+                }
+            }
+        }
+    }
+
+    {
+        std::printf("==== SeGrain 2: Analyze Sample that can't analyze says why, and sets nothing ====\n");
+        // an RGBA Sample whose alpha is 0.5 everywhere: no pixel is measured
+        Clip transparent;
+        setupClipImage(&transparent, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        {
+            float* px = reinterpret_cast<float*>(transparent.buffer.data());
+            for (std::size_t i = 0; i < (std::size_t)W * H; ++i) {
+                for (int k = 0; k < 3; ++k) {
+                    px[i * 4 + k] = 0.5f * frames[0][i * 3 + k];
+                }
+                px[i * 4 + 3] = 0.5f;
+            }
+        }
+        const std::function<PropSet*(double)> sampleAt = sample->imageAtTime;
+        const struct {
+            const char* what;
+            std::function<void()> set, reset;
+            const char* message;
+        } cases[] = {
+            { "a rectangle of 8 x 8 pixels", [&] { setD("size", { 8., 8. }); }, [&] { setD("size", { (double)W, (double)H }); },
+              "OfxMessageError: Analyze Sample: the sample rectangle is too small: 8 x 8 pixels" },
+            { "a rectangle outside the Sample", [&] { setD("bottomLeft", { 2. * W, 0. }); }, [&] { setD("bottomLeft", { 0., 0. }); },
+              "OfxMessageError: Analyze Sample: the sample rectangle is outside the Sample input's image" },
+            { "frames outside the Sample's", [&] { ctx.params["sampleFrameRange"].ov.i = { 2000, 2001 }; },
+              [&] { ctx.params["sampleFrameRange"].ov.i = { 1, kFrames }; },
+              "OfxMessageError: Analyze Sample: no frame of the frame range is in the Sample input's frame range" },
+            { "frames without a Sample image", [&] { ctx.params["sampleFrameRange"].ov.i = { 5, 6 }; },
+              [&] { ctx.params["sampleFrameRange"].ov.i = { 1, kFrames }; },
+              "OfxMessageError: Analyze Sample: the Sample input gave no image in the frame range" },
+            { "no Sample", [&] { connect(sample, false); }, [&] { connect(sample, true); },
+              "OfxMessageError: Analyze Sample: connect the Sample input" },
+            { "a Sample with an alpha below 1", [&] { sample->imageAtTime = [&](double t) -> PropSet* { return (frameOf(t) >= 0) ? &transparent.image : nullptr; }; },
+              [&] { sample->imageAtTime = sampleAt; }, "OfxMessageError: Analyze Sample: no part of the sample could be measured" },
+        };
+        for (const auto& k : cases) {
+            k.set();
+            gMessages.clear();
+            const int before = ctx.params["grainSizeRed"].nSet;
+            check(ok(instanceChanged(p, inst, "analyzeSample")), "%s: instanceChanged(analyzeSample)", k.what);
+            check(gMessages.find(k.message) != std::string::npos, "%s: the message (%s)", k.what, gMessages.c_str());
+            check(ctx.params["grainSizeRed"].nSet == before, "%s: no param set", k.what);
+            k.reset();
+        }
+    }
+
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+}
+
 // The output of a render of p (described) in context, with the string params strings, Output Components
 // outputComponents (0 RGBA, 1 RGB, 2 Alpha, the order of the menu in this host) and, if srcComps is not null, a
 // Source of srcW x kMaskH pixels of maskTestSource() with components srcComps, into an Output image of kMaskW x kMaskH
@@ -2602,6 +3059,7 @@ main(int /*argc*/,
     testSeExprNoiseBounds();
     testMaskClamp();
     testSeGrain();
+    testSeGrainAnalyze();
     testMixIdentity();
     testHostComponents();
     testClipPreferencesPremult();
