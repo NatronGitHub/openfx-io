@@ -375,9 +375,12 @@ if(TARGET io_tests_ofx)
   set_tests_properties(test-readffmpeg-film-grain PROPERTIES SKIP_RETURN_CODE 77)
   # test-readffmpeg-film-grain-h274 (#706): the film grain line of File Info and Probe Film Grain on H.264 and HEVC
   # streams (libx264 and libx265, through the ffmpeg CLI) to which the test adds a film grain characteristics SEI
-  # message, with and without a colour description of its own, and H.264 with B-frames: whether FFmpeg's decoder
-  # synthesizes the grain, checked against the frames rendered with Apply Film Grain on and off; the cases of a missing
-  # encoder are skipped, and the test (exit status 77) without libx264 and libx265
+  # message, with and without a colour description of its own, and with B-frames: whether FFmpeg's decoder
+  # synthesizes the grain, checked against every frame rendered with Apply Film Grain on and off; H.264 with model 1,
+  # also from a later picture on, is unchanged where FFmpeg's frame threads break it (#748: those decode H.264 with one
+  # thread from the first frame with grain on), H.264 grain from a later picture on is applied from there, and H.264
+  # without grain keeps its frame threads; the cases of a missing encoder are skipped, and the test (exit status 77)
+  # without libx264 and libx265
   io_render_test(test-readffmpeg-film-grain-h274 --readffmpeg-film-grain-h274 OUT "${B}/.render_out.h274")
   set_tests_properties(test-readffmpeg-film-grain-h274 PROPERTIES SKIP_RETURN_CODE 77)
   # test-readffmpeg-destroy-closes-file (#290): DestroyInstance closes the movie file, before Unload
