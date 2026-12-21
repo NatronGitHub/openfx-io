@@ -99,6 +99,10 @@ if(_io_t_ocio AND _io_t_oiio AND _io_t_ffmpeg)
     ${S}/openfx/include ${S}/openfx/Support/include)
   target_link_libraries(io_tests_ofx INTERFACE OpenColorIO::OpenColorIO OpenImageIO::OpenImageIO PkgConfig::FFMPEG
                         $<TARGET_NAME_IF_EXISTS:OpenEXR::OpenEXR>)
+  # (HAVE_OPENEXR: the tests may then read EXR headers with OpenEXR, e.g. the lineOrder of test-writeoiio-exr-features)
+  if(TARGET OpenEXR::OpenEXR)
+    target_compile_definitions(io_tests_ofx INTERFACE HAVE_OPENEXR)
+  endif()
   if(_io_t_libraw)
     target_compile_definitions(io_tests_ofx INTERFACE OFX_IO_USING_LIBRAW)
     target_link_libraries(io_tests_ofx INTERFACE PkgConfig::LIBRAW)
@@ -442,7 +446,8 @@ if(TARGET io_tests_ofx)
   # that compression, and LJ2K Quality is shown only for EXR + lj2k; a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
   # lossless; EXR and TIFF textures with their Wrap Mode (#81); a Display P3 PNG has its cICP chunk (#82)
   io_render_test(test-writeoiio-files --writeoiio-files OUT "${B}/.render_out.i362")
-  # test-writeoiio-exr-features (#619, #682): WriteOIIO, Tile Size Custom (64x32 tiles in EXR and TIFF, at most the
+  # test-writeoiio-exr-features (#619, #682, #799): WriteOIIO, Line Order randomY (a tiled file and a texture; increasingY
+  # in a scan-line file; the texture's MIP-map levels rounded down), Tile Size Custom (64x32 tiles in EXR and TIFF, at most the
   # image size rounded up to a multiple of 16, or for a power of two the smallest power of two that holds the image,
   # so that a single-channel dwaa EXR stays dwaa), ACES Compliant (the container's header, a texture refused), Autocrop
   # (EXR, TIFF, the parts of a 2-view EXR, an image of zeros), and the channel names of a 2-view EXR with a depth layer

@@ -178,6 +178,8 @@
  *       without the limit
  *
  *   WriteOIIO, the EXR features of issue #619, with the option --writeoiio-exr-features (only this test):
+ *     - Line Order randomY (issue #799): the lineOrder of a tiled EXR and of a texture, increasingY in a scan-line
+ *       file, with the pixels of the increasingY file, and the texture's MIP-map levels rounded down
  *     - Tile Size Custom (64x32 tiles in EXR and TIFF), ACES Compliant (the container's header; a texture refused),
  *       Autocrop (EXR, TIFF, the parts of a 2-view EXR, an image of zeros), and the channel names of a 2-view EXR
  *       with a depth layer (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer)
@@ -417,6 +419,12 @@ extern "C" {
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 }
+
+#ifdef HAVE_OPENEXR
+#include <ImfHeader.h>
+#include <ImfInputFile.h>
+#include <ImfLineOrder.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -4438,6 +4446,8 @@ static bool paramIsEnabled(WriterSession& s, const char* name)
 //   rounded up to a multiple of 16, or for a power of two the smallest power of two that is at least the image size
 //   and 16, so that a single-channel dwaa EXR stays dwaa (#682); tiles of 64, larger than the image, are kept, in
 //   each format that writes tiles;
+// - Line Order randomY (#799): the lineOrder of a tiled EXR and of a texture, increasingY in a scan-line file, with
+//   the pixels and levels of the increasingY file; the texture's MIP-map levels are rounded down;
 // - ACES Compliant (OpenImageIO 3.1.7 and later, else hidden): a scan-line file of half floats without compression,
 //   whatever Bit Depth, Compression, Tile Size and Parts say, with acesImageContainerFlag 1 and the AP0 chromaticities;
 //   ACEScg pixels converted to ACES2065-1 whatever Output Colorspace says (disabled), and a config without ACES2065-1
@@ -4498,6 +4508,112 @@ int testWriteOIIOEXRFeatures(const std::string& outFile)
         auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
         check(in && (in->spec().tile_width == 64) && (in->spec().tile_height == 32),
               std::string(ext) + ": tiles of 64x32 " + (in ? ("(the file: " + std::to_string(in->spec().tile_width) + "x" + std::to_string(in->spec().tile_height) + ")") : error));
+    }
+
+    // Line Order randomY (#799): the lineOrder of a tiled EXR file and of a texture, increasingY in a scan-line file
+    // (OpenImageIO 3.2.3 exroutput.cpp:1357-1368), with the pixels of the increasingY file; a texture has MIP-map
+    // levels rounded down (64x48, 32x24, ..., 2x1, 1x1; maketexture.cpp:726-734 and :854-857)
+    {
+        struct Written {
+            std::string error; // empty if the file was written and read back
+            std::string lineOrder; // the lineOrder of its header
+            std::vector<OfxPointI> levels; // the size of each MIP level
+            std::vector<float> pixels; // the RGBA pixels of level 0
+        };
+        // writes the file with the options lineOrder, tileSize and (if texture) Plain Texture, and reads it back
+        auto write = [&](const char* lineOrder, const char* tileSize, bool texture) {
+            Written w;
+            const std::string file = outFile + ".i799lineorder.exr";
+            const ScopedRemove removeFile { file };
+            WriterSession s;
+            if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) {
+                w.error = "the instance was not created";
+                return w;
+            }
+            if (paramIsSecret(s, "lineOrder")) {
+                w.error = "Line Order is hidden";
+                return w;
+            }
+            if (!s.setChoice("lineOrder", lineOrder) || !s.setChoice("tileSize", tileSize) || (texture && !s.setChoice("textureFormat", "Plain Texture"))) {
+                w.error = "an option is missing";
+                return w;
+            }
+            float* src = s.sourcePixels();
+            for (int i = 0; i < W * H * 4; ++i) src[i] = (float)(i % 97) / 97.f;
+            w.error = render(s);
+            auto in = w.error.empty() ? OIIO::ImageInput::open(file) : nullptr;
+            if (!in) {
+                w.error += " " + OIIO::geterror();
+                return w;
+            }
+            // (the lineOrder of the file's header, read with OpenEXR where the test has it: OpenImageIO's EXR readers
+            // don't report it in every version; 3.2.3 does, exrinput.cpp:692-703 and exrinput_c.cpp:833-841, but
+            // 2.5.19 skips it, exrinput.cpp:131, exrinput_c.cpp:279 and :732)
+#ifdef HAVE_OPENEXR
+            try {
+                const Imf::InputFile exr(file.c_str());
+                switch (exr.header().lineOrder()) {
+                case Imf::INCREASING_Y: w.lineOrder = "increasingY"; break;
+                case Imf::DECREASING_Y: w.lineOrder = "decreasingY"; break;
+                case Imf::RANDOM_Y: w.lineOrder = "randomY"; break;
+                default: w.lineOrder = "unknown"; break;
+                }
+            } catch (const std::exception& e) {
+                w.error = std::string("OpenEXR can't read the header: ") + e.what();
+                return w;
+            }
+#else
+            w.lineOrder = in->spec().get_string_attribute("openexr:lineOrder"); // (empty if OpenImageIO doesn't report it)
+#endif
+            w.pixels.resize((size_t)W * H * 4);
+            if ((in->spec().width != W) || (in->spec().height != H) || !in->read_image(0, 0, 0, 4, OIIO::TypeDesc::FLOAT, w.pixels.data())) {
+                w.error = "level 0 is not a " + std::to_string(W) + "x" + std::to_string(H) + " RGBA image " + in->geterror();
+            }
+            for (int level = 0; in->seek_subimage(0, level); ++level) {
+                w.levels.push_back(OfxPointI { in->spec().width, in->spec().height });
+            }
+            return w;
+        };
+        auto levelsString = [](const std::vector<OfxPointI>& levels) {
+            std::string s;
+            for (const OfxPointI& l : levels) s += (s.empty() ? "" : " ") + std::to_string(l.x) + "x" + std::to_string(l.y);
+            return s;
+        };
+        struct LineOrderCase {
+            const char* label;
+            const char* tileSize; // the Tile Size option
+            bool texture; // Texture Format Plain Texture
+            const char* lineOrder; // the expected openexr:lineOrder of the randomY file
+        };
+        for (const LineOrderCase& c : { LineOrderCase { "tiled", "64", false, "randomY" }, LineOrderCase { "scan-line", "Scan-Line Based", false, "increasingY" },
+                                        LineOrderCase { "texture", "64", true, "randomY" } }) {
+            const std::string what = std::string("Line Order randomY, ") + c.label;
+            const Written ref = write("increasingY", c.tileSize, c.texture);
+            const Written w = write("randomY", c.tileSize, c.texture);
+            if (!ref.error.empty() || !w.error.empty()) {
+                check(false, what + ": written and read back (increasingY: \"" + ref.error + "\", randomY: \"" + w.error + "\")");
+                continue;
+            }
+            if (w.lineOrder.empty()) {
+                // (without OpenEXR, and an OpenImageIO whose reader doesn't report it)
+                std::printf("  SKIP: %s: lineOrder not checked: OpenImageIO doesn't report it, and the test has no OpenEXR\n", what.c_str());
+            } else {
+                check(w.lineOrder == c.lineOrder, what + ": lineOrder " + c.lineOrder + " (the file: " + w.lineOrder + ")");
+            }
+            check(w.pixels == ref.pixels, what + ": the pixels of the increasingY file");
+            check(levelsString(w.levels) == levelsString(ref.levels), what + ": the levels of the increasingY file");
+            if (c.texture) {
+                std::vector<OfxPointI> expected;
+                for (int x = W, y = H;; x = std::max(1, x / 2), y = std::max(1, y / 2)) {
+                    expected.push_back(OfxPointI { x, y });
+                    if ((x == 1) && (y == 1)) break;
+                }
+                check(levelsString(w.levels) == levelsString(expected),
+                      what + ": MIP-map levels rounded down, " + levelsString(expected) + " (the file: " + levelsString(w.levels) + ")");
+            } else {
+                check(w.levels.size() == 1, what + ": a single level (the file: " + levelsString(w.levels) + ")");
+            }
+        }
     }
 
     // Tile Size Custom larger than the image (#682): at most the image size rounded up to a multiple of 16 (a 40x24
