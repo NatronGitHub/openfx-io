@@ -350,7 +350,7 @@ static const PresetStruct gPresets[NUMPRESETS] = {
 
 #define kParamAnalyzeSample "analyzeSample"
 #define kParamAnalyzeSampleLabel "Analyze Sample"
-#define kParamAnalyzeSampleHint "Measure the grain of the Sample in the sample rectangle over the frame range, and set the sizes (width and height), the intensities, Black and Correlation to the values that give the same grain with the current irregularities; Size > All is set to 1 and Presets to Other. Run it at full resolution (render scale 1) for the best fit. A message tells what was measured and what the sample could not tell (grain finer than the sample can resolve, Black with a single brightness level, a grain that doesn't get stronger with the brightness, whose Intensity is then 0)."
+#define kParamAnalyzeSampleHint "Measure the grain of the Sample in the sample rectangle over the frame range, and set the sizes (width and height), the intensities, Black and Correlation to the values that give the same grain with the current irregularities; Size > All is set to 1 and Presets to Other. Run it at full resolution (render scale 1) for the best fit. A message tells what was measured and what the sample could not tell (grain finer than the sample can resolve; Black with a single brightness level; a black sample, without signal; a grain that doesn't get stronger with the brightness, whose Intensity is then 0; a channel without grain, which keeps its Size). A grain that comes out coarser than any real grain (image detail in the rectangle, or a Sample Clean that doesn't match the Sample) sets nothing."
 
 static bool gHostIsNatron = false;
 
@@ -690,36 +690,6 @@ segrainModel(const SeGrainModelKey& key,
     model.pixelsPerSize = 1.;
 
     return model;
-}
-
-// The fit's intensities with SeGrain's range, Intensity >= 0. SupportExt's GrainFit::fit() fits the line of the
-// amplitude against the level without a constraint, and a grain of about constant amplitude (digital noise, or a scan
-// whose grain is a bit stronger in the shadows) gives a negative slope, which the param's range would clamp to 0, with
-// the line's intercept as Black: a grain too strong at the sample's levels. With Intensity >= 0, the least-squares
-// line is then Intensity 0 and Black the pixel-weighted mean amplitude, which the unconstrained line goes through
-// (Black + Intensity times the pixel-weighted mean level). Returns the channels changed. Kept small, to move into
-// GrainFit::FitOptions (a non-negative intensity) once GrainOFX needs it too.
-std::array<bool, 3>
-segrainNonNegativeIntensities(const GrainFit::SampleStats& stats,
-                              GrainFit::Fit* fit)
-{
-    std::array<bool, 3> changed{};
-    for (int c = 0; c < 3; ++c) {
-        if (!(fit->intensity[c] < 0.)) {
-            continue;
-        }
-        double levels = 0., pixels = 0.;
-        for (const GrainFit::LevelStats& l : stats.levels) {
-            levels += double(l.pixelCount) * l.level[c];
-            pixels += double(l.pixelCount);
-        }
-        const double meanLevel = (pixels > 0.) ? levels / pixels : 0.;
-        fit->black[c] += fit->intensity[c] * meanLevel;
-        fit->intensity[c] = 0.;
-        changed[c] = true;
-    }
-
-    return changed;
 }
 
 // v with %g
@@ -1235,32 +1205,29 @@ SeGrainPlugin::analyzeSample(const InstanceChangedArgs& args)
     measureOptions.minimum = { minimum[0], minimum[1], minimum[2] }; // the pixels at the clamp are left out
     GrainFit::FitOptions fitOptions;
     fitOptions.identifyBlur = false; // SeGrain renders no blur
+    fitOptions.nonNegativeIntensity = true; // Intensity's range
+    const double sizeAll = _sizeAll->getValueAtTime(time);
+    {
+        // a channel without grain keeps its Size (below), which its field has under the mix: |Size| times Size > All
+        // (a NaN or infinite one renders no grain, as 0: no field)
+        for (int c = 0; c < 3; ++c) {
+            double size[2];
+            _size2D[c]->getValueAtTime(time, size[0], size[1]);
+            for (double& v : size) {
+                v = std::fabs(v * sizeAll);
+                v = std::isfinite(v) ? v : 0.;
+            }
+            fitOptions.noGrainSize[c] = std::array<double, 2>{ size[0], size[1] };
+        }
+    }
 
     const auto fail = [this](const std::string& message) { sendMessage(Message::eMessageError, "", "Analyze Sample: " + message + "."); };
 
-    // the cheap checks, before the model (about 1.5 s when the irregularities change); the driver makes them again,
-    // with the image's bounds and the render scale
-    if (!(w > 0.) || !(h > 0.)) {
-        fail("the sample rectangle is empty");
-
-        return;
-    }
-    // the frame of the Sample's RoD: the first one analyzed, inside the Sample's frame range (a host may give another
-    // RoD, or none, at a current frame outside it), or the current frame without temporal access
-    double rodTime = time;
-    if (getImageEffectHostDescription()->temporalClipAccess) {
-        const OfxRangeD range = _sampleClip->getFrameRange();
-        if (((std::max)(request.firstFrame, request.lastFrame) < std::ceil(range.min)) ||
-            ((std::min)(request.firstFrame, request.lastFrame) > std::floor(range.max))) {
-            fail("no frame of the frame range is in the Sample input's frame range");
-
-            return;
-        }
-        rodTime = (std::max)(double((std::min)(request.firstFrame, request.lastFrame)), std::ceil(range.min));
-    }
-    OfxRectD inSample;
-    if (!Coords::rectIntersection(request.rect, _sampleClip->getRegionOfDefinition(rodTime), &inSample)) {
-        fail("the sample rectangle is outside the Sample input's image");
+    // the checks that fetch no image, before the model (about 1.5 s when the irregularities change)
+    try {
+        GrainFit::checkSampleRequest(*_sampleClip, request);
+    } catch (const GrainFit::SampleError& e) {
+        fail(e.what());
 
         return;
     }
@@ -1313,16 +1280,37 @@ SeGrainPlugin::analyzeSample(const InstanceChangedArgs& args)
         return; // a cancel is not an error
     }
     if (!result.ok) {
-        // (the fit's own errors start with "GrainFit:" or a function's name, "GrainFit::...": not for the user)
-        fail((result.error.compare(0, 9, "GrainFit:") == 0) ? std::string("the grain fit failed on this sample: try a larger or flatter rectangle, or more frames")
-                                                              : result.error);
+        fail(result.error); // a SampleError: for the user, as it is (ofxsGrainAnalyze.h)
 
         return;
     }
 
-    GrainFit::Fit& fit = result.fit;
-    // (not with a single level, where Black is fixed at 0 and only the intensity is fitted)
-    const std::array<bool, 3> intensityZero = fit.blackFixed ? std::array<bool, 3>{} : segrainNonNegativeIntensities(result.stats, &fit);
+    const GrainFit::Fit& fit = result.fit;
+    const char* const channels[3] = { "red", "green", "blue" };
+    // the channels of flags, as "red and blue"
+    const auto channelList = [&](const std::array<bool, 3>& flags) {
+        std::string list;
+        const int n = int(flags[0]) + int(flags[1]) + int(flags[2]);
+        int listed = 0;
+        for (int c = 0; c < 3; ++c) {
+            if (flags[c]) {
+                list += (listed == 0) ? "" : (listed == n - 1) ? " and " : ", ";
+                list += channels[c];
+                ++listed;
+            }
+        }
+
+        return list;
+    };
+    if (fit.aboveLimit[0] || fit.aboveLimit[1] || fit.aboveLimit[2]) {
+        // a size at the coarse end of the lookup comes from image detail or a Sample Clean that doesn't match the
+        // Sample, which corrupts the fit of the other channels too (ofxsGrainFit.h): nothing is set
+        sendMessage(Message::eMessageWarning, "", "Analyze Sample: the " + channelList(fit.aboveLimit) +
+                    " grain comes out coarser than any real grain, so nothing was set. The sample has image detail, or Sample Clean doesn't match it: draw the rectangle over a flat, grainy area of the plate, or connect its degrained version to Sample Clean.");
+
+        return;
+    }
+    // a channel without grain has no size to fit: it keeps its Size, as an absolute size since Size > All becomes 1
     {
         ParamSet::EditBlock eb(*this, "Analyze Sample");
         // the fitted sizes are absolute: Size > All is 1, and Presets is Other
@@ -1330,15 +1318,22 @@ SeGrainPlugin::analyzeSample(const InstanceChangedArgs& args)
         _sublabel->setValue("");
         setAnalyzedValue(_sizeAll, time, 1.);
         for (int c = 0; c < 3; ++c) {
-            setAnalyzedValue(_size2D[c], time, fit.sizeX[c], fit.sizeY[c]);
+            if (fit.noGrain[c]) {
+                if (sizeAll != 1.) {
+                    double sx, sy;
+                    _size2D[c]->getValueAtTime(time, sx, sy);
+                    setAnalyzedValue(_size2D[c], time, sx * sizeAll, sy * sizeAll);
+                }
+            } else {
+                setAnalyzedValue(_size2D[c], time, fit.sizeX[c], fit.sizeY[c]);
+            }
             setAnalyzedValue(_intensity[c], time, fit.intensity[c]);
         }
         setAnalyzedValue(_intensityBlack, time, fit.black[0], fit.black[1], fit.black[2]);
         setAnalyzedValue(_colorCorr, time, fit.mix);
     }
 
-    // what was measured, and what the sample could not tell
-    const char* const channels[3] = { "red", "green", "blue" };
+    // what was measured, and what the sample could not tell (nothing more about a channel without grain)
     const std::size_t nFrames = result.frames.size();
     const std::string frames = (nFrames == 1) ? "1 frame (frame " + formatG(result.frames.front()) + ")"
                                               : std::to_string(nFrames) + " frames (frames " + formatG(result.frames.front()) + " to " +
@@ -1348,16 +1343,41 @@ SeGrainPlugin::analyzeSample(const InstanceChangedArgs& args)
                       (result.stats.levels.size() == 1 ? " brightness level" : " brightness levels") +
                       ", and set the sizes, the intensities, Black and Correlation. The RMS misfit of the grain's autocorrelations is " +
                       formatG(fit.residual) + ".";
+    // (a single level below 0 has no brightness range: the bound, not the sample, set its Intensity to 0)
+    std::array<bool, 3> belowLimit{}, intensityAtZero{}, singleLevel{}, singleNegativeLevel{}, noSignal{};
     for (int c = 0; c < 3; ++c) {
-        if (fit.belowLimit[c]) {
-            msg += std::string("\nThe ") + channels[c] + " grain is finer than the sample can resolve: its size is set to the finest that it can tell, and it may be smaller.";
+        double lowest = std::numeric_limits<double>::infinity(), highest = -lowest;
+        for (const GrainFit::LevelStats& l : result.stats.levels) {
+            lowest = (std::min)(lowest, l.level[c]);
+            highest = (std::max)(highest, l.level[c]);
         }
-        if (intensityZero[c]) {
-            msg += std::string("\nThe ") + channels[c] + " grain doesn't get stronger with the brightness in the sample: its Intensity is set to 0, and Black to its mean amplitude.";
-        }
+        // the fit's single-level rule (fitLine() in ofxsGrainFit.cpp: the pooled spread of the levels against the
+        // squared mean level), measured more strictly here, by the range of the levels: where the two disagree (levels
+        // that spread by a few 1e-6), the channel just gets the sloping sample's sentence below, which is still true
+        const bool oneLevel = (highest - lowest) <= 1e-6 * (std::max)(1., std::fabs(highest));
+        belowLimit[c] = fit.belowLimit[c] && !fit.noGrain[c];
+        intensityAtZero[c] = fit.intensityAtZero[c] && !oneLevel && !fit.noGrain[c];
+        singleNegativeLevel[c] = fit.intensityAtZero[c] && oneLevel && !fit.noGrain[c];
+        singleLevel[c] = fit.blackFixed[c] && !fit.noGrain[c];
+        noSignal[c] = fit.noSignal[c] && !fit.noGrain[c];
     }
-    if (fit.blackFixed) {
-        msg += "\nThe sample has a single brightness level, which can't tell Intensity from Black: Black is set to 0. A sample with darker and brighter areas fits both.";
+    if (belowLimit[0] || belowLimit[1] || belowLimit[2]) {
+        msg += "\nThe " + channelList(belowLimit) + " grain is finer than the sample can resolve: its size is set to the finest that the sample can tell, and it may be smaller.";
+    }
+    if (intensityAtZero[0] || intensityAtZero[1] || intensityAtZero[2]) {
+        msg += "\nThe " + channelList(intensityAtZero) + " grain doesn't get stronger with the brightness in the sample: its Intensity is set to 0, and Black to its mean amplitude.";
+    }
+    if (singleLevel[0] || singleLevel[1] || singleLevel[2]) {
+        msg += "\nThe sample has a single brightness level in " + channelList(singleLevel) + ", which can't tell Intensity from Black: Black is set to 0 there. A sample with darker and brighter areas fits both.";
+    }
+    if (singleNegativeLevel[0] || singleNegativeLevel[1] || singleNegativeLevel[2]) {
+        msg += "\nThe sample has a single brightness level, below 0, in " + channelList(singleNegativeLevel) + ": its Intensity is set to 0, and Black to the grain's amplitude. A sample with darker and brighter areas fits both.";
+    }
+    if (noSignal[0] || noSignal[1] || noSignal[2]) {
+        msg += "\nThe sample is black (no signal) in " + channelList(noSignal) + ", which can't tell Intensity from Black: Intensity is set to 0 there, and Black to the grain's amplitude.";
+    }
+    if (fit.noGrain[0] || fit.noGrain[1] || fit.noGrain[2]) {
+        msg += "\nThe sample has no grain in " + channelList(fit.noGrain) + ": Intensity and Black are set to 0 there, and Size is kept.";
     }
     if (fit.mixFixed) {
         msg += "\nThe sample can't tell Correlation: it is set to " + formatG(fit.mix) + ".";

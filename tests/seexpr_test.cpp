@@ -58,11 +58,16 @@
  *    it sets the sizes, intensities, Black and Correlation back within the grain fit's accuracy (sizes 2.5 %,
  *    Correlation 0.03, intensities 3 %, Black 0.005), Size > All to 1 and Presets to Other, and keeps the
  *    irregularities and the seed; without Sample Clean, the sizes are approximate and the message says so; a sample it
- *    can't analyze (an alpha below 1 included) gives an error message and sets nothing; a cancel sets nothing, says
- *    nothing and stops the fetches; the progress is updated before each plane of the model and after each frame; the
- *    params are set in one edit block; a grain of about constant amplitude gets Intensity 0 and Black its mean
- *    amplitude; on a Sample of pixel aspect ratio 2, the widths come back in square pixels; connecting the Sample sets Frame Range to its frame range
- *    and centres the sample rectangle; a render needs no region of the Sample inputs.
+ *    can't analyze (an alpha below 1, or no grain, included) gives an error message and sets nothing; a grain coarser
+ *    than the fit's lookup gives a warning and sets nothing; a channel without grain keeps its Size; a channel whose
+ *    sample is black gets Intensity 0, and one with a single level Black 0, with their messages; a single level
+ *    below 0 gets Intensity 0 and Black its amplitude, not "no grain"; without grain in green, Correlation and the
+ *    other channels are fitted under the green field of the Size it keeps; a red plate reports green and blue
+ *    without grain; a cancel sets nothing, says nothing and stops the fetches; the progress is updated before each
+ *    plane of the model and after each frame; the params are set in one edit block; a grain of about constant
+ *    amplitude gets Intensity 0 and Black its mean amplitude; on a Sample of pixel aspect ratio 2, the widths come
+ *    back in square pixels; connecting the Sample sets Frame Range to its frame range and centres the sample
+ *    rectangle; a render needs no region of the Sample inputs.
  *  - render: in the filter and generator contexts, where the host chooses the Output components, SeExpr and SeExprSimple
  *    render into the components the host gives, the channels that Output Components does not select being the
  *    Source's, alpha 1 for Output Components RGB without a Source (#692: the render failed when they were not those
@@ -1923,10 +1928,10 @@ testSeGrainAnalyze()
     }
 
     // Analyze Sample on one frame of another grain, rendered by SeGrain with params and the pixel aspect ratio par on
-    // frame 1's flat levels (its Sample Clean), the sample rectangle over the whole image; what is the test's name
-    const auto analyzeRender = [&](const GrainParams& params, double par, const char* what) {
+    // the flat levels of source (its Sample Clean), the sample rectangle over the whole image; what is the test's name
+    const auto analyzeRender = [&](const GrainParams& params, const GrainSource& source, double par, const char* what) {
         std::vector<float> rendered1;
-        if (!ok(renderGrain(p, kOfxImageComponentRGB, W, H, flat, params, 1., 1., &rendered1, GrainMask(), true, par))) {
+        if (!ok(renderGrain(p, kOfxImageComponentRGB, W, H, source, params, 1., 1., &rendered1, GrainMask(), true, par))) {
             check(false, "%s: render", what);
 
             return false;
@@ -1935,7 +1940,7 @@ testSeGrainAnalyze()
         setupClipImage(&sampleImage, W, H, kOfxImageComponentRGB, kOfxBitDepthFloat, true);
         std::memcpy(sampleImage.buffer.data(), rendered1.data(), rendered1.size() * sizeof(float));
         setupClipImage(&cleanImage, W, H, kOfxImageComponentRGB, kOfxBitDepthFloat, true);
-        fill(&cleanImage, flat);
+        fill(&cleanImage, source);
         const double rod[4] = { 0., 0., W * par, (double)H };
         for (Clip* c : { &sampleImage, &cleanImage, sample, clean }) {
             pSetDouble(PH(&c->image), kOfxImagePropPixelAspectRatio, 0, par);
@@ -1976,7 +1981,7 @@ testSeGrainAnalyze()
             }
             ctx.params["grainBlack"].ov.d = { kBlack, kBlack, kBlack };
         };
-        if (analyzeRender(flatAmplitude, 1., "Intensity 0")) {
+        if (analyzeRender(flatAmplitude, flat, 1., "Intensity 0")) {
             check(gMessages.find("grain doesn't get stronger with the brightness in the sample: its Intensity is set to 0") != std::string::npos,
                   "the message says so: %s", gMessages.c_str());
             for (int c = 0; c < 3; ++c) {
@@ -1984,6 +1989,203 @@ testSeGrainAnalyze()
                 const double mean = kBlack + kIntensity * (0.45 + 0.02 * c);
                 check(value(names[c][2], 0) == 0., "%s = %g (0)", names[c][2], value(names[c][2], 0));
                 check(std::fabs(value("grainBlack", c) - mean) <= 0.002, "grainBlack[%d] = %.5g (the mean amplitude %.5g)", c, value("grainBlack", c), mean);
+            }
+        }
+    }
+
+    {
+        std::printf("==== SeGrain 2: a channel without grain keeps its Size, and the message says so ====\n");
+        // the green grain's amplitude v * 0 + 0: no green grain, at the fixture's Correlation 0.3. The green field
+        // still enters the other channels through the mix: the fit assumes it at the Size that green keeps, |Size|
+        // times Size > All (FitOptions::noGrainSize). The rendered green field is 8 x 8, far from the mean of red's
+        // and blue's sizes, which the fit would assume without it (openfx-supportext#488): without noGrainSize, the
+        // red and blue sizes come out 4.6 to 6.4 % high, and with Size alone (2 x 2, not times All) 8 to 9 % high.
+        // The node's green Size is 2 x 2 at All 4, so that the kept Size is absolute
+        const double greenSize = 8., kAll = 4.;
+        const GrainParams noGreen = [&](Effect& ctx) {
+            rendered(ctx);
+            ctx.params[names[1][0]].ov.d = { greenSize, greenSize };
+            ctx.params[names[1][2]].ov.d = { 0. };
+            ctx.params["grainBlack"].ov.d = { black[0], 0., black[2] };
+        };
+        // Correlation, and the red and blue sizes, intensities and Black, as with grain in every channel
+        // (openfx-supportext#488)
+        const auto checkOthers = [&](const char* what) {
+            const double mix = value("colorCorr", 0);
+            check(std::fabs(mix - colorCorr) <= 0.03, "%s: colorCorr = %.4g (rendered %g)", what, mix, colorCorr);
+            for (int c : { 0, 2 }) {
+                for (int d = 0; d < 2; ++d) {
+                    const double v = value(names[c][0], d);
+                    check(std::fabs(v / sizes[c][d] - 1.) <= 0.025, "%s: %s[%d] = %.4g (rendered %g, %+.2f %%)", what,
+                          names[c][0], d, v, sizes[c][d], 100. * (v / sizes[c][d] - 1.));
+                }
+                const double m = value(names[c][2], 0);
+                check(std::fabs(m / intensity[c] - 1.) <= 0.03, "%s: %s = %.4g (rendered %g)", what, names[c][2], m,
+                      intensity[c]);
+                const double b = value("grainBlack", c);
+                check(std::fabs(b - black[c]) <= 0.005, "%s: grainBlack[%d] = %.4g (rendered %g)", what, c, b, black[c]);
+            }
+        };
+        setD("grainSizeAll", { kAll });
+        setD(names[1][0], { greenSize / kAll, greenSize / kAll });
+        if (analyzeRender(noGreen, flat, 1., "no green grain")) {
+            check(gMessages.find("The sample has no grain in green: Intensity and Black are set to 0 there, and Size is kept.") !=
+                      std::string::npos,
+                  "the message says so: %s", gMessages.c_str());
+            check((value(names[1][0], 0) == greenSize) && (value(names[1][0], 1) == greenSize), "%s = %g %g (%g %g times All %g)",
+                  names[1][0], value(names[1][0], 0), value(names[1][0], 1), greenSize / kAll, greenSize / kAll, kAll);
+            check((value(names[1][2], 0) == 0.) && (value("grainBlack", 1) == 0.), "%s = %g, grainBlack[1] = %g (0)", names[1][2],
+                  value(names[1][2], 0), value("grainBlack", 1));
+            check(value("grainSizeAll", 0) == 1., "grainSizeAll = 1");
+            checkOthers("no green grain");
+        }
+        // at Size > All 1, the green Size is kept as it is, and not set
+        setD(names[1][0], { greenSize, greenSize });
+        const int greenSets = ctx.params[names[1][0]].nSet;
+        if (analyzeRender(noGreen, flat, 1., "no green grain, Size > All 1")) {
+            check((value(names[1][0], 0) == greenSize) && (value(names[1][0], 1) == greenSize) &&
+                      (ctx.params[names[1][0]].nSet == greenSets),
+                  "at Size > All 1: %s = %g %g (%g %g), not set", names[1][0], value(names[1][0], 0), value(names[1][0], 1),
+                  greenSize, greenSize);
+            checkOthers("no green grain, Size > All 1");
+        }
+    }
+
+    {
+        std::printf("==== SeGrain 2: a red plate: green and blue without grain nor signal ====\n");
+        // green and blue at 0 in the Sample Clean, and no grain there (Intensity and Black 0): the commonest channels
+        // without grain. They are reported without grain only, not as black (no signal) too, and with grain in red
+        // alone, the sample can't tell Correlation (0)
+        const GrainSource redOnly = [&](int x, int y, int c) { return (c == 0 || c == 3) ? flat(x, y, c) : 0.f; };
+        const GrainParams redGrain = [&](Effect& ctx) {
+            rendered(ctx);
+            for (int c : { 1, 2 }) {
+                ctx.params[names[c][2]].ov.d = { 0. };
+            }
+            ctx.params["grainBlack"].ov.d = { black[0], 0., 0. };
+            ctx.params["colorCorr"].ov.d = { 0. };
+        };
+        setD("grainSizeAll", { 1. });
+        if (analyzeRender(redGrain, redOnly, 1., "a red plate")) {
+            for (const char* sentence : { "\nThe sample has no grain in green and blue: Intensity and Black are set to 0 there, and Size is kept.",
+                                          "\nThe sample can't tell Correlation: it is set to 0." }) {
+                check(gMessages.find(sentence) != std::string::npos, "the message says \"%s\": %s", sentence + 1, gMessages.c_str());
+            }
+            for (const char* text : { "black (no signal)", "single brightness level" }) {
+                check(gMessages.find(text) == std::string::npos, "not \"%s\": %s", text, gMessages.c_str());
+            }
+            for (int d = 0; d < 2; ++d) {
+                const double v = value(names[0][0], d);
+                check(std::fabs(v / sizes[0][d] - 1.) <= 0.025, "%s[%d] = %.4g (rendered %g)", names[0][0], d, v, sizes[0][d]);
+            }
+        }
+    }
+
+    {
+        std::printf("==== SeGrain 2: a channel without grain at a single level is only reported without grain ====\n");
+        // blue at 0.4 in every band, without grain: the fit fixes its Black at 0 (a single level L > 0), but the
+        // message says only that it has no grain
+        const GrainSource oneBlue = [&](int x, int y, int c) { return (c == 2) ? 0.4f : flat(x, y, c); };
+        const GrainParams noBlue = [&](Effect& ctx) {
+            rendered(ctx);
+            ctx.params[names[2][2]].ov.d = { 0. };
+            ctx.params["grainBlack"].ov.d = { black[0], black[1], 0. };
+        };
+        if (analyzeRender(noBlue, oneBlue, 1., "no blue grain at a single level")) {
+            check(gMessages.find("\nThe sample has no grain in blue: Intensity and Black are set to 0 there, and Size is kept.") !=
+                      std::string::npos,
+                  "the message says so: %s", gMessages.c_str());
+            check(gMessages.find("single brightness level") == std::string::npos, "not \"single brightness level\": %s",
+                  gMessages.c_str());
+        }
+    }
+
+    {
+        std::printf("==== SeGrain 2: a channel whose sample is black (no signal) gets Intensity 0 and Black its amplitude ====\n");
+        // blue at 0 in the Sample Clean: the blue grain's amplitude is its Black, whatever its Intensity
+        const GrainSource noBlue = [&](int x, int y, int c) { return (c == 2) ? 0.f : flat(x, y, c); };
+        if (analyzeRender(rendered, noBlue, 1., "no blue signal")) {
+            check(gMessages.find("\nThe sample is black (no signal) in blue, which can't tell Intensity from Black: Intensity is set to 0 there, and Black to the grain's amplitude.") !=
+                      std::string::npos,
+                  "the message says so: %s", gMessages.c_str());
+            check(value(names[2][2], 0) == 0., "%s = %g (0)", names[2][2], value(names[2][2], 0));
+            check(std::fabs(value("grainBlack", 2) - black[2]) <= 0.005, "grainBlack[2] = %.4g (the amplitude %g)", value("grainBlack", 2), black[2]);
+        }
+    }
+
+    {
+        std::printf("==== SeGrain 2: a channel with a single brightness level gets Black 0 there ====\n");
+        // red at 0.5 in every band: Black can't be told from Intensity in red, which takes the whole amplitude
+        const GrainSource oneRed = [&](int x, int y, int c) { return (c == 0) ? 0.5f : flat(x, y, c); };
+        if (analyzeRender(rendered, oneRed, 1., "a single red level")) {
+            check(gMessages.find("\nThe sample has a single brightness level in red, which can't tell Intensity from Black: Black is set to 0 there. A sample with darker and brighter areas fits both.") !=
+                      std::string::npos,
+                  "the message says so: %s", gMessages.c_str());
+            // the amplitude 0.5 Intensity + Black, all in Intensity
+            const double expected = intensity[0] + black[0] / 0.5;
+            check(value("grainBlack", 0) == 0., "grainBlack[0] = %g (0)", value("grainBlack", 0));
+            check(std::fabs(value(names[0][2], 0) / expected - 1.) <= 0.03, "%s = %.4g (%.4g)", names[0][2], value(names[0][2], 0), expected);
+        }
+    }
+
+    {
+        std::printf("==== SeGrain 2: a single brightness level below 0 gets Intensity 0 and Black its amplitude ====\n");
+        // red at -0.5 in every band (a float plate), rendered with Intensity 0 and Black 0.23: its grain's
+        // amplitude, -0.5 Intensity + Black, is 0.23. (The fixture's Intensity 0.5 and Black 0.02 give -0.23: a red
+        // grain of the opposite sign, anti-correlated with green and blue under Correlation. SeGrain renders it, with
+        // Intensity 0 and Black -0.23, but the fit measures the amplitude's magnitude and can't tell its sign: it
+        // returns it positive.) A single level fixes Black at 0, but only a negative Intensity would fit it there;
+        // under Intensity's bound, the fit gives Intensity 0 and fits Black instead: the amplitude. Intensity and
+        // Black aren't both 0 (the grain is there), its Size is fitted, and the message says that the level is single
+        const GrainSource negativeRed = [&](int x, int y, int c) { return (c == 0) ? -0.5f : flat(x, y, c); };
+        const double amplitude = 0.23;
+        const GrainParams flatRed = [&](Effect& ctx) {
+            rendered(ctx);
+            ctx.params[names[0][2]].ov.d = { 0. };
+            ctx.params["grainBlack"].ov.d = { amplitude, black[1], black[2] };
+        };
+        setD("grainSizeAll", { 1. });
+        setD(names[0][0], { 7., 7. });
+        if (analyzeRender(flatRed, negativeRed, 1., "a single red level below 0")) {
+            check(gMessages.find("\nThe sample has a single brightness level, below 0, in red: its Intensity is set to 0, and Black "
+                                 "to the grain's amplitude. A sample with darker and brighter areas fits both.") != std::string::npos,
+                  "the message says so: %s", gMessages.c_str());
+            for (const char* text : { "no grain in", "renders no grain", "doesn't get stronger", "can't tell Intensity from Black" }) {
+                check(gMessages.find(text) == std::string::npos, "not \"%s\": %s", text, gMessages.c_str());
+            }
+            check(value(names[0][2], 0) == 0., "%s = %g (0)", names[0][2], value(names[0][2], 0));
+            check(std::fabs(value("grainBlack", 0) - amplitude) <= 0.005, "grainBlack[0] = %.4g (the amplitude %g)", value("grainBlack", 0), amplitude);
+            for (int d = 0; d < 2; ++d) {
+                const double v = value(names[0][0], d);
+                check(std::fabs(v / sizes[0][d] - 1.) <= 0.025, "%s[%d] = %.4g, fitted (rendered %g, kept 7)", names[0][0], d, v, sizes[0][d]);
+            }
+        }
+    }
+
+    {
+        std::printf("==== SeGrain 2: a grain coarser than any real grain sets nothing, with a warning ====\n");
+        // grain far coarser than the sample can measure, as image detail would give: the fit's sizes are at the coarse
+        // end of its lookup (aboveLimit)
+        const GrainParams coarse = [&](Effect& ctx) {
+            rendered(ctx);
+            for (int c = 0; c < 3; ++c) {
+                ctx.params[names[c][0]].ov.d = { 400., 400. };
+            }
+        };
+        // every param that Analyze Sample sets
+        const char* const analyzed[] = { "grainPresets", "grainSizeAll", "grainSizeRed", "grainSizeGreen", "grainSizeBlue", "grainIntensityRed",
+                                         "grainIntensityGreen", "grainIntensityBlue", "grainBlack", "colorCorr" };
+        std::vector<int> before;
+        for (const char* name : analyzed) {
+            before.push_back(ctx.params[name].nSet);
+        }
+        if (analyzeRender(coarse, flat, 1., "coarse grain")) {
+            check(gMessages.find("OfxMessageWarning: Analyze Sample: the red, green and blue grain comes out coarser than any real grain, so nothing was set. "
+                                 "The sample has image detail, or Sample Clean doesn't match it: draw the rectangle over a flat, grainy area of the plate, "
+                                 "or connect its degrained version to Sample Clean.") != std::string::npos,
+                  "the warning: %s", gMessages.c_str());
+            for (std::size_t i = 0; i < before.size(); ++i) {
+                check(ctx.params[analyzed[i]].nSet == before[i], "%s is not set", analyzed[i]);
             }
         }
     }
@@ -1999,7 +2201,7 @@ testSeGrainAnalyze()
                 ctx.params[names[c][0]].ov.d = { kPar * sizes[c][0], sizes[c][1] };
             }
         };
-        if (analyzeRender(anamorphic, kPar, "pixel aspect ratio 2")) {
+        if (analyzeRender(anamorphic, flat, kPar, "pixel aspect ratio 2")) {
             for (int c = 0; c < 3; ++c) {
                 const double expected[2] = { kPar * sizes[c][0], sizes[c][1] };
                 for (int d = 0; d < 2; ++d) {
@@ -2032,7 +2234,7 @@ testSeGrainAnalyze()
             const char* message;
         } cases[] = {
             { "a rectangle of 8 x 8 pixels", [&] { setD("size", { 8., 8. }); }, [&] { setD("size", { (double)W, (double)H }); },
-              "OfxMessageError: Analyze Sample: the sample rectangle is too small: 8 x 8 pixels" },
+              "OfxMessageError: Analyze Sample: the sample rectangle is too small (8 x 8 pixels" },
             { "a rectangle outside the Sample", [&] { setD("bottomLeft", { 2. * W, 0. }); }, [&] { setD("bottomLeft", { 0., 0. }); },
               "OfxMessageError: Analyze Sample: the sample rectangle is outside the Sample input's image" },
             { "frames outside the Sample's", [&] { ctx.params["sampleFrameRange"].ov.i = { 2000, 2001 }; },
@@ -2045,6 +2247,8 @@ testSeGrainAnalyze()
               "OfxMessageError: Analyze Sample: connect the Sample input" },
             { "a Sample with an alpha below 1", [&] { sample->imageAtTime = [&](double t) -> PropSet* { return (frameOf(t) >= 0) ? &transparent.image : nullptr; }; },
               [&] { sample->imageAtTime = sampleAt; }, "OfxMessageError: Analyze Sample: no part of the sample could be measured" },
+            { "a Sample without grain (its Sample Clean)", [&] { sample->imageAtTime = clean->imageAtTime; },
+              [&] { sample->imageAtTime = sampleAt; }, "OfxMessageError: Analyze Sample: the sample has no grain (it is the same as its clean input, or flat)" },
         };
         for (const auto& k : cases) {
             k.set();
