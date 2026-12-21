@@ -51,13 +51,16 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginIdentifier "fr.inria.openfx.OCIOColorSpace"
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
-// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight) and leaves alpha as it is
-// (OCIOAlphaEnum::eAlphaKept); version 1 (obsolete, kept so that old projects render as before) does neither.
+// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight), leaves alpha as it is
+// (OCIOAlphaEnum::eAlphaKept) and (un)premultiplies by the Reference rule (PremultRuleEnum::ePremultRuleReference);
+// version 1 (obsolete, kept so that old projects render as before) does none of these.
 #define kPluginVersionMinorV1 4 // the minor version of version 1
 #define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 #define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
 static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
+#define kPluginVersionMajorReferencePremult 2 // the first major version with the Reference (un)premult rule (ofxsPremultRuleFromMajor)
+static_assert(kPluginVersionMajorReferencePremult <= kPluginVersionMajor, "the first major version with the Reference (un)premult rule must exist");
 #define kPluginVersionMajorSceneLinear 2 // the first major version whose colorspaces default to scene_linear (ocioNewColorspaceFromMajor)
 static_assert(kPluginVersionMajorSceneLinear <= kPluginVersionMajor, "the first major version that defaults to scene_linear must exist");
 
@@ -72,7 +75,7 @@ constexpr OCIOColorspaceMenu kColorspaceMenu = OCIOColorspaceMenu::withNamedTran
 class OCIOColorSpacePlugin
     : public OCIOPluginBase {
 public:
-    OCIOColorSpacePlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha, OCIONewColorspace newColorspace);
+    OCIOColorSpacePlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha, PremultRuleEnum premultRule, OCIONewColorspace newColorspace);
 
     virtual ~OCIOColorSpacePlugin();
 
@@ -109,8 +112,9 @@ private:
 OCIOColorSpacePlugin::OCIOColorSpacePlugin(OfxImageEffectHandle handle,
                                            MaskClampEnum maskClamp,
                                            OCIOAlphaEnum alpha,
+                                           PremultRuleEnum premultRule,
                                            OCIONewColorspace newColorspace)
-    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha)
+    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha, premultRule)
     , _ocio() // (set in the constructor body, #549)
 {
     // assigned only once constructed: its constructor sets the colorspace menus, and a host may send instanceChanged
@@ -222,7 +226,10 @@ OCIOColorSpacePluginFactory<majorVersion>::describeInContext(ImageEffectDescript
         }
     }
 
-    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true);
+    // (the Invert param with the Reference rule only: the released versions have none)
+    const PremultRuleEnum premultRule = ofxsPremultRuleFromMajor(majorVersion, kPluginVersionMajorReferencePremult);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true,
+                                            /*premultInvert=*/premultRule == PremultRuleEnum::ePremultRuleReference, premultRule);
 } // OCIOColorSpacePluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */
@@ -233,6 +240,7 @@ OCIOColorSpacePluginFactory<majorVersion>::createInstance(OfxImageEffectHandle h
 {
     return new OCIOColorSpacePlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
                                     ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept),
+                                    ofxsPremultRuleFromMajor(this->getMajorVersion(), kPluginVersionMajorReferencePremult),
                                     ocioNewColorspaceFromMajor(this->getMajorVersion(), kPluginVersionMajorSceneLinear));
 }
 

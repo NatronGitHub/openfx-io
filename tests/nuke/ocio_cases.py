@@ -86,14 +86,6 @@ DATA = ocio.DATA
 
 # The known differences (measured at openfx-io 5c407ee8 with the reference
 # host 17.1v3 on macOS arm64, black box: the renders of these cases)
-UNPREMULT = (
-    "(Un)premult: the reference's unpremult leaves a pixel whose alpha is"
-    " above 1 or not finite as it is (its output is then the plain"
-    " conversion), while the plug-ins divide by any alpha above 0 (an"
-    " infinite one as FLT_MAX) and give a NaN alpha the plain colour, which"
-    " the premult then multiplies to 0 (SupportExt's ofxsUnPremult and"
-    " ofxsPremult): the 14 values of the pixels of alpha 1.0001, 1.5, 2,"
-    " NaN and inf differ, by at most 6.33 (relative)")
 MIX_NAN = (
     "Mix: where the conversion gives a NaN (the NaN pixel), the reference's"
     " mix keeps the NaN, while the plug-ins' mix (SupportExt's"
@@ -222,11 +214,25 @@ CASES = [
         [["reverse_transform", True]], [("ocioInverse", "1")]),
     _cs("cs_roles", "scene_linear", "compositing_log"),
     _cs("cs_display_cs", "ACEScg", "sRGB - Display"),
+    # (Un)premult: the plug-ins' Reference rule (SupportExt's PremultRuleEnum)
+    # is the reference's: black where the alpha (1 - alpha with Invert, the
+    # reference's invert_unpremult) is 0 or less, the plain conversion where
+    # it is 1 or more, infinite or NaN, and the alpha unchanged. (The
+    # reference's OCIODisplay has no (un)premult, so the plug-in's follows
+    # this rule, not a measured parity, and isn't a case here.)
     _cs("cs_unpremult", "ACEScg", SRGB, [["unpremult", "alpha"]],
-        [("premult", "1"), ("premultChannel", "3")],
-        known={"rgb": UNPREMULT}, bound={"rgb": {
-            "tolerance": STANDARD, "outliers": 14,
-            "outlier_tolerance": 6.4}}),
+        [("premult", "1"), ("premultChannel", "3")]),
+    _cs("cs_invert_unpremult", "ACEScg", SRGB,
+        [["unpremult", "alpha"], ["invert_unpremult", True]],
+        [("premult", "1"), ("premultChannel", "3"), ("premultInvert", "1")]),
+    # an identity transform with (un)premult: the source, every pixel as it
+    # is (alpha 0 or less, infinite and NaN included), with and without
+    # invert_unpremult
+    _cs("cs_identity_unpremult", "ACEScg", "ACEScg", [["unpremult", "alpha"]],
+        [("premult", "1"), ("premultChannel", "3")]),
+    _cs("cs_identity_invert_unpremult", "ACEScg", "ACEScg",
+        [["unpremult", "alpha"], ["invert_unpremult", True]],
+        [("premult", "1"), ("premultChannel", "3"), ("premultInvert", "1")]),
     _cs("cs_mix", "ACEScg", SRGB, [["mix", .5]], [("mix", "0.5")],
         known={"rgb": MIX_NAN}, bound={"rgb": {
             "tolerance": STANDARD, "exclude": ("nan",)}}),

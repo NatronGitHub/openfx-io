@@ -174,7 +174,7 @@ test-ocio-v2-cascading # the same program, in a host with cascading menus: the n
 test-ocio-v2-not-natron # the same program, in a host that is not Natron: OCIODisplay's display and view follow a new config (#718)
 test-ocio-features # the reference host's features that the OCIO plug-ins follow (tests/ocio_features.ocio): OCIODisplay's Saturation, Direction Inverse and Matte overlay channel view, the Working Space of OCIOCDLTransform and OCIOFileTransform, OCIOLookTransform's Ignore Errors; none in version 1 (#766)
 test-ocio-features-no-ocio # the Working Space with $OCIO unset: scene_linear, shown as text, and OCIOCDLTransform and OCIOFileTransform apply their transform as it is (#766)
-test-ocio-plugin-base # the OCIO plug-ins' shared render and messages (tests/v1.ocio): version 2 keeps alpha bit for bit, version 1 hands it to OCIO (#723); a param change keeps a config's error (#728); the Help message's header (GenericOCIO::helpHeader())
+test-ocio-plugin-base # the OCIO plug-ins' shared render and messages (tests/v1.ocio): version 2 keeps alpha bit for bit, version 1 hands it to OCIO (#723); a param change keeps a config's error (#728); the Help message's header (GenericOCIO::helpHeader()); version 2 and OCIONamedTransform (un)premultiply by the Reference rule (also with Invert, at Mix 0.5; an identity transform stays an identity, which renders as the source), at the alphas 0, -0, -1, -inf, 0.25, 0.5, 1, 1.5, +inf and NaN, version 1 by its released rule (#765)
 test-ocio-named-transform # OCIONamedTransform (tests/ocio_nt): menu, renders, name lookup, errors, context, mask/mix/premult, alpha kept bit for bit, config changes and loaded projects
 test-ocio-named-transform-not-natron # the same in a host that is not Natron, without cascading menus
 test-ocio-named-transform-builtin # OCIONamedTransform with a built-in OCIO config (OpenColorIO 2.4 and later, else skipped)
@@ -1392,7 +1392,7 @@ the names, and with a config other than `$OCIO` the menu (built from `$OCIO`) is
 `test-ocio-named-transform-builtin` renders the named transform `sRGB - Curve` of the built-in config
 `ocio://cg-config-v2.2.0_aces-v1.3_ocio-v2.4`; it needs OpenColorIO 2.4 (else exit status 77, a ctest skip).
 
-### 1d6. `test-ocio-plugin-base` — the render and the messages that the OCIO plug-ins share (#723, #728)
+### 1d6. `test-ocio-plugin-base` — the render and the messages that the OCIO plug-ins share (#723, #728, #765)
 
 `ocio_plugin_base_test.cpp` drives the OCIO plug-ins in a Natron-like host, with `OCIO=v1.ocio`, a version 1
 config whose transforms are the cross-channel matrix R' = R + 0.5 G (a diagonal matrix is applied as a scale, which
@@ -1408,6 +1408,22 @@ leaves alpha alone). The input is 6x1, with the alphas 0.7 (on a pixel whose R i
   persistent error (OCIOLogConvert, which then uses the current config: a persistent warning that says so), which
   the Help button, a param change that doesn't render, no longer clears; once the config file loads again, the
   message is gone. OCIOCDLTransform and OCIOFileTransform use the current config, which always loads.
+- The (un)premult rule (#765): with (Un)premult checked, on a 10x1 input of colour (0.2, 0.1, 0.15) and alphas 0, -0,
+  -1, -inf, 0.25, 0.5, 1, 1.5, +inf and NaN, version 2 of the six plug-ins above and OCIONamedTransform (`v2.ocio`) use
+  SupportExt's Reference rule (`PremultRuleEnum::ePremultRuleReference`): with d the alpha (1 - alpha with Invert),
+  black where d is 0 or less (a zero of either sign), op(c / d) d where 0 < d < 1, op(c) where d is 1 or more, +inf
+  and NaN included, and the source's alpha, bit for bit, where op is the plug-in's transform rendered by the same
+  instance with (Un)premult off. The comparison is exact (the same bits go to OCIO, and the premult is one float
+  multiplication); a NaN colour is accepted only where op is NaN and d is 1 or more (OCIODisplay's 4x4 matrix at the
+  alphas +inf and NaN, OCIO's output, which openfx-io#768 keeps). The CDL's power of 2, which isn't linear, tells the
+  rules apart at b = 1.5; for the linear transforms, only the alphas +inf and NaN do. OCIODisplay (the view `Skewed`,
+  gain 2, which applies to alpha too) multiplies by the source's alpha, not by the one that OCIO gave, and has no
+  Invert param (the reference's OCIODisplay has no (un)premult); the others have it in these versions only. At Mix
+  0.5, the colour is the mix of that output and the source, and the alpha is still the source's. OCIOColorSpace from
+  `linear` to `linear` (no processor) and OCIOCDLTransform's default grade (a no-op processor) are identities with
+  (Un)premult off and on, with and without Invert, as on the reference host, and version 2 renders them as the source,
+  bit for bit. Version 1 (released) keeps its rule: a NaN alpha gives a black colour, and it has no Invert param.
+  The OpenGL render doesn't (un)premultiply (the CPU renders while (Un)premult is checked).
 - The Help message: in the same plug-ins, with a config that loads, it starts with `GenericOCIO::helpHeader()`'s
   lines, where the description of `v1.ocio`, on two lines, shows on one (OCIOLogConvert showed it as it was;
   OCIONamedTransform's `v2.ocio` has no description).
@@ -3050,17 +3066,17 @@ REFHOST_RUN=... /opt/local/bin/python3.11 -m pytest tests/nuke/test_grain_parity
 This local pytest ([`nuke/test_ocio_parity.py`](nuke/test_ocio_parity.py)) renders one row of pixels through each OCIO
 plug-in, at its latest major version, and through the reference host's node of the same name, with the same OCIO
 configuration and params, and compares the output pixels. The row ([`nuke/ocio.py`](nuke/ocio.py), `INPUT`) has a grey
-ramp from -1 to 16, colour patches, a large and a negative colour, alphas from -0.5 to 2, and infinite and NaN values
-in the colour and in alpha. The cases ([`nuke/ocio_cases.py`](nuke/ocio_cases.py)) cover OCIOColorSpace (conversions
-between colourspaces and roles, the inverse, (Un)premult, Mix, a mask ramp, context variables, an unknown colourspace),
-OCIODisplay (an ACES 2.0 view, gain and gamma, the R, A and Luminance channel views, an un-tone-mapped view, a context
-variable, the defaults), OCIOCDLTransform (values, the inverse, .cc and .ccc files), OCIOFileTransform (1D and 3D LUTs
-with each interpolation param value, their inverses, a .ccc file), OCIOLogConvert, OCIOLookTransform (a look, its
-inverse, look combinations with `-` and the `|` fallback, a context variable, a missing look file and an unknown look,
-the defaults) and OCIONamedTransform, with three configurations: the reference host's ACES 2.0 cg configuration and its
-nuke-default configuration (found in its installation by the reference script; our side reads the same files), and
-`ctx.ocio`, a small configuration written by the test with its LUT and CDL files, for context variables, looks and
-displays.
+ramp from -1 to 16, colour patches, a large and a negative colour, alphas from -0.5 to 2, and infinite and NaN values in
+the colour and in alpha. The cases ([`nuke/ocio_cases.py`](nuke/ocio_cases.py)) cover OCIOColorSpace (conversions
+between colourspaces and roles, the inverse, (Un)premult and its Invert, an identity with (Un)premult, Mix, a mask ramp,
+context variables, an unknown colourspace), OCIODisplay (an ACES 2.0 view, gain and gamma, the R, A and Luminance
+channel views, an un-tone-mapped view, a context variable, the defaults), OCIOCDLTransform (values, the inverse, .cc and
+.ccc files), OCIOFileTransform (1D and 3D LUTs with each interpolation param value, their inverses, a .ccc file),
+OCIOLogConvert, OCIOLookTransform (a look, its inverse, look combinations with `-` and the `|` fallback, a context
+variable, a missing look file and an unknown look, the defaults) and OCIONamedTransform, with three configurations: the
+reference host's ACES 2.0 cg configuration and its nuke-default configuration (found in its installation by the
+reference script; our side reads the same files), and `ctx.ocio`, a small configuration written by the test with its LUT
+and CDL files, for context variables, looks and displays.
 OpenColorIO 2 renders a LUT's nearest interpolation as linear and a 3D LUT's best as tetrahedral, on both sides (the
 OpenColorIO v2.6.0 source, `src/OpenColorIO/ops/lut1d/Lut1DOpData.cpp:223` and
 `src/OpenColorIO/ops/lut3d/Lut3DOpData.cpp:293-301`), so those cases check that the param is accepted, not that the
@@ -3080,8 +3096,6 @@ left out where one side is NaN or about 1e16 against 0). A NaN fails, unless the
 channels or the case lists the pixel, with its reason, where both sides give NaN (e.g. the CDL of an infinite red).
 Measured on macOS arm64 with the reference host's current release:
 
-- (Un)premult: the reference leaves the pixels whose alpha is above 1 or not finite as they are, the plug-ins divide by
-  any alpha above 0 (SupportExt's `ofxsUnPremult`);
 - Mix: where the conversion gives a NaN, the reference keeps it, the plug-ins give 0;
 - OCIODisplay: the reference clamps its output to 0 where it is negative or NaN, and its A channel view shows 0 at the
   first pixel of the row whatever its value (a black-box run of a row and its reverse), 0 where the alpha is negative
@@ -3165,7 +3179,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `ocio_gl_render_test.cpp`   | The OCIO plug-ins' OpenGL render compared with their CPU render, in an offscreen OpenGL context, with an OpenGL render suite that loads float textures (`test-ocio-gl-render-glctx`, #753). |
 | `offscreen_gl_context.h`, `offscreen_gl_context.cpp` | The offscreen OpenGL context of the tests that draw: CGL's software renderer on macOS, EGL on Mesa's llvmpipe elsewhere (`test-ofx14-overlays-glctx`, `test-ofx14-full-overlays-glctx`, `test-ocio-gl-render-glctx`). |
 | `ocio_features_test.cpp`, `ocio_features.ocio` | The reference host's features that the OCIO plug-ins follow: OCIODisplay's Saturation, Direction Inverse and Matte overlay, the Working Space, OCIOLookTransform's Ignore Errors (`test-ocio-features`, #766); the config is also that of `test-ocio-gl-render-glctx`. |
-| `ocio_plugin_base_test.cpp` | The OCIO plug-ins' shared render and messages: the alpha of versions 1 and 2 (#723), a config error kept after a param change (#728) (`test-ocio-plugin-base`). |
+| `ocio_plugin_base_test.cpp` | The OCIO plug-ins' shared render and messages: the alpha of versions 1 and 2 (#723), a config error kept after a param change (#728), the (un)premult rule (#765) (`test-ocio-plugin-base`). |
 | `ocio_default_test.cpp`, `ocio_default/` | The colorspaces, display and view of a new OCIO node, versions 1 and 2, with configs with and without the roles `scene_linear`, `reference` and `default` (`test-ocio-default-*`, #720). |
 | `v2-monitor.ocio`           | OpenColorIO 2 config with `v2.ocio`'s display, monitor, but not its view Film (`test-ocio-v2-not-natron`). |
 | `v1.ocio`, `skew.spimtx`    | OpenColorIO version 1 config whose transforms are a cross-channel matrix, and the same matrix as a file (`test-ocio-plugin-base`). |

@@ -27,7 +27,7 @@
 #include "GenericOCIO.h"
 #include "IOUtility.h"
 #include "ofxsImageEffect.h"
-#include "ofxsMaskMix.h" // MaskClampEnum
+#include "ofxsMaskMix.h" // MaskClampEnum, PremultRuleEnum
 
 NAMESPACE_OFX_ENTER
 NAMESPACE_OFX_IO_ENTER
@@ -115,8 +115,9 @@ public:
 
     // Defines the params of the base, last in |page|: with enableGPU, the enableGPU param (defineEnableGPUParam());
     // the premult params and the secret premultSet param (was the premult checkbox set by the user?, see
-    // changedSrcClip()); with maskMix, the params of ofxsMaskMixDescribeParams().
-    static void describeInContextParams(ImageEffectDescriptor& desc, PageParamDescriptor* page, bool maskMix, bool enableGPU);
+    // changedSrcClip()), with the Invert param if premultInvert and the hint of premultRule
+    // (ofxsPremultDescribeParams()); with maskMix, the params of ofxsMaskMixDescribeParams().
+    static void describeInContextParams(ImageEffectDescriptor& desc, PageParamDescriptor* page, bool maskMix, bool enableGPU, bool premultInvert, PremultRuleEnum premultRule);
 
     // Defines the enableGPU param in |desc| and adds it as a child of |page| (every OCIO plug-in has it: OCIODisplay
     // defines it earlier in its page, the others through describeInContextParams()).
@@ -137,8 +138,12 @@ protected:
     // maskClamp: the clamp of the mask weight (ofxsMaskMix.h): eMaskClampWeight in the versions that clamp it, the
     // released versions keep eMaskClampNone, so that old projects render as before (eMaskClampNone without maskMix).
     // alpha: see OCIOAlphaEnum.
-    OCIOPluginBase(OfxImageEffectHandle handle, bool maskMix, MaskClampEnum maskClamp,
-                   OCIOAlphaEnum alpha = OCIOAlphaEnum::eAlphaProcessed);
+    // premultRule: the rule of the (un)premult (PremultRuleEnum, ofxsMaskMix.h): ePremultRuleReference in the versions
+    // that use it (the multiplication by the source's alpha, which is kept bit for bit, and the Invert param of
+    // ofxsPremultDescribeParams() if the plug-in defines it), the released versions keep ePremultRuleLegacy, so that
+    // old projects render as before.
+    OCIOPluginBase(OfxImageEffectHandle handle, bool maskMix, MaskClampEnum maskClamp, OCIOAlphaEnum alpha,
+                   PremultRuleEnum premultRule);
     virtual ~OCIOPluginBase() override;
 
     // A param changed (see changedParam()): messages is its ChangedParamMessages.
@@ -218,6 +223,7 @@ private:
     BooleanParam* _maskInvert; // (nullptr without maskMix)
     const MaskClampEnum _maskClamp;
     const OCIOAlphaEnum _alpha;
+    const PremultRuleEnum _premultRule;
 
     void getPremultAndPremultChannelAtTime(double time, bool& premult, int& premultChannel);
 
@@ -279,8 +285,9 @@ private:
 #endif
 
     // Copies the render window of the source to the destination: unpremultiplied (unpremult), or premultiplied
-    // (premult) and, if maskMixOrig is not nullptr (only with the mask and mix params), masked and mixed with
-    // maskMixOrig, the source image; or as is.
+    // (premult) and, if maskMixOrig (the source image) is not nullptr, masked and mixed with it (with the mask and mix
+    // params; without them, Mix 1 and no mask), which with ePremultRuleReference gives the alpha of the premult; or as
+    // is.
     void copyPixelData(bool unpremult,
                        bool premult,
                        const Image* maskMixOrig,
@@ -338,8 +345,9 @@ private:
                       BitDepthEnum dstPixelDepth,
                       int dstRowBytes);
 
-    // applies getProcessor(time), then overlayAtTime(time), to the float image pixelData, in place
-    void apply(double time, const OfxRectI& renderWindow, const OfxPointD& renderScale, float* pixelData, const OfxRectI& bounds, PixelComponentEnum pixelComponents, int pixelComponentCount, int rowBytes);
+    // applies proc (getProcessor(time)'s, null for the identity), then overlayAtTime(time), to the float image
+    // pixelData, in place
+    void apply(const OCIO_NAMESPACE::ConstProcessorRcPtr& proc, double time, const OfxRectI& renderWindow, const OfxPointD& renderScale, float* pixelData, const OfxRectI& bounds, PixelComponentEnum pixelComponents, int pixelComponentCount, int rowBytes);
 
     // OCIOOverlayEnum::eOverlayMatte on the render window of the float RGBA or RGB image pixelData, in place
     static void applyMatteOverlay(const OfxRectI& renderWindow, float* pixelData, const OfxRectI& bounds, int pixelComponentCount, int rowBytes);
@@ -347,6 +355,7 @@ private:
     BooleanParam* _premult;
     BooleanParam* _premultSet;
     ChoiceParam* _premultChannel;
+    BooleanParam* _premultInvert; // (nullptr in the versions without the Invert param)
 
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     BooleanParam* _enableGPU;

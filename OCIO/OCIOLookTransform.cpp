@@ -66,13 +66,16 @@ using std::string;
 #define kPluginIdentifier "fr.inria.openfx.OCIOLookTransform"
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
-// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight) and leaves alpha as it is
-// (OCIOAlphaEnum::eAlphaKept); version 1 (obsolete, kept so that old projects render as before) does neither.
+// Version 2 clamps the weight of the mask to [0, 1] (MaskClampEnum::eMaskClampWeight), leaves alpha as it is
+// (OCIOAlphaEnum::eAlphaKept) and (un)premultiplies by the Reference rule (PremultRuleEnum::ePremultRuleReference);
+// version 1 (obsolete, kept so that old projects render as before) does none of these.
 #define kPluginVersionMinorV1 2 // the minor version of version 1
 #define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 #define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
 static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
+#define kPluginVersionMajorReferencePremult 2 // the first major version with the Reference (un)premult rule (ofxsPremultRuleFromMajor)
+static_assert(kPluginVersionMajorReferencePremult <= kPluginVersionMajor, "the first major version with the Reference (un)premult rule must exist");
 #define kPluginVersionMajorSceneLinear 2 // the first major version whose colorspaces default to scene_linear (ocioNewColorspaceFromMajor)
 static_assert(kPluginVersionMajorSceneLinear <= kPluginVersionMajor, "the first major version that defaults to scene_linear must exist");
 #define kPluginVersionMajorLookMenuNotSaved 2 // the first major version whose Look menu is not saved (its Look string param is)
@@ -168,7 +171,7 @@ class OCIOLookTransformPlugin
     : public OCIOPluginBase {
 public:
     // lookMenuSaved: the Look menu is saved (version 1)
-    OCIOLookTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha, OCIONewColorspace newColorspace,
+    OCIOLookTransformPlugin(OfxImageEffectHandle handle, MaskClampEnum maskClamp, OCIOAlphaEnum alpha, PremultRuleEnum premultRule, OCIONewColorspace newColorspace,
                             bool lookMenuSaved);
 
     virtual ~OCIOLookTransformPlugin();
@@ -239,9 +242,10 @@ private:
 OCIOLookTransformPlugin::OCIOLookTransformPlugin(OfxImageEffectHandle handle,
                                                  MaskClampEnum maskClamp,
                                                  OCIOAlphaEnum alpha,
+                                                 PremultRuleEnum premultRule,
                                                  OCIONewColorspace newColorspace,
                                                  bool lookMenuSaved)
-    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha)
+    : OCIOPluginBase(handle, /*maskMix=*/true, maskClamp, alpha, premultRule)
     , _look(NULL)
     , _lookChoice(NULL)
     , _lookAppend(NULL)
@@ -685,7 +689,10 @@ OCIOLookTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
         }
     }
 
-    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true);
+    // (the Invert param with the Reference rule only: the released versions have none)
+    const PremultRuleEnum premultRule = ofxsPremultRuleFromMajor(majorVersion, kPluginVersionMajorReferencePremult);
+    OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true,
+                                            /*premultInvert=*/premultRule == PremultRuleEnum::ePremultRuleReference, premultRule);
 } // OCIOLookTransformPluginFactory::describeInContext
 
 /** @brief The create instance function, the plugin must return an object derived from the \ref ImageEffect class */
@@ -696,6 +703,7 @@ OCIOLookTransformPluginFactory<majorVersion>::createInstance(OfxImageEffectHandl
 {
     return new OCIOLookTransformPlugin(handle, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
                                        ocioAlphaFromMajor(this->getMajorVersion(), kPluginVersionMajorAlphaKept),
+                                       ofxsPremultRuleFromMajor(this->getMajorVersion(), kPluginVersionMajorReferencePremult),
                                        ocioNewColorspaceFromMajor(this->getMajorVersion(), kPluginVersionMajorSceneLinear),
                                        this->getMajorVersion() < kPluginVersionMajorLookMenuNotSaved);
 }

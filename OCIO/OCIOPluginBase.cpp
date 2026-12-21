@@ -104,7 +104,8 @@ ocioInWorkingSpace(const OCIO::ConstConfigRcPtr& config,
 OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle,
                                bool maskMix,
                                MaskClampEnum maskClamp,
-                               OCIOAlphaEnum alpha)
+                               OCIOAlphaEnum alpha,
+                               PremultRuleEnum premultRule)
     : ImageEffect(handle)
     , _srcClip(nullptr)
     , _dstClip(nullptr)
@@ -114,9 +115,11 @@ OCIOPluginBase::OCIOPluginBase(OfxImageEffectHandle handle,
     , _maskInvert(nullptr)
     , _maskClamp(maskClamp)
     , _alpha(alpha)
+    , _premultRule(premultRule)
     , _premult(fetchBooleanParam(kParamPremult))
     , _premultSet(fetchBooleanParam(kParamPremultSet))
     , _premultChannel(fetchChoiceParam(kParamPremultChannel))
+    , _premultInvert(paramExists(kParamPremultInvert) ? fetchBooleanParam(kParamPremultInvert) : nullptr)
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     , _enableGPU(fetchBooleanParam(kParamEnableGPU))
     , _openGLContextData(nullptr)
@@ -282,7 +285,9 @@ void
 OCIOPluginBase::describeInContextParams(ImageEffectDescriptor& desc,
                                         PageParamDescriptor* page,
                                         bool maskMix,
-                                        bool enableGPU)
+                                        bool enableGPU,
+                                        bool premultInvert,
+                                        PremultRuleEnum premultRule)
 {
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
     if (enableGPU) {
@@ -291,7 +296,7 @@ OCIOPluginBase::describeInContextParams(ImageEffectDescriptor& desc,
 #else
     (void)enableGPU;
 #endif
-    ofxsPremultDescribeParams(desc, page);
+    ofxsPremultDescribeParams(desc, page, premultInvert, premultRule);
     ofxsPremultDescribeParamChanged(desc, kParamPremultSet, page);
     if (maskMix) {
         ofxsMaskMixDescribeParams(desc, page);
@@ -544,10 +549,11 @@ OCIOPluginBase::setupAndCopy(PixelProcessorFilterBase& processor,
     int premultChannel;
     getPremultAndPremultChannelAtTime(time, premult, premultChannel);
     double mix = 1.;
-    if (maskMixOrig) {
+    if (maskMixOrig && _mix) {
         _mix->getValueAtTime(time, mix);
     }
-    processor.setPremultMaskMix(premult, premultChannel, mix);
+    const bool premultInvert = premult && _premultInvert && _premultInvert->getValueAtTime(time);
+    processor.setPremultMaskMix(premult, premultChannel, mix, premultInvert, _premultRule);
 
     // Call the base class process member, this will call the derived templated process code
     processor.process();
@@ -611,7 +617,6 @@ OCIOPluginBase::copyPixelData(bool unpremult,
                               int dstRowBytes)
 {
     assert(srcPixelData && dstPixelData);
-    assert(!maskMixOrig || _mix);
     const bool maskmix = (maskMixOrig != nullptr);
     // do the rendering
     checkCopyImage(dstBitDepth, dstPixelComponents);
@@ -643,7 +648,8 @@ OCIOPluginBase::copyPixelData(bool unpremult,
 } // OCIOPluginBase::copyPixelData
 
 void
-OCIOPluginBase::apply(double time,
+OCIOPluginBase::apply(const OCIO::ConstProcessorRcPtr& proc,
+                      double time,
                       const OfxRectI& renderWindow,
                       const OfxPointD& renderScale,
                       float* pixelData,
@@ -653,7 +659,6 @@ OCIOPluginBase::apply(double time,
                       int rowBytes)
 {
     // (render() checked the render window; OCIOProcessor::preProcess() checks the components)
-    const OCIO::ConstProcessorRcPtr proc = getProcessor(time);
     if (proc) { // (else the identity)
         GenericOCIO::applyProcessor(*this, proc, _alpha == OCIOAlphaEnum::eAlphaKept, renderWindow, renderScale, pixelData, bounds, pixelComponents,
                                     pixelComponentCount, rowBytes);
@@ -881,6 +886,21 @@ OCIOPluginBase::render(const RenderArguments& args)
     getImageData(dstImg.get(), &dstPixelData, &dstImgBounds, &dstPixelComponents, &dstPixelDepth, &dstRowBytes);
     int dstPixelComponentCount = dstImg->getPixelComponentCount();
 
+    // the processor of the conversion (an OCIO exception fails the render with its message), null for the identity
+    const OCIO::ConstProcessorRcPtr proc = getProcessor(args.time);
+
+    // With ePremultRuleReference, an identity transform (no processor, or a no-op one, as OCIOCDLTransform's default
+    // grade, which isIdentity() reports too) without an overlay renders the source as it is, whatever (Un)premult, the
+    // mask and the mix, as isIdentity() says and as the reference host's OCIO nodes do (black box: OCIOColorSpace from
+    // a colorspace to itself, with unpremult, returns every pixel unchanged, those of alpha 0 or less, infinite or NaN
+    // included), so that a host that renders anyway gets the same pass-through. The released versions
+    // (ePremultRuleLegacy) keep their render, whose premult makes those pixels black.
+    if ((_premultRule == PremultRuleEnum::ePremultRuleReference) && (!proc || proc->isNoOp()) && (overlayAtTime(args.time) == OCIOOverlayEnum::eOverlayNone)) {
+        copyPixelData(false, false, nullptr, args.time, args.renderWindow, args.renderScale, srcPixelData, bounds, pixelComponents, pixelComponentCount, bitDepth, srcRowBytes, dstPixelData, dstImgBounds, dstPixelComponents, dstPixelComponentCount, dstPixelDepth, dstRowBytes);
+
+        return;
+    }
+
     // allocate temporary image
     int pixelBytes = pixelComponentCount * getComponentBytes(srcBitDepth);
     int tmpRowBytes = (args.renderWindow.x2 - args.renderWindow.x1) * pixelBytes;
@@ -893,10 +913,14 @@ OCIOPluginBase::render(const RenderArguments& args)
     copyPixelData(premult, false, nullptr, args.time, args.renderWindow, args.renderScale, srcPixelData, bounds, pixelComponents, pixelComponentCount, bitDepth, srcRowBytes, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, bitDepth, tmpRowBytes);
 
     /// do the color-space conversion
-    apply(args.time, args.renderWindow, args.renderScale, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, tmpRowBytes);
+    apply(proc, args.time, args.renderWindow, args.renderScale, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, tmpRowBytes);
 
-    // copy the color-converted window, and apply the mask and the mix (if the plug-in has them)
-    copyPixelData(false, premult, _mix ? srcImg.get() : nullptr, args.time, args.renderWindow, args.renderScale, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, bitDepth, tmpRowBytes, dstPixelData, dstImgBounds, dstPixelComponents, dstPixelComponentCount, dstPixelDepth, dstRowBytes);
+    // copy the color-converted window, and apply the mask and the mix (if the plug-in has them). With
+    // ePremultRuleReference, the premult multiplies by the source's alpha and writes it (PixelCopierPremultMaskMix,
+    // with the source as its orig image, also without the mask and mix params), not by the alpha that OCIO gave the
+    // temporary image (OCIODisplay's gain and gamma apply to alpha).
+    const bool premultBySource = premult && (_premultRule == PremultRuleEnum::ePremultRuleReference);
+    copyPixelData(false, premult, (_mix || premultBySource) ? srcImg.get() : nullptr, args.time, args.renderWindow, args.renderScale, tmpPixelData, args.renderWindow, pixelComponents, pixelComponentCount, bitDepth, tmpRowBytes, dstPixelData, dstImgBounds, dstPixelComponents, dstPixelComponentCount, dstPixelDepth, dstRowBytes);
 
     if ((_alpha == OCIOAlphaEnum::eAlphaKept) && (dstPixelComponents == ePixelComponentRGBA)) {
         // the source's alpha, bit for bit: the mix and the (un)premultiplication may round it, and the mix makes a NaN
