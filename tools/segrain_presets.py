@@ -80,7 +80,14 @@ DESCRIPTION = "Fits SeGrain's presets to the reference host's Grain node."
 
 # The original presets, in the reference Grain's units: name, sizes,
 # irregularities, intensities, and the hint of the menu entry. A copy of
-# SeGrain.cpp's gReferenceGrainPresets: keep the two equal.
+# SeGrain.cpp's gReferenceGrainPresets: keep the two equal. The first 6 are
+# the presets of the reference's Grain2.gizmo; all 11 are those of Chad
+# Buehler's Grain_CB gizmo, version 2.5 (a third party's copy, with no
+# licence, of its Grain_CB_presets.txt, whose numeric values only are taken:
+# https://github.com/throb/vfxpipe/tree/e5462dc3e56d9c21905b46939245946345f4ace3/nuke/gizmos/Draw),
+# which uses Grain2's size and intensity but another noise, without
+# Grain2's rotation: its last 5 are rendered here by Grain2 as they are
+# (gReferenceGrainPresets' comment has the details).
 PRESETS = (
     ("Kodak 5248", (3.30, 2.90, 2.50), (0.60, 0.60, 0.60), (0.42, 0.46, 0.85)),
     ("Kodak 5279", (2.70, 2.60, 2.40), (1.00, 0.76, 0.65), (0.37, 0.60, 1.65)),
