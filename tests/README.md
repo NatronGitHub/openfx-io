@@ -161,7 +161,7 @@ test-spec-statuses # the writers fail with kOfxStatFailed and a message, also fo
 test-writer-int-ranges # GenericWriter and WriteFFmpeg with host values out of the range of int, with UBSan (#184)
 test-readffmpeg-views-concurrent # ReadFFmpeg: concurrent renders of the views of a stereo movie get their own view (#291)
 test-readffmpeg-views-concurrent-tsan # the same with ThreadSanitizer
-test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs); a multiView attribute that is not an array of strings is ignored (#557); which subimages are layers, and their indexes in the file (#563)
+test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs); a multiView attribute that is not an array of strings is ignored (#557); which subimages are layers, and their indexes in the file (#563); which MIP levels ReadOIIO reads at scales below 1, on synthetic specs (decoded levels rounded up, a JPEG 2000 image offset on and off the level grid, stored levels exact only, odd heights; #73)
 test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getFrameBoundsAndMipmapLevel() hooks (#96, #163, #232, #73); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568)
 test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457); the mask weight clamped in version 2, not in version 1
 test-ocio-cdl-gl # the same in a host with OpenGL render: the OpenGL render support follows Mix and the Mask
@@ -1941,8 +1941,9 @@ buffer, which it then premultiplies (UnPreMultiplied files):
   (level 0's plus 10 times the level), rendered whole at scales 1, 1/2, 1/4 and 1/8: 64x48 RGB EXR and TIFF files, a
   64x48 RGBA EXR read UnPreMultiplied (premultiplied after the level), an EXR whose 60x40 data window is in a 64x48
   display window (without and with the black border of Edge Pixels Auto), an EXR whose 48x40 data window starts at
-  (8, 8) in a 64x64 display window, one whose 60x48 data window starts at x = 2, a 61x44 EXR (odd width) and a 64x46
-  one, an EXR with a PixelAspectRatio of 2
+  (8, 8) in a 64x64 display window, one whose 60x48 data window starts at x = 2, a 61x44 EXR (odd width), with levels
+  rounded down and with levels rounded up (ROUND_UP; the test first checks that OpenImageIO reads back the rounding
+  mode and a 31x22 level 1), and a 64x46 one, an EXR with a PixelAspectRatio of 2
   ([#566](https://github.com/NatronGitHub/openfx-io/issues/566)), and a pyramid TIFF
   ([#563](https://github.com/NatronGitHub/openfx-io/issues/563)) whose reduced images are plain subimages (no texture
   format, so OpenImageIO doesn't report them as MIP levels, as in the pyramid TIFFs of ImageMagick or libvips; the test
@@ -1951,19 +1952,24 @@ buffer, which it then premultiplies (UnPreMultiplied files):
   one (no rounded size, the data window's left and top edges on multiples of 2^L, no black border), halved by
   GenericReader down to the scale (#73): levels 1 to 3 of the 64x48 files, levels 1 and 2 of the 60x40 data window
   without border, levels 1 to 3 of the data window at (8, 8), level 1 of the 64x46 file and of the data window at
-  x = 2, and level 0 of the odd width, the black border and the pyramid TIFF. The
+  x = 2, and level 0 of the odd width (also rounded up: the tools that write stored levels stretch a rounded level over
+  the image, OpenEXR's exrmaketiled too), the black border and the pyramid TIFF. The
   RoD is the full-resolution one at every scale, and the PAR the file's. The TIFF files are also rendered at scale 1/2 in narrow
   windows (a box across tiles, the bottom rows, the last column): only the window is written.
 * **reduced resolutions** ([#73](https://github.com/NatronGitHub/openfx-io/issues/73)): 8-bit RGB JPEG, JPEG 2000 and
-  HTJ2K files of a smooth image (64x48, and JPEG 2000 files of 60x44 and 61x44), written with OpenImageIO; an
+  HTJ2K files of a smooth image (64x48, JPEG 2000 files of 60x44, 61x44 and 64x45, a 61x44 HTJ2K file and a 61x48 JPEG
+  file), written with OpenImageIO; an
   uncompressed 64x48 DDS file with 4 levels, each the rounded 2x2 box mean of the one above (OpenImageIO has no DDS
-  writer, the test writes it); and, with LibRaw, a 64x48 16-bit CFA DNG of a smooth gradient (`dng_writer.h`, also used
-  by `test-raw-unload`), without and with Auto Bright. They are rendered at scales 1 to 1/8 with an identity OCIO
+  writer, the test writes it); and, with LibRaw, a 64x48 16-bit CFA DNG of a smooth gradient (`dng_writer.h`, also
+  used by `test-raw-unload`), without and with Auto Bright, and a 63x48 one. They are rendered at scales 1 to 1/8 with an identity OCIO
   conversion. ReadOIIO opens files with the `oiio:ReducedResolutions` hint, with which an OpenImageIO with Natron's
   patches decodes the reduced resolutions of JPEG, JPEG 2000 and RAW files as MIP levels; others ignore it. At scale
   1/2^L the pixels are those of the level m that OpenImageIO gives with the hint and ReadOIIO's open config (the largest
-  m <= L whose size is exactly level 0's divided by 2^m: levels 1 to 3 of the 64x48 files, levels 1 and 2 of the 60x44
-  one, none of the 61x44 one), halved L - m times; with an OpenImageIO without the patch, m = 0 except for the DDS file,
+  m <= L whose size is level 0's divided by 2^m, rounded up for the decoded levels, exactly for DDS's stored ones and
+  for RAW's (LibRaw's rounded-up half size has cut 2x2 blocks, which a flip moves to the left or top edge), and
+  whose top edge, y = height in OFX's coordinates, is on the 2^m grid: levels 1 to 3 of the 64x48 files and of the
+  61x48 JPEG, levels 1 and 2 of the 60x44 and 61x44 ones, none of the 64x45 one and of the 63x48 DNG), halved L - m times; the last pixel of
+  a rounded-up row or column covers the rest of the image; with an OpenImageIO without the patch, m = 0 except for the DDS file,
   and the log has a `NOTE:` line for each file (`READER_WINDOW_REQUIRE_REDUCED=1` makes it a failure, as in the
   linux-natron job, whose SDK has the patches). The samples of a JPEG 2000 level are on the full-resolution pixels 2^m
   k, the top-left pixel of each box ([#647](https://github.com/NatronGitHub/openfx-io/issues/647)): the expected level
@@ -1975,8 +1981,11 @@ buffer, which it then premultiplies (UnPreMultiplied files):
   10.5/255 off), and on the edge pixels of the output within 2/255 plus the shift of the samples ((2^m - 1) / 2 pixels)
   times the image's gradient; level 0 halved is the same. The mean brightness at scale 1/2 is that of scale 1 (within
   2/255 plus 0.1 %), also with Auto Bright, which LibRaw computes on the image it processes. At scale 1, the file read
-  without the hint. A format that this OpenImageIO can't write (e.g. HTJ2K without OpenJPH) is skipped with a `SKIP:`
-  line, as the DNG without LibRaw.
+  without the hint. A render at a scale below 1 calls ImageInput::open() on the file as many times as at scale 1
+  (ReadOIIO, built with `READ_OIIO_COUNT_OPENS` for this test, counts those calls; OpenImageIO's JPEG and RAW readers
+  may reopen the file themselves to seek a level), except the first render of a DNG at its level, which opens it once
+  more for its CFA, once per file. A format that this OpenImageIO can't write (e.g. HTJ2K without OpenJPH) is
+  skipped with a `SKIP:` line, as the DNG without LibRaw.
 * **RAW fringes at scale 1/2** (`test-reader-window-raw-fringes`, a run of its own, `READER_WINDOW_RAW_FRINGES=1`, only
   with LibRaw, with `OMP_NUM_THREADS=1`, since a stock LibRaw built with OpenMP races on the X-Trans half size;
   [#647](https://github.com/NatronGitHub/openfx-io/issues/647),

@@ -472,9 +472,10 @@ private:
      * full resolution, as getFrameBounds() returns them. For m > 0, decode() and decodePlane() get the render scale
      * 1/2^m, and windows in the pixel coordinates of that level, whose frame bounds are
      * Coords::downscalePowerOfTwoSmallestEnclosing(bounds, m), as when render() halves the full-resolution image m
-     * times. The reader returns m only if the file's level has exactly these frame bounds: its size is the
-     * full-resolution size divided by 2^m without rounding, and its origin is on the 2^m grid of the full-resolution
-     * pixels. render() then halves the image level - m times. The pixels of a level are filtered by whatever made the
+     * times. The reader returns m only if the file's level has exactly these frame bounds: its origin (left and top
+     * edges) is on the 2^m grid of the full-resolution pixels, and its size is the full-resolution size divided by
+     * 2^m, rounded up, its last pixel in x and in y covering the rest of the image (as render()'s halving does with a
+     * box cut by the edge of the frame bounds). render() then halves the image level - m times. The pixels of a level are filtered by whatever made the
      * file or decodes it (e.g. maketx's filters, or a wavelet or DCT decoder), and may differ slightly from render()'s
      * 2x2 box filter; the frame bounds, the RoD and the pixel aspect ratio don't depend on the level.
      *

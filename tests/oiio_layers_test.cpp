@@ -13,6 +13,9 @@
  * And which subimages of a file ReadOIIO reads (getSpecsFromImageInput(), #563), from an ImageInput whose subimages have
  * given names and views: the first, and a later one only if it has an oiio:subimagename or a view (a repeated name too),
  * with each one's index in the file.
+ *
+ * And which MIP levels ReadOIIO reads at render scales below 1 (mipLevelWindow(), #73), on synthetic specs: decoded
+ * levels rounded up, a JPEG 2000 image offset on and off the level grid, stored levels exact only, odd heights.
  */
 #include "../OIIO/ReadOIIO.cpp"
 
@@ -156,6 +159,78 @@ checkLayerSubimages(const char* name, const vector<pair<string, string>>& subima
     }
 }
 
+// #73: which MIP levels ReadOIIO reads at render scales below 1 (mipLevelWindow()), on synthetic specs, so that the rule
+// runs with any OpenImageIO (only one with Natron's patches decodes reduced resolutions, and none writes a JPEG 2000
+// image offset). A level is read if its pixels are GenericReader's boxes: the data window's left and top edges (OFX,
+// y up) on the 2^m grid; decoded levels (oiio:ReducedResolutions on level 0) rounded up, with their origin times 2^m
+// level 0's; stored levels exactly halved, whatever their origin.
+struct MipCase {
+    const char* name;
+    int x, y, w, h; // level 0's data window (OpenImageIO, y down)
+    int fx, fy, fw, fh; // its display window
+    bool decoded; // level 0 has oiio:ReducedResolutions
+    unsigned int level;
+    int lx, ly, lw, lh; // the level's data window
+    bool expected; // whether the level is read
+};
+
+static void
+checkMipLevelWindows()
+{
+    const MipCase cases[] = {
+        // JPEG 2000 (OpenJPEG) with an image offset: (3, 8) is off the grid (the samples are one pixel off the
+        // boxes), (4, 8) is on it at levels 1 and 2, not 3
+        { "JPEG 2000 offset (3,8), level 1", 3, 8, 64, 48, 3, 8, 67, 56, true, 1, 2, 4, 32, 24, false },
+        { "JPEG 2000 offset (4,8), level 1", 4, 8, 64, 48, 4, 8, 68, 56, true, 1, 2, 4, 32, 24, true },
+        { "JPEG 2000 offset (4,8), level 2", 4, 8, 64, 48, 4, 8, 68, 56, true, 2, 1, 2, 16, 12, true },
+        { "JPEG 2000 offset (4,8), level 3", 4, 8, 64, 48, 4, 8, 68, 56, true, 3, 1, 1, 8, 6, false },
+        // 61x44: decoded levels rounded up, levels 1 and 2 (44 is not a multiple of 8)
+        { "61x44 decoded, level 1 31x22", 0, 0, 61, 44, 0, 0, 61, 44, true, 1, 0, 0, 31, 22, true },
+        { "61x44 decoded, level 2 16x11", 0, 0, 61, 44, 0, 0, 61, 44, true, 2, 0, 0, 16, 11, true },
+        { "61x44 decoded, level 3 8x6", 0, 0, 61, 44, 0, 0, 61, 44, true, 3, 0, 0, 8, 6, false },
+        { "61x44 decoded, level 1 rounded down 30x22", 0, 0, 61, 44, 0, 0, 61, 44, true, 1, 0, 0, 30, 22, false },
+        // stored levels: exact only (rounded up, as OpenEXR's ROUND_UP, or down)
+        { "61x44 stored, level 1 rounded up 31x22", 0, 0, 61, 44, 0, 0, 61, 44, false, 1, 0, 0, 31, 22, false },
+        { "61x44 stored, level 1 rounded down 30x22", 0, 0, 61, 44, 0, 0, 61, 44, false, 1, 0, 0, 30, 22, false },
+        { "64x48 stored, level 1 exact", 0, 0, 64, 48, 0, 0, 64, 48, false, 1, 0, 0, 32, 24, true },
+        { "64x48 decoded, level 1 exact", 0, 0, 64, 48, 0, 0, 64, 48, true, 1, 0, 0, 32, 24, true },
+        // an odd height: without an offset the top edge (y = 45) is off the grid; in a 64x48 display window, the top
+        // edge is at y = 48 and the bottom box is cut
+        { "64x45 decoded, level 1", 0, 0, 64, 45, 0, 0, 64, 45, true, 1, 0, 0, 32, 23, false },
+        { "64x45 at the top of 64x48, decoded, level 1 32x23", 0, 0, 64, 45, 0, 0, 64, 48, true, 1, 0, 0, 32, 23, true },
+        { "64x45 at the top of 64x48, stored, level 1 32x23", 0, 0, 64, 45, 0, 0, 64, 48, false, 1, 0, 0, 32, 23, false },
+        // a data window at (8, 8) in 64x64: stored levels keep level 0's origin (OpenEXR), decoded ones are scaled
+        { "48x40 at (8,8) stored, level origin (8,8)", 8, 8, 48, 40, 0, 0, 64, 64, false, 1, 8, 8, 24, 20, true },
+        { "48x40 at (8,8) decoded, level origin (8,8)", 8, 8, 48, 40, 0, 0, 64, 64, true, 1, 8, 8, 24, 20, false },
+        { "48x40 at (8,8) decoded, level origin (4,4)", 8, 8, 48, 40, 0, 0, 64, 64, true, 1, 4, 4, 24, 20, true },
+    };
+    for (const MipCase& c : cases) {
+        ImageSpec spec0(c.w, c.h, 3, TypeDesc::UINT8);
+        spec0.x = c.x;
+        spec0.y = c.y;
+        spec0.full_x = c.fx;
+        spec0.full_y = c.fy;
+        spec0.full_width = c.fw;
+        spec0.full_height = c.fh;
+        if (c.decoded) {
+            spec0.attribute("oiio:ReducedResolutions", 1);
+        }
+        ImageSpec levelSpec(c.lw, c.lh, 3, TypeDesc::UINT8);
+        levelSpec.x = c.lx;
+        levelSpec.y = c.ly;
+        OfxRectI level0, format;
+        int dataOffset;
+        specWindowsInt(spec0, false, &level0, &format, &dataOffset);
+        const bool got = mipLevelWindow(spec0, level0, levelSpec, c.level).has_value();
+        if (got == c.expected) {
+            std::printf("  ok   mipLevelWindow: %s: %s\n", c.name, got ? "read" : "not read");
+        } else {
+            std::printf("  FAIL mipLevelWindow: %s: %s, expected %s\n", c.name, got ? "read" : "not read", c.expected ? "read" : "not read");
+            ++failures;
+        }
+    }
+}
+
 int
 main()
 {
@@ -199,6 +274,7 @@ main()
     checkLayerSubimages("an unnamed first subimage, then named layers (PSD)", { { "", "" }, { "bg", "" }, { "fg", "" } }, { 0, 1, 2 });
     checkLayerSubimages("views of one part name", { { "rgba", "left" }, { "rgba", "right" } }, { 0, 1 });
     checkLayerSubimages("a repeated name (a layer), and an unnamed page between named ones", { { "a", "" }, { "", "" }, { "b", "" }, { "a", "" }, { "c", "" } }, { 0, 2, 3, 4 });
+    checkMipLevelWindows();
     std::printf(failures ? "SOME LAYER TESTS FAILED\n" : "ALL LAYER TESTS PASSED\n");
     return failures ? 1 : 0;
 }
