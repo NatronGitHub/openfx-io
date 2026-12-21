@@ -1,0 +1,30 @@
+# OpenColorIO config of the tests of the features of the OCIO plug-ins that follow the reference host's nodes
+# (test-ocio-features, ocio_features_test.cpp; test-ocio-gl-render-glctx, ocio_gl_render_test.cpp): a working space
+# that is not scene_linear (x2, twice the reference: from scene_linear to x2 halves a value), a display whose view is
+# a square root (so that OCIODisplay's saturation and inverse direction can be computed by hand), simple luma
+# coefficients, and a look whose file is missing (OCIOLookTransform's Ignore Errors).
+ocio_profile_version: 2
+search_path: ""
+strictparsing: true
+luma: [0.25, 0.5, 0.25]
+roles:
+  default: x1
+  reference: x1
+  scene_linear: x1
+  data: raw
+  color_picking: x1
+  compositing_log: x1
+displays:
+  monitor:
+    - !<View> {name: Square root, colorspace: sqrt}
+    - !<View> {name: Plain, colorspace: x1}
+active_displays: [monitor]
+active_views: [Square root, Plain]
+looks:
+  - !<Look> {name: double, process_space: x1, transform: !<MatrixTransform> {matrix: [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1]}}
+  - !<Look> {name: missinglook, process_space: x1, transform: !<FileTransform> {src: ocio_features_no_such_file.spi1d}}
+colorspaces:
+  - !<ColorSpace> {name: x1, family: scale, bitdepth: 32f}
+  - !<ColorSpace> {name: x2, family: scale, bitdepth: 32f, to_scene_reference: !<MatrixTransform> {matrix: [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1]}}
+  - !<ColorSpace> {name: sqrt, family: display, bitdepth: 32f, from_scene_reference: !<ExponentTransform> {value: [0.5, 0.5, 0.5, 1]}}
+  - !<ColorSpace> {name: raw, family: data, bitdepth: 32f, isdata: true}

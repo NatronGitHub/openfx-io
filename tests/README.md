@@ -165,13 +165,15 @@ test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs); a 
 test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getFrameBoundsAndMipmapLevel() hooks (#96, #163, #232, #73); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568)
 test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457); the mask weight clamped in version 2, not in version 1
 test-ocio-cdl-gl # the same in a host with OpenGL render: the OpenGL render support follows Mix and the Mask
-test-ocio-gl-render-glctx # the OCIO plug-ins' OpenGL render, in an offscreen OpenGL context, matches their CPU render: OCIOFileTransform's alpha-kept and alpha-processed shaders on a matrix that changes alpha, OCIOCDLTransform (a changed grade, bounds off the origin), OCIOFileTransform (1D and 3D LUTs) and OCIONamedTransform (#753, #789; macOS, and Linux with OpenGL::EGL)
+test-ocio-gl-render-glctx # the OCIO plug-ins' OpenGL render, in an offscreen OpenGL context, matches their CPU render: OCIOFileTransform's alpha-kept and alpha-processed shaders on a matrix that changes alpha, OCIOCDLTransform (a changed grade, bounds off the origin), OCIOFileTransform (1D and 3D LUTs), OCIONamedTransform, OCIODisplay's saturation, inverse direction and Matte overlay, and the working space (#753, #789, #766; macOS, and Linux with OpenGL::EGL)
 test-ocio-filetransform # OCIOFileTransform's CCC Id param, and an empty File (the identity: a render copies the source, RGBA and RGB), with AddressSanitizer
 test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402); the mask clamp of each masked OCIO plug-in, in both versions
 test-ocio-processor-cache-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-ocio-v2 # OCIO 2 features (tests/v2.ocio): OCIODisplay's View menu follows the viewing rules, a view transform renders, named transforms in OCIOColorSpace's menus; the Display menu follows a new config (#354)
 test-ocio-v2-cascading # the same program, in a host with cascading menus: the named transforms' entries are family/name (#354); a "/" in a name is not a submenu (#724)
 test-ocio-v2-not-natron # the same program, in a host that is not Natron: OCIODisplay's display and view follow a new config (#718)
+test-ocio-features # the reference host's features that the OCIO plug-ins follow (tests/ocio_features.ocio): OCIODisplay's Saturation, Direction Inverse and Matte overlay channel view, the Working Space of OCIOCDLTransform and OCIOFileTransform, OCIOLookTransform's Ignore Errors; none in version 1 (#766)
+test-ocio-features-no-ocio # the Working Space with $OCIO unset: scene_linear, shown as text, and OCIOCDLTransform and OCIOFileTransform apply their transform as it is (#766)
 test-ocio-plugin-base # the OCIO plug-ins' shared render and messages (tests/v1.ocio): version 2 keeps alpha bit for bit, version 1 hands it to OCIO (#723); a param change keeps a config's error (#728); the Help message's header (GenericOCIO::helpHeader())
 test-ocio-named-transform # OCIONamedTransform (tests/ocio_nt): menu, renders, name lookup, errors, context, mask/mix/premult, alpha kept bit for bit, config changes and loaded projects
 test-ocio-named-transform-not-natron # the same in a host that is not Natron, without cascading menus
@@ -181,7 +183,7 @@ test-ocio-default-b # the same with b.ocio, without the role reference: version 
 test-ocio-default-b-not-natron # the same with b.ocio, in a host that is not Natron
 test-ocio-default-c1 # the same with c1.ocio, without scene_linear: version 2 takes the config's default role
 test-ocio-default-c2 # the same with c2.ocio, without scene_linear, reference or default: version 2 takes the first colorspace
-test-ocio-default-d # the same with d.ocio, without the role reference but with default: version 1's menu reset gives default (#783); OCIOLookTransform's Look, a saved string param, filled with the first look, version 1's saved menu index, a menu with an expression and an index past the looks; the Look menu, Append and Single Look shown once a config that loads is set (#783)
+test-ocio-default-d # the same with d.ocio, without the role reference but with default: version 1's menu reset gives default (#783); OCIOLookTransform's Look, a saved string param, filled with the first look, version 1's saved menu index, a menu with an expression and an index past the looks; the Look menu, Append and Single Look shown once a config that loads is set (#783); the Look menu rebuilt on a config-file change by the user or by a script
 test-ocio-default-d-not-natron # OCIOLookTransform in a host that is not Natron: the Look menu, Append and Single Look are hidden with the node's own config file, and shown again with that of $OCIO (#783)
 test-ocio-default-builtin # the same with OCIO's built-in cg config, without the role reference (OpenColorIO 2.4 and later, else skipped)
 test-ocio-static-params # the OCIO colorspace params and the like don't animate: descriptors, keys of an old project, menus, Swap (#544)
@@ -1435,7 +1437,13 @@ runner's renderer was not measured, and its results are informative). The cases:
 * OCIOFileTransform version 2 with a 1D LUT (`.spi1d`) and a 3D LUT (`.spi3d`), written by the test, which the shader
   reads from OCIO's textures;
 * OCIONamedTransform (the shader that keeps the source's alpha) with the named transform `both` of
-  `tests/ocio_nt/ntA.ocio`, a matrix, the config given to the test on its command line (#789).
+  `tests/ocio_nt/ntA.ocio`, a matrix, the config given to the test on its command line (#789);
+* the reference host's features (#766), with `$OCIO`, `tests/ocio_features.ocio`: OCIODisplay (the shader that hands
+  alpha to OCIO) with the gain, the saturation and the gamma of the view `Square root`, then the same in the inverse
+  direction, then with the Matte overlay channel view (an overlay after OCIO's function in the shader), changed to the
+  RGB channel view, whose processor is the same: the cached shader must be rebuilt without the overlay (tolerance
+  4e-5: the powers of the view and the gamma, up to 2.3e-5 in the inverse direction); OCIOCDLTransform and
+  OCIOFileTransform (the 1D LUT) in the working space `x2`.
 
 The test also checks the host's own OpenGL setup before each render (so that its errors aren't blamed on the
 plug-in), that the OpenGL render frees the textures it loads, and that it leaves no OpenGL error. It runs on macOS
@@ -1476,12 +1484,47 @@ string param without a declared default, gets the first look (Half), renders it,
 look again on a reset; a saved look stays; version 1, whose menu is saved by index as Natron 2.5.0 did, gets the look
 of a saved index when the project has no Look string param, renders the look of the menu's index when the menu has an
 expression (which Natron reports as keys), and fails the render when the saved index is past the looks; an instance
-created without a config shows the Look menu, Append and Single Look once a config file that loads is set; Single Look
+created without a config shows the Look menu, Append and Single Look once a config file that loads is set; the Look
+menu is rebuilt with the looks of the new config file (none in `c1.ocio`, then d's two again), whether the user or a
+plug-in or a script changes it (`kOfxChangePluginEdited`, as Natron reports a project script's change); Single Look
 defaults to checked, whatever `$OCIO`. In a host that is not Natron (`test-ocio-default-d-not-natron`), whose menu
 keeps the looks of `$OCIO`, another config file hides the Look menu, Append and Single Look, and the config of `$OCIO`
 shows them again.
 
 `test-ocio-default-builtin` needs OpenColorIO 2.4 (else exit status 77, a ctest skip).
+
+### 1d9. `test-ocio-features` — the reference host's features that the OCIO plug-ins follow (#766)
+
+`ocio_features_test.cpp` renders an 8x1 RGBA float image, with positive colours and alphas from 0 to 1, through the
+latest version of the OCIO plug-ins, with `OCIO=ocio_features.ocio`, a config whose colorspace `x2` is twice the
+reference (scene_linear, `x1`), whose display `monitor` has the view `Square root`, whose luma coefficients are
+(0.25, 0.5, 0.25), and whose look `missinglook` reads a file that doesn't exist. The expected values are computed by
+the test; the renders with a power are compared within 4e-5, relative above 1 (OCIO's CPU processor computes powers
+with a fast approximation: up to 2.7e-5 here).
+- OCIODisplay's Saturation: with gain 2, saturation 0.5 and gamma 1.25, the view renders
+  sqrt(luma + 0.5 (2 x - luma))^(1 / 1.25), luma that of 2 x, and alpha (2 a)^(1 / 1.25) (the gain and the gamma
+  apply to alpha too).
+- OCIODisplay's Direction Inverse: the inverse of that render gives back the source; with the Luminance channel
+  view, the channel view is applied after the inverse (the luma of the source); a Gain or a Saturation of 0, which
+  can't be inverted, fails the render.
+- OCIODisplay's Matte overlay channel view: on the view `Plain` (the identity), exactly the overlay of
+  `OCIOOverlayEnum` (`IOSupport/GenericOCIO.h`), in float, RGBA, with an infinite red and green at alpha 0 (they stay
+  infinite), and RGB, where alpha is 1; on the view `Square root` with gain 2 and gamma 1.25, the overlay of the
+  displayed colour and alpha (it comes after the view, the gain and the gamma); with (Un)premult on a premultiplied
+  image, the overlay of the unpremultiplied colours, premultiplied: c (1 - a / 2) + a² / 2 in red.
+- The Working Space of OCIOCDLTransform and OCIOFileTransform (a `.cc` file of the same grade): in `x2`, the grade of
+  x / 2, times 2; a new instance has the role `scene_linear`, which grades the image as it is; an unknown working
+  space fails the render; OCIOCDLTransform's Export refuses a grade in `x2` (the `.cc` format has no colorspace) and
+  writes it in `scene_linear`.
+- OCIOLookTransform's Ignore Errors: the look whose file is missing fails the render, unless Ignore Errors is
+  checked, which renders the conversion from the input to the output colorspace (`x1` to `x2`: halved), in both
+  directions; a look that exists is applied; a look that is not in the config still fails.
+- Version 1 of each plug-in, kept for old projects, has none of these params, and OCIODisplay's channel view has 6
+  entries there (7 in version 2).
+
+`test-ocio-features-no-ocio` runs the same program with `--no-ocio` and `$OCIO` unset (OpenColorIO's raw config): a
+new OCIOCDLTransform or OCIOFileTransform has the Working Space `scene_linear`, shown as text (the raw config has no
+such colorspace, so the menu is hidden), and applies its grade to the image as it is, without an error.
 
 ### 1e. `test-ocio-static-params` — the OCIO colorspace params don't animate (#544)
 
@@ -3042,15 +3085,17 @@ Measured on macOS arm64 with the reference host's current release:
 - Mix: where the conversion gives a NaN, the reference keeps it, the plug-ins give 0;
 - OCIODisplay: the reference clamps its output to 0 where it is negative or NaN, and its A channel view shows 0 at the
   first pixel of the row whatever its value (a black-box run of a row and its reverse), 0 where the alpha is negative
-  or NaN, and 0 where the red is infinite or NaN (ours NaN);
-- OCIODisplay and OCIOLookTransform at their defaults: the plug-ins default to the configuration's `reference` role,
-  which the ACES configuration lacks, so they fail to render where the reference uses `scene_linear` (a strict
-  expected failure alone: every value fails).
+  or NaN, and 0 where the red is infinite or NaN (ours NaN); its Matte overlay view also shows 0 at the first pixel
+  (`d_matte`);
+- OCIODisplay's inverse (`d_inv`): at and above the display's peak, the reference gives about 127.9997 and the
+  plug-in 127.947 to 128.015, the values of their libraries (the reference's bundled PyOpenColorIO 2.4.2 and
+  OpenColorIO 2.6.0, run black box outside the nodes), within 4.2e-4.
 
-The reference's features that the plug-ins lack (OCIODisplay's invert, saturation and Matte overlay view, the working
-space of OCIOCDLTransform and OCIOFileTransform, OCIOLookTransform's ignore errors) are cases without our side, whose
-`rgba` test is a strict expected failure alone; the plug-in that gets the feature gives its case our params. The
-plug-ins' own params that the reference lacks (the OCIO Config File param, OCIODisplay's (Un)premult) are not tested
+The reference's features that the plug-ins follow from its docs (OCIODisplay's invert, saturation and Matte overlay
+view, the working space of OCIOCDLTransform and OCIOFileTransform, OCIOLookTransform's ignore errors: the cases
+`d_inv`, `d_sat`, `d_matte`, `cdl_ws`, `ft_ws` and `lt_ignore_errors`) otherwise match; the saturation's alpha is NaN
+on both sides where the red is infinite or NaN (a 4x4 matrix), and so is the Matte overlay's colour where the alpha is
+NaN. The plug-ins' own params that the reference lacks (the OCIO Config File param, OCIODisplay's (Un)premult) are not tested
 here.
 
 Requirements: the test programs (`ocio_parity_render`), OpenImageIO's Python module and NumPy, pytest, and the reference
@@ -3119,6 +3164,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `oiio_threadpool_test.cpp`  | OpenImageIO's thread pool, started and stopped by the OIIO plug-ins' instances, loads and unloads, also from several threads (`test-oiio-threads`, `test-oiio-threads-tsan`, #118, #250, #256). |
 | `ocio_gl_render_test.cpp`   | The OCIO plug-ins' OpenGL render compared with their CPU render, in an offscreen OpenGL context, with an OpenGL render suite that loads float textures (`test-ocio-gl-render-glctx`, #753). |
 | `offscreen_gl_context.h`, `offscreen_gl_context.cpp` | The offscreen OpenGL context of the tests that draw: CGL's software renderer on macOS, EGL on Mesa's llvmpipe elsewhere (`test-ofx14-overlays-glctx`, `test-ofx14-full-overlays-glctx`, `test-ocio-gl-render-glctx`). |
+| `ocio_features_test.cpp`, `ocio_features.ocio` | The reference host's features that the OCIO plug-ins follow: OCIODisplay's Saturation, Direction Inverse and Matte overlay, the Working Space, OCIOLookTransform's Ignore Errors (`test-ocio-features`, #766); the config is also that of `test-ocio-gl-render-glctx`. |
 | `ocio_plugin_base_test.cpp` | The OCIO plug-ins' shared render and messages: the alpha of versions 1 and 2 (#723), a config error kept after a param change (#728) (`test-ocio-plugin-base`). |
 | `ocio_default_test.cpp`, `ocio_default/` | The colorspaces, display and view of a new OCIO node, versions 1 and 2, with configs with and without the roles `scene_linear`, `reference` and `default` (`test-ocio-default-*`, #720). |
 | `v2-monitor.ocio`           | OpenColorIO 2 config with `v2.ocio`'s display, monitor, but not its view Film (`test-ocio-v2-not-natron`). |

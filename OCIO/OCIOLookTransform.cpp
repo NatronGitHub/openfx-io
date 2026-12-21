@@ -77,6 +77,8 @@ static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first ma
 static_assert(kPluginVersionMajorSceneLinear <= kPluginVersionMajor, "the first major version that defaults to scene_linear must exist");
 #define kPluginVersionMajorLookMenuNotSaved 2 // the first major version whose Look menu is not saved (its Look string param is)
 static_assert(kPluginVersionMajorLookMenuNotSaved <= kPluginVersionMajor, "the first major version whose Look menu is not saved must exist");
+#define kPluginVersionMajorIgnoreErrors 2 // the first major version with the Ignore Errors param
+static_assert(kPluginVersionMajorIgnoreErrors <= kPluginVersionMajor, "the first major version with Ignore Errors must exist");
 
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
@@ -116,6 +118,19 @@ static_assert(kPluginVersionMajorLookMenuNotSaved <= kPluginVersionMajor, "the f
 #define kParamDirectionHint "Transform direction."
 #define kParamDirectionOptionForward "Forward", "", "forward"
 #define kParamDirectionOptionInverse "Inverse", "", "inverse"
+
+// (the reference host's "ignore errors": "When enabled, transforms that cannot locate a look defined in the OCIO
+// config file are treated as a normal colorspace conversion from the input to the output colorspaces specified",
+// https://learn.foundry.com/nuke/content/reference_guide/color_nodes/ociolooktransform.html; as the OCIOLookTransform
+// node of OpenColorIO 1.1.1's Nuke plug-ins, BSD-3-Clause, which catches only OCIO::ExceptionMissingFile,
+// src/nuke/OCIOLookTransform/OCIOLookTransform.cpp:334-345,
+// https://github.com/AcademySoftwareFoundation/OpenColorIO/blob/v1.1.1/src/nuke/OCIOLookTransform/OCIOLookTransform.cpp#L334-L345)
+#define kParamIgnoreErrors "ignoreErrors"
+#define kParamIgnoreErrorsLabel "Ignore Errors"
+#define kParamIgnoreErrorsHint                                                                                         \
+    "When checked, a look whose file is missing is not an error: the look is not applied, and the image is only "      \
+    "converted from the input to the output colorspace. Other errors, such as a look that is not in the OCIO config, " \
+    "still fail the render."
 
 namespace OCIO = OCIO_NAMESPACE;
 
@@ -200,6 +215,7 @@ private:
     BooleanParam* _singleLook;
     StringParam* _lookCombination;
     ChoiceParam* _direction;
+    BooleanParam* _ignoreErrors; //< (version 2; NULL in version 1)
     const bool _lookMenuSaved; //< version 1 (see the constructor)
 
     std::unique_ptr<GenericOCIO> _ocio;
@@ -211,8 +227,9 @@ private:
         string inputSpace;
         string outputSpace;
         int direction = -1;
+        bool ignoreErrors = false;
 
-        auto tie() const { return std::tie(configContext, look, inputSpace, outputSpace, direction); }
+        auto tie() const { return std::tie(configContext, look, inputSpace, outputSpace, direction, ignoreErrors); }
         friend bool operator==(const ProcKey& a, const ProcKey& b) { return a.tie() == b.tie(); }
     };
     OCIOProcessorCache<ProcKey> _procCache; // (render threads)
@@ -231,6 +248,7 @@ OCIOLookTransformPlugin::OCIOLookTransformPlugin(OfxImageEffectHandle handle,
     , _singleLook(NULL)
     , _lookCombination(NULL)
     , _direction(NULL)
+    , _ignoreErrors(NULL)
     , _lookMenuSaved(lookMenuSaved)
     , _ocio() // (set in the constructor body, #549)
 {
@@ -245,6 +263,9 @@ OCIOLookTransformPlugin::OCIOLookTransformPlugin(OfxImageEffectHandle handle,
     GenericOCIO::removeSavedKeys(_lookCombination);
     _direction = fetchChoiceParam(kParamDirection);
     assert(_direction);
+    if (paramExists(kParamIgnoreErrors)) {
+        _ignoreErrors = fetchBooleanParam(kParamIgnoreErrors);
+    }
 
     bool singleLook = _singleLook->getValue();
     _look->setEvaluateOnChange(singleLook);
@@ -378,9 +399,10 @@ OCIOLookTransformPlugin::getProcessor(OfxTime time)
     checkChoiceValue(*this, *_direction, directioni);
     string outputSpace;
     _ocio->getOutputColorspaceAtTime(time, outputSpace);
+    const bool ignoreErrors = _ignoreErrors && _ignoreErrors->getValueAtTime(time);
     return processorOrFail([&] {
         const OCIO::ConstContextRcPtr context = _ocio->getLocalContext(config, time);
-        const ProcKey key { OCIOConfigContextKey(config, context), look, inputSpace, outputSpace, directioni };
+        const ProcKey key { OCIOConfigContextKey(config, context), look, inputSpace, outputSpace, directioni, ignoreErrors };
 
         return _procCache.get(key, [&] {
             OCIO::TransformDirection direction;
@@ -401,7 +423,15 @@ OCIOLookTransformPlugin::getProcessor(OfxTime time)
                 transform->setDst(inputSpace.c_str());
                 direction = OCIO::TRANSFORM_DIR_INVERSE;
             }
-            return config->getProcessor(context, transform, direction);
+            try {
+                return config->getProcessor(context, transform, direction);
+            } catch (const OCIO::ExceptionMissingFile&) {
+                if (!ignoreErrors) {
+                    throw;
+                }
+                // (see kParamIgnoreErrors; whatever the direction, as the reference's docs say)
+                return config->getProcessor(context, inputSpace.c_str(), outputSpace.c_str());
+            }
         });
     });
 } // getProcessor
@@ -636,6 +666,15 @@ OCIOLookTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
         }
     }
     GenericOCIO::describeInContextOutput(desc, context, page, newColorspace);
+    if (majorVersion >= kPluginVersionMajorIgnoreErrors) {
+        BooleanParamDescriptor* param = desc.defineBooleanParam(kParamIgnoreErrors);
+        param->setLabel(kParamIgnoreErrorsLabel);
+        param->setHint(kParamIgnoreErrorsHint);
+        param->setDefault(false);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
     GenericOCIO::describeInContextContext(desc, context, page);
     {
         PushButtonParamDescriptor* param = desc.definePushButtonParam(kOCIOHelpLooksButton);

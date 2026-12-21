@@ -35,6 +35,7 @@
 #ifdef DEBUG
 #include <cstdio>
 #endif
+#include <memory> // std::unique_ptr
 #include <stdexcept> // std::runtime_error
 #include <tuple> // std::tie
 
@@ -66,6 +67,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
                            "input/output colorspace handling - so if the file expects "        \
                            "log-encoded pixels, but you apply the node to a linear "           \
                            "image, you will get incorrect results."
+// (version 2 has the Working Space param, which does that handling)
+#define kPluginDescriptionWorkingSpace "\n\nThe Working Space param applies the file's transform in another colorspace."
 
 #define kPluginIdentifier "fr.inria.openfx.OCIOFileTransform"
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
@@ -77,6 +80,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 #define kPluginVersionMajorAlphaKept 2 // the first major version that leaves alpha as it is (ocioAlphaFromMajor)
 static_assert(kPluginVersionMajorAlphaKept <= kPluginVersionMajor, "the first major version that keeps alpha must exist");
+#define kPluginVersionMajorWorkingSpace 2 // the first major version with the Working Space param
+static_assert(kPluginVersionMajorWorkingSpace <= kPluginVersionMajor, "the first major version with a working space must exist");
 
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
@@ -127,6 +132,10 @@ private:
 
     // (OCIOPluginBase::changedParam())
     virtual void changedOCIOParam(const InstanceChangedArgs& args, const string& paramName, ChangedParamMessages& messages) OVERRIDE FINAL;
+    // (#549: changedParam() ignores the changes while _ocio is NULL)
+    virtual bool instanceIsReady() const OVERRIDE FINAL { return (bool)_ocio; }
+    // the host purges its caches: the LUT files of the working space are read again (GenericOCIO::purgeCaches())
+    virtual void purgeCaches() OVERRIDE FINAL { _ocio->purgeCaches(); }
 
     // override the rod call
     // virtual bool getRegionOfDefinition(const RegionOfDefinitionArguments &args, OfxRectD &rod) OVERRIDE FINAL;
@@ -145,17 +154,21 @@ private:
     StringParam* _cccid;
     ChoiceParam* _direction;
     ChoiceParam* _interpolation;
+    // the Working Space param (version 2, GenericOCIO::describeInContextWorkingSpace(); none in version 1), and the
+    // current config, in which it is (always set, once constructed)
+    std::unique_ptr<GenericOCIO> _ocio;
 
     // everything that the processor depends on
     struct ProcKey {
-        OCIOConfigContextKey configContext; // OCIO::GetCurrentConfig(), its current context (search path)
+        OCIOConfigContextKey configContext; // the current config of _ocio, its current context (search path)
         string file;
         string cccid;
         int version = -1; // the hidden "version" param, which Reload increments
         OCIO::TransformDirection direction = OCIO::TRANSFORM_DIR_FORWARD;
         OCIO::Interpolation interpolation = OCIO::INTERP_UNKNOWN;
+        string workingSpace;
 
-        auto tie() const { return std::tie(configContext, file, cccid, version, direction, interpolation); }
+        auto tie() const { return std::tie(configContext, file, cccid, version, direction, interpolation, workingSpace); }
         friend bool operator==(const ProcKey& a, const ProcKey& b) { return a.tie() == b.tie(); }
     };
     OCIOProcessorCache<ProcKey> _procCache; // (render threads)
@@ -171,6 +184,7 @@ OCIOFileTransformPlugin::OCIOFileTransformPlugin(OfxImageEffectHandle handle,
     , _cccid(NULL)
     , _direction(NULL)
     , _interpolation(NULL)
+    , _ocio()
 {
     _file = fetchStringParam(kParamFile);
     _version = fetchIntParam(kParamVersion);
@@ -180,6 +194,9 @@ OCIOFileTransformPlugin::OCIOFileTransformPlugin(OfxImageEffectHandle handle,
     assert(_file && _version && _cccid && _direction && _interpolation);
 
     updateCCCId();
+    // assigned only once constructed: its constructor sets the working space and its menu, and a host may send
+    // instanceChanged for them during kOfxActionCreateInstance (#549), which changedParam() ignores while _ocio is NULL
+    _ocio.reset(new GenericOCIO(this, OCIOColorspaceMenu::colorspaces, OCIONewColorspace { OCIO::ROLE_SCENE_LINEAR }));
 }
 
 OCIOFileTransformPlugin::~OCIOFileTransformPlugin()
@@ -228,8 +245,10 @@ OCIOFileTransformPlugin::getProcessor(OfxTime time)
 
     return processorOrFail([&] {
         AutoSetAndRestoreThreadLocale locale;
-        const OCIO::ConstConfigRcPtr config = OCIO::GetCurrentConfig(); // (never null)
-        const ProcKey key { OCIOConfigContextKey(config), file, cccid, version, direction, interpolation };
+        const OCIOWorkingSpace ws = ocioWorkingSpaceAtTime(*_ocio, time);
+        const OCIO::ConstConfigRcPtr& config = ws.config;
+        const string& workingSpace = ws.name;
+        const ProcKey key { OCIOConfigContextKey(config), file, cccid, version, direction, interpolation, workingSpace };
 
         return _procCache.get(key, [&] {
             OCIO::FileTransformRcPtr transform = OCIO::FileTransform::Create();
@@ -246,7 +265,7 @@ OCIOFileTransformPlugin::getProcessor(OfxTime time)
             // (_procCache keeps the processor; the LUT itself is in OCIO's file cache, which Reload clears.)
             OCIO::ConfigRcPtr copy = config->createEditableCopy();
 
-            return copy->getProcessor(transform, OCIO::TRANSFORM_DIR_FORWARD);
+            return copy->getProcessor(ocioInWorkingSpace(copy, workingSpace, transform), OCIO::TRANSFORM_DIR_FORWARD);
         });
     });
 } // getProcessor
@@ -292,10 +311,13 @@ OCIOFileTransformPlugin::changedOCIOParam(const InstanceChangedArgs& args,
     // are shown
     if (paramName == kParamFile) {
         updateCCCId();
+    } else if ((paramName == kOCIOParamInputSpace) || (paramName == kOCIOParamInputSpaceChoice)) {
+        _ocio->changedParam(args, paramName); // (the working space)
     } else if ((paramName == kParamReload) && (args.reason == eChangeUserEdit)) {
         // clear OCIO's file caches before the version change, which invalidates the host's and _procCache: a render
-        // in between would cache the old file contents under the new version
-        OCIO::ClearAllCaches();
+        // in between would cache the old file contents under the new version (and a copy of the config, whose processor
+        // cache is empty, for the LUT files of the working space)
+        _ocio->purgeCaches();
         _version->setValue(_version->getValue() + 1); // invalidate the node cache
     }
 }
@@ -324,7 +346,8 @@ OCIOFileTransformPluginFactory<majorVersion>::describe(ImageEffectDescriptor& de
     // basic labels
     desc.setLabel(kPluginName);
     desc.setPluginGrouping(kPluginGrouping);
-    desc.setPluginDescription(string(kPluginDescription) + ((majorVersion >= kPluginVersionMajorAlphaKept) ? kOCIOPluginDescriptionAlphaKept : "") + "\n\n" + supportedFormats());
+    desc.setPluginDescription(string(kPluginDescription) + ((majorVersion >= kPluginVersionMajorWorkingSpace) ? kPluginDescriptionWorkingSpace : "")
+                              + ((majorVersion >= kPluginVersionMajorAlphaKept) ? kOCIOPluginDescriptionAlphaKept : "") + "\n\n" + supportedFormats());
 
     // add the supported contexts
     desc.addSupportedContext(eContextGeneral);
@@ -413,6 +436,10 @@ OCIOFileTransformPluginFactory<majorVersion>::describeInContext(ImageEffectDescr
         if (page) {
             page->addChild(*param);
         }
+    }
+    if (majorVersion >= kPluginVersionMajorWorkingSpace) {
+        // (no default: a new instance gets the role scene_linear, and the param is always saved, #720)
+        GenericOCIO::describeInContextWorkingSpace(desc, context, page, kOCIOParamWorkingSpaceLabel, kOCIOParamWorkingSpaceHint);
     }
 
     OCIOPluginBase::describeInContextParams(desc, page, /*maskMix=*/true, /*enableGPU=*/true);

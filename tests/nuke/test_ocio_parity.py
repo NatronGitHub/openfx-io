@@ -7,8 +7,7 @@ tolerance (ocio_cases.STANDARD, relative above 1):
 - rgb: red, green and blue;
 - alpha: alpha;
 - error (the cases whose node can't render, e.g. a missing look file): both
-  sides fail;
-- rgba (the cases that the plug-in can't set up): always fails.
+  sides fail.
 A known difference is a strict expected failure, and its twin, "<case>/
 <check>, bound", must pass at the case's bound (ocio_cases.py): a change
 that fixes a difference makes the first fail as XPASS(strict), so the
@@ -30,8 +29,6 @@ def checks(case):
     """The checks of a case."""
     if case.get("error"):
         return ("error",)
-    if case["ours"] is None:
-        return ("rgba",)
     return ("rgb", "alpha")
 
 
@@ -81,7 +78,7 @@ def test_ocio_parity(case, check, twin, ocio_renderer):
     if ref["broken"]:
         raise harness.CaseError("the reference's render is broken: "
                                 + ref["broken"])
-    assert ours is not None, "the plug-in can't set up the case"
+    assert ours is not None, "the case has no plug-in side"
     assert not ours["missing"], ("the plug-in lacks the params %r"
                                  % ours["missing"])
     if check == "error":

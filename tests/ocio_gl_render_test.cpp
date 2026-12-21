@@ -22,10 +22,15 @@
  *   - OCIOFileTransform version 2 with a 1D LUT (.spi1d) and with a 3D LUT (.spi3d), which the shader reads from
  *     textures (OCIO's LUT textures, after the source's);
  *   - OCIONamedTransform (the shader that keeps the source's alpha), with the named transform "both" of
- *     tests/ocio_nt/ntA.ocio (a matrix), given as its OCIO config file.
+ *     tests/ocio_nt/ntA.ocio (a matrix), given as its OCIO config file;
+ *   - the features of the reference host's nodes (#766), with $OCIO, tests/ocio_features.ocio: OCIODisplay (the
+ *     shader that hands alpha to OCIO) with the gain, the saturation and the gamma, in the inverse direction, and with
+ *     the Matte overlay channel view (an overlay after OCIO's function in the shader), then the RGB channel view (the
+ *     same processor without the overlay: the cached shader must be rebuilt); OCIOCDLTransform and OCIOFileTransform
+ *     (a 1D LUT) in the working space x2.
  *
- * Usage: ocio_gl_render_test <tests/ocio_nt/ntA.ocio>   ($OCIO and OFX14_GL=1, see tests/CMakeLists.txt; macOS, and
- * Linux with EGL)
+ * Usage: ocio_gl_render_test <tests/ocio_nt/ntA.ocio>   ($OCIO: tests/ocio_features.ocio, and OFX14_GL=1, see
+ * tests/CMakeLists.txt; macOS, and Linux with EGL)
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
@@ -54,6 +59,7 @@
 namespace {
 
 const char* const kCDLIdentifier = "fr.inria.openfx.OCIOCDLTransform";
+const char* const kDisplayIdentifier = "fr.inria.openfx.OCIODisplay";
 const char* const kFileTransformIdentifier = "fr.inria.openfx.OCIOFileTransform";
 const char* const kNamedTransformIdentifier = "fr.inria.openfx.OCIONamedTransform";
 
@@ -582,6 +588,48 @@ main(int argc, char** argv)
              [&namedTransformConfig](Effect& ctx) {
                  setOverrideString(&ctx, "ocioConfigFile", namedTransformConfig);
                  setOverrideString(&ctx, "namedTransform", "both");
+             },
+             kLutTolerance);
+
+    // the features of #766: OCIODisplay's powers (the square root of the view, the gamma, and their inverses) round
+    // as the CDL's, up to 2.3e-5 in the inverse direction (CGL's generic float renderer, macOS 27, arm64)
+    const double kDisplayTolerance = 4e-5;
+    const auto display = [](Effect& ctx) {
+        setOverrideString(&ctx, "ocioInputSpace", "x1");
+        setOverrideString(&ctx, "display", "monitor");
+        setOverrideString(&ctx, "view", "Square root");
+        setOverrideDoubles(&ctx, "gain", { 2. });
+        setOverrideDoubles(&ctx, "saturation", { 0.5 });
+        setOverrideDoubles(&ctx, "gamma", { 1.25 });
+    };
+    testCase("OCIODisplay, gain, saturation and gamma", findPlugin(kDisplayIdentifier, 2), display, kDisplayTolerance);
+    testCase("OCIODisplay, inverse", findPlugin(kDisplayIdentifier, 2),
+             [&display](Effect& ctx) {
+                 display(ctx);
+                 setOverrideInt(&ctx, "direction", 1);
+             },
+             kDisplayTolerance);
+    CaseOptions toRGB;
+    toRGB.change = [](OfxPlugin* p, Effect& ctx, Effect& inst) {
+        setOverrideInt(&ctx, "channelSelector", 0); // RGB
+        instanceChanged(p, inst, "channelSelector");
+    };
+    testCase("OCIODisplay, Matte overlay, then RGB", findPlugin(kDisplayIdentifier, 2),
+             [&display](Effect& ctx) {
+                 display(ctx);
+                 setOverrideInt(&ctx, "channelSelector", 6); // Matte overlay
+             },
+             kDisplayTolerance, toRGB);
+    testCase("OCIOCDLTransform, working space x2", findPlugin(kCDLIdentifier, 2),
+             [&grade](Effect& ctx) {
+                 grade(ctx);
+                 setOverrideString(&ctx, "ocioInputSpace", "x2");
+             },
+             kCDLTolerance);
+    testCase("OCIOFileTransform, 1D LUT, working space x2", findPlugin(kFileTransformIdentifier, 2),
+             [&lut1d](Effect& ctx) {
+                 setOverrideString(&ctx, "file", lut1d);
+                 setOverrideString(&ctx, "ocioInputSpace", "x2");
              },
              kLutTolerance);
 

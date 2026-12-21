@@ -68,6 +68,37 @@ ocioNewColorspaceFromMajor(unsigned int major,
     return (major >= firstSceneLinearMajor) ? OCIONewColorspace { "scene_linear", true } : OCIONewColorspace { "reference", false };
 }
 
+// The working space of OCIOCDLTransform and OCIOFileTransform (GenericOCIO::describeInContextWorkingSpace()), as the
+// reference host's nodes have it (its docs: "Sets the color space in which the file is applied. The input is
+// transformed from scene linear to the specified working space, the file color transform is applied, and then the
+// result is transformed back to scene linear",
+// https://learn.foundry.com/nuke/content/reference_guide/color_nodes/ociofiletransform.html and ociocdltransform.html)
+#define kOCIOParamWorkingSpaceLabel "Working Space"
+#define kOCIOParamWorkingSpaceHint                                                                                  \
+    "The colorspace in which the transform is applied: the image is converted from the role scene_linear to the "   \
+    "working space, the transform is applied, and the result is converted back to scene_linear. With scene_linear " \
+    "(the default), the transform is applied to the image as it is."
+
+// true if workingSpace is empty, the role scene_linear or its colorspace in config: the transform is then applied to
+// the image as it is (also with a config without that role)
+bool ocioWorkingSpaceIsSceneLinear(const OCIO_NAMESPACE::ConstConfigRcPtr& config, const std::string& workingSpace);
+
+// transform in workingSpace (see kOCIOParamWorkingSpaceHint): a group of the conversion from the role scene_linear of
+// config to workingSpace, transform, and the conversion back; transform itself if ocioWorkingSpaceIsSceneLinear(). A
+// workingSpace that is not in the config, or a config without scene_linear, makes the processor fail.
+OCIO_NAMESPACE::ConstTransformRcPtr ocioInWorkingSpace(const OCIO_NAMESPACE::ConstConfigRcPtr& config,
+                                                       const std::string& workingSpace,
+                                                       const OCIO_NAMESPACE::ConstTransformRcPtr& transform);
+
+// The config and the Working Space of OCIOCDLTransform and OCIOFileTransform at time: the config of ocio, or
+// OCIO::GetCurrentConfig() if it has none (it throws the error of $OCIO), and the input colorspace param of ocio ("" if
+// the effect doesn't have it, e.g. in version 1). Then apply ocioInWorkingSpace(config, name, transform).
+struct OCIOWorkingSpace {
+    OCIO_NAMESPACE::ConstConfigRcPtr config;
+    std::string name;
+};
+OCIOWorkingSpace ocioWorkingSpaceAtTime(const GenericOCIO& ocio, double time);
+
 // The sentence that the description of a version with eAlphaKept ends with
 #define kOCIOPluginDescriptionAlphaKept "\n\nThe alpha channel is left unchanged: the transform sees an alpha of 1."
 
@@ -122,6 +153,10 @@ protected:
     // The processor that render() applies at time, or a null pointer if the transform is the identity there (the
     // source is then copied). On error, sets a persistent message and throws kOfxStatFailed. Called on render threads.
     virtual OCIO_NAMESPACE::ConstProcessorRcPtr getProcessor(double time) = 0;
+
+    // What the render does after the processor of getProcessor(time) (on render threads): eOverlayNone by default;
+    // OCIODisplay's Matte overlay channel view (OCIOOverlayEnum, GenericOCIO.h), on the CPU and in the OpenGL render.
+    virtual OCIOOverlayEnum overlayAtTime(double /*time*/) { return OCIOOverlayEnum::eOverlayNone; }
 
     // The identity of isIdentity() that comes from the mix and the mask (always false without maskMix): mix 0, or a
     // mask that is not inverted and doesn't intersect the render window. Sets identityClip to the source then.
@@ -303,8 +338,11 @@ private:
                       BitDepthEnum dstPixelDepth,
                       int dstRowBytes);
 
-    // applies getProcessor(time) to the float image pixelData, in place
+    // applies getProcessor(time), then overlayAtTime(time), to the float image pixelData, in place
     void apply(double time, const OfxRectI& renderWindow, const OfxPointD& renderScale, float* pixelData, const OfxRectI& bounds, PixelComponentEnum pixelComponents, int pixelComponentCount, int rowBytes);
+
+    // OCIOOverlayEnum::eOverlayMatte on the render window of the float RGBA or RGB image pixelData, in place
+    static void applyMatteOverlay(const OfxRectI& renderWindow, float* pixelData, const OfxRectI& bounds, int pixelComponentCount, int rowBytes);
 
     BooleanParam* _premult;
     BooleanParam* _premultSet;

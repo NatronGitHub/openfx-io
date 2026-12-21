@@ -320,13 +320,16 @@ occurrences(const std::string& s, const char* what)
     return n;
 }
 
-// the number of paramSetValue/paramSetValueAtTime calls by the plug-in on the params of ctx
+// the number of paramSetValue/paramSetValueAtTime calls by the plug-in on the params of ctx, except the working
+// space: a new instance sets it to the role scene_linear, like every config-dependent OCIO param (GenericOCIO)
 int
 setValueCount(const Effect& ctx)
 {
     int n = 0;
     for (const auto& kv : ctx.params) {
-        n += kv.second.nSet;
+        if (kv.first != "ocioInputSpace") {
+            n += kv.second.nSet;
+        }
     }
 
     return n;
@@ -473,6 +476,16 @@ createReadFromFileInstance(OfxPlugin* p, Effect& ctx, Effect& inst, const std::s
     return true;
 }
 
+// A new instance of version 2 sets its Working Space once, to the role scene_linear (GenericOCIO's
+// fillEmptyColorspaces(), which setValueCount() leaves out)
+void
+checkWorkingSpaceSetOnce(Effect& ctx)
+{
+    const auto it = ctx.params.find("ocioInputSpace");
+    check((it != ctx.params.end()) && (it->second.nSet == 1), "createInstance sets the Working Space once (%d paramSetValue calls)",
+          (it != ctx.params.end()) ? it->second.nSet : -1);
+}
+
 // render, which must succeed without setting a param, and output the kInputRGB image graded by g
 void
 checkRenderApplies(OfxPlugin* p, Effect& ctx, Effect& inst, const Grade& g, const char* what)
@@ -511,6 +524,7 @@ testMissingFile(OfxPlugin* p, const std::string& dir)
         return;
     }
     check(setValueCount(ctx) == 0, "createInstance sets no param (%d paramSetValue calls)", setValueCount(ctx));
+    checkWorkingSpaceSetOnce(ctx);
 
     int before = setValueCount(ctx);
     gPersistentError.clear();
@@ -574,6 +588,7 @@ testRenderFromFile(OfxPlugin* p, const std::string& dir)
         return;
     }
     check(setValueCount(ctx) == 0, "createInstance sets no param (%d paramSetValue calls)", setValueCount(ctx));
+    checkWorkingSpaceSetOnce(ctx);
 
     // the grade params still have their default (identity) values: the effect is not an identity
     int before = setValueCount(ctx);
@@ -1024,6 +1039,7 @@ main(int, char**)
         if (!p1 || (loadAndDescribe(p1, describeEffect1, ctx1, kOfxImageEffectContextFilter) != 0)) {
             check(false, "version 1 of %s: found, loaded and described", kPluginIdentifier);
         } else {
+            check(ctx1.params.count("ocioInputSpace") == 0, "version 1 has no Working Space");
             testMaskMix(p1, /*clamp=*/false);
             p1->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
         }

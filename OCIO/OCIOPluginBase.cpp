@@ -20,6 +20,7 @@
 #include "OCIOPluginBase.h"
 
 #include <algorithm> // std::max, std::min
+#include <cstddef> // std::ptrdiff_t
 #include <cstdio> // printf
 #include <cstring> // std::memcpy
 #include <memory> // std::unique_ptr
@@ -35,6 +36,57 @@ namespace OCIO = OCIO_NAMESPACE;
 
 NAMESPACE_OFX_ENTER
 NAMESPACE_OFX_IO_ENTER
+
+bool
+ocioWorkingSpaceIsSceneLinear(const OCIO::ConstConfigRcPtr& config,
+                              const std::string& workingSpace)
+{
+    if (workingSpace.empty() || (workingSpace == OCIO::ROLE_SCENE_LINEAR)) {
+        return true;
+    }
+    const OCIO::ConstColorSpaceRcPtr ws = config->getColorSpace(workingSpace.c_str());
+    const OCIO::ConstColorSpaceRcPtr sceneLinear = config->getColorSpace(OCIO::ROLE_SCENE_LINEAR);
+
+    return ws && sceneLinear && !std::strcmp(ws->getName(), sceneLinear->getName());
+}
+
+OCIOWorkingSpace
+ocioWorkingSpaceAtTime(const GenericOCIO& ocio,
+                       double time)
+{
+    OCIOWorkingSpace ws;
+    if (ocio.hasInputColorspace()) {
+        ocio.getInputColorspaceAtTime(time, ws.name);
+    }
+    ws.config = ocio.getConfig();
+    if (!ws.config) {
+        ws.config = OCIO::GetCurrentConfig(); // ($OCIO doesn't load: throws its error)
+    }
+
+    return ws;
+}
+
+OCIO::ConstTransformRcPtr
+ocioInWorkingSpace(const OCIO::ConstConfigRcPtr& config,
+                   const std::string& workingSpace,
+                   const OCIO::ConstTransformRcPtr& transform)
+{
+    if (ocioWorkingSpaceIsSceneLinear(config, workingSpace)) {
+        return transform;
+    }
+    OCIO::ColorSpaceTransformRcPtr toWorkingSpace = OCIO::ColorSpaceTransform::Create();
+    toWorkingSpace->setSrc(OCIO::ROLE_SCENE_LINEAR);
+    toWorkingSpace->setDst(workingSpace.c_str());
+    OCIO::ColorSpaceTransformRcPtr fromWorkingSpace = OCIO::ColorSpaceTransform::Create();
+    fromWorkingSpace->setSrc(workingSpace.c_str());
+    fromWorkingSpace->setDst(OCIO::ROLE_SCENE_LINEAR);
+    OCIO::GroupTransformRcPtr group = OCIO::GroupTransform::Create();
+    group->appendTransform(toWorkingSpace);
+    group->appendTransform(transform->createEditableCopy());
+    group->appendTransform(fromWorkingSpace);
+
+    return group;
+}
 
 // was the premult checkbox set by the user? (then the input does not change it: some hosts connect the input of a loaded
 // project with a user edit, not a plug-in edit as kOfxActionCreateInstance in ofxCore.h asks, #457)
@@ -602,12 +654,36 @@ OCIOPluginBase::apply(double time,
 {
     // (render() checked the render window; OCIOProcessor::preProcess() checks the components)
     const OCIO::ConstProcessorRcPtr proc = getProcessor(time);
-    if (!proc) {
-        return; // the identity
+    if (proc) { // (else the identity)
+        GenericOCIO::applyProcessor(*this, proc, _alpha == OCIOAlphaEnum::eAlphaKept, renderWindow, renderScale, pixelData, bounds, pixelComponents,
+                                    pixelComponentCount, rowBytes);
     }
+    if (overlayAtTime(time) == OCIOOverlayEnum::eOverlayMatte) {
+        applyMatteOverlay(renderWindow, pixelData, bounds, pixelComponentCount, rowBytes);
+    }
+}
 
-    GenericOCIO::applyProcessor(*this, proc, _alpha == OCIOAlphaEnum::eAlphaKept, renderWindow, renderScale, pixelData, bounds, pixelComponents,
-                                pixelComponentCount, rowBytes);
+// The Matte overlay (OCIOOverlayEnum, GenericOCIO.h) of the render window of the float RGBA or RGB image pixelData, in
+// place: an RGB image has no alpha, which is taken as 1 (as OCIO's CPU processor takes it, see OCIOProcessor).
+void
+OCIOPluginBase::applyMatteOverlay(const OfxRectI& renderWindow,
+                                  float* pixelData,
+                                  const OfxRectI& bounds,
+                                  int pixelComponentCount,
+                                  int rowBytes)
+{
+    assert((pixelComponentCount == 3) || (pixelComponentCount == 4));
+    for (int y = renderWindow.y1; y < renderWindow.y2; ++y) {
+        float* pix = reinterpret_cast<float*>(reinterpret_cast<char*>(pixelData) + (std::ptrdiff_t)(y - bounds.y1) * rowBytes)
+            + (std::ptrdiff_t)(renderWindow.x1 - bounds.x1) * pixelComponentCount;
+        for (int x = renderWindow.x1; x < renderWindow.x2; ++x, pix += pixelComponentCount) {
+            // the lerp form keeps an infinite colour infinite (r + (1 - r) * h is NaN at r = inf, h = 0)
+            const float h = 0.5f * ((pixelComponentCount == 4) ? pix[3] : 1.f);
+            pix[0] = pix[0] * (1.f - h) + h;
+            pix[1] = pix[1] * (1.f - h);
+            pix[2] = pix[2] * (1.f - h);
+        }
+    }
 }
 
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
@@ -743,7 +819,7 @@ OCIOPluginBase::renderGPU(const RenderArguments& args)
         });
     }
 
-    GenericOCIO::applyGL(srcImg.get(), proc, contextData, _alpha == OCIOAlphaEnum::eAlphaKept);
+    GenericOCIO::applyGL(srcImg.get(), proc, contextData, _alpha == OCIOAlphaEnum::eAlphaKept, overlayAtTime(args.time));
 } // renderGPU
 
 #endif // defined(OFX_SUPPORTS_OPENGLRENDER)

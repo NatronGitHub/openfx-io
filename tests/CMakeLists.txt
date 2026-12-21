@@ -629,13 +629,15 @@ if(TARGET io_tests_ofx)
 
   # test-ocio-gl-render-glctx: the OCIO plug-ins' OpenGL render (GenericOCIOOpenGL.cpp, glsl.cpp) compared with their
   # CPU render, in the offscreen OpenGL context (_io_glctx: macOS, and Linux with OpenGL::EGL), with OCIOCDLTransform
-  # (versions 1 and 2), OCIOFileTransform (a 1D and a 3D LUT) (#753) and OCIONamedTransform (#789)
+  # (versions 1 and 2), OCIOFileTransform (a 1D and a 3D LUT) (#753), OCIONamedTransform (#789), and the features of
+  # #766 (OCIODisplay's Saturation, Direction Inverse and Matte overlay, the Working Space), with ocio_features.ocio
   if(_io_glctx)
     io_test_program(ocio_gl_render_test OFX SOURCES ${T}/ocio_gl_render_test.cpp ${T}/offscreen_gl_context.cpp
-                    ${S}/OCIO/OCIOFileTransform.cpp ${S}/OCIO/OCIONamedTransform.cpp ${_io_ocio_cdl_srcs}
+                    ${S}/OCIO/OCIODisplay.cpp ${S}/OCIO/OCIOFileTransform.cpp ${S}/OCIO/OCIONamedTransform.cpp
+                    ${_io_ocio_cdl_srcs}
                     DEFINITIONS ${_io_gl_defs} ${_io_glctx_defs}
                     INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs} ${_io_glctx_libs})
-    io_test(test-ocio-gl-render-glctx ENV "${_io_ocio_env}" OFX14_GL=1
+    io_test(test-ocio-gl-render-glctx ENV "OCIO=${T}/ocio_features.ocio" OFX14_GL=1
             COMMAND ocio_gl_render_test "${T}/ocio_nt/ntA.ocio")
   endif()
 
@@ -677,6 +679,16 @@ if(TARGET io_tests_ofx)
   io_test_program(ocio_plugin_base_test OFX SOURCES ${T}/ocio_plugin_base_test.cpp ${_io_ocio_pc_srcs}
                   DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
   io_test(test-ocio-plugin-base ENV "OCIO=${T}/v1.ocio" COMMAND ocio_plugin_base_test "${T}")
+
+  # test-ocio-features: the features of the OCIO plug-ins that follow the reference host's nodes (#766), with
+  # ocio_features.ocio: OCIODisplay's Saturation, Direction Inverse and Matte overlay channel view, the Working Space of
+  # OCIOCDLTransform and OCIOFileTransform, and OCIOLookTransform's Ignore Errors
+  io_test_program(ocio_features_test OFX SOURCES ${T}/ocio_features_test.cpp ${_io_ocio_pc_srcs}
+                  DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
+  io_test(test-ocio-features ENV "OCIO=${T}/ocio_features.ocio" COMMAND ocio_features_test)
+  # (-no-ocio: the Working Space with $OCIO unset, the raw config)
+  io_test(test-ocio-features-no-ocio COMMAND ocio_features_test --no-ocio)
+  set_tests_properties(test-ocio-features-no-ocio PROPERTIES ENVIRONMENT_MODIFICATION "OCIO=unset:")
 
   # test-ocio-v2: the OpenColorIO 2 features of OCIODisplay and OCIOColorSpace (#354) with the OCIO 2 config v2.ocio:
   # viewing rules, a shared view with a view transform, named transforms in the colorspace menus (-cascading: their
