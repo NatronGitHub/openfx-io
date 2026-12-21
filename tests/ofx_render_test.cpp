@@ -247,6 +247,9 @@
  *       clip has its Color plane, a single getClipPreferences must show it and the Process R, G and B checkboxes, and
  *       ask for RGB on the Source and Output clips (Writer context: RGB or nothing, issue #538); the PNG file of the
  *       render must have 3 channels
+ *     - the output layer menu keeps a selected layer (depth) that the Source clip loses, and the render of an EXR
+ *       file then fails with an error that names it, and writes no file; the render succeeds with All Planes, when
+ *       the Source clip lists no planes, when depth comes back, and with Color after an RGBA to RGB change
  *
  *   WriteOIIO, the Views param hidden by the host for a %V view pattern, with the option --writeoiio-views-hidden
  *   (only this test; a multi-planar host), with 2 views:
@@ -12629,6 +12632,125 @@ int testWriteOIIOClipPreferencesAfterPlaneFound(const std::string& outFile, cons
     return failures;
 }
 
+// WriteOIIO's output layer menu keeps a selected layer that its input loses (SupportExt's keepMissingOption), and the
+// render fails with an error that names it, instead of writing another layer. In a multi-planar host (dynamic
+// choices), General context, an EXR file, one instance; after each change of the Source clip's planes,
+// getClipPreferences rebuilds the menu, and the test selects the same option again by its name, as Natron does:
+// - the Source clip has the colour and depth planes, and depth is selected; the Source clip loses depth: the menu
+//   still has depth, and the render fails with an error that names it, and writes no file;
+// - with All Planes checked, the render of the kept depth succeeds;
+// - the Source clip lists no planes at all (a host that doesn't list them): the render succeeds, as before;
+// - depth comes back to the Source clip: the render succeeds again;
+// - Color selected, and the Source clip goes from RGBA to RGB: the render succeeds (the colour plane has the same
+//   option whatever its channels).
+// (The host of the test gives the colour plane to every render, so only the success of the render and the file are
+// checked, not the pixels of depth.)
+int testWriteOIIOMissingOutputLayer(const std::string& outFile)
+{
+    const int W = 8, H = 4;
+    const std::string file = outFile + ".missing_layer.exr";
+    std::printf("==== WriteOIIO: the render fails when the input loses the selected output layer ====\n");
+    std::remove(file.c_str());
+    const ScopedRemove removeFile { file };
+    OfxPlugin* p = findPlugin("fr.inria.openfx.WriteOIIO");
+    if (!p) { std::printf("  FAIL: WriteOIIO not found\n"); return 1; }
+    int failures = 0;
+    const Expect expect { failures };
+    Effect ctx;
+    if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextGeneral) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+    setOverrideString(&ctx, kOfxImageEffectFileParamName, file);
+    if (!ctx.params.count(kNatronOfxParamOutputChannels)) {
+        std::printf("  FAIL: no output layer param (not a multi-planar host)\n");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, W, H, 1, kOfxImageEffectContextGeneral);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+        std::printf("  FAIL: CreateInstance\n");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    setDefaultCheckboxesSecret(ctx);
+    Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
+    src->connected = true;
+    Clip* dst = ctx.clips[kOfxImageEffectOutputClipName];
+    const std::string depthPlane = std::string(kNatronOfxImageComponentsPlaneName) + "depth" + kNatronOfxImageComponentsPlaneLabel + "depth"
+        + kNatronOfxImageComponentsPlaneChannel + "Z";
+    // the Source clip with the components comps and the planes planes (none: it lists no planes), then the menu
+    // rebuilt by getClipPreferences, and the option whose label contains option selected again (false if it is not in
+    // the menu)
+    auto setSource = [&](const char* comps, const std::vector<const char*>& planes, const char* option) {
+        setupClipImage(src, W, H, comps, kOfxBitDepthFloat, true);
+        setupClipImage(dst, W, H, comps, kOfxBitDepthFloat, true);
+        std::fill(reinterpret_cast<float*>(src->buffer.data()), reinterpret_cast<float*>(src->buffer.data()) + (size_t)W * H * componentCount(comps), 0.5f);
+        if (planes.empty()) {
+            src->props.props.erase(kFnOfxImageEffectPropComponentsPresent);
+        } else {
+            pSetStringN(PH(&src->props), kFnOfxImageEffectPropComponentsPresent, (int)planes.size(), planes.data());
+        }
+        PropSet outArgs;
+        p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs));
+        const int i = choiceIndex(ctx, kNatronOfxParamOutputChannels, option);
+        if (i >= 0) setOverrideInt(&ctx, kNatronOfxParamOutputChannels, i);
+        return i >= 0;
+    };
+    // one render; its status and error, and whether it wrote the file
+    struct Rendered {
+        OfxStatus status;
+        std::string error;
+        bool file;
+    };
+    auto render = [&]() {
+        std::remove(file.c_str());
+        PropSet a = makeRenderInArgs(1., W, H);
+        Rendered r;
+        r.status = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+        r.error = persistentError();
+        std::FILE* f = std::fopen(file.c_str(), "rb");
+        r.file = (f != nullptr);
+        if (f) std::fclose(f);
+        return r;
+    };
+    auto succeeds = [&](const std::string& what) {
+        const Rendered r = render();
+        expect(ok(r.status) && r.file, what + ": the render succeeds and writes the file (render: " + std::to_string(r.status) + ", error: \"" + r.error + "\")");
+    };
+    const std::vector<const char*> colourAndDepth { kFnOfxImagePlaneColour, depthPlane.c_str() };
+    const std::vector<const char*> colourOnly { kFnOfxImagePlaneColour };
+    expect(setSource(kOfxImageComponentRGBA, colourAndDepth, "depth"), "the Source clip has depth: the output layer menu lists it");
+    const bool kept = setSource(kOfxImageComponentRGBA, colourOnly, "depth");
+    expect(kept, "the Source clip lost depth: the output layer menu still has it");
+    if (kept) {
+        const Rendered r = render();
+        expect(!ok(r.status) && (r.error.find("\"depth.Z\"") != std::string::npos) && (r.error.find("is not in the input") != std::string::npos),
+               "the render fails with an error that names depth (render: " + std::to_string(r.status) + ", error: \"" + r.error + "\")");
+        expect(!r.file, "no file is written");
+        if (ctx.params.count("processAllPlanes")) { // (SupportExt kMultiPlaneProcessAllPlanesParam)
+            setOverrideInt(&ctx, "processAllPlanes", 1);
+            succeeds("All Planes checked, the kept depth selected");
+            setOverrideInt(&ctx, "processAllPlanes", 0);
+        } else {
+            expect(false, "WriteOIIO has the All Planes param (processAllPlanes)");
+        }
+    }
+    if (setSource(kOfxImageComponentRGBA, {}, "depth")) {
+        succeeds("the Source clip lists no planes, depth selected");
+    } else {
+        expect(false, "the Source clip lists no planes: the output layer menu still has depth");
+    }
+    expect(setSource(kOfxImageComponentRGBA, colourAndDepth, "depth"), "depth is back: the output layer menu has it");
+    succeeds("depth is back");
+    expect(setSource(kOfxImageComponentRGBA, colourAndDepth, "Color"), "Color is in the output layer menu");
+    expect(setSource(kOfxImageComponentRGB, colourOnly, "Color"), "the Source clip is RGB: Color is in the output layer menu");
+    succeeds("Color selected, the Source clip from RGBA to RGB");
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
 // WriteOIIO leaves Views as the host set it, except when the file name changes. Natron hides Views for a %v or %V view
 // pattern in the file name after the instance is created (also by a project load) and after each change of the file
 // name (Node::refreshViewsSelectorVisibility()); the plug-in cannot see the pattern, because Natron replaces it in
@@ -14198,7 +14320,7 @@ main(int argc, char** argv)
             // a Natron-like host (this test runs by itself): WriteOIIO has the output layer param
             setMultiPlanarHost();
             failures = testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextWriter)
-                + testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextGeneral);
+                + testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextGeneral) + testWriteOIIOMissingOutputLayer(outFile);
         } else if (mode == "--writeoiio-views-hidden") {
             // a Natron-like host (this test runs by itself): WriteOIIO has the Views param
             setMultiPlanarHost();

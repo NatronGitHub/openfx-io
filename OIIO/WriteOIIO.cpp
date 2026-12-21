@@ -502,6 +502,7 @@ private:
     virtual LayerViewsPartsEnum getPartsSplittingPreference() const OVERRIDE FINAL;
     virtual int getViewToRender() const OVERRIDE FINAL;
     virtual void checkChoiceParams(std::optional<double> time) OVERRIDE FINAL;
+    void checkOutputLayer(double time);
     virtual void onOutputFileChanged(const string& filename, bool setColorSpace) OVERRIDE FINAL;
     virtual void refreshOutputComponentsVisibility() OVERRIDE FINAL;
 
@@ -718,6 +719,12 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
         {
             FetchChoiceParamOptions args = FetchChoiceParamOptions::createFetchChoiceParamOptionsForOutputPlane();
             args.dependsClips.push_back(_inputClip);
+            // When the input loses the selected layer, the menu keeps it (it would otherwise move to another layer,
+            // which the render would write instead), and the render fails (checkOutputLayer()). Limits (see
+            // FetchChoiceParamOptions::keepMissingOption): a project loaded while its input already lacks the layer
+            // has had it replaced by the host before the menu is built, and the kept layer stays selected only if the
+            // host selects the same option name again after the options change, as Natron 2.5.0 and 2.6 do.
+            args.keepMissingOption = true;
             fetchDynamicMultiplaneChoiceParameter(kParamOutputChannels, args);
         }
         onAllParametersFetched();
@@ -957,7 +964,8 @@ WriteOIIOPlugin::getClipComponents(const ClipComponentsArguments& args,
     int channelIndex = -1;
     MultiPlane::MultiPlaneEffect::GetPlaneNeededRetCodeEnum stat = getPlaneNeeded(args.time, _outputLayers->getName(), &clip, &dstPlane, &channelIndex);
     if (stat == MultiPlane::MultiPlaneEffect::eGetPlaneNeededRetCodeFailed) {
-        // only OK or ReplyDefault: no host handles a failure of this action, and the render reports it (#494)
+        // only OK or ReplyDefault: no host handles a failure of this action (#494); the render fails for a selected
+        // layer that the input lacks (checkOutputLayer()), and doesn't write the default plane in its place
         return kOfxStatReplyDefault;
     }
 
@@ -1003,7 +1011,46 @@ WriteOIIOPlugin::checkChoiceParams(std::optional<double> time)
             checkChoiceValue(*this, *param, param->getValue());
         }
     }
+    if (time) {
+        checkOutputLayer(*time);
+    }
     GenericWriterPlugin::checkChoiceParams(time);
+}
+
+// Fails the render if the layer selected in Layer(s) is not in the input: the menu keeps a layer that the input lost
+// (keepMissingOption), and getPlaneNeeded() fails for it. getClipComponents() can't fail, so the host then asks for
+// the colour plane, which would be written in its place. An input that gives no planes at all (a host that doesn't
+// list them, or no input) is not checked: the host gives its colour plane, as before. (The planes listed now are
+// read here, while getPlaneNeeded() reads those of the last getClipPreferences, which rebuilt the menu: the same
+// planes on a host that calls it after each change of its input, as Natron does.)
+void
+WriteOIIOPlugin::checkOutputLayer(double time)
+{
+    if (!gIsMultiplanarV2 || !_outputLayers) {
+        return;
+    }
+    vector<string> planesPresent;
+    _inputClip->getPlanesPresent(&planesPresent);
+    if (planesPresent.empty()) {
+        return;
+    }
+    MultiPlane::ImagePlaneDesc plane;
+    OFX::Clip* clip = nullptr;
+    int channelIndex = -1;
+    if (getPlaneNeeded(time, _outputLayers->getName(), &clip, &plane, &channelIndex) != MultiPlane::MultiPlaneEffect::eGetPlaneNeededRetCodeFailed) {
+        return;
+    }
+    int value = 0;
+    _outputLayers->getValueAtTime(time, value);
+    string label;
+    if ((value >= 0) && (value < _outputLayers->getNOptions())) {
+        _outputLayers->getOption(value, label);
+    }
+    if (label.empty()) {
+        // (a value that is not one of the options, as a project or a script can set)
+        persistentErrorAndThrow(*this, "No layer is selected in " kParamOutputChannelsLabel " (its value, " + std::to_string(value) + ", is not one of its options): select a layer.");
+    }
+    persistentErrorAndThrow(*this, "The layer \"" + label + "\" selected in " kParamOutputChannelsLabel " is not in the input: connect an input that has it, or select another layer.");
 }
 
 LayerViewsPartsEnum
