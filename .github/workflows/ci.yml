@@ -1436,11 +1436,11 @@ jobs:
           cmake --build build -j"$(nproc)" --target hostDemo
           # installs Bundle/IO.ofx.bundle
           cmake --install build
-      - name: Load the build-tree IO.ofx (ctest io-load, io-icons)
+      - name: Load the build-tree IO.ofx, and check the licence notices (ctest io-load, io-icons, io-licences)
         shell: scl enable gcc-toolset-14 -- bash -eo pipefail {0}
         run: |
           . "$SDK_HOME/natron-sdk-env.sh"
-          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons)$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons|licences)$'
       - name: ReadOIIO's reduced resolutions with the SDK's OpenImageIO (ctest test-reader-window(-raw-fringes)?)
         # (#73) the SDK's OpenImageIO has Natron's patches (NatronGitHub/Natron#2622): with the oiio:ReducedResolutions
         # hint, it decodes the JPEG 2000, JPEG and RAW reduced resolutions as MIP levels, which the stock OpenImageIO of
@@ -1811,12 +1811,12 @@ jobs:
           cmake --build build -j"$(nproc)" --target hostDemo
           # installs Bundle/IO.ofx.bundle
           cmake --install build
-      - name: Load the build-tree and installed IO.ofx (ctest io-load, io-icons, io-load-installed)
+      - name: Load the build-tree and installed IO.ofx, and check the licence notices (ctest io-load, io-icons, io-licences, io-load-installed)
         run: |
           # (the output, also in the weekly package's -tests.txt)
           {
           unset LD_LIBRARY_PATH
-          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons|load-installed)$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons|licences|load-installed)$'
           } 2>&1 | tee -a bundle-tests.txt
       - name: Generate testing bundle
         run: |
@@ -2042,11 +2042,11 @@ jobs:
           cmake --build build -j"$(nproc)"
           # installs Bundle/IO.ofx.bundle
           cmake --install build
-      - name: Load the build-tree IO.ofx (ctest io-load, io-icons)
+      - name: Load the build-tree IO.ofx, and check the licence notices (ctest io-load, io-icons, io-licences)
         run: |
           # the DLLs of Natron's FFmpeg and LibRaw are in their prefixes' bin directories
           export PATH="$MINGW_PREFIX/ffmpeg-gpl2/bin:$MINGW_PREFIX/$NATRON_LIBRAW/bin:$PATH"
-          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons)$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons|licences)$'
       - name: Generate testing bundle
         run: |
           # (msys2 {0} has no pipefail: without it, tee would hide a failed check)
@@ -2212,10 +2212,10 @@ jobs:
           # installs Bundle/IO.ofx.bundle
           cmake --install build
           otool -L Bundle/IO.ofx.bundle/Contents/MacOS/IO.ofx | grep -v /System/Library
-      - name: Load the build-tree and installed IO.ofx (ctest io-load, io-icons, io-load-installed)
+      - name: Load the build-tree and installed IO.ofx, and check the licence notices (ctest io-load, io-icons, io-licences, io-load-installed)
         run: |
           export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin
-          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons|load-installed)$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^io-(load|icons|licences|load-installed)$'
       - name: 10-bit DNxHR white with the SDK's FFmpeg (ctest test-ffmpeg-read-dnxhr-10bit)
         # (#266) the SDK's FFmpeg has Natron's IDCT patch (patch-libavcodec-simple_idct10-saturate.diff), so the C 10-bit
         # IDCT of arm64 must decode it (x86_64's SIMD IDCT saturates anyway): strict, an XFAIL fails (the build above

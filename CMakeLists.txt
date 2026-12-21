@@ -597,8 +597,19 @@ endif()
 
 if(OFX_IO_WITH_SEEXPR AND TARGET SeExpr::SeExpr)
   string(APPEND _io_groups " SeExpr SeGrain SeNoise")
-  # SeGrain and SeNoise use libSeExpr's noise functions
-  supportext_add_sources(IO COMPONENTS RECTANGLE_INTERACT RAMP TRANSFORM_INTERACT)
+  # SeGrain and SeNoise use libSeExpr's noise functions. SeGrain's Analyze Sample uses SupportExt's grain fit
+  # (GRAINFIT), which compiles pocketfft (BSD-3-Clause; downloaded at configure time unless -DSUPPORTEXT_POCKETFFT=<path>
+  # gives it). The licence's clause 2 requires its notice in a binary distribution: it is installed in the bundle's
+  # Contents/Resources/Licenses/pocketfft (the directory where the testing bundles put the licences of their libraries,
+  # one directory per package), and io-licences checks it.
+  supportext_add_sources(IO COMPONENTS RECTANGLE_INTERACT RAMP TRANSFORM_INTERACT GRAINFIT)
+  get_property(_io_pocketfft_licence GLOBAL PROPERTY SUPPORTEXT_POCKETFFT_LICENCE)
+  if(NOT _io_pocketfft_licence OR NOT EXISTS "${_io_pocketfft_licence}")
+    message(FATAL_ERROR "SupportExt's GRAINFIT component wrote no pocketfft licence notice (${_io_pocketfft_licence})")
+  endif()
+  ofx_plugin_resources(IO DESTINATION Licenses/pocketfft "${_io_pocketfft_licence}")
+  # (kept by the removal of stale resources below)
+  list(APPEND _io_resource_names Licenses)
   target_link_libraries(IO PRIVATE SeExpr::SeExpr)
   set(_io_src_SEEXPR SeExpr/SeExpr.cpp SeExpr/SeGrain.cpp SeExpr/SeNoise.cpp)
   io_resources(
@@ -680,6 +691,8 @@ ofx_deploy_bundle(IO)
 #   RTLD_NOW; CI's load checks of the bundles use it too) and checks the number of plug-ins against the groups built;
 # - io-icons: each plug-in of the build tree's bundle has its icon, Contents/Resources/<identifier>.png
 #   (tests/check_icons.cmake);
+# - io-licences (with SeGrain): the bundle has the licence notices of the code compiled into IO.ofx that needs them,
+#   pocketfft's (tests/check_licences.cmake), in the build tree and in the installed bundle once it is installed;
 # - io-plugin-unload (not Windows): IO.ofx is really unloaded by dlclose(), and has no thread-local variables (openfx's
 #   plugin-unload-test, below);
 # - io-load-installed (macOS with OFX_DEPLOY_BUNDLES, Linux, FreeBSD): the same on the installed bundle (deployed on
@@ -768,6 +781,14 @@ if(BUILD_TESTING)
     set(_io_installed_bundle "${PLUGIN_INSTALLDIR}/IO.ofx.bundle")
   else()
     set(_io_installed_bundle "${CMAKE_INSTALL_PREFIX}/${PLUGIN_INSTALLDIR}/IO.ofx.bundle")
+  endif()
+  # io-licences: the bundle carries the notices of the code compiled into IO.ofx whose licence requires them in a binary
+  # distribution (pocketfft, with SeGrain): the build tree's bundle, and the installed one once it is installed
+  # (tests/check_licences.cmake; the licences of the bundled libraries are checked by the testing bundles' jobs)
+  if(" ${_io_groups} " MATCHES " SeGrain ")
+    add_test(NAME io-licences
+             COMMAND "${CMAKE_COMMAND}" "-DBUNDLE=${_io_bundle}" "-DINSTALLED=${_io_installed_bundle}"
+                     "-DNOTICES=pocketfft/LICENSE_pocketfft.txt" -P "${PROJECT_SOURCE_DIR}/tests/check_licences.cmake")
   endif()
   # io-load-installed: the installed bundle (macOS: deployed, OFX_DEPLOY_BUNDLES; Linux, FreeBSD: with its install
   # rpath, before any patchelf) loads without DYLD_*/LD_LIBRARY_PATH; skipped if it was not installed yet
@@ -879,7 +900,7 @@ if(BUILD_TESTING)
   endif()
 
   # (a few seconds each: a hung load fails)
-  foreach(_t io-load io-icons io-plugin-unload io-load-installed io-cmake-unknown-arch)
+  foreach(_t io-load io-icons io-licences io-plugin-unload io-load-installed io-cmake-unknown-arch)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES TIMEOUT 300)
     endif()

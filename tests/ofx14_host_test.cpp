@@ -453,9 +453,12 @@ interactArgs(Effect* inst)
 //   - V1 (with the OpenGL context of OFX14_GLCTX only: a V1 host has one): pixels are drawn, and no DrawSuite call is
 //     made, even with a draw context;
 //   - V2: DrawSuite calls with the draw context, and nothing without one; no OpenGL, even with a current context.
-// The params that show the overlays are set first, and they and the params that the pen actions set are restored
-// afterwards (in the host, without an instanceChanged), so that the
-// tests after this one see the values they set.
+// The params that show the overlays are set first. The actions run in both states of the optional inputs: as they are
+// (unconnected), then connected, each with its first supported component (an overlay may be shown only while an input
+// is connected; only then must the draws draw). A plug-in with no unconnected optional input gets one pass, where the
+// draws must draw. The params, which the pen actions and the clips' instanceChanged may set, are restored afterwards (in
+// the host, without an instanceChanged), and so are the clips' state, so that the tests after this one see the values
+// they set.
 void paramChanged(OfxPlugin* p, Effect& inst, const std::string& name, double t);
 
 void
@@ -524,68 +527,141 @@ testOverlay(OfxPluginEntryPoint* entry,
     };
     int drawContextObject = 0; // (only its address: the draw context handle)
     const OfxDrawContextHandle drawContext = reinterpret_cast<OfxDrawContextHandle>(&drawContextObject);
-    for (const bool withDrawContext : { false, true }) {
-        if (withDrawContext && (!gDrawSuite || gOfx14Only)) continue; // (a host without the DrawSuite passes none)
-        // A V1 draw uses OpenGL ("If this is called via kOfxImageEffectPluginPropOverlayInteractV1, drawing SHOULD use
-        // OpenGL"): without OFX14_GLCTX's context, it must succeed and make no DrawSuite call (SupportExt's overlays make
-        // no OpenGL call without a context, so they draw nothing; there is no framebuffer to check)
-        // (NatronGitHub/openfx-supportext#325; before, PointsInteract::drawPoints() crashed in glGetDoublev())
-        PropSet a = interactArgs(inst);
-        if (withDrawContext) pSetPointer(PH(&a), kOfxInteractPropDrawContext, 0, drawContext);
-        gDrawContext = withDrawContext ? drawContext : nullptr;
-        gDrawSuiteCalls = gDrawSuiteBadCalls = 0;
-        int pixels = 0;
-        bool drawn = false;
+    // the draws, pens, keys and focus; with requireDrawing, a V1 draw with an OpenGL context must draw pixels, and a V2
+    // draw with a draw context must make DrawSuite calls (not with an optional input unconnected, where an overlay may
+    // be hidden)
+    const auto runActions = [&](bool requireDrawing) {
+        for (const bool withDrawContext : { false, true }) {
+            if (withDrawContext && (!gDrawSuite || gOfx14Only)) continue; // (a host without the DrawSuite passes none)
+            // A V1 draw uses OpenGL ("If this is called via kOfxImageEffectPluginPropOverlayInteractV1, drawing SHOULD use
+            // OpenGL"): without OFX14_GLCTX's context, it must succeed and make no DrawSuite call (SupportExt's overlays make
+            // no OpenGL call without a context, so they draw nothing; there is no framebuffer to check)
+            // (NatronGitHub/openfx-supportext#325; before, PointsInteract::drawPoints() crashed in glGetDoublev())
+            PropSet a = interactArgs(inst);
+            if (withDrawContext) pSetPointer(PH(&a), kOfxInteractPropDrawContext, 0, drawContext);
+            gDrawContext = withDrawContext ? drawContext : nullptr;
+            gDrawSuiteCalls = gDrawSuiteBadCalls = 0;
+            int pixels = 0;
+            bool drawn = false;
 #ifdef IO_TESTS_GL_CONTEXT
-        {
-            const GLContextScope current(gGLCtx);
-            if (gGLCtx) clearGL();
-            drawn = action(kOfxInteractActionDraw, a);
-            if (gGLCtx) pixels = drawnPixels();
-        }
+            {
+                const GLContextScope current(gGLCtx);
+                if (gGLCtx) clearGL();
+                drawn = action(kOfxInteractActionDraw, a);
+                if (gGLCtx) pixels = drawnPixels();
+            }
 #else
-        drawn = action(kOfxInteractActionDraw, a);
+            drawn = action(kOfxInteractActionDraw, a);
 #endif
-        gDrawContext = nullptr;
-        const char* with = withDrawContext ? "with a draw context" : "without a draw context";
-        std::printf("  overlay %s Draw %s%s: %d DrawSuite calls, %d OpenGL pixels\n", version, with,
-                    gGLCtx ? " and an OpenGL context" : "", gDrawSuiteCalls, pixels);
-        if (gDrawSuiteBadCalls) fail("overlay %s Draw %s: %d DrawSuite calls with a wrong context or value", version, with, gDrawSuiteBadCalls);
-        if (!drawn) continue;
-        if (v2) {
-            if (withDrawContext && !gDrawSuiteCalls) fail("overlay V2 Draw with a draw context: no DrawSuite call");
-            if (!withDrawContext && gDrawSuiteCalls) fail("overlay V2 Draw without a draw context: DrawSuite calls");
-            if (pixels) fail("overlay V2 Draw %s: it drew %d pixels with OpenGL", with, pixels);
-        } else {
-            if (gDrawSuiteCalls) fail("overlay V1 Draw %s: %d DrawSuite calls", with, gDrawSuiteCalls);
-            if (gGLCtx && !pixels) fail("overlay V1 Draw %s and an OpenGL context: no pixel drawn", with);
+            gDrawContext = nullptr;
+            const char* with = withDrawContext ? "with a draw context" : "without a draw context";
+            std::printf("  overlay %s Draw %s%s: %d DrawSuite calls, %d OpenGL pixels\n", version, with,
+                        gGLCtx ? " and an OpenGL context" : "", gDrawSuiteCalls, pixels);
+            if (gDrawSuiteBadCalls) fail("overlay %s Draw %s: %d DrawSuite calls with a wrong context or value", version, with, gDrawSuiteBadCalls);
+            if (!drawn) continue;
+            if (v2) {
+                if (requireDrawing && withDrawContext && !gDrawSuiteCalls) fail("overlay V2 Draw with a draw context: no DrawSuite call");
+                if (!withDrawContext && gDrawSuiteCalls) fail("overlay V2 Draw without a draw context: DrawSuite calls");
+                if (pixels) fail("overlay V2 Draw %s: it drew %d pixels with OpenGL", with, pixels);
+            } else {
+                if (gDrawSuiteCalls) fail("overlay V1 Draw %s: %d DrawSuite calls", with, gDrawSuiteCalls);
+                if (requireDrawing && gGLCtx && !pixels) fail("overlay V1 Draw %s and an OpenGL context: no pixel drawn", with);
+            }
+        }
+        {
+            // the pens and keys (with the OpenGL context, as a host would: the plug-in may draw or redraw)
+#ifdef IO_TESTS_GL_CONTEXT
+            const GLContextScope current(gGLCtx);
+#endif
+            const double centre[2] = { kW / 2., kH / 2. };
+            const double moved[2] = { kW / 2. + 2., kH / 2. + 1. };
+            const int viewport[2] = { kW / 2, kH / 2 };
+            for (const char* pen : { kOfxInteractActionPenDown, kOfxInteractActionPenMotion, kOfxInteractActionPenUp }) {
+                PropSet a = interactArgs(inst);
+                const bool down = !std::strcmp(pen, kOfxInteractActionPenDown), up = !std::strcmp(pen, kOfxInteractActionPenUp);
+                pSetDoubleN(PH(&a), kOfxInteractPropPenPosition, 2, down ? centre : moved);
+                pSetIntN(PH(&a), kOfxInteractPropPenViewportPosition, 2, viewport);
+                pSetDouble(PH(&a), kOfxInteractPropPenPressure, 0, up ? 0. : 1.);
+                action(pen, a);
+            }
+            for (const char* key : { kOfxInteractActionKeyDown, kOfxInteractActionKeyRepeat, kOfxInteractActionKeyUp }) {
+                PropSet a = interactArgs(inst);
+                pSetInt(PH(&a), kOfxPropKeySym, 0, kOfxKey_a);
+                pSetString(PH(&a), kOfxPropKeyString, 0, "a");
+                action(key, a);
+            }
+            for (const char* focus : { kOfxInteractActionGainFocus, kOfxInteractActionLoseFocus }) {
+                PropSet a = interactArgs(inst);
+                action(focus, a);
+            }
+        }
+    };
+    // with the optional inputs as they are (unconnected: a new node), then connected, with an image, as a user does
+    // to see an overlay that is shown only while an input is connected (SeGrain's sample rectangle, on its Sample
+    // input). The host sends the clip's instanceChanged on each connection and disconnection, and the clips' state
+    // (props, image, buffer, row layout) is restored afterwards, as the params are. A plug-in with no unconnected
+    // optional input (OIIOText) gets one pass, where the draws must draw
+    std::vector<Clip*> toConnect;
+    std::string toConnectNames;
+    for (auto& kv : ctx->clips) {
+        Clip* c = kv.second;
+        int optional = 0;
+        pGetInt(PH(&c->props), kOfxImageClipPropOptional, 0, &optional);
+        if (optional && !c->connected) {
+            toConnect.push_back(c);
+            toConnectNames += (toConnectNames.empty() ? "" : ", ") + c->name;
         }
     }
+    if (toConnect.empty()) {
+        std::printf("  overlay %s, no optional input to connect:\n", version);
+    } else {
+        std::printf("  overlay %s, the optional inputs unconnected (%s):\n", version, toConnectNames.c_str());
+    }
+    runActions(toConnect.empty());
+    struct SavedClip
     {
-        // the pens and keys (with the OpenGL context, as a host would: the plug-in may draw or redraw)
-#ifdef IO_TESTS_GL_CONTEXT
-        const GLContextScope current(gGLCtx);
-#endif
-        const double centre[2] = { kW / 2., kH / 2. };
-        const double moved[2] = { kW / 2. + 2., kH / 2. + 1. };
-        const int viewport[2] = { kW / 2, kH / 2 };
-        for (const char* pen : { kOfxInteractActionPenDown, kOfxInteractActionPenMotion, kOfxInteractActionPenUp }) {
-            PropSet a = interactArgs(inst);
-            const bool down = !std::strcmp(pen, kOfxInteractActionPenDown), up = !std::strcmp(pen, kOfxInteractActionPenUp);
-            pSetDoubleN(PH(&a), kOfxInteractPropPenPosition, 2, down ? centre : moved);
-            pSetIntN(PH(&a), kOfxInteractPropPenViewportPosition, 2, viewport);
-            pSetDouble(PH(&a), kOfxInteractPropPenPressure, 0, up ? 0. : 1.);
-            action(pen, a);
+        Clip* clip;
+        PropSet props, image;
+        std::vector<uint8_t> buffer; // (moved out, so that the image's data pointer stays valid once restored)
+        int rowBytes;
+        size_t pixelRowBytes;
+        int rows;
+    };
+    std::vector<SavedClip> connectedHere;
+    const auto clipChanged = [&](Clip* c, const char* what) {
+        const OfxStatus cst = instanceChanged(p, *inst, c->name.c_str(), OfxPointD { gRS, gRS }, kOfxChangeUserEdited, kOfxTypeClip, 1.);
+        if (!ok(cst)) fail("overlay %s: InstanceChanged(%s) on its %s = %d", version, c->name.c_str(), what, cst);
+        if (errorMessages(&errors)) fail("overlay %s: InstanceChanged(%s) on its %s: error message %s", version, c->name.c_str(), what, errors.c_str());
+    };
+    for (Clip* c : toConnect) {
+        // the clip's first supported component (a mask supports only Alpha), else RGBA
+        const char* sc = nullptr;
+        std::string comps = kOfxImageComponentRGBA;
+        if ((pGetString(PH(&c->props), kOfxImageEffectPropSupportedComponents, 0, &sc) == kOfxStatOK) && sc
+            && (!std::strcmp(sc, kOfxImageComponentRGB) || !std::strcmp(sc, kOfxImageComponentAlpha))) {
+            comps = sc;
         }
-        for (const char* key : { kOfxInteractActionKeyDown, kOfxInteractActionKeyRepeat, kOfxInteractActionKeyUp }) {
-            PropSet a = interactArgs(inst);
-            pSetInt(PH(&a), kOfxPropKeySym, 0, kOfxKey_a);
-            pSetString(PH(&a), kOfxPropKeyString, 0, "a");
-            action(key, a);
-        }
-        for (const char* focus : { kOfxInteractActionGainFocus, kOfxInteractActionLoseFocus }) {
-            PropSet a = interactArgs(inst);
-            action(focus, a);
+        connectedHere.push_back(SavedClip { c, c->props, c->image, std::move(c->buffer), c->rowBytes, c->pixelRowBytes, c->rows });
+        c->buffer.clear();
+        const int full[4] = { 0, 0, (int)std::lround(kW * gRS), (int)std::lround(kH * gRS) };
+        c->connected = true;
+        setupImage(c, full, comps);
+        fillColour(c, comps);
+        clipChanged(c, "connection");
+    }
+    if (!connectedHere.empty()) {
+        std::printf("  overlay %s, the optional inputs connected (%s):\n", version, toConnectNames.c_str());
+        runActions(true);
+        for (SavedClip& sc : connectedHere) {
+            Clip* c = sc.clip;
+            c->connected = false;
+            c->props = sc.props;
+            c->image = sc.image;
+            c->buffer = std::move(sc.buffer);
+            c->rowBytes = sc.rowBytes;
+            c->pixelRowBytes = sc.pixelRowBytes;
+            c->rows = sc.rows;
+            clipChanged(c, "disconnection");
         }
     }
     for (const auto& kv : saved) {

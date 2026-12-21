@@ -161,6 +161,10 @@ function(io_test_program name)
     target_link_libraries(${name} PRIVATE Threads::Threads)
   endif()
   target_link_libraries(${name} PRIVATE ${P_LIBS})
+  # SupportExt's grain fit (SeGrain's Analyze Sample) includes pocketfft: as the GRAINFIT component gives it to IO
+  if("${S}/SupportExt/ofxsGrainFit.cpp" IN_LIST P_SOURCES)
+    supportext_pocketfft(${name} NO_MULTITHREADING)
+  endif()
 endfunction()
 
 # io_test(<name> [PARALLEL] [DIR <work directory>] [TIMEOUT <seconds>] [ENV <var=value>...] COMMAND <program>
@@ -1079,7 +1083,7 @@ if(TARGET io_tests_ofx)
       ${S}/SupportExt/glad/glad.cpp ${S}/SupportExt/glad/gladegl.cpp ${T}/offscreen_gl_context.cpp)
     set(_io_ofx14_libs ${_io_gl_libs})
     if(_io_t_seexpr)
-      list(APPEND _io_ofx14_srcs ${S}/SeExpr/SeExpr.cpp ${S}/SeExpr/SeGrain.cpp ${S}/SeExpr/SeNoise.cpp)
+      list(APPEND _io_ofx14_srcs ${S}/SeExpr/SeExpr.cpp ${S}/SeExpr/SeGrain.cpp ${S}/SeExpr/SeNoise.cpp ${S}/SupportExt/ofxsGrainFit.cpp)
       list(APPEND _io_ofx14_libs SeExpr::SeExpr)
     endif()
     if(_io_t_png)
@@ -1214,7 +1218,7 @@ if(TARGET io_tests_ofx)
   # test-seexpr: SeExpr, SeNoise and SeGrain, with the SeExpr of this build
   if(_io_t_seexpr)
     set(_io_seexpr_test_srcs ${T}/seexpr_test.cpp
-      ${S}/SeExpr/SeExpr.cpp ${S}/SeExpr/SeNoise.cpp ${S}/SeExpr/SeGrain.cpp
+      ${S}/SeExpr/SeExpr.cpp ${S}/SeExpr/SeNoise.cpp ${S}/SeExpr/SeGrain.cpp ${S}/SupportExt/ofxsGrainFit.cpp
       ${S}/SupportExt/ofxsRectangleInteract.cpp ${S}/SupportExt/ofxsTransformInteract.cpp ${S}/SupportExt/ofxsRamp.cpp
       ${S}/SupportExt/ofxsOGLTextRenderer.cpp ${S}/SupportExt/ofxsOGLFontData.cpp
       ${S}/SupportExt/ofxsThreadSuite.cpp)
