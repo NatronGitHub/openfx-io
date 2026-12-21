@@ -2537,8 +2537,8 @@ main(int /*argc*/,
         }
     }
 
-    // cpixel()'s interp argument selects the filter of the help ("0: impulse", "1: bilinear", "2: cubic", "3: Keys",
-    // "4: Simon", "5: Rifman", "6: Mitchell", "7: Parzen", "8: notch"; above 8, notch). It was cast to SupportExt's
+    // cpixel()'s interp argument selects the filter of the help ("0: Impulse", "1: Bilinear", "2: Cubic", "3: Keys",
+    // "4: Simon", "5: Rifman", "6: Mitchell", "7: Parzen", "8: Notch"; above 8, Notch). It was cast to SupportExt's
     // FilterEnum, which has Box at 1: interp = 1 gave black, and 2 to 8 the filter documented one lower (9 and above gave notch, as now). On a source
     // whose red depends only on the column (0.9, 0.2, 0.7, 0.3 in columns 2 to 5), at 0.25 pixel right of the centre
     // of column 3, each filter gives a different value: the reference is SupportExt's 1D filter (clamped, as SeExpr
@@ -2558,22 +2558,22 @@ main(int /*argc*/,
             const char* filter;
             double value;
         } cases[] = {
-            { "0", "impulse", Ic },
-            { "1", "bilinear", OFX::ofxsFilterLinear(Ic, In, d) },
-            { "2", "cubic", OFX::ofxsFilterCubic(Ic, In, d, true) },
+            { "0", "Impulse", Ic },
+            { "1", "Bilinear", OFX::ofxsFilterLinear(Ic, In, d) },
+            { "2", "Cubic", OFX::ofxsFilterCubic(Ic, In, d, true) },
             { "3", "Keys", OFX::ofxsFilterKeys(Ip, Ic, In, Ia, d, true) },
             { "4", "Simon", OFX::ofxsFilterSimon(Ip, Ic, In, Ia, d, true) },
             { "5", "Rifman", OFX::ofxsFilterRifman(Ip, Ic, In, Ia, d, true) },
             { "6", "Mitchell", OFX::ofxsFilterMitchell(Ip, Ic, In, Ia, d, true) },
             { "7", "Parzen", OFX::ofxsFilterParzen(Ip, Ic, In, Ia, d, true) },
-            { "8", "notch", OFX::ofxsFilterNotch(Ip, Ic, In, Ia, d, true) },
+            { "8", "Notch", OFX::ofxsFilterNotch(Ip, Ic, In, Ia, d, true) },
             // out of 0..8: above, notch; negative or not bounded (beyond 1e100, infinite, NaN), impulse
-            { "9", "notch", OFX::ofxsFilterNotch(Ip, Ic, In, Ia, d, true) },
-            { "1e99", "notch", OFX::ofxsFilterNotch(Ip, Ic, In, Ia, d, true) },
-            { "-1", "impulse", Ic },
-            { "1e300", "impulse", Ic },
-            { "1e400", "impulse", Ic },
-            { "sqrt(-1)", "impulse", Ic },
+            { "9", "Notch", OFX::ofxsFilterNotch(Ip, Ic, In, Ia, d, true) },
+            { "1e99", "Notch", OFX::ofxsFilterNotch(Ip, Ic, In, Ia, d, true) },
+            { "-1", "Impulse", Ic },
+            { "1e300", "Impulse", Ic },
+            { "1e400", "Impulse", Ic },
+            { "sqrt(-1)", "Impulse", Ic },
         };
         // (the values tell the filters apart)
         for (int i = 0; i < 9; ++i) {
