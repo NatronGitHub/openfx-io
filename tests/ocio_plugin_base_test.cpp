@@ -263,8 +263,8 @@ isIdentityAction(Instance& in)
 
 // 3. The (un)premult rule (#765). With (Un)premult checked, version 2 of the six plug-ins of version 1, and
 // OCIONamedTransform (never released), use the Reference rule of SupportExt (PremultRuleEnum::ePremultRuleReference):
-// for the alpha b of each pixel (d = b, or 1 - b with Invert) and its colour c, the output is black where d <= 0 (-inf
-// included; a zero of either sign), op(c / d) * d where 0 < d < 1, and op(c) where d >= 1
+// for the alpha b of each pixel (d = b, or 1 - b with Invert) and its colour c, the output is black (+0) where
+// d <= 0 (-inf included; d a zero of either sign), op(c / d) * d where 0 < d < 1, and op(c) where d >= 1
 // (+inf and NaN included), and the alpha is the source's, bit for bit. op is the plug-in's transform, rendered by the
 // same instance with (Un)premult off on the colours c / d or c with the alpha b, so the comparison is exact: the same
 // bits go to OCIO, and the premult is one float multiplication. OCIODisplay hands alpha to OCIO, whose 4x4 matrix
@@ -283,7 +283,8 @@ testPremultRule(const std::string& dir)
     std::printf("==== 3. The (un)premult rule (#765) ====\n");
     const std::vector<float> alphas = premultAlphas();
     const int w = (int)alphas.size();
-    const float c[3] = { 0.2f, 0.1f, 0.15f }; // (the stored colour of every pixel)
+    const float c0[3] = { 0.2f, 0.1f, 0.15f }; // (the stored colour of every pixel, c, is c0 or -c0)
+    float c[3] = { c0[0], c0[1], c0[2] };
     const int nanPixel = w - 1;
     // (the pixel of alpha 1.5, where the CDL's power 2, which isn't linear, tells the Reference rule from the Legacy
     // one; for the linear transforms, only the alphas +inf and NaN do)
@@ -350,58 +351,67 @@ testPremultRule(const std::string& dir)
                           (double)d[4 * nanPixel], (double)d[4 * nanPixel + 1], (double)d[4 * nanPixel + 2]);
                 }
             }
-            for (const bool invert : { false, true }) {
-                if (!reference || (invert && !hasInvert)) {
-                    continue;
+            // the colour c0, then -c0: op(-c0) is negative for the linear transforms, so the black where d <= 0 is +0 only
+            // by the rule, not by the sign of op (SupportExt took the sign of zero from op before openfx-supportext#492)
+            for (const float sign : { 1.f, -1.f }) {
+                for (int k = 0; k < 3; ++k) {
+                    c[k] = sign * c0[k];
                 }
-                const auto factorAt = [&](int x) { return invert ? 1.f - alphas[x] : alphas[x]; };
-                // op: with (Un)premult off, the colours c / d (0 < d < 1) or c (elsewhere), with the alpha b
-                const std::vector<float> op = renderRow(false, false, 1., [&](int x, int k) {
-                    const float d = factorAt(x);
-                    return ((0.f < d) && (d < 1.f)) ? c[k] / d : c[k];
-                });
-                const std::vector<float> out = renderRow(true, invert, 1., stored);
-                if (op.empty() || out.empty()) {
-                    continue;
-                }
-                std::vector<float> expected(4 * w);
-                for (int x = 0; x < w; ++x) {
-                    const float f = referenceFactor(factorAt(x));
-                    for (int k = 0; k < 3; ++k) {
-                        const float o = op[4 * x + k];
-                        expected[4 * x + k] = (f == 0.f) ? 0.f : ((f < 1.f) ? o * f : o);
+                const std::string what = in.what + ((sign < 0.f) ? ", colour -c0" : "");
+                for (const bool invert : { false, true }) {
+                    if (!reference || (invert && !hasInvert)) {
+                        continue;
                     }
-                    expected[4 * x + 3] = alphas[x];
-                    bool same = true;
-                    for (int k = 0; k < 4; ++k) {
-                        // (black where f is 0: a zero of either sign, which SupportExt takes from op, while the
-                        // reference host gives +0, black box, cs_invert_unpremult)
-                        same = same && ((k == 3) ? (std::memcmp(&out[4 * x + 3], &alphas[x], sizeof(float)) == 0)
-                                                 : ((f == 0.f) ? (out[4 * x + k] == 0.f) : sameFloat(out[4 * x + k], expected[4 * x + k])));
+                    const auto factorAt = [&](int x) { return invert ? 1.f - alphas[x] : alphas[x]; };
+                    // op: with (Un)premult off, the colours c / d (0 < d < 1) or c (elsewhere), with the alpha b
+                    const std::vector<float> op = renderRow(false, false, 1., [&](int x, int k) {
+                        const float d = factorAt(x);
+                        return ((0.f < d) && (d < 1.f)) ? c[k] / d : c[k];
+                    });
+                    const std::vector<float> out = renderRow(true, invert, 1., stored);
+                    if (op.empty() || out.empty()) {
+                        continue;
                     }
-                    check(same, "%s%s, alpha %g: (%g %g %g %g), expected (%g %g %g %g), the alpha bit for bit", in.what.c_str(),
-                          invert ? ", Invert" : "", (double)alphas[x], (double)out[4 * x], (double)out[4 * x + 1], (double)out[4 * x + 2],
-                          (double)out[4 * x + 3], (double)expected[4 * x], (double)expected[4 * x + 1], (double)expected[4 * x + 2],
-                          (double)expected[4 * x + 3]);
-                }
-                if (!invert) {
-                    check(std::fabs(op[4 * x15] - c[0]) > 1e-3f, "%s: the transform changes the colour (red %g -> %g)", in.what.c_str(),
-                          (double)c[0], (double)op[4 * x15]);
-                }
-                if (!invert && hasMix) {
-                    // Mix 0.5: the mix of the output at Mix 1 and the source (ofxsMixValue, exact in double for finite
-                    // values), and the source's alpha, bit for bit, at every pixel
-                    const std::vector<float> mixed = renderRow(true, false, 0.5, stored);
-                    for (int x = 0; x < w && !mixed.empty(); ++x) {
-                        bool same = std::memcmp(&mixed[4 * x + 3], &alphas[x], sizeof(float)) == 0;
+                    std::vector<float> expected(4 * w);
+                    for (int x = 0; x < w; ++x) {
+                        const float f = referenceFactor(factorAt(x));
                         for (int k = 0; k < 3; ++k) {
-                            const float e = (float)((double)expected[4 * x + k] * 0.5 + (double)c[k] * 0.5);
-                            same = same && sameFloat(mixed[4 * x + k], e);
+                            const float o = op[4 * x + k];
+                            expected[4 * x + k] = (f == 0.f) ? 0.f : ((f < 1.f) ? o * f : o);
                         }
-                        check(same, "%s, Mix 0.5, alpha %g: (%g %g %g %g)", in.what.c_str(), (double)alphas[x], (double)mixed[4 * x],
-                              (double)mixed[4 * x + 1], (double)mixed[4 * x + 2], (double)mixed[4 * x + 3]);
+                        expected[4 * x + 3] = alphas[x];
+                        bool same = true;
+                        for (int k = 0; k < 4; ++k) {
+                            // (black where f is 0 is +0, as on the reference host: black box, cs_invert_unpremult)
+                            same = same && ((k == 3) ? (std::memcmp(&out[4 * x + 3], &alphas[x], sizeof(float)) == 0) : sameFloat(out[4 * x + k], expected[4 * x + k]));
+                        }
+                        check(same, "%s%s, alpha %g: (%g %g %g %g), expected (%g %g %g %g), the alpha bit for bit", what.c_str(),
+                              invert ? ", Invert" : "", (double)alphas[x], (double)out[4 * x], (double)out[4 * x + 1],
+                              (double)out[4 * x + 2], (double)out[4 * x + 3], (double)expected[4 * x], (double)expected[4 * x + 1], (double)expected[4 * x + 2],
+                              (double)expected[4 * x + 3]);
+                    }
+                    if (!invert) {
+                        check(std::fabs(op[4 * x15] - c[0]) > 1e-3f, "%s: the transform changes the colour (red %g -> %g)", what.c_str(),
+                              (double)c[0], (double)op[4 * x15]);
+                    }
+                    if (!invert && hasMix) {
+                        // Mix 0.5: the mix of the output at Mix 1 and the source (ofxsMixValue, exact in double for finite
+                        // values), and the source's alpha, bit for bit, at every pixel
+                        const std::vector<float> mixed = renderRow(true, false, 0.5, stored);
+                        for (int x = 0; x < w && !mixed.empty(); ++x) {
+                            bool same = std::memcmp(&mixed[4 * x + 3], &alphas[x], sizeof(float)) == 0;
+                            for (int k = 0; k < 3; ++k) {
+                                const float e = (float)((double)expected[4 * x + k] * 0.5 + (double)c[k] * 0.5);
+                                same = same && sameFloat(mixed[4 * x + k], e);
+                            }
+                            check(same, "%s, Mix 0.5, alpha %g: (%g %g %g %g)", what.c_str(), (double)alphas[x], (double)mixed[4 * x],
+                                  (double)mixed[4 * x + 1], (double)mixed[4 * x + 2], (double)mixed[4 * x + 3]);
+                        }
                     }
                 }
+            }
+            for (int k = 0; k < 3; ++k) {
+                c[k] = c0[k];
             }
             const bool cdl = (std::string(id) == "fr.inria.openfx.OCIOCDLTransform");
             if ((std::string(id) == "fr.inria.openfx.OCIOColorSpace") || cdl) {
