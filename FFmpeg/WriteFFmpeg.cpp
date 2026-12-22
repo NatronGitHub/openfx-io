@@ -5017,12 +5017,9 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
             }
         }
 
-        // If alpha is to be encoded, then the following must
-        // be set to 32. This will ensure the correct bit depth
-        // information will be embedded in the QuickTime movie.
-        // Otherwise the following must be set to 24.
-        const bool hasAlpha = alphaEnabled();
-        avCodecContext->bits_per_coded_sample = (hasAlpha) ? 32 : 24;
+        // (bits_per_coded_sample stays 0: DNxHD has no alpha, its pixel formats are yuv422p, yuv422p10, yuv444p10 and
+        // gbrp10, n9.0.2 libavcodec/dnxhdenc.c:1355-1356, and the mov muxer writes the depth 24 of a sample
+        // description without alpha, libavformat/movenc.c:2852-2856)
         int mbs = 0;
         switch (dnxhdCodecProfile) {
         case eDNxHDCodecProfileHR444:
@@ -6748,81 +6745,45 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     }
     const bool hasFormatOptions = av_dict_count(formatOptions.get()) > 0;
 
-    // avformat_init_output may set the "encoder" metadata (see libavformat/muc.c:init_muxer)
-    // It applies the options and removes the recognized ones from header_params
-    // (avformat_write_header does not initialize the muxer again).
-    int error = avformat_init_output(_formatContext, header_params.ptr());
-    if (error < 0) {
-        // Report the error.
-        persistentErrorAndThrow(*this, string("Unable to initialize output: ") + avErrorString(error) + (hasFormatOptions ? string("\nCheck the values in ") + kParamFormatOptionsLabel + "." : string()));
-    }
-    if (timecodeTrack) {
-        const AVRational rate = _streamVideo.stream->avg_frame_rate;
-        const int tmcdRate = wrongTimecodeTrackRate(rate, startTimecode.find(';') != string::npos, _streamVideo.stream->time_base.den);
-        if (tmcdRate > 0) {
-            char rateStr[64];
-            std::snprintf(rateStr, sizeof(rateStr), "%g", av_q2d(rate));
-            _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + string("This FFmpeg's QuickTime muxer writes the timecode track at ")
-                               + std::to_string(tmcdRate) + " fps instead of " + rateStr + " fps (an FFmpeg bug), so players that read it show a "
-                               "timecode that drifts from the frames: use another frame rate, or write_tmcd=0 in " + kParamFormatOptionsLabel
-                               + " to write no timecode track.";
-            setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
-        }
-    }
-    // Only report the user options: non-QuickTime muxers ignore the plug-in movflags.
-    if (hasFormatOptions) {
-        string left = dictToString(header_params.get(), formatOptions.get());
-        if (!left.empty()) {
-            unrecognizedOptions += string(kParamFormatOptionsLabel) + " not applied by the " + _formatContext->oformat->name + " muxer: " + left + "\n";
-        }
-    }
-
-    error = avformat_write_header(_formatContext, header_params.ptr());
-    if (error < 0) {
-        // Report the error.
-        persistentErrorAndThrow(*this, string("Unable to write file header: ") + avErrorString(error));
-    }
-
-    if (!unrecognizedOptions.empty()) {
-        // Not a persistent message: GenericWriterPlugin::render() clears it after each frame.
-        // This is sent during beginSequenceRender, and may pop up a dialog in interactive hosts.
-        sendMessage(Message::eMessageWarning, "", unrecognizedOptions + "These options were ignored.");
-    }
-
-    // The mov muxer writes the 'encoder' metadata (the libavformat version) as the \251swr atom of 'udta'
-    // (mov_write_udta_tag(), n8.0 libavformat/movenc.c:4926, n9.0.2 movenc.c:5093). Replace it with the name of
-    // the video codec. (An empty value would not be written: mov_write_string_tag(), n8.0 movenc.c:4479, n9.0.2
-    // movenc.c:4606.)
-    AVDictionaryEntry* tag = av_dict_get(_formatContext->metadata, "encoder", nullptr, AV_DICT_IGNORE_SUFFIX);
-    if (tag) {
-        av_dict_set(&_formatContext->metadata, "encoder", videoCodec->name, 0);
-    }
-
-    // Set the stream encoder to proper values for ProRes, DNxHD/DNxHR, and others (used in MOV)
-    // see:
+    // The QuickTime compressor names of ProRes, DNxHD/DNxHR, and others: the mov muxer writes the 'encoder' metadata of
+    // the video stream as the compressor name of its sample description, or else nothing (or an XDCAM name for MPEG-2)
+    // (find_compressor(), n9.0.2 libavformat/movenc.c:2737-2749, called at :2846), when it writes the 'moov' atom: at
+    // the end, or in avformat_write_header() for a fragmented movie (movflags empty_moov, implied by frag_keyframe,
+    // movenc.c:8155-8186, 8895-8897), so it is set before. The mov demuxer reads it back as the 'encoder' metadata of
+    // the stream (mov.c:2853-2858). The ffmpeg CLI also sets it on the stream, to the encoder name, when it creates the
+    // stream (set_encoder_id(), fftools/ffmpeg_mux_init.c:1112-1129, called at :1403); the matroska muxer then writes
+    // it as the ENCODER tag of the track, as for the CLI. FFmpeg has none of these names. The ProRes and H.264 names are
+    // those that Apple's encoder writes (the AVFoundation AVAssetWriter of macOS 27, with each AVVideoCodecType).
+    // The DNxHR 444 and HQX names are those of the sample files below, and the others follow them. The other names
+    // are those of the QuickTime 7 codecs; they were not checked against a file of Apple's encoder.
+    // The ProRes profile is that of the Codec menu entry for prores_ks, and for another ProRes encoder
+    // (prores_videotoolbox) that of its "profile" option in the Codec Options, or of its pixel format for auto
+    // (proresKsProfileOfHardware()). See:
     // - https://trac.ffmpeg.org/ticket/6465
     // - https://lists.ffmpeg.org/pipermail/ffmpeg-user/2015-May/026742.html
     // - https://forum.blackmagicdesign.com/viewtopic.php?f=21&t=51457#p355458
     const char* encoder = nullptr;
-    if (isProresKs(videoCodec)) {
-        switch (getProfileFromShortName(codecShortName)) {
+    if (AV_CODEC_ID_PRORES == videoCodec->id) {
+        const int proresProfile = isProresKs(videoCodec) ? getProfileFromShortName(codecShortName)
+                                                         : proresKsProfileOfHardware(videoCodec, codecOptions.get(), targetPixelFormat);
+        switch (proresProfile) {
         case kProresProfile4444XQ:
-            encoder = "Apple ProRes 4444 (XQ)";
+            encoder = "Apple ProRes 4444 XQ";
             break;
         case kProresProfile4444:
             encoder = "Apple ProRes 4444";
             break;
         case kProresProfileHQ:
-            encoder = "Apple ProRes 422 (HQ)";
+            encoder = "Apple ProRes 422 HQ";
             break;
         case kProresProfileSQ:
             encoder = "Apple ProRes 422";
             break;
         case kProresProfileLT:
-            encoder = "Apple ProRes 422 (LT)";
+            encoder = "Apple ProRes 422 LT";
             break;
         case kProresProfileProxy:
-            encoder = "Apple ProRes 422 (Proxy)";
+            encoder = "Apple ProRes 422 Proxy";
             break;
         }
     }
@@ -6886,9 +6847,59 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     if (AV_CODEC_ID_QTRLE == videoCodec->id) {
         encoder = "Animation";
     }
-    // FFmpeg sets the encoder for XDCAM (see libavformat/movenc.c:find_compressor)
     if (encoder != nullptr) {
-        av_dict_set(&_formatContext->metadata, "encoder", encoder, 0);
+        av_dict_set(&_streamVideo.stream->metadata, "encoder", encoder, 0);
+    }
+
+    // avformat_init_output may set the "encoder" metadata (libavformat/mux.c:353, init_muxer(), n9.0.2)
+    // It applies the options and removes the recognized ones from header_params
+    // (avformat_write_header does not initialize the muxer again).
+    int error = avformat_init_output(_formatContext, header_params.ptr());
+    if (error < 0) {
+        // Report the error.
+        persistentErrorAndThrow(*this, string("Unable to initialize output: ") + avErrorString(error) + (hasFormatOptions ? string("\nCheck the values in ") + kParamFormatOptionsLabel + "." : string()));
+    }
+    if (timecodeTrack) {
+        const AVRational rate = _streamVideo.stream->avg_frame_rate;
+        const int tmcdRate = wrongTimecodeTrackRate(rate, startTimecode.find(';') != string::npos, _streamVideo.stream->time_base.den);
+        if (tmcdRate > 0) {
+            char rateStr[64];
+            std::snprintf(rateStr, sizeof(rateStr), "%g", av_q2d(rate));
+            _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + string("This FFmpeg's QuickTime muxer writes the timecode track at ")
+                               + std::to_string(tmcdRate) + " fps instead of " + rateStr + " fps (an FFmpeg bug), so players that read it show a "
+                               "timecode that drifts from the frames: use another frame rate, or write_tmcd=0 in " + kParamFormatOptionsLabel
+                               + " to write no timecode track.";
+            setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
+        }
+    }
+    // Only report the user options: non-QuickTime muxers ignore the plug-in movflags.
+    if (hasFormatOptions) {
+        string left = dictToString(header_params.get(), formatOptions.get());
+        if (!left.empty()) {
+            unrecognizedOptions += string(kParamFormatOptionsLabel) + " not applied by the " + _formatContext->oformat->name + " muxer: " + left + "\n";
+        }
+    }
+
+    // The mov muxer writes the 'encoder' metadata (the libavformat version) as the \251swr atom of 'udta'
+    // (mov_write_udta_tag(), n8.0 libavformat/movenc.c:4926, n9.0.2 movenc.c:5093). Replace it with the name of
+    // the video codec. (An empty value would not be written: mov_write_string_tag(), n8.0 movenc.c:4479, n9.0.2
+    // movenc.c:4606.) avformat_init_output() sets it (init_muxer(), n9.0.2 libavformat/mux.c:353), and a fragmented
+    // movie writes the atom in avformat_write_header() (movenc.c:8895-8897), so it is replaced between the two.
+    AVDictionaryEntry* tag = av_dict_get(_formatContext->metadata, "encoder", nullptr, AV_DICT_IGNORE_SUFFIX);
+    if (tag) {
+        av_dict_set(&_formatContext->metadata, "encoder", videoCodec->name, 0);
+    }
+
+    error = avformat_write_header(_formatContext, header_params.ptr());
+    if (error < 0) {
+        // Report the error.
+        persistentErrorAndThrow(*this, string("Unable to write file header: ") + avErrorString(error));
+    }
+
+    if (!unrecognizedOptions.empty()) {
+        // Not a persistent message: GenericWriterPlugin::render() clears it after each frame.
+        // This is sent during beginSequenceRender, and may pop up a dialog in interactive hosts.
+        sendMessage(Message::eMessageWarning, "", unrecognizedOptions + "These options were ignored.");
     }
 
     // Flag that we didn't encode any frame yet

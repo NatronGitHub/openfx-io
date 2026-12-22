@@ -113,6 +113,7 @@ test-writeffmpeg-begin-failure # WriteFFmpeg: a failed beginSequenceRender after
 test-writeffmpeg-dnxhd-profiles # WriteFFmpeg: each DNxHD/DNxHR profile in 1080p and 720p uses the expected CID (#305); DNxHR below 256x120 fails clearly (#248); 1080i (#332), thin raster (#314), DNxHR 444 Y'CbCr (#315); a resized image keeps its shape (#514)
 test-writeffmpeg-field-order # WriteFFmpeg: ProRes and v210 movies have the field order of the Field Order param (#332)
 test-writeffmpeg-generic-tags # WriteFFmpeg: Codec menu FourCCs, Y'CbCr range and NCLC tags from FFmpeg's generic API (#344, #340)
+test-writeffmpeg-quicktime # WriteFFmpeg: QuickTime compressor names, DNxHD depth with Alpha (#335)
 test-writeffmpeg-rawvideo-riff # WriteFFmpeg rawvideo in AVI and Matroska: the RIFF pixel formats round-trip, and the selected formats (#344)
 test-ffmpeg-refusal-messages # WriteFFmpeg and ReadFFmpeg: a refused codec or container says why (#209)
 test-readffmpeg-webm-alpha # ReadFFmpeg: the alpha of VP9 in WebM with the libvpx-vp9 decoder, else a warning that it is read as opaque (#642)
@@ -560,6 +561,13 @@ the Codec menu start with the FourCC of the codec in QuickTime or AVI (e.g. `avc
 "Photo JPEG"); libx264 and mpeg4 in Matroska are tagged video range (they were not tagged), mjpeg full range; the
 Y'CbCr streams have the Rec. 601 matrix at SD (and mjpeg at 1280x720), and libx264 gets the NCLC metadata when Write
 NCLC is checked (it was only written for a list of encoders that did not include libx264).
+
+`test-writeffmpeg-quicktime` (issue [#335](https://github.com/NatronGitHub/openfx-io/issues/335)) runs
+`ofx_render_test OUT --quicktime`. In MOV, the compressor name of the sample description is the QuickTime name of the
+codec (ProRes 422 HQ, ProRes 4444, DNxHR HQ, Photo JPEG, PNG; ProRes 4444 XQ in a fragmented movie, whose `moov` atom
+is written with the header; prores_videotoolbox, where it opens, with the profile of its Codec Options or its default
+auto), and the software atom keeps the encoder name; DNxHD with Alpha checked has the depth 24
+(it has no alpha; it was 32), ProRes 4444 with alpha 32.
 
 `test-writeffmpeg-rawvideo-riff` (issue [#344](https://github.com/NatronGitHub/openfx-io/issues/344), row 18 of
 [#335](https://github.com/NatronGitHub/openfx-io/issues/335)) runs `ofx_render_test OUT --rawvideo-riff`. WriteFFmpeg
