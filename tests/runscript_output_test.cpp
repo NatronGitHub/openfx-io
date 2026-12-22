@@ -96,6 +96,7 @@ V(const char* a = NULL,
     return v;
 }
 
+// The line splitting of RunScriptOutput.h (#126: bounded stderr capture)
 static void
 testSplit()
 {
@@ -124,6 +125,7 @@ testSplit()
     CHECK(l == V("frame=last"), ("\\r-only progress output: " + show(l)).c_str());
 }
 
+// Long lines are cut and only the last lines kept: the memory of the capture is bounded (#126)
 static void
 testBounds()
 {
@@ -226,6 +228,8 @@ runScript(const string& script,
     return ok;
 }
 
+// The same through RunScriptPosix::Process, as RunScript runs a script on POSIX: "\r"-only output, a script that
+// floods stderr with one huge line, and an exec() failure (a missing interpreter) (#126)
 static void
 testPosix()
 {
@@ -329,7 +333,8 @@ pipeFds()
 
 // The script of a concurrent render does not inherit the stderr pipe of a running script (it would hold it open, and
 // that script's render would wait for it): while a script runs, another script does not have its pipe open. (This
-// only catches a pipe that is not close-on-exec on Linux: on macOS, POSIX_SPAWN_CLOEXEC_DEFAULT closes it anyway.)
+// only catches a pipe that is not close-on-exec on Linux: on macOS, POSIX_SPAWN_CLOEXEC_DEFAULT closes it anyway; #287,
+// 6327b419.)
 static void
 testPipeNotInherited()
 {

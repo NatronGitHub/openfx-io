@@ -102,7 +102,7 @@
 #     Hap) with damaged packets: the other frames must give the images of the clean file in every order.
 #   * MPEG-TS with a continuity counter error (a packet flagged as corrupt, but not at the end
 #     of the file): every frame must decode.
-#   * Clean VP9 (WebM and Matroska, 8 and 10 bits, with and without alt-ref frames) and AV1, with 1, 4 and 8
+#   * Clean VP9 (WebM, 8 and 10 bits, with and without alt-ref frames) and AV1, with 1, 4 and 8
 #     decoder threads: every frame must be that of a lossless copy, in every order (issue #159).
 #   * Forward requests (#311): H.264 in MP4, Matroska and MPEG-TS with a GOP of 50 frames, decoded in an order with
 #     forward jumps in a GOP (decoded forward, without a seek), across a keyframe and backward (which seek); H.264
@@ -288,13 +288,14 @@ generate() {
 # check_frames NAME DESCRIPTION ENCODER RATE EXPECTED_FRAMES FIRST_FRAME FFMPEG_OUTPUT_ARGS... [-- FFMPEG_INPUT_ARGS...]
 # A gray ramp of $NFRAMES frames, of which the reader must report EXPECTED_FRAMES, the first one
 # being ramp frame FIRST_FRAME (0-based), e.g. if an edit list does not display the first frames.
-# FFMPEG_INPUT_ARGS: see generate().
+# FFMPEG_INPUT_ARGS: see generate(). CHECK_HARNESS_ARGS are extra harness arguments (e.g. --order ...: the harness
+# decodes that order in a newly opened file, after the sequential decode).
 check_frames() {
     local name="$1" desc="$2" encoder="$3" rate="$4" expected="$5" first="$6"
     shift 6
     generate "$name" "$desc" "$encoder" "$(ramp "$rate")" "$@" || return 0
     # shellcheck disable=SC2086
-    "$bin" "$tmp/$name" --monotonic --tol 3 --ramp "$((16 + 4 * first)),4" --frames "$expected" ${FFMPEG_READ_TEST_ARGS:-} || rc=1
+    "$bin" "$tmp/$name" --monotonic --tol 3 --ramp "$((16 + 4 * first)),4" --frames "$expected" ${CHECK_HARNESS_ARGS:-} ${FFMPEG_READ_TEST_ARGS:-} || rc=1
 }
 
 # check NAME DESCRIPTION ENCODER RATE FFMPEG_OUTPUT_ARGS... [-- FFMPEG_INPUT_ARGS...]
@@ -319,7 +320,8 @@ check_count() {
 # A 24 fps gray ramp of FRAMES frames with timestamp gaps: frame N (0-based) is at frame N
 # up to AFTER, then at AFTER + JUMP + SPACING * (N - AFTER - 1). If AUDIO_SECONDS is not 0,
 # a silent audio track of that duration is added, to make the movie longer. If
-# EXPECTED_FRAMES is not 0, it is the number of frames the reader must report.
+# EXPECTED_FRAMES is not 0, it is the number of frames the reader must report. A frame in a
+# timestamp gap holds the previous frame (#146).
 check_vfr() {
     local name="$1" desc="$2" n="$3" after="$4" jump="$5" spacing="$6" audio="$7" expected="$8"
     shift 8
@@ -557,7 +559,7 @@ check_open() {
 # check_ss_copy NAME DESCRIPTION EXPECTED_FRAMES SEEK FFMPEG_OUTPUT_ARGS...
 # A stream copy from SEEK seconds (not a keyframe) of a 100-frame 25 fps H.264 clip with B-frames and
 # audio, for 1.6 s: the copy has a gap in its timestamps (fewer samples than frame times), and the last
-# sample must be counted.
+# sample must be counted. CHECK_HARNESS_ARGS: as in check_frames.
 check_ss_copy() {
     local name="$1" desc="$2" expected="$3" seek="$4"
     shift 4
@@ -578,14 +580,14 @@ check_ss_copy() {
         return
     fi
     # shellcheck disable=SC2086
-    "$bin" "$tmp/$name" --tol 3 --frames "$expected" ${FFMPEG_READ_TEST_ARGS:-} || rc=1
+    "$bin" "$tmp/$name" --tol 3 --frames "$expected" ${CHECK_HARNESS_ARGS:-} ${FFMPEG_READ_TEST_ARGS:-} || rc=1
 }
 
 # check_damaged NAME DESCRIPTION ENCODER SETPTS PACKETS GAPS CONCEALED FAIL FFMPEG_OUTPUT_ARGS...
 # A 40-frame gray ramp at 24 fps, with the timestamps SETPTS (a setpts expression in frames, or N
 # for CFR), where the packets PACKETS (0-based, in decoding order, e.g. "13 27") are damaged: the
 # noise bitstream filter modifies each of their bytes, so that the decoder rejects them
-# (AVERROR_INVALIDDATA). The reader must drop them and go on decoding, with 1 and with 8 decoder
+# (AVERROR_INVALIDDATA). The reader must drop them and go on decoding (#158), with 1 and with 8 decoder
 # threads (frame threads):
 #   * CFR: the frames GAPS (1-based, e.g. "14,28") of the damaged packets are gaps, which show
 #     the previous frame, with its ramp content (--gaps). The frames CONCEALED (e.g. the GOP of a
@@ -1418,22 +1420,24 @@ check ramp.ts "MPEG-TS (H.264, non-zero start_time)" libx264 25 $X264 -f mpegts
 check ramp_avchd.m2ts "M2TS (AVCHD-like: H.264 interlaced, 29.97 fps, AC3 audio starting before the video)" libx264 30000/1001 \
     -map 1:v -map 0:a $X264 -flags +ildct+ilme -x264-params tff=1 -c:a ac3 -shortest -f mpegts -mpegts_m2ts_mode 1 \
     -- -f lavfi -i anullsrc=r=48000:cl=stereo
-check ramp_23.976.mkv "Matroska (H.264, 23.976 fps)" libx264 24000/1001 $X264
-check ramp_24.mkv "Matroska (H.264, 24 fps)" libx264 24 $X264
-check ramp_25.mkv "Matroska (H.264, 25 fps)" libx264 25 $X264
-check ramp_30.mkv "Matroska (H.264, 30 fps)" libx264 30 $X264
-check ramp_60.mkv "Matroska (H.264, 60 fps)" libx264 60 $X264
-# The Matroska and FLV durations are not counted from the start of the movie.
+# Matroska's millisecond timestamps, which Stream::ptsToFrame() rounds to the nearest frame, at each usual rate
+# (RATE:NAME).
+for rate in 24000/1001:23.976 24:24 25:25 30:30 60:60; do
+    # shellcheck disable=SC2086
+    check "ramp_${rate#*:}.mkv" "Matroska (H.264, ${rate#*:} fps)" libx264 "${rate%%:*}" $X264
+done
+# The Matroska and FLV durations are not counted from the start of the movie (#157).
 check ramp_offset.mkv "Matroska (H.264, 24 fps, non-zero start time)" libx264 24 $X264 -output_ts_offset 10.01
+# FLV with and without the duration metadata (without it, as when written to a pipe, the demuxer gives the DTS of the
+# last tag), each starting at 0 and at 10 s (#157).
 check ramp.flv "FLV (H.264 with B-frames, 24 fps)" libx264 24 $X264
 check ramp_offset.flv "FLV (H.264 with B-frames, 24 fps, non-zero start time)" libx264 24 $X264 -output_ts_offset 10
-# The audio starts first: the FLV duration is counted from its first DTS.
-check ramp_audio_first.flv "FLV (H.264 with B-frames, 24 fps, starting 0.5 s after the AAC audio)" libx264 24 \
-    -map 1:v -map 0:a $X264 -c:a aac -shortest -- -f lavfi -t 3 -i anullsrc=r=48000:cl=mono -itsoffset 0.5
-# Without the duration metadata (as when written to a pipe), the demuxer gives the DTS of the last tag.
 check ramp_nodur.flv "FLV (H.264 with B-frames, 24 fps, no duration metadata)" libx264 24 $X264 -flvflags no_duration_filesize
 check ramp_nodur_offset.flv "FLV (H.264 with B-frames, 24 fps, no duration metadata, non-zero start time)" libx264 24 \
     $X264 -flvflags no_duration_filesize -output_ts_offset 10
+# The audio starts first: the FLV duration is counted from its first DTS.
+check ramp_audio_first.flv "FLV (H.264 with B-frames, 24 fps, starting 0.5 s after the AAC audio)" libx264 24 \
+    -map 1:v -map 0:a $X264 -c:a aac -shortest -- -f lavfi -t 3 -i anullsrc=r=48000:cl=mono -itsoffset 0.5
 # A low frame rate with audio: the last 64 tags are audio tags and the AVC end of sequence (not a frame).
 check ramp_low_rate.flv "FLV (H.264, 0.5 fps, AAC audio)" libx264 0.5 \
     -map 1:v -map 0:a -c:v libx264 -bf 0 -pix_fmt yuv420p -c:a aac -shortest -- -f lavfi -t 80 -i sine=r=48000
@@ -1471,28 +1475,32 @@ check ramp_hevc_frag.mp4 "Fragmented MP4 (HEVC with B-frames, no edit list)" lib
     -c:v libx265 -x265-params log-level=error:bframes=3:keyint=8 -tag:v hvc1 -pix_fmt yuv420p -movflags frag_keyframe+empty_moov
 # NUT stores the largest PTS of any stream as its duration, the start of the last packet, not its end (#215).
 # With MPEG-4 B-frames the start time is unknown; with H.264 B-frames it is the B-frame delay (2 frames).
-check ramp_mpeg4_bf.nut "NUT (MPEG-4 with B-frames)" mpeg4 24 -c:v mpeg4 -bf 2 -g 8 -q:v 2
-check ramp_ffv1.nut "NUT (FFV1)" ffv1 24 -c:v ffv1
-check ramp_ffv1_offset.nut "NUT (FFV1, non-zero start time)" ffv1 24 -c:v ffv1 -output_ts_offset 10
+# Each clip with and without an index (#331): without one, the NUT duration is the PTS of the last syncpoint, several
+# frames before the end.
+for idx in "" "-write_index 0"; do
+    # shellcheck disable=SC2086
+    {
+        check "ramp_mpeg4_bf${idx:+_noidx}.nut" "NUT${idx:+ without an index} (MPEG-4 with B-frames)" mpeg4 24 -c:v mpeg4 -bf 2 -g 8 -q:v 2 $idx
+        check "ramp_ffv1${idx:+_noidx}.nut" "NUT${idx:+ without an index} (FFV1)" ffv1 24 -c:v ffv1 $idx
+        check "ramp_ffv1_offset${idx:+_noidx}.nut" "NUT${idx:+ without an index} (FFV1, non-zero start time)" ffv1 24 -c:v ffv1 -output_ts_offset 10 $idx
+        check "ramp_h264_bf${idx:+_noidx}.nut" "NUT${idx:+ without an index} (H.264 with B-frames)" libx264 24 $X264 $idx
+    }
+done
 check ramp_mpeg4.nut "NUT (MPEG-4, no B-frames)" mpeg4 24 -c:v mpeg4 -bf 0 -g 8 -q:v 2
 check ramp_prores.nut "NUT (ProRes)" prores_ks 24 -c:v prores_ks
-check ramp_h264_bf.nut "NUT (H.264 with B-frames)" libx264 24 $X264
-# Without an index (#331), the NUT duration is the PTS of the last syncpoint, several frames before the end.
-check ramp_ffv1_noidx.nut "NUT without an index (FFV1)" ffv1 24 -c:v ffv1 -write_index 0
-check ramp_ffv1_offset_noidx.nut "NUT without an index (FFV1, non-zero start time)" ffv1 24 -c:v ffv1 -output_ts_offset 10 -write_index 0
-check ramp_mpeg4_bf_noidx.nut "NUT without an index (MPEG-4 with B-frames)" mpeg4 24 -c:v mpeg4 -bf 2 -g 8 -q:v 2 -write_index 0
-check ramp_h264_bf_noidx.nut "NUT without an index (H.264 with B-frames)" libx264 24 $X264 -write_index 0
 # The largest PTS may be that of the audio: an audio track of the same length adds no frame, a longer one adds
 # the frames it covers (the last frame is held, as in Matroska).
 check_audio ramp_ffv1_pcm.nut "NUT (FFV1, PCM audio of the same length)" ffv1 1.6667 40 -c:v ffv1 -c:a pcm_s16le
 check_audio ramp_ffv1_long_pcm.nut "NUT (FFV1, 2 s PCM audio)" ffv1 2 48 -c:v ffv1 -c:a pcm_s16le
 # Files larger than the 4 MB that the end probe reads: the end is found by a seek, through the index or without one.
-check_large_nut large_ffv1.nut "Large NUT (FFV1, over 4 MB)" 0 60 -c:v ffv1
-check_large_nut large_ffv1_noidx.nut "Large NUT without an index (FFV1, over 4 MB)" 0 60 -c:v ffv1 -write_index 0
-check_large_nut large_ffv1_offset.nut "Large NUT (FFV1, over 4 MB, non-zero start time)" 0 60 -c:v ffv1 -output_ts_offset 10
-check_large_nut large_ffv1_offset_noidx.nut "Large NUT without an index (FFV1, over 4 MB, non-zero start time)" 0 60 -c:v ffv1 -output_ts_offset 10 -write_index 0
-check_large_nut large_ffv1_pcm.nut "Large NUT (FFV1, over 4 MB, 3 s PCM audio)" 3 72 -c:v ffv1
-check_large_nut large_ffv1_pcm_noidx.nut "Large NUT without an index (FFV1, over 4 MB, 3 s PCM audio)" 3 72 -c:v ffv1 -write_index 0
+for idx in "" "-write_index 0"; do
+    # shellcheck disable=SC2086
+    {
+        check_large_nut "large_ffv1${idx:+_noidx}.nut" "Large NUT${idx:+ without an index} (FFV1, over 4 MB)" 0 60 -c:v ffv1 $idx
+        check_large_nut "large_ffv1_offset${idx:+_noidx}.nut" "Large NUT${idx:+ without an index} (FFV1, over 4 MB, non-zero start time)" 0 60 -c:v ffv1 -output_ts_offset 10 $idx
+        check_large_nut "large_ffv1_pcm${idx:+_noidx}.nut" "Large NUT${idx:+ without an index} (FFV1, over 4 MB, 3 s PCM audio)" 3 72 -c:v ffv1 $idx
+    }
+done
 # A single GOP longer than the probe: the probe gives up, and the end is the duration plus one frame. Only the
 # frame count is checked (--open-only): every seek in a single GOP decodes from its start, which takes 20 to 40 s.
 check_large_nut large_h264_gop.nut "Large NUT (lossless H.264, one GOP over 4 MB)" 0 60 \
@@ -1769,14 +1777,10 @@ fi
 # An edit list that starts after the first frames (negative timestamps): they are not displayed.
 check_frames ramp_preroll1.mp4 "MP4 (H.264, edit list, first frame not displayed: negative timestamp)" libx264 24 39 1 \
     $X264 -output_ts_offset -0.041666666666666667
-check_frames ramp_preroll3.mp4 "MP4 (H.264, edit list, first 3 frames not displayed: negative timestamps)" libx264 24 37 3 \
+# (and seeks into the first GOP, in the pre-roll of the edit list: no request decodes from the start of the file)
+CHECK_HARNESS_ARGS="--order 36,2,30,1,20,4 --order-no-start-seek" \
+    check_frames ramp_preroll3.mp4 "MP4 (H.264, edit list, first 3 frames not displayed: negative timestamps)" libx264 24 37 3 \
     $X264 -output_ts_offset -0.125
-# (the same for the pre-roll of an edit list: no request decodes from the start of the file)
-if [ -f "$tmp/ramp_preroll3.mp4" ]; then
-    echo "== MP4 (H.264, edit list, first 3 frames not displayed): seeks into the first GOP =="
-    # shellcheck disable=SC2086
-    "$bin" "$tmp/ramp_preroll3.mp4" --tol 3 --ramp 28,4 --frames 37 --order 36,2,30,1,20,4 --order-no-start-seek ${FFMPEG_READ_TEST_ARGS:-} || rc=1
-fi
 check_frames ramp_preroll2.mov "MOV (H.264, edit list, first 2 frames not displayed: negative timestamps)" libx264 24 38 2 \
     $X264 -output_ts_offset -0.083333333333333333
 # AVI has no PTS: the decoder gives the frames the DTS of the packet after which they are output.
@@ -1880,14 +1884,15 @@ check_open_gop_seek open_gop_seek_h264.ts "MPEG-TS (H.264, open GOPs): at most 2
 # Backward requests in an open-GOP MPEG-TS (GOP 24, 7 B-frames), further from the start than twice the largest keyframe
 # interval (frames 70-96), decode from an earlier timestamp, not from the start of the file, with at most 2 seeks
 # (issue #334: every backward request decoded from the start).
-CHECK_OPEN_GOP_ORDERS="$(seq 96 -1 70 | paste -sd, -) 90,75,95,72,80" check_open_gop_seek open_gop_back_h264.ts \
+OPEN_GOP_BACK_ORDERS="$(seq 96 -1 70 | paste -sd, -) 90,75,95,72,80"
+CHECK_OPEN_GOP_ORDERS="$OPEN_GOP_BACK_ORDERS" check_open_gop_seek open_gop_back_h264.ts \
     "MPEG-TS (H.264, open GOPs): backward requests do not decode from the start" libx264 "--order-no-start-seek --order-max-seeks 2" \
     -c:v libx264 -g 24 -keyint_min 24 -bf 7 -x264-params open-gop=1:scenecut=0 -f mpegts
-CHECK_OPEN_GOP_ORDERS="$(seq 96 -1 70 | paste -sd, -) 90,75,95,72,80" check_open_gop_seek open_gop_back_hevc.ts \
+CHECK_OPEN_GOP_ORDERS="$OPEN_GOP_BACK_ORDERS" check_open_gop_seek open_gop_back_hevc.ts \
     "MPEG-TS (HEVC, open GOPs): backward requests do not decode from the start" libx265 "--order-no-start-seek --order-max-seeks 2" \
     -c:v libx265 -x265-params "keyint=24:min-keyint=24:scenecut=0:open-gop=1:bframes=7:log-level=error" -f mpegts
 # The same in MPEG-PS (-f vob, as on DVDs), with FFmpeg's own MPEG-2 encoder, whose GOPs are open without -flags +cgop.
-CHECK_OPEN_GOP_ORDERS="$(seq 96 -1 70 | paste -sd, -) 90,75,95,72,80" check_open_gop_seek open_gop_back_mpeg2.mpg \
+CHECK_OPEN_GOP_ORDERS="$OPEN_GOP_BACK_ORDERS" check_open_gop_seek open_gop_back_mpeg2.mpg \
     "MPEG-PS (MPEG-2, open GOPs): backward requests do not decode from the start" mpeg2video "--order-no-start-seek --order-max-seeks 2" \
     -c:v mpeg2video -g 24 -bf 7 -f vob
 # HEVC with a CRA every 2 frames (#162): each CRA has a leading (RASL) picture, which the decoder drops after a
@@ -2027,13 +2032,12 @@ check_damaged ramp_damaged_vfr.mkv "VFR MKV (H.264, 24 fps, gaps, two damaged B-
     "if(lte(N\,12)\,N\,12+2+2*(N-13))" "13 27" "" "" "" $X264_GOP
 check_damaged ramp_damaged_gop.mkv "MKV (H.264, 24 fps, damaged first GOP: its frames fail)" libx264 N "0 1 2 3 4 5 6 7" "" "" \
     1,2,3,4,5,6,7,8 $X264_GOP
-# Intra-only codecs: after a seek to the damaged frame, the previous frame must be held too, also in a run of
-# 4 damaged frames, decoded first in a newly opened file (--fresh), in reverse and in another order.
-CHECK_DAMAGED_ARGS="--fresh 22,24,21,23,24,23,22,21" check_damaged ramp_damaged_run_prores.mov "MOV (ProRes, 24 fps, a run of 4 damaged frames)" prores_ks N "20 21 22 23" 21,22,23,24 "" "" -c:v prores_ks -profile:v 2
-RAMP_PIX_FMT=yuvj420p CHECK_DAMAGED_ARGS="--fresh 22,24,21,23,24,23,22,21" check_damaged ramp_damaged_run_mjpeg.avi "AVI (MJPEG, 24 fps, a run of 4 damaged frames)" mjpeg N "20 21 22 23" 21,22,23,24 "" "" \
-    -c:v mjpeg -q:v 2 -pix_fmt yuvj420p
-check_damaged ramp_damaged_prores.mov "MOV (ProRes, 24 fps, two damaged frames)" prores_ks N "13 27" 14,28 "" "" -c:v prores_ks
-RAMP_PIX_FMT=yuvj420p check_damaged ramp_damaged_mjpeg.avi "AVI (MJPEG, 24 fps, two damaged frames)" mjpeg N "13 27" 14,28 "" "" \
+# Intra-only codecs: after a seek to a damaged frame, the previous frame must be held too, for two isolated damaged
+# frames and a run of 4, the run decoded first in a newly opened file (--fresh), in reverse and in another order.
+CHECK_DAMAGED_ARGS="--fresh 22,24,21,23,24,23,22,21" check_damaged ramp_damaged_prores.mov \
+    "MOV (ProRes, 24 fps, two damaged frames and a run of 4)" prores_ks N "13 20 21 22 23 27" 14,21,22,23,24,28 "" "" -c:v prores_ks
+RAMP_PIX_FMT=yuvj420p CHECK_DAMAGED_ARGS="--fresh 22,24,21,23,24,23,22,21" check_damaged ramp_damaged_mjpeg.avi \
+    "AVI (MJPEG, 24 fps, two damaged frames and a run of 4)" mjpeg N "13 20 21 22 23 27" 14,21,22,23,24,28 "" "" \
     -c:v mjpeg -q:v 2 -pix_fmt yuvj420p
 # Intra-only codecs: a frame that the decoder outputs with damaged slices (decode_error_flags, which the ffmpeg CLI
 # reports as "corrupt decoded frame"), whose undecoded slices keep the contents of the decoder buffer, i.e. depend on
@@ -2294,8 +2298,6 @@ check_damaged_long ramp_damaged_run100.mov "MOV (ProRes, 300 frames, packets 100
 # random order, decoded the run again).
 check_concealed_run ramp_concealed_run100.mov "MOV (ProRes, 300 frames, packets 100-199 with damaged slices)" 100 199 12
 check_damaged_long ramp_damaged_from6.mov "MOV (ProRes, 300 frames, damaged from the 7th packet on)" "gte(n,6)" 7 300 7,8,100 12
-# A good frame (181) between two damaged runs must not join a damaged range, whatever the order (with frame
-# threads, the error of a packet comes with a later one).
 # A damaged first keyframe in a long GOP: no frame can be decoded, and the file must be read about twice.
 check_damaged_gop damaged_idr_long_gop.mp4 "MP4 (H.264, GOP 300, B-frames, damaged first keyframe)" 250 "if(eq(n,0),1,0)" 1 250 4 \
     -g 300 -bf 2 -movflags +faststart
@@ -2339,10 +2341,9 @@ check_damaged_ref damaged_g5_keys.mkv "Matroska (H.264, GOP 5, B-frames, every k
 # and after the next keyframe must decode as in the clean file, in any order.
 check_damaged_ref damaged_bframes.avi "AVI (MPEG-4, GOP 24, B-frames, packets 60-62 damaged)" mpeg4 200 \
     "if(between(n,60,62),1,0)" "1-59,73-200" -bf 2 -g 24 -q:v 3
-# Clean clips decoded with frame threads (issue #159): VP9 with alt-ref frames (superframes), in WebM and Matroska, 8 and
-# 10 bits, and without alt-ref frames; AV1.
+# Clean clips decoded with frame threads (issue #159): VP9 with alt-ref frames (superframes), 8 and 10 bits, and without
+# alt-ref frames; AV1. WebM only: Matroska is the same demuxer ("matroska,webm"), and the bug was in the decode loop.
 check_frame_threads vp9_altref.webm "WebM (VP9, GOP 12, alt-ref frames): frame threads" libvpx-vp9 yuv420p -b:v 300k -auto-alt-ref 1
-check_frame_threads vp9_altref.mkv "Matroska (VP9, GOP 12, alt-ref frames): frame threads" libvpx-vp9 yuv420p -b:v 300k -auto-alt-ref 1
 check_frame_threads vp9_altref10.webm "WebM (VP9 10 bits, GOP 12, alt-ref frames): frame threads" libvpx-vp9 yuv420p10le -b:v 300k -auto-alt-ref 1
 check_frame_threads vp9_noaltref.webm "WebM (VP9, GOP 12, no alt-ref frames): frame threads" libvpx-vp9 yuv420p -b:v 300k -auto-alt-ref 0
 check_frame_threads av1.mkv "Matroska (AV1, libaom, GOP 12): decoder threads" libaom-av1 yuv420p -b:v 300k -cpu-used 8
@@ -2350,6 +2351,8 @@ check_frame_threads av1.mkv "Matroska (AV1, libaom, GOP 12): decoder threads" li
 # intra-only stream once damage is found (not from the start of the file for each frame), bounded in bytes.
 check_damaged_gop damaged_intra_h264.mkv "Matroska (all-intra H.264, every other packet from packet 20 damaged)" 120 \
     "if(eq(mod(n,2),0)*gte(n,20),1,0)" 1 0 6 -preset ultrafast -g 1
+# A good frame (181) between two damaged runs must not join a damaged range, whatever the order (with frame
+# threads, the error of a packet comes with a later one; #158).
 check_damaged_long ramp_damaged_good181.mov "MOV (ProRes, 300 frames, packets 100-179 and 181-183 damaged)" \
     "between(n,100,179)+between(n,181,183)" 101 180 "" 12 101,184,181,182
 # Intra-only codecs found from the codec descriptor (AV_CODEC_PROP_INTRA_ONLY), with packets 10-12 and 30 damaged: the
@@ -2395,9 +2398,13 @@ else
     fi
 fi
 # Truncated intra-only files: the missing frames fail, sequentially and after a seek.
-check_truncated_intra ramp_truncated_prores.mov "MOV (ProRes, faststart, truncated in frame 16)" 16 prores_ks 0 -c:v prores_ks -movflags +faststart
-RAMP_PIX_FMT=yuvj420p check_truncated_intra ramp_truncated_mjpeg.mov "MOV (MJPEG, faststart, truncated in frame 16)" 16 mjpeg 0 -c:v mjpeg -q:v 2 -pix_fmt yuvj420p -movflags +faststart
-check_truncated_intra ramp_truncated_v210.mov "MOV (v210, faststart, truncated in frame 16)" 16 v210 0 -c:v v210 -pix_fmt yuv422p10le -movflags +faststart
+# (ENCODER LABEL RAMP_PIX_FMT ENCODER_ARGS...)
+for intra in "prores_ks ProRes yuv420p" "mjpeg MJPEG yuvj420p -q:v 2 -pix_fmt yuvj420p" "v210 v210 yuv420p -pix_fmt yuv422p10le"; do
+    read -r encoder label pixfmt encargs <<<"$intra"
+    # shellcheck disable=SC2086
+    RAMP_PIX_FMT=$pixfmt check_truncated_intra "ramp_truncated_${encoder%_ks}.mov" "MOV ($label, faststart, truncated in frame 16)" 16 \
+        "$encoder" 0 -c:v "$encoder" $encargs -movflags +faststart
+done
 check_truncated_intra ramp_truncated_h264.mp4 "MP4 (H.264 with B-frames, faststart, truncated in the 16th packet)" 14 libx264 0 \
     -c:v libx264 -g 8 -bf 2 -x264-params b-adapt=0:scenecut=0 -pix_fmt yuv420p -movflags +faststart
 RAMP_PIX_FMT=yuvj420p check_truncated_intra ramp_truncated_mjpeg.mkv "Matroska (MJPEG, truncated in frame 16)" 16 mjpeg 0 -c:v mjpeg -q:v 2 -pix_fmt yuvj420p
@@ -2628,7 +2635,7 @@ else
 fi
 # An MPEG-TS whose end probe fails: 1 s of video and 8 s of 8-channel 32-bit SMPTE 302M audio (11 MB), so the
 # last 4 MB have no video packet. The end is FFmpeg's estimate, and the last frame is held until the end of the
-# audio (192 frames).
+# audio (192 frames; #215, #331).
 echo "== MPEG-TS (MPEG-2 with B-frames, 8 s of SMPTE 302M audio after 1 s of video) =="
 if have_encoder mpeg2video && have_encoder s302m; then
     if ffmpeg -y -loglevel error -f lavfi -i color=c=gray:s=128x128:r=24:d=1 -f lavfi -i anoisesrc=r=48000:d=8:a=0.5 \
@@ -2643,21 +2650,17 @@ else
     skip "no mpeg2video or s302m encoder in the ffmpeg CLI"
 fi
 # A stream copy from a non-keyframe: fewer samples than frame times.
-check_ss_copy ramp_ss_copy.mov "MOV (stream copy from 0.6 s, edit list)" 43 0.6
 # Its first packet, before the edit list starts, has AV_PKT_FLAG_DISCARD (an edit-list pre-roll), and libavcodec drops its
 # frame: a seek to a frame of the first GOP, which lands there, is a restart point, and no request decodes from the start
 # of the file (the frame of the first packet after a seek is not checked when it is dropped).
-if [ -f "$tmp/ramp_ss_copy.mov" ]; then
-    echo "== MOV (stream copy from 0.6 s, edit list): seeks into the first GOP =="
-    # shellcheck disable=SC2086
-    "$bin" "$tmp/ramp_ss_copy.mov" --tol 3 --frames 43 --order 40,3,20,2,30,5 --order-no-start-seek ${FFMPEG_READ_TEST_ARGS:-} || rc=1
-fi
+CHECK_HARNESS_ARGS="--order 40,3,20,2,30,5 --order-no-start-seek" \
+    check_ss_copy ramp_ss_copy.mov "MOV (stream copy from 0.6 s, edit list; seeks into the first GOP)" 43 0.6
 check_ss_copy ramp_ss_copy.mp4 "MP4 (stream copy from 1.3 s, no edit list)" 53 1.3 -use_editlist 0
 # VFR MP4 with a one-frame gap, in the middle and before the last frame: the last frame must be counted.
 check_vfr ramp_one_gap.mp4 "VFR MP4 (H.264, 24 fps, a one-frame gap)" 41 20 2 1 0 42
 check_vfr ramp_end_one_gap.mp4 "VFR MP4 (H.264, 24 fps, a one-frame gap before the last frame)" 41 39 2 1 0 42
 
-# Y'CbCr matrix and range of the conversion to RGB: clips of a constant Y'CbCr color (written as raw yuv444p
+# Y'CbCr matrix and range of the conversion to RGB (#210): clips of a constant Y'CbCr color (written as raw yuv444p
 # bytes, encoded losslessly, and checked to decode to the same bytes), tagged with each matrix and range, or
 # untagged. The expected RGB is computed here from the definition of the matrix (ITU-T H.273: Kr and Kb) and of the
 # range (video: Y' = (Y - 16) / 219, Pb = (Cb - 128) / 224, full: Y' = Y / 255, Pb = (Cb - 128) / 255, scaled by

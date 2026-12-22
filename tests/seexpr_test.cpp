@@ -304,7 +304,8 @@ renderRed(OfxPlugin* p,
     return renderPixel(p, ctx, inst, out, script, t, w, h, x, y, px) ? px[0] : -1.f;
 }
 
-// testParamsAtTime(): the params x1, pos1, color1, bottomLeft, size and mix are animated. paramGetValueAtTime(t) gives their value at t,
+// testParamsAtTime() (#281): the params x1, pos1, color1, bottomLeft, size and mix are animated.
+// paramGetValueAtTime(t) gives their value at t,
 // paramGetValue() gives their value at the host's current time (kHostCurrentTime), which is not the render time.
 const double kHostCurrentTime = 70.;
 bool gAnimateMix = false; // mix is animated only for its own check, so that the other checks do not depend on it
@@ -590,7 +591,7 @@ createSeNoiseFilterInstance(OfxPlugin* p,
 }
 
 // SeNoise's Reset Center, after the user moved the center, sets the center and the translation, and clears the
-// "center changed" flag, in one edit block, so that it is one undo step
+// "center changed" flag, in one edit block, so that it is one undo step (#351, c6402136)
 void
 testSeNoiseResetCenter(OfxPlugin* p)
 {
@@ -896,18 +897,25 @@ testSeNoise()
         return;
     }
     std::vector<float> pixels;
-    std::printf("==== SeNoise, noise size 0: no NaN ====\n");
-    OfxStatus st = renderSeNoise(p, 0., 1., &pixels);
-    int notFinite = countNotFinite(pixels);
-    check(ok(st) && notFinite == 0, "render = %d, %d values that are not finite (expected 0)", st, notFinite);
-    std::printf("==== SeNoise, render scale 0: no NaN ====\n");
-    st = renderSeNoise(p, 350., 0., &pixels);
-    notFinite = countNotFinite(pixels);
-    check(ok(st) && notFinite == 0, "render = %d, %d values that are not finite (expected 0)", st, notFinite);
-    std::printf("==== SeNoise, a denormal noise size (1e-310): no NaN ====\n");
-    st = renderSeNoise(p, 1e-310, 1., &pixels);
-    notFinite = countNotFinite(pixels);
-    check(ok(st) && notFinite == 0, "render = %d, %d values that are not finite (expected 0)", st, notFinite);
+    // the sizes and render scales that divided by zero, or by a denormal (#176)
+    const struct {
+        const char* title;
+        double size;
+        double scale;
+    } noNaN[] = {
+        { "noise size 0", 0., 1. },
+        { "render scale 0", 350., 0. },
+        { "a denormal noise size (1e-310)", 1e-310, 1. },
+    };
+    OfxStatus st = kOfxStatOK;
+    int notFinite = 0;
+    for (const auto& c : noNaN) {
+        std::printf("==== SeNoise, %s: no NaN ====\n", c.title);
+        st = renderSeNoise(p, c.size, c.scale, &pixels);
+        notFinite = countNotFinite(pixels);
+        check(ok(st) && notFinite == 0, "render = %d, %d values that are not finite (expected 0)", st, notFinite);
+    }
+    // (#176)
     std::printf("==== SeNoise, a positive size below 0.001 is used as is ====\n");
     std::vector<float> small, min;
     OfxStatus st1 = renderSeNoise(p, 0.0005, 1., &small);
@@ -3019,31 +3027,37 @@ main(int /*argc*/,
         }
     }
 
-    std::printf("==== getFramesNeeded(): a large expression (1000 if blocks, 1000 locals) is not analyzed ====\n");
+    // Expressions too large or too deep to analyze (eed2e4e6): the default range is used, quickly (and without running
+    // out of the stack)
     {
-        std::string script;
+        std::string large;
         for (int i = 0; i < 1000; ++i) {
-            script += "a" + std::to_string(i) + " = frame; if (x > " + std::to_string(i) + ") { a" + std::to_string(i) + " = frame + 1; }\n";
+            large += "a" + std::to_string(i) + " = frame; if (x > " + std::to_string(i) + ") { a" + std::to_string(i) + " = frame + 1; }\n";
         }
-        script += "cpixel(1, a999, x, y)";
-        const auto start = std::chrono::steady_clock::now();
-        const std::vector<double> r = framesNeeded(p, ctx, inst, script.c_str(), 10.);
-        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        check(covers(r, { 5., 15., 10., 10. }) && (seconds < 2.), "%s... at 10: %s in %.2f s (expected at least [5,15] [10,10], in less than 2 s)", script.substr(0, 40).c_str(), rangesString(r).c_str(), seconds);
+        large += "cpixel(1, a999, x, y)";
+        std::string deep = "cpixel(1, x";
+        for (int i = 0; i < 20000; ++i) {
+            deep += " + 1";
+        }
+        deep += ", x, y)";
+        const struct {
+            const char* title;
+            const std::string& script;
+            const char* shown;
+        } limits[] = {
+            { "a large expression (1000 if blocks, 1000 locals) is not analyzed", large, nullptr },
+            { "a deep expression (20000 terms) is not analyzed (the stack)", deep, "cpixel(1, x + 1 + 1... (20000 terms)" },
+        };
+        for (const auto& c : limits) {
+            std::printf("==== getFramesNeeded(): %s ====\n", c.title);
+            const auto start = std::chrono::steady_clock::now();
+            const std::vector<double> r = framesNeeded(p, ctx, inst, c.script.c_str(), 10.);
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            const std::string shown = c.shown ? std::string(c.shown) : c.script.substr(0, 40) + "...";
+            check(covers(r, { 5., 15., 10., 10. }) && (seconds < 2.), "%s at 10: %s in %.2f s (expected at least [5,15] [10,10], in less than 2 s)", shown.c_str(), rangesString(r).c_str(), seconds);
+        }
     }
 
-    std::printf("==== getFramesNeeded(): a deep expression (20000 terms) is not analyzed (the stack) ====\n");
-    {
-        std::string script = "cpixel(1, x";
-        for (int i = 0; i < 20000; ++i) {
-            script += " + 1";
-        }
-        script += ", x, y)";
-        const auto start = std::chrono::steady_clock::now();
-        const std::vector<double> r = framesNeeded(p, ctx, inst, script.c_str(), 10.);
-        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        check(covers(r, { 5., 15., 10., 10. }) && (seconds < 2.), "cpixel(1, x + 1 + 1... (20000 terms) at 10: %s in %.2f s (expected at least [5,15] [10,10], in less than 2 s)", rangesString(r).c_str(), seconds);
-    }
     std::printf("==== getFramesNeeded(): the depth of the parse tree is capped (256), on a thread with a 512 KB stack ====\n");
     {
         // frame + 0 + 0...: a depth of terms + 2 or so; below the cap, the frame is found

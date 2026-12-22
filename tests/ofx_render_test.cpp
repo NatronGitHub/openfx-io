@@ -53,7 +53,8 @@
  *       properties that ffprobe -show_streams shows, and the decoded levels)
  *     - ProRes 4444, 4444 XQ and 422 HQ are tagged with their Y'CbCr matrix (SMPTE 170M in SD)
  *     - DNxHD/DNxHR with Output Range = Full/Video: the decoded levels match the range the stream is tagged
- *       with; DNxHR 444 (RGB) is full range; HQX and 444 are 10-bit, and their hints do not say 12 bit
+ *       with; DNxHR 444 (RGB) is full range; HQX and 444 are 10-bit (and their hints do not say 12 bit: with
+ *       --dnxhd-profiles)
  *
  *   WriteFFmpeg color tags and Y'CbCr matrix, and the ReadFFmpeg round trip:
  *     - encode a constant color with H.264 (libx264), ProRes 4444 and QuickTime Animation (qtrle, RGB), with the OCIO
@@ -74,7 +75,7 @@
  *       format from the first Reader once the render has started: the part of the image in the frame is written,
  *       the rest is black (the image was read as if it had the size of the movie, out of its buffer)
  *
- *   WriteFFmpeg libx265 pixel format (issue #136):
+ *   WriteFFmpeg libx265 pixel format (issue #136), with --pixfmt-choice:
  *     - with Alpha unchecked and Bit Depth 10 or 12, the pixel format has no alpha, at least the requested
  *       chroma, and the highest bit depth that libx265 supports up to the requested one
  *
@@ -169,8 +170,8 @@
  *       file: the waiting renders must fail within 60 s instead of waiting forever, and the next render must work
  *     - with --encode-failure-disk-full (not on MS Windows: exit status 77), frame 1 fails to be written (RLIMIT_FSIZE)
  *
- *   WriteOIIO, the disk is full (issues #292, #362), with the option --writeoiio-disk-full (only this test; not on MS
- *   Windows: exit status 77):
+ *   The writers on a full disk, with the option --writer-disk-full (only these tests; not on MS Windows: exit status
+ *   77): WritePFM first (issue #294, below), then WriteOIIO (issues #292, #362):
  *     - EXR (also a 2-view multi-part EXR, a tiled EXR and an EXR texture, issue #378), TIFF, DPX, PNG, JPEG and
  *       JPEG 2000 (htj2k256, OpenJPH; skipped without it) files can not grow beyond 16 KB (RLIMIT_FSIZE): the render
  *       must fail with an error
@@ -307,12 +308,13 @@
  *       kOfxActionInstanceChanged on the Codec (a user edit); then the frames render, and the file must be complete.
  *       With ThreadSanitizer (ofx_render_test_tsan), WriteFFmpeg must have no data race between the two actions
  *
- *   WritePFM and ReadPFM fail on errors (issues #294, #296), each with its option (only this test):
- *     - --pfm-write-errors (not on MS Windows: exit status 77): WritePFM, the file can not grow beyond 16 KB
- *       (RLIMIT_FSIZE, as on a full disk): the render must fail with an error that names the file, and the same
- *       instance must then write the file without the limit; then, with "Overwrite" unchecked, a file that exists but
- *       can not be read (mode 000) must be left as it is (skipped as root)
- *     - --pfm-read-errors: ReadPFM, a header with an empty, negative or huge size: getRegionOfDefinition must fail
+ *   WritePFM and ReadPFM fail on errors (issues #294, #296):
+ *     - with --writer-disk-full (not on MS Windows: exit status 77), before WriteOIIO: WritePFM, the file can not grow
+ *       beyond 16 KB (RLIMIT_FSIZE, as on a full disk): the render must fail with an error that names the file, and
+ *       the same instance must then write the file without the limit; then, with "Overwrite" unchecked, a file that
+ *       exists but can not be read (mode 000) must be left as it is (skipped as root)
+ *     - --pfm-read-errors (only this test): ReadPFM, a header with an empty, negative or huge size:
+ *       getRegionOfDefinition must fail
  *   The writers with umask 000 (issue #458, DaVinci Resolve), with the option --writer-umask (only this test; not on MS
  *   Windows: exit status 77): the files that WriteOIIO, WritePFM, WritePNG and WriteFFmpeg write are 0644, not
  *   writable by everyone, also over an existing 0666 file; with umask 002 they are 0664; an existing file of mode 0666
@@ -846,6 +848,10 @@ void removeStaleTemporaryFiles(const std::string& outFile)
     }
 }
 
+// The base WriteFFmpeg round trip that most tests build on: write nFrames of a gray ramp (frame t has the level
+// t / (nFrames + 1); view 1 is its negative) through the OFX actions of a sequence render (beginSequenceRender,
+// render for each frame and view, endSequenceRender), with the params and the failures that wp asks for; the file
+// must not be empty. testReadFFmpeg() reads it back through ReadFFmpeg.
 int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const WriterParams& wp = WriterParams())
 {
     OfxPlugin* p = findPlugin("fr.inria.openfx.WriteFFmpeg");
@@ -1162,7 +1168,8 @@ int probePixels(const std::string& file, const std::vector<std::pair<int, int>>&
 // The output RoD changes during the render (Natron sets the project format from the first Reader once the render
 // has started): from the second frame on, the image is renderW x renderH, the movie W x H (the RoD at
 // beginSequenceRender). WriteFFmpeg read the image as if it were W x H, out of its buffer if it is smaller
-// (a crash in NatronRenderer). The part of the image in the frame must be written, the rest of the frame black.
+// (a crash in NatronRenderer). The part of the image in the frame must be written, the rest of the frame black
+// (PR #166).
 int testWriteFFmpegRoDChanged(const std::string& outFile, int W, int H, int nFrames, int renderW, int renderH,
                               WriterParams wp = WriterParams())
 {
@@ -1365,7 +1372,7 @@ int testStartTimecodeChangedParam(const std::string& outFile)
 
 // A frame rate of 0 (the range of the FPS param starts at 0): the minimum bitrate tolerance, bitrate / min(fps, 4),
 // was bitrate / 0 = inf, or 0 / 0 = NaN for a bitrate of 0, set as the range of the Bitrate Tolerance param (and
-// converted to int when encoding). It is now bitrate / 4.
+// converted to int when encoding). It is now bitrate / 4 (PR #175).
 int testBitrateToleranceFps0()
 {
     OfxPlugin* p = findPlugin("fr.inria.openfx.WriteFFmpeg");
@@ -1734,7 +1741,9 @@ int testWriteFFmpegAlphaSource(const std::string& outFile, int W, int H, int nFr
     return 0;
 }
 
-// negative: the movie must be the negative of the ramp (view 1 of testWriteFFmpeg()), 1 - t / (nFrames + 1)
+// The base ReadFFmpeg check: read every frame of a movie that testWriteFFmpeg() wrote, through the OFX actions, and
+// compare it with the ramp. negative: the movie must be the negative of the ramp (view 1 of testWriteFFmpeg()),
+// 1 - t / (nFrames + 1)
 int testReadFFmpeg(const std::string& inFile, int W, int H, int nFrames, bool negative = false)
 {
     OfxPlugin* p = findPlugin("fr.inria.openfx.ReadFFmpeg");
@@ -2393,6 +2402,9 @@ int checkPacketDts(const std::string& file)
     return failures;
 }
 
+// Issue #217: libx265 left the dts of the packets of a movie of 1 or 2 frames uninitialized, and WriteFFmpeg wrote
+// them (a garbage dts, a mux error or a broken file); WriteFFmpeg now replaces them (3f79048c, PR #245). Issue #352:
+// it does not log the garbage value as an "invalid dts" warning. Run 20 times each, first, while the heap is fresh.
 int testWriteFFmpegX265FewFrames(const std::string& outFile)
 {
     if (!avcodec_find_encoder_by_name("libx265")) { std::printf("  SKIP: no libx265 encoder\n"); return 0; }
@@ -2644,6 +2656,9 @@ struct ColorRoundTrip {
     int dnxhdProfile = -1; // if >= 0, the DNxHDCodecProfile (written with the Video Range)
 };
 
+// PR #210: WriteFFmpeg tags the movie with the primaries and transfer of the OCIO output colorspace, the Y'CbCr
+// matrix it converted with, and the range; ReadFFmpeg (File Colorspace Auto) reads them back. The rows from #222
+// (PR #422) add the cases that their comments cite.
 int testWriteFFmpegColorRoundTrip(const std::string& outFile, const ColorRoundTrip& c)
 {
     const float color[3] = { 0.8f, 0.3f, 0.1f };
@@ -2802,6 +2817,29 @@ int testWriteFFmpegX265(const std::string& outFile, int W, int H, int prefCoding
     return failures;
 }
 
+// The libx265 cases of #136 (above), in --pixfmt-choice: the pixel format that WriteFFmpeg chooses for libx265, with
+// Alpha unchecked (Bit Depth 10 or 12: never a format with alpha, even with an 8-bit-only libx265) and checked
+// (YUV420: the encode must succeed, even if libx265 lists yuva420p but was built without alpha support: then alpha is
+// dropped, with a warning)
+int testWriteFFmpegX265Formats(const std::string& outFile)
+{
+    const int W = 128, H = 128;
+    int failures = 0;
+    const struct { const char* label; int coding; int depth; } cases[] = {
+        { "YUV422, 10 bit", 1, 1 }, { "YUV422, 12 bit", 1, 2 }, { "YUV420, 10 bit", 0, 1 }, { "YUV444, 10 bit", 2, 1 },
+    };
+    for (const auto& c : cases) {
+        std::printf("==== WriteFFmpeg libx265 %s, no alpha: closest pixel format without alpha (issue #136) ====\n", c.label);
+        failures += testWriteFFmpegX265(outFile + ".i136.mp4", W, H, c.coding, c.depth);
+    }
+    for (int depth = 0; depth < 3; ++depth) {
+        std::printf("==== WriteFFmpeg libx265 YUV420, %d bit, alpha: encodes (issue #136) ====\n", depth == 0 ? 8 : (depth == 1 ? 10 : 12));
+        failures += testWriteFFmpegX265(outFile + ".i136.mp4", W, H, 0, depth, /*alpha=*/true);
+    }
+    std::remove((outFile + ".i136.mp4").c_str());
+    return failures;
+}
+
 // Issue #170: an uncompressed codec, written with the given settings, and read back.
 struct UncompressedCase {
     const char* label;
@@ -2941,7 +2979,7 @@ int testUncompressed(const std::string& outFile, const UncompressedCase& c)
 
 // A Fixed output format whose PAR is 0 (the range of the PAR param starts at 0): the PAR is invalid, and is
 // replaced by 1. Before, the RoD had a width of 0 (the format was multiplied by the PAR), and beginSequenceRender
-// divided by the PAR (0/0 = NaN, converted to int).
+// divided by the PAR (0/0 = NaN, converted to int) (PR #174).
 int testWriterFormatPar0()
 {
     OfxPlugin* p = findPlugin("fr.inria.openfx.WriteFFmpeg");
@@ -3987,7 +4025,7 @@ int testWriteOIIODiskFull(const std::string& outFile)
     int failures = 0;
     if (::getrlimit(RLIMIT_FSIZE, &gNoFileSizeLimit) != 0) { std::printf("  FAIL: getrlimit: %s\n", std::strerror(errno)); return 1; }
     std::atexit(onExitDuringRender);
-    // a Natron-like host (this test runs by itself), for the Parts and Views params of WriteOIIO
+    // a Natron-like host (the last test of its run), for the Parts and Views params of WriteOIIO
     setMultiPlanarHost();
     struct Case {
         const char* label;
@@ -7345,7 +7383,7 @@ int testICCProfile(const std::string& outFile)
     return failures;
 }
 
-// ---- #294, #296: the PFM plug-ins fail on write errors and on invalid headers (options --pfm-write-errors, --pfm-read-errors) ----
+// ---- #294, #296: the PFM plug-ins fail on write errors and on invalid headers (options --writer-disk-full, --pfm-read-errors) ----
 
 // #476: WriteOIIO, a PFM file of more than 64 MiB (4096x1500 RGB float, 73.7 MB). Before OpenImageIO 3.2.1,
 // ImageOutput::write_image() wrote it in chunks of about 64 MiB, and the PFM writer stored each chunk bottom row first on
@@ -11864,7 +11902,7 @@ int testReadFFmpegViewsConcurrent(const std::string& outFile)
 // decode buffer from the first stream. Two VP9 streams of the same size, the first one yuv420p and the second one
 // yuv420p10le (the negative of the first), matched: the render of view 1 decoded 16-bit samples into the 8-bit buffer
 // of the first stream (a heap overflow). The streams must decode to the same output pixel format: the second stream is
-// not a view, and view 1 renders the first stream (an image that is not uniform, so not a black render).
+// not a view, and view 1 renders the first stream (an image that is not uniform, so not a black render) (PR #467).
 int testReadFFmpegViewsPixelFormat(const std::string& outFile)
 {
     const int W = 64, H = 48, N = 3;
@@ -14443,6 +14481,8 @@ main(int argc, char** argv)
             failures += testDNxHRMinSize(outFile);
             std::printf("==== WriteFFmpeg DNxHD: 1080i with the Field Order (issue #332), thin raster 1440x1080 and 960x720 (issue #314), DNxHR 444 Y'CbCr (issue #315) ====\n");
             failures += testDNxHDFieldsAndRasters(outFile);
+            std::printf("==== WriteFFmpeg DNxHR HQX and 444 hints: 10 bit (issue #135) ====\n");
+            failures += testDNxHDProfileHints();
         } else if (mode == "--rawvideo-riff") {
             std::printf("==== WriteFFmpeg rawvideo in AVI and Matroska: the pixel formats of the RIFF table round-trip (issue #344) ====\n");
             failures = testRawvideoRiffFormats(outFile);
@@ -14475,8 +14515,10 @@ main(int argc, char** argv)
             failures = testWriteFFmpegEncodeFailures(outFile);
         } else if (mode == "--encode-failure-disk-full") {
             failures = testWriteFFmpegEncodeFailureDiskFull(outFile);
-        } else if (mode == "--writeoiio-disk-full") {
-            failures = testWriteOIIODiskFull(outFile);
+        } else if (mode == "--writer-disk-full") {
+            // WritePFM first, in the default host: testWriteOIIODiskFull() makes the host multi-planar
+            failures = testWritePFMDiskFull(outFile);
+            failures += testWriteOIIODiskFull(outFile);
         } else if (mode == "--writeoiio-windows-metadata") {
             failures = testWriteOIIOClipToRoDWindows(outFile) + testWriteOIIONegativeFormatOffset(outFile) + testWriteOIIOFormatOffsetWindows(outFile)
                 + testWriteOIIOPixelAspectRatio(outFile) + testWriteOIIOMetadata(outFile) + testWriteOIIOMetadataTimecode(outFile);
@@ -14502,7 +14544,7 @@ main(int argc, char** argv)
         } else if (mode == "--codec-params") {
             failures = testWriteFFmpegCodecParams(outFile);
         } else if (mode == "--pixfmt-choice") {
-            failures = testPixelFormatCoding() + testPixelFormatKeepingBitDepth() + testWriteFFmpegPixelFormatChoice(outFile);
+            failures = testPixelFormatCoding() + testPixelFormatKeepingBitDepth() + testWriteFFmpegPixelFormatChoice(outFile) + testWriteFFmpegX265Formats(outFile);
         } else if (mode == "--selected-encoder") {
             failures = testWriteFFmpegSelectedEncoder(outFile);
         } else if (mode == "--missing-encoder") {
@@ -14519,8 +14561,6 @@ main(int argc, char** argv)
             failures = testWriteFFmpegFormatFromFilename(outFile);
         } else if (mode == "--destroy-closes-file") {
             failures = testReadFFmpegDestroyClosesFile(outFile);
-        } else if (mode == "--pfm-write-errors") {
-            failures = testWritePFMDiskFull(outFile);
         } else if (mode == "--writer-render-scale") {
             failures = testWriterRenderScale(outFile);
         } else if (mode == "--int-ranges") {
@@ -14535,10 +14575,9 @@ main(int argc, char** argv)
             failures = testWriterOverlappingBeginEnd(outFile);
         } else if (mode == "--display-time-offset") {
             failures = testDisplayTimeOffset(outFile);
-        } else if (mode == "--writer-image-overlapping-begins") {
+        } else if (mode == "--writer-sequence-guard") {
             failures = testWriterImageOverlappingBegins(outFile);
-        } else if (mode == "--writer-file-change-during-render") {
-            failures = testWriterFileChangeDuringRender(outFile);
+            failures += testWriterFileChangeDuringRender(outFile);
         } else if (mode == "--writeffmpeg-interactive") {
             failures = testWriteFFmpegInteractive(outFile);
         } else if (mode == "--writer-input-connect") {
@@ -14581,161 +14620,143 @@ main(int argc, char** argv)
     failures += testWriteFFmpeg(outFile, W, H, N);
     std::printf("==== ReadFFmpeg render integration ====\n");
     failures += testReadFFmpeg(outFile, W, H, N);
-    std::printf("==== ReadFFmpeg, frames outside of the movie, with each onMissingFrame option (issue #134) ====\n");
-    failures += testReadFFmpegMissingFrame(outFile, W, H, N, false);
-    std::printf("==== same, RGBA output: Black is transparent black (issue #134) ====\n");
-    failures += testReadFFmpegMissingFrame(outFile, W, H, N, true);
-    std::printf("==== same, RGBA output at render scale 0.5 (decoded into a temporary buffer): Black is transparent black (issue #147) ====\n");
-    failures += testReadFFmpegMissingFrame(outFile, W, H, N, true, false, true);
     {
-        // a frame inside of the movie that can not be decoded is an error, whatever onMissingFrame
-        WriterParams wp;
-        wp.ints = { { "fastStart", 1 } };
-        std::printf("==== ReadFFmpeg, truncated movie: a frame that fails to decode is an error with each onMissingFrame option (issue #134) ====\n");
-        failures += testWriteFFmpeg(outFile + ".i134.mov", W, H, N, wp) || truncateMovie(outFile + ".i134.mov", outFile + ".i134trunc.mov") || testReadFFmpegMissingFrame(outFile + ".i134trunc.mov", W, H, N, true, true);
-    }
-    // issue #339: H.264 and MPEG-2 with B-frames in AVI, which has no PTS, are written and read back
-    for (const char* codec : { "libx264", "mpeg2video" }) {
-        if (!avcodec_find_encoder_by_name(codec)) {
-            std::printf("SKIP: WriteFFmpeg avi, %s: no encoder (issue #339)\n", codec);
-            continue;
-        }
-        WriterParams wp;
-        wp.strings = { { "codecShortName", codec } };
-        wp.ints = { { "bFrames", 3 } };
-        std::printf("==== WriteFFmpeg avi, %s with B-frames, read back by ReadFFmpeg (issue #339) ====\n", codec);
-        const std::string aviFile = outFile + ".i339.avi";
-        failures += testWriteFFmpeg(aviFile, W, H, N, wp) || testReadFFmpeg(aviFile, W, H, N);
-        std::remove(aviFile.c_str());
-    }
-    {
-        // Matroska stores timestamps in milliseconds: at 24 fps, every frame of the movie must be decoded
-        WriterParams wp;
-        wp.doubles = { { "fps", 24. } };
-        std::printf("==== WriteFFmpeg + ReadFFmpeg, Matroska at 24 fps: every frame is decoded ====\n");
-        failures += testWriteFFmpeg(outFile + ".24fps.mkv", W, H, N, wp) || testReadFFmpeg(outFile + ".24fps.mkv", W, H, N);
-    }
-    // issue #247: libaom-av1 gives each packet a duration of one frame in the codec time base, which was written as
-    // is: the last frame lasted one tick of the stream time base (1 ms in Matroska, where ReadFFmpeg then lost it).
-    // The movie must last N frames, and ReadFFmpeg must read all of them.
-    for (const char* ext : { "mkv", "mp4" }) {
-        const AVCodec* c = avcodec_find_encoder_by_name("libaom-av1");
-        if (!c || !muxerTakesEncoder(ext, c)) {
-            std::printf("SKIP: WriteFFmpeg + ReadFFmpeg, libaom-av1 in %s at 24 fps: no encoder or not in this container (issue #247)\n", ext);
-            continue;
-        }
-        const double fps = 24.;
-        WriterParams wp;
-        wp.doubles = { { "fps", fps } };
-        wp.strings = { { "codecShortName", "libaom-av1" } };
-        std::printf("==== WriteFFmpeg + ReadFFmpeg, libaom-av1 in %s at 24 fps: the movie lasts %d frames, and every frame is decoded (issue #247) ====\n", ext, N);
-        const std::string file = outFile + ".i247." + ext;
-        if (testWriteFFmpeg(file, W, H, N, wp)) {
-            ++failures;
-        } else {
-            const double duration = videoStreamDuration(file);
-            const double expected = N / fps;
-            if (std::fabs(duration - expected) > 0.5 / fps) {
-                std::printf("  FAIL: the movie lasts %g s, expected %g s\n", duration, expected);
-                ++failures;
-            } else {
-                std::printf("  PASS (the movie lasts %g s)\n", duration);
-            }
-            failures += testReadFFmpeg(file, W, H, N);
-        }
-        std::remove(file.c_str());
-    }
-    {
-        // #116: a movie has a single view, view 0, whatever the order in which the host renders the views
-        WriterParams wp;
-        wp.views = { 1, 0 };
-        std::printf("==== WriteFFmpeg, views rendered in reverse order: view 0 is encoded (issue #116) ====\n");
-        failures += testWriteFFmpeg(outFile + ".i116.mov", W, H, N, wp) || testReadFFmpeg(outFile + ".i116.mov", W, H, N);
-        wp.views = { 0, 1 };
-        std::printf("==== WriteFFmpeg, views rendered in order: view 0 is encoded (issue #116) ====\n");
-        failures += testWriteFFmpeg(outFile + ".i116.mov", W, H, N, wp) || testReadFFmpeg(outFile + ".i116.mov", W, H, N);
-        // #129: the movie holds the view that beginSequenceRender names, whatever the order of the renders
-        for (const std::vector<int>& views : { std::vector<int> { 0, 1 }, std::vector<int> { 1, 0 } }) {
-            wp.views = views;
-            wp.sequenceView = 1;
-            std::printf("==== WriteFFmpeg, beginSequenceRender for view 1, views %d then %d rendered: view 1 is encoded (issue #129) ====\n", views[0], views[1]);
-            failures += testWriteFFmpeg(outFile + ".i129.mov", W, H, N, wp) || testReadFFmpeg(outFile + ".i129.mov", W, H, N, /*negative=*/true);
-            wp.sequenceView = -1;
-            std::printf("==== WriteFFmpeg, beginSequenceRender without a view (OFX 1.4), views %d then %d rendered: view 0 is encoded (issue #129) ====\n", views[0], views[1]);
-            failures += testWriteFFmpeg(outFile + ".i129.mov", W, H, N, wp) || testReadFFmpeg(outFile + ".i129.mov", W, H, N);
-        }
-        // #129: a host that renders only view 1 of a stereo project
-        wp.views = { 1 };
-        wp.sequenceView = 1;
-        std::printf("==== WriteFFmpeg, beginSequenceRender for view 1, only view 1 rendered: view 1 is encoded (issue #129) ====\n");
-        failures += testWriteFFmpeg(outFile + ".i129.mov", W, H, N, wp) || testReadFFmpeg(outFile + ".i129.mov", W, H, N, /*negative=*/true);
-        // #129: a beginSequenceRender that fails (here an interactive one, for view 0) does not change the view of
-        // the active sequence render
-        wp.views = { 0, 1 };
-        wp.interactiveBeginView = 0;
-        std::printf("==== WriteFFmpeg, beginSequenceRender for view 1, then an interactive one for view 0: view 1 is encoded (issue #129) ====\n");
-        failures += testWriteFFmpeg(outFile + ".i129.mov", W, H, N, wp) || testReadFFmpeg(outFile + ".i129.mov", W, H, N, /*negative=*/true);
-        // #129: a host that renders only a view other than the one of beginSequenceRender: nothing is encoded, and
-        // endSequenceRender must fail instead of leaving a movie without a video stream
-        wp.views = { 1 };
-        wp.sequenceView = 0;
-        wp.interactiveBeginView = -1;
-        wp.endErrorText = "No frame was written to the file";
-        std::printf("==== WriteFFmpeg, beginSequenceRender for view 0, only view 1 rendered: endSequenceRender fails (issue #129) ====\n");
-        failures += testWriteFFmpeg(outFile + ".i129.mov", W, H, N, wp);
-        // #129: no error when nothing was rendered (e.g. the render was cancelled before its first frame), or when
-        // the renders were aborted
-        // (WriteFFmpeg then keeps no movie, which would be incomplete)
-        wp.endErrorText.clear();
-        wp.views = {};
-        wp.expectNoMovie = true;
-        std::printf("==== WriteFFmpeg, nothing rendered between beginSequenceRender and endSequenceRender: no error (issue #129) ====\n");
-        failures += testWriteFFmpeg(outFile + ".i129.mov", W, H, N, wp);
-        wp.views = { 0 };
-        wp.abortRenders = true;
-        std::printf("==== WriteFFmpeg, every render aborted: no error (issue #129) ====\n");
-        failures += testWriteFFmpeg(outFile + ".i129.mov", W, H, N, wp);
-        std::remove((outFile + ".i129.mov").c_str());
-    }
-    std::printf("==== WriteFFmpeg mov, start timecode (issue #78) ====\n");
-    failures += testStartTimecode(outFile + ".i78.mov", "1:02:03:04", 0., "01:02:03:04");
-    std::printf("==== WriteFFmpeg mp4, start timecode (issue #78) ====\n");
-    failures += testStartTimecode(outFile + ".i78.mp4", " 10:00:00:00 ", 0., "10:00:00:00");
-    std::printf("==== WriteFFmpeg, invalid start timecode: error, nothing written (issue #78) ====\n");
-    failures += testStartTimecode(outFile + ".i78.mov", "01:02:03:99", 0., nullptr);
-    failures += testStartTimecode(outFile + ".i78.mov", "01:02:03", 0., nullptr);
-    std::printf("==== WriteFFmpeg mov, drop-frame start timecode at 29.97 fps (issue #78) ====\n");
-    failures += testStartTimecode(outFile + ".i78.mov", "01:00:00;02", 29.97, "01:00:00;02");
-    std::printf("==== WriteFFmpeg, invalid drop-frame start timecodes: error, nothing written (issue #78) ====\n");
-    failures += testStartTimecode(outFile + ".i78.mov", "01:01:00;00", 29.97, nullptr); // dropped frame number
-    failures += testStartTimecode(outFile + ".i78.mov", "01:00:00;02", 25., nullptr); // not at 29.97 fps
-    {
-        // start timecode validation at various frame rates: valid ones are written and read back
-        const struct { const char* tc; double fps; const char* expected; } cases[] = {
-            { "01:00:00;00", 30., nullptr },         // drop-frame needs 30000/1001, not 30/1
-            { "01:00:00;04", 60., nullptr },         // nor 60/1
-            { "01:01:00;01", 29.97, nullptr },       // frames 0-1 are skipped at minute 1
-            { "01:10:00;00", 29.97, "01:10:00;00" }, // but not at minute 10
-            { "01:01:00;03", 59.94, nullptr },       // frames 0-3 are skipped at 59.94 fps
-            { "01:01:00;04", 59.94, "01:01:00;04" },
-            { "01:00:00:24", 23.976, nullptr },      // frames 0-23 at 23.976 fps
-            { "01:00:00:23", 23.976, "01:00:00:23" },
-            { "01:00:00:00", 300., nullptr },        // mov can not write a timecode above 255 fps
-            { "+1:02:03:04", 24., nullptr },         // digits only
-            { "1: 2: 3: 4", 24., nullptr },
-            { "01:02:03:04x", 24., nullptr },
-            { "99999999999:00:00:00", 24., nullptr },
-            { "100:00:00:00", 24., nullptr },
-            { "24:00:00:00", 24., nullptr },
+        // issue #134: frames outside of the movie, with each onMissingFrame option, and a frame inside of it that
+        // can not be decoded, which is an error whatever onMissingFrame; issue #147: at render scale 0.5, ReadFFmpeg
+        // decodes into a temporary buffer
+        const struct {
+            const char* title;
+            bool rgba;
+            bool truncated; // read a truncated copy of a movie written with fastStart
+            bool halfScale;
+        } cases[] = {
+            { "ReadFFmpeg, frames outside of the movie, with each onMissingFrame option (issue #134)", false, false, false },
+            { "same, RGBA output: Black is transparent black (issue #134)", true, false, false },
+            { "same, RGBA output at render scale 0.5 (decoded into a temporary buffer): Black is transparent black (issue #147)", true, false, true },
+            { "ReadFFmpeg, truncated movie: a frame that fails to decode is an error with each onMissingFrame option (issue #134)", true, true, false },
         };
         for (const auto& c : cases) {
-            std::printf("==== WriteFFmpeg mov, start timecode \"%s\" at %g fps: %s (issue #78) ====\n", c.tc, c.fps, c.expected ? "valid" : "invalid");
-            failures += testStartTimecode(outFile + ".i78.mov", c.tc, c.fps, c.expected);
+            std::printf("==== %s ====\n", c.title);
+            if (!c.truncated) {
+                failures += testReadFFmpegMissingFrame(outFile, W, H, N, c.rgba, false, c.halfScale);
+                continue;
+            }
+            WriterParams wp;
+            wp.ints = { { "fastStart", 1 } };
+            failures += testWriteFFmpeg(outFile + ".i134.mov", W, H, N, wp) || truncateMovie(outFile + ".i134.mov", outFile + ".i134trunc.mov") || testReadFFmpegMissingFrame(outFile + ".i134trunc.mov", W, H, N, c.rgba, true, c.halfScale);
         }
     }
     {
-        // issue #110: the 255 fps limit only applies when a tmcd track is written (mov and mp4 by
-        // default, or write_tmcd=1 in the Format Options)
+        // container round trips: WriteFFmpeg writes the movie, ReadFFmpeg reads every frame back.
+        // - issue #339: H.264 and MPEG-2 with B-frames in AVI, which has no PTS;
+        // - PR #138: Matroska stores timestamps in milliseconds, and at 24 fps every frame must still be decoded;
+        // - issue #247: libaom-av1 gives each packet a duration of one frame in the codec time base, which was written
+        //   as is: the last frame lasted one tick of the stream time base (1 ms in Matroska, where ReadFFmpeg then
+        //   lost it). The movie must last N frames.
+        const struct {
+            const char* codec; // nullptr: the default codec
+            const char* ext;
+            double fps;        // 0: the default
+            int bFrames;       // 0: the default
+            bool checkDuration;
+            bool probeMuxer;    // skip if the container does not take the encoder (the AVI rows must fail instead)
+            const char* suffix; // of the output file
+            const char* title;
+        } cases[] = {
+            { "libx264", "avi", 0., 3, false, false, ".i339.avi", "WriteFFmpeg avi, libx264 with B-frames, read back by ReadFFmpeg (issue #339)" },
+            { "mpeg2video", "avi", 0., 3, false, false, ".i339.avi", "WriteFFmpeg avi, mpeg2video with B-frames, read back by ReadFFmpeg (issue #339)" },
+            { nullptr, "mkv", 24., 0, false, false, ".24fps.mkv", "WriteFFmpeg + ReadFFmpeg, Matroska at 24 fps: every frame is decoded (PR #138)" },
+            { "libaom-av1", "mkv", 24., 0, true, true, ".i247.mkv", "WriteFFmpeg + ReadFFmpeg, libaom-av1 in mkv at 24 fps: the movie lasts all of its frames, and every frame is decoded (issue #247)" },
+            { "libaom-av1", "mp4", 24., 0, true, true, ".i247.mp4", "WriteFFmpeg + ReadFFmpeg, libaom-av1 in mp4 at 24 fps: the movie lasts all of its frames, and every frame is decoded (issue #247)" },
+        };
+        for (const auto& c : cases) {
+            if (c.codec) {
+                const AVCodec* enc = avcodec_find_encoder_by_name(c.codec);
+                if (!enc) {
+                    std::printf("SKIP: %s: no %s encoder\n", c.title, c.codec);
+                    continue;
+                }
+                if (c.probeMuxer && !muxerTakesEncoder(c.ext, enc)) {
+                    std::printf("SKIP: %s: %s does not take %s\n", c.title, c.ext, c.codec);
+                    continue;
+                }
+            }
+            WriterParams wp;
+            if (c.codec) wp.strings = { { "codecShortName", c.codec } };
+            if (c.fps > 0.) wp.doubles = { { "fps", c.fps } };
+            if (c.bFrames) wp.ints = { { "bFrames", c.bFrames } };
+            std::printf("==== %s ====\n", c.title);
+            const std::string file = outFile + c.suffix;
+            if (testWriteFFmpeg(file, W, H, N, wp)) {
+                ++failures;
+                std::remove(file.c_str());
+                continue;
+            }
+            if (c.checkDuration) {
+                const double duration = videoStreamDuration(file);
+                const double expected = N / c.fps;
+                if (std::fabs(duration - expected) > 0.5 / c.fps) {
+                    std::printf("  FAIL: the movie lasts %g s, expected %g s\n", duration, expected);
+                    ++failures;
+                } else {
+                    std::printf("  PASS (the movie lasts %g s)\n", duration);
+                }
+            }
+            failures += testReadFFmpeg(file, W, H, N);
+            std::remove(file.c_str());
+        }
+    }
+    {
+        // the view that a movie holds (WriteFFmpeg writes a single view):
+        // - issue #116: view 0, whatever the order in which the host renders the views;
+        // - issue #129: the view that beginSequenceRender names, whatever the order of the renders, or view 0 without
+        //   a view (OFX 1.4). A beginSequenceRender that fails (here an interactive one) does not change the view of
+        //   the active sequence render. If only another view is rendered, nothing is encoded and endSequenceRender
+        //   must fail instead of leaving a movie without a video stream. No error when nothing was rendered (e.g. the
+        //   render was cancelled before its first frame) or when the renders were aborted: WriteFFmpeg then keeps no
+        //   movie, which would be incomplete.
+        const struct {
+            std::vector<int> views; // rendered for each frame, in this order
+            int sequenceView;       // in beginSequenceRender; -1: none
+            int interactiveBeginView;
+            const char* endErrorText; // nullptr: endSequenceRender succeeds
+            bool expectNoMovie;
+            bool abortRenders;
+            int readView; // the view that ReadFFmpeg must read back; -1: nothing is read back
+            const char* file;
+            const char* title;
+        } cases[] = {
+            { { 1, 0 }, 0, -1, nullptr, false, false, 0, ".i116.mov", "WriteFFmpeg, views rendered in reverse order: view 0 is encoded (issue #116)" },
+            { { 0, 1 }, 0, -1, nullptr, false, false, 0, ".i116.mov", "WriteFFmpeg, views rendered in order: view 0 is encoded (issue #116)" },
+            { { 0, 1 }, 1, -1, nullptr, false, false, 1, ".i129.mov", "WriteFFmpeg, beginSequenceRender for view 1, views 0 then 1 rendered: view 1 is encoded (issue #129)" },
+            { { 0, 1 }, -1, -1, nullptr, false, false, 0, ".i129.mov", "WriteFFmpeg, beginSequenceRender without a view (OFX 1.4), views 0 then 1 rendered: view 0 is encoded (issue #129)" },
+            { { 1, 0 }, 1, -1, nullptr, false, false, 1, ".i129.mov", "WriteFFmpeg, beginSequenceRender for view 1, views 1 then 0 rendered: view 1 is encoded (issue #129)" },
+            { { 1, 0 }, -1, -1, nullptr, false, false, 0, ".i129.mov", "WriteFFmpeg, beginSequenceRender without a view (OFX 1.4), views 1 then 0 rendered: view 0 is encoded (issue #129)" },
+            { { 1 }, 1, -1, nullptr, false, false, 1, ".i129.mov", "WriteFFmpeg, beginSequenceRender for view 1, only view 1 rendered: view 1 is encoded (issue #129)" },
+            { { 0, 1 }, 1, 0, nullptr, false, false, 1, ".i129.mov", "WriteFFmpeg, beginSequenceRender for view 1, then an interactive one for view 0: view 1 is encoded (issue #129)" },
+            { { 1 }, 0, -1, "No frame was written to the file", false, false, -1, ".i129.mov", "WriteFFmpeg, beginSequenceRender for view 0, only view 1 rendered: endSequenceRender fails (issue #129)" },
+            { {}, 0, -1, nullptr, true, false, -1, ".i129.mov", "WriteFFmpeg, nothing rendered between beginSequenceRender and endSequenceRender: no error (issue #129)" },
+            { { 0 }, 0, -1, nullptr, true, true, -1, ".i129.mov", "WriteFFmpeg, every render aborted: no error (issue #129)" },
+        };
+        for (const auto& c : cases) {
+            WriterParams wp;
+            wp.views = c.views;
+            wp.sequenceView = c.sequenceView;
+            wp.interactiveBeginView = c.interactiveBeginView;
+            if (c.endErrorText) wp.endErrorText = c.endErrorText;
+            wp.expectNoMovie = c.expectNoMovie;
+            wp.abortRenders = c.abortRenders;
+            std::printf("==== %s ====\n", c.title);
+            const std::string file = outFile + c.file;
+            failures += testWriteFFmpeg(file, W, H, N, wp) || ((c.readView >= 0) && testReadFFmpeg(file, W, H, N, /*negative=*/c.readView == 1));
+        }
+        std::remove((outFile + ".i129.mov").c_str());
+    }
+    {
+        // the Start Timecode param: issue #78 (validation, and the timecode read back), issue #110 (the 255 fps limit
+        // only applies when a tmcd track is written: mov and mp4 by default, or write_tmcd=1 in the Format Options;
+        // drop-frame at 119.88 fps (SMPTE ST 12-3), and 47.952 and 95.904 fps, are written at x/1001 fps, and
+        // libavutil writes the frame number with 3 digits above 100 fps)
         WriterParams mpeg4, mp4, noTmcd, gp3, gp3Tmcd;
         mpeg4.strings = { { "codecShortName", "mpeg4" } };
         mp4 = mpeg4;
@@ -14746,59 +14767,93 @@ main(int argc, char** argv)
         gp3.choicesAfterCreate = { { "format", "[3gp]" } };
         gp3Tmcd = gp3;
         gp3Tmcd.strings.push_back({ "formatOptions", "write_tmcd=1" });
-        std::printf("==== WriteFFmpeg mov, start timecode at 300 fps with write_tmcd=0: no tmcd track, valid (issue #110) ====\n");
-        failures += testStartTimecode(outFile + ".i78.mov", "01:00:00:00", 300., "(none)", noTmcd);
-        std::printf("==== WriteFFmpeg 3gp, start timecode at 300 fps: no tmcd track, valid (issue #110) ====\n");
-        failures += testStartTimecode(outFile + ".i110.3gp", "01:00:00:00", 300., "(none)", gp3);
-        std::printf("==== WriteFFmpeg 3gp, start timecode at 300 fps with write_tmcd=1: invalid (issue #110) ====\n");
-        failures += testStartTimecode(outFile + ".i110.3gp", "01:00:00:00", 300., nullptr, gp3Tmcd);
-        std::printf("==== WriteFFmpeg mp4, start timecode at 300 fps: invalid (issue #110) ====\n");
-        failures += testStartTimecode(outFile + ".i78.mp4", "01:00:00:00", 300., nullptr, mp4);
-        std::printf("==== WriteFFmpeg 3gp, start timecode at 24 fps with write_tmcd=1: tmcd track (issue #110) ====\n");
-        failures += testStartTimecode(outFile + ".i110.3gp", "01:02:03:04", 24., "01:02:03:04", gp3Tmcd);
-        std::remove((outFile + ".i110.3gp").c_str());
-    }
-    {
-        // issue #110: drop-frame at 119.88 fps (SMPTE ST 12-3), 47.952 and 95.904 fps are written at x/1001 fps
-        // (libavutil writes the frame number with 3 digits above 100 fps)
-        const struct { const char* tc; double fps; const char* expected; int num; } cases[] = {
-            { "01:00:00:00", 47.952, "01:00:00:00", 48000 },
-            { "01:00:00:00", 95.904, "01:00:00:00", 96000 },
-            { "01:01:00;08", 119.88011988011988, "01:01:00;008", 120000 }, // frames 0-7 are skipped at 119.88 fps
-            { "01:00:00;00", 119.88, "01:00:00;000", 120000 }, // the last one: the file is kept, e.g. for ffprobe
+        const struct {
+            const char* what;   // the container, and the params that base sets
+            const char* suffix; // of the output file
+            const char* tc;
+            double fps;           // 0: the default
+            const char* expected; // the timecode read back ("(none)": no tmcd track); nullptr: invalid, nothing written
+            const WriterParams* base; // nullptr: the default codec (ProRes)
+            int issue;
+            int rateNum;    // if not 0: the video and the tmcd track are at rateNum/1001 fps
+            double rateTol; // the relative tolerance on the video frame rate (checkFrameRate)
+            int nFrames;    // if not 0: the number of frames that FFmpeg decodes
+        } cases[] = {
+            // what, suffix, tc, fps, expected, base, issue, then rateNum, rateTol, nFrames (0: not checked)
+            { "mov", ".i78.mov", "1:02:03:04", 0., "01:02:03:04", nullptr, 78, 0, 0., 0 },
+            { "mp4", ".i78.mp4", " 10:00:00:00 ", 0., "10:00:00:00", nullptr, 78, 0, 0., 0 },
+            { "mov", ".i78.mov", "01:02:03:99", 0., nullptr, nullptr, 78, 0, 0., 0 },
+            { "mov", ".i78.mov", "01:02:03", 0., nullptr, nullptr, 78, 0, 0., 0 },
+            { "mov", ".i78.mov", "", 0., "(none)", nullptr, 78, 0, 0., 0 }, // no timecode track
+            { "mov", ".i78.mov", "01:00:00;02", 29.97, "01:00:00;02", nullptr, 78, 0, 0., 0 }, // drop-frame
+            { "mov", ".i78.mov", "01:01:00;00", 29.97, nullptr, nullptr, 78, 0, 0., 0 }, // dropped frame number
+            { "mov", ".i78.mov", "01:00:00;02", 25., nullptr, nullptr, 78, 0, 0., 0 }, // drop-frame, not at 29.97 fps
+            { "mov", ".i78.mov", "01:00:00;00", 30., nullptr, nullptr, 78, 0, 0., 0 }, // drop-frame needs 30000/1001, not 30/1
+            { "mov", ".i78.mov", "01:00:00;04", 60., nullptr, nullptr, 78, 0, 0., 0 }, // nor 60/1
+            { "mov", ".i78.mov", "01:01:00;01", 29.97, nullptr, nullptr, 78, 0, 0., 0 }, // frames 0-1 are skipped at minute 1
+            { "mov", ".i78.mov", "01:10:00;00", 29.97, "01:10:00;00", nullptr, 78, 0, 0., 0 }, // but not at minute 10
+            { "mov", ".i78.mov", "01:01:00;03", 59.94, nullptr, nullptr, 78, 0, 0., 0 }, // frames 0-3 are skipped at 59.94 fps
+            { "mov", ".i78.mov", "01:01:00;04", 59.94, "01:01:00;04", nullptr, 78, 0, 0., 0 },
+            { "mov", ".i78.mov", "01:00:00:24", 23.976, nullptr, nullptr, 78, 0, 0., 0 }, // frames 0-23 at 23.976 fps
+            { "mov", ".i78.mov", "01:00:00:23", 23.976, "01:00:00:23", nullptr, 78, 0, 0., 0 },
+            { "mov", ".i78.mov", "01:00:00:00", 300., nullptr, nullptr, 78, 0, 0., 0 }, // above 255 fps, with a tmcd track
+            { "mov", ".i78.mov", "+1:02:03:04", 24., nullptr, nullptr, 78, 0, 0., 0 }, // digits only
+            { "mov", ".i78.mov", "1: 2: 3: 4", 24., nullptr, nullptr, 78, 0, 0., 0 },
+            { "mov", ".i78.mov", "01:02:03:04x", 24., nullptr, nullptr, 78, 0, 0., 0 },
+            { "mov", ".i78.mov", "99999999999:00:00:00", 24., nullptr, nullptr, 78, 0, 0., 0 },
+            { "mov", ".i78.mov", "100:00:00:00", 24., nullptr, nullptr, 78, 0, 0., 0 },
+            { "mov", ".i78.mov", "24:00:00:00", 24., nullptr, nullptr, 78, 0, 0., 0 },
+            { "mov (MPEG-4 part 2), write_tmcd=0", ".i78.mov", "01:00:00:00", 300., "(none)", &noTmcd, 110, 0, 0., 0 },
+            { "3gp (MPEG-4 part 2)", ".i110.3gp", "01:00:00:00", 300., "(none)", &gp3, 110, 0, 0., 0 }, // no tmcd track
+            { "3gp (MPEG-4 part 2), write_tmcd=1", ".i110.3gp", "01:00:00:00", 300., nullptr, &gp3Tmcd, 110, 0, 0., 0 },
+            { "mp4 (MPEG-4 part 2)", ".i78.mp4", "01:00:00:00", 300., nullptr, &mp4, 110, 0, 0., 0 },
+            { "3gp (MPEG-4 part 2), write_tmcd=1", ".i110.3gp", "01:02:03:04", 24., "01:02:03:04", &gp3Tmcd, 110, 0, 0., 0 },
+            // the default codec (ProRes): MPEG-4 part 2 can not have a time base denominator above 65535
+            { "mov", ".i110.mov", "01:00:00:00", 47.952, "01:00:00:00", nullptr, 110, 48000, 0., 0 },
+            { "mov", ".i110.mov", "01:00:00:00", 95.904, "01:00:00:00", nullptr, 110, 96000, 0., 0 },
+            { "mov", ".i110.mov", "01:01:00;08", 119.88011988011988, "01:01:00;008", nullptr, 110, 120000, 0., 0 }, // frames 0-7 are skipped
+            // the last one at this name: the file is kept, e.g. for ffprobe
+            { "mov", ".i110.mov", "01:00:00;00", 119.88, "01:00:00;000", nullptr, 110, 120000, 0., 0 },
+            // MPEG-4 part 2 can not have a time base denominator above 65535: the frame rate of the video is
+            // reduced, as the ffmpeg CLI does (40999/342 for 120000/1001), drop-frame is still valid, and the
+            // tmcd track is at 120000/1001 with FFmpeg >= 9.1 (also non-drop-frame: with the reduced rate as the
+            // stream's avg_frame_rate, FFmpeg 9.1 would write it at 120/1), or at 40999/342 with the releases that copy
+            // the video track's timescale (the earlier ones, and 8.0.4, 8.1.4 and 9.0.3, since 40999 is at most 100000)
+            { "mov (MPEG-4 part 2)", ".i110.mp4v.mov", "01:00:00;00", 119.88, "01:00:00;000", &mpeg4, 110, 120000, 1e-6, 3 },
+            { "mov (MPEG-4 part 2)", ".i110.mp4v.mov", "01:00:00:00", 119.88, "01:00:00:000", &mpeg4, 110, 120000, 1e-6, 3 },
+            { "mov", ".i78.mov", "01:01:00;07", 119.88, nullptr, nullptr, 110, 0, 0., 0 }, // dropped frame number
         };
         for (const auto& c : cases) {
-            std::printf("==== WriteFFmpeg mov, start timecode \"%s\" at %.17g fps: %d/1001 fps (issue #110) ====\n", c.tc, c.fps, c.num);
-            // the default codec (ProRes): MPEG-4 part 2 can not have a time base denominator above 65535
-            const int f = testStartTimecode(outFile + ".i110.mov", c.tc, c.fps, c.expected);
+            char rate[64], result[64];
+            if (c.fps > 0.) {
+                // %g, or %.17g where %g would round the rate (119.88011988011988 is 120000/1001, not 119.88)
+                std::snprintf(rate, sizeof(rate), "%g", c.fps);
+                if (std::strtod(rate, nullptr) != c.fps) std::snprintf(rate, sizeof(rate), "%.17g", c.fps);
+                std::strncat(rate, " fps", sizeof(rate) - std::strlen(rate) - 1);
+            } else {
+                std::snprintf(rate, sizeof(rate), "the default frame rate");
+            }
+            if (!c.expected) {
+                std::snprintf(result, sizeof(result), "invalid, nothing written");
+            } else if (c.rateNum) {
+                std::snprintf(result, sizeof(result), "valid, %d/1001 fps", c.rateNum);
+            } else {
+                std::snprintf(result, sizeof(result), "%s", std::strcmp(c.expected, "(none)") ? "valid" : "valid, no tmcd track");
+            }
+            std::printf("==== WriteFFmpeg %s, start timecode \"%s\" at %s: %s (issue #%d) ====\n", c.what, c.tc, rate, result, c.issue);
+            const std::string file = outFile + c.suffix;
+            const int f = testStartTimecode(file, c.tc, c.fps, c.expected, c.base ? *c.base : WriterParams());
             failures += f;
-            if (!f) failures += checkFrameRate(outFile + ".i110.mov", c.num, 1001);
-        }
-        // MPEG-4 part 2 can not have a time base denominator above 65535: the frame rate of the video is
-        // reduced, as the ffmpeg CLI does (40999/342 for 120000/1001), drop-frame is still valid, and the
-        // tmcd track is at 120000/1001 with FFmpeg >= 9.1 (also non-drop-frame: with the reduced rate as the
-        // stream's avg_frame_rate, FFmpeg 9.1 would write it at 120/1), or at 40999/342 with the releases that copy
-        // the video track's timescale (the earlier ones, and 8.0.4, 8.1.4 and 9.0.3, since 40999 is at most 100000)
-        const struct { const char* tc; const char* expected; } mp4vCases[] = {
-            { "01:00:00;00", "01:00:00;000" },
-            { "01:00:00:00", "01:00:00:000" },
-        };
-        for (const auto& c : mp4vCases) {
-            std::printf("==== WriteFFmpeg mov, MPEG-4 part 2 at 119.88 fps, start timecode \"%s\": close to 120000/1001 fps (issue #110) ====\n", c.tc);
-            WriterParams wp;
-            wp.strings = { { "codecShortName", "mpeg4" } };
-            const int f = testStartTimecode(outFile + ".i110.mp4v.mov", c.tc, 119.88, c.expected, wp);
-            failures += f;
-            if (!f) failures += checkFrameRate(outFile + ".i110.mp4v.mov", 120000, 1001, 1e-6);
-            int n = 0, nI = 0;
-            if (!f) {
-                failures += probeVideoFrames(outFile + ".i110.mp4v.mov", &n, &nI);
+            if (f) continue;
+            if (c.rateNum) failures += checkFrameRate(file, c.rateNum, 1001, c.rateTol);
+            if (c.nFrames) {
+                int n = 0, nI = 0;
+                failures += probeVideoFrames(file, &n, &nI);
                 std::printf("  decoded %d frames\n", n);
-                if (n != 3) { std::printf("  FAIL: expected 3 frames\n"); ++failures; }
+                if (n != c.nFrames) { std::printf("  FAIL: expected %d frames\n", c.nFrames); ++failures; }
             }
         }
-        std::printf("==== WriteFFmpeg mov, \"01:01:00;07\" at 119.88 fps: dropped frame number, invalid (issue #110) ====\n");
-        failures += testStartTimecode(outFile + ".i78.mov", "01:01:00;07", 119.88, nullptr);
+        std::remove((outFile + ".i110.3gp").c_str());
     }
     std::printf("==== WriteFFmpeg, invalid start timecode reported when edited (issue #78) ====\n");
     failures += testStartTimecodeChangedParam(outFile + ".i78.mov");
@@ -14807,55 +14862,80 @@ main(int argc, char** argv)
     failures += testStartTimecodeDefaultFormat(outFile + ".i78.mov", /*expectError=*/true);
     std::printf("==== WriteFFmpeg, the persistent message shows all the errors in the settings (issue #110) ====\n");
     failures += testSettingsErrorsChangedParam(outFile + ".i78.mov");
-    std::printf("==== WriteFFmpeg, empty start timecode: no timecode track (issue #78) ====\n");
-    failures += testStartTimecode(outFile + ".i78.mov", "", 0., "(none)");
-    std::printf("==== WriteOIIO JPEG, input image outside of the render window (issue #79) ====\n");
-    failures += testWriteOIIONoInputImage(outFile + ".i79.jpg", 72, 128, /*channelCheckboxes=*/true);
-    std::printf("==== same, with hidden R/G/B/A checkboxes ====\n");
-    failures += testWriteOIIONoInputImage(outFile + ".i79.jpg", 72, 128, /*channelCheckboxes=*/false);
-    std::printf("==== WriteOIIO PNG, input image bounds outside of the render window (issue #79) ====\n");
-    failures += testWriteOIIODisjointInputImage(outFile + ".i79.png", 72, 128);
-    std::printf("==== same, render aborted (no output image): nothing written ====\n");
-    failures += testWriteOIIODisjointInputImage(outFile + ".i79.png", 72, 128, /*aborted=*/true);
-    std::printf("==== same, no output image: the render fails, nothing written ====\n");
-    failures += testWriteOIIODisjointInputImage(outFile + ".i79.png", 72, 128, /*aborted=*/false, /*outputMissing=*/true);
-    for (const SourceBounds sb : { SourceBounds::eOverlapping, SourceBounds::eRenderWindow }) {
-        const char* where = (sb == SourceBounds::eOverlapping) ? "overlapping" : "the size of";
-        std::printf("==== WriteOIIO PNG, input image %s the render window, render aborted (no output image): no error, nothing written (issue #742) ====\n", where);
-        failures += testWriteOIIODisjointInputImage(outFile + ".i79.png", 72, 128, /*aborted=*/true, /*outputMissing=*/false, sb);
-        std::printf("==== WriteOIIO PNG, input image %s the render window, no output image: the render fails, nothing written ====\n", where);
-        failures += testWriteOIIODisjointInputImage(outFile + ".i79.png", 72, 128, /*aborted=*/false, /*outputMissing=*/true, sb);
+    {
+        // issue #79: GenericWriterPlugin::render with no input image (black of the render window, whatever the
+        // R/G/B/A checkboxes; per the spec, also when its RoD overlaps), or with an input image whose bounds are
+        // outside of, overlap or fill the render window; with the output clip connected, missing (the render fails),
+        // or a render aborted by the host (nothing is written; for the overlapping and full images: issue #742)
+        // no input image (WriteOIIO JPEG)
+        const struct {
+            const char* title;
+            bool channelCheckboxes;
+            bool overlappingRoD;
+            bool outputConnected;
+            bool aborted;
+        } noInput[] = {
+            // title,                                                                checkboxes, overlap, output, aborted
+            { "WriteOIIO JPEG, input image outside of the render window (issue #79)", true, false, false, false },
+            { "same, with hidden R/G/B/A checkboxes", false, false, false, false },
+            { "WriteOIIO, no input image, output clip connected (#79)", true, false, true, false },
+            { "WriteOIIO, no input image although its RoD overlaps: black, per the spec", true, true, false, false },
+            { "WriteOIIO, no input image, render aborted: nothing written", true, false, false, true },
+        };
+        for (const auto& c : noInput) {
+            std::printf("==== %s ====\n", c.title);
+            failures += testWriteOIIONoInputImage(outFile + ".i79.jpg", 72, 128, c.channelCheckboxes, c.overlappingRoD, c.outputConnected, c.aborted);
+        }
+        // an input image outside of, overlapping or the size of the render window (WriteOIIO PNG)
+        const struct {
+            const char* title;
+            bool aborted;
+            bool outputMissing;
+            SourceBounds bounds;
+        } disjoint[] = {
+            // title,                                                                aborted, output missing, bounds
+            { "WriteOIIO PNG, input image bounds outside of the render window (issue #79)", false, false, SourceBounds::eDisjoint },
+            { "same, render aborted (no output image): nothing written", true, false, SourceBounds::eDisjoint },
+            { "same, no output image: the render fails, nothing written", false, true, SourceBounds::eDisjoint },
+            { "WriteOIIO PNG, input image overlapping the render window, render aborted (no output image): no error, nothing written (issue #742)", true, false, SourceBounds::eOverlapping },
+            { "WriteOIIO PNG, input image overlapping the render window, no output image: the render fails, nothing written", false, true, SourceBounds::eOverlapping },
+            { "WriteOIIO PNG, input image the size of the render window, render aborted (no output image): no error, nothing written (issue #742)", true, false, SourceBounds::eRenderWindow },
+            { "WriteOIIO PNG, input image the size of the render window, no output image: the render fails, nothing written", false, true, SourceBounds::eRenderWindow },
+        };
+        for (const auto& c : disjoint) {
+            std::printf("==== %s ====\n", c.title);
+            failures += testWriteOIIODisjointInputImage(outFile + ".i79.png", 72, 128, c.aborted, c.outputMissing, c.bounds);
+        }
     }
-    std::printf("==== WriteOIIO, no input image, output clip connected (#79) ====\n");
-    failures += testWriteOIIONoInputImage(outFile + ".i79.jpg", 72, 128, /*channelCheckboxes=*/true, /*overlappingRoD=*/false, /*outputConnected=*/true);
-    std::printf("==== WriteOIIO, no input image although its RoD overlaps: black, per the spec ====\n");
-    failures += testWriteOIIONoInputImage(outFile + ".i79.jpg", 72, 128, /*channelCheckboxes=*/true, /*overlappingRoD=*/true);
-    std::printf("==== WriteOIIO, no input image, render aborted: nothing written ====\n");
-    failures += testWriteOIIONoInputImage(outFile + ".i79.jpg", 72, 128, /*channelCheckboxes=*/true, /*overlappingRoD=*/false, /*outputConnected=*/false, /*aborted=*/true);
     std::printf("==== WriteOIIO, no file name or an unwritable extension: no pending OpenImageIO error (issue #228) ====\n");
     failures += testWriteOIIONoPendingError("");
     failures += testWriteOIIONoPendingError(outFile + ".i228.notanimageformat");
-
     {
-        // #90: G,B,A of an RGB source: the output is G, B, and the missing alpha, which is opaque
-        const float v[4] = { 0.2f, 0.5f, 0.8f, 0.f };
-        const bool chk[4] = { false, true, true, true };
-        const int exp[4] = { 128, 204, 255, 0 };
-        std::printf("==== WriteOIIO PNG, RGB source, G/B/A checked (issue #90) ====\n");
-        failures += testWriteOIIOChannelSelection(outFile + ".i90a.png", 32, 16, kOfxImageComponentRGB, v, chk, 3, exp);
+        // issue #90: GenericWriter packs the checked channels: G,B,A of an RGB source gives G, B, and the missing
+        // alpha, which is opaque; an Alpha-only source with A checked gives a 1-channel image of the alpha
+        const struct {
+            const char* title;
+            const char* suffix;
+            const char* comps;
+            float v[4];
+            bool checked[4];
+            int nChannels;
+            int expected[4];
+        } cases[] = {
+            { "WriteOIIO PNG, RGB source, G/B/A checked (issue #90)", ".i90a.png", kOfxImageComponentRGB, { 0.2f, 0.5f, 0.8f, 0.f }, { false, true, true, true }, 3, { 128, 204, 255, 0 } },
+            { "WriteOIIO PNG, Alpha source, A checked (issue #90)", ".i90b.png", kOfxImageComponentAlpha, { 0.7f, 0.f, 0.f, 0.f }, { false, false, false, true }, 1, { 179, 0, 0, 0 } },
+        };
+        for (const auto& c : cases) {
+            std::printf("==== %s ====\n", c.title);
+            failures += testWriteOIIOChannelSelection(outFile + c.suffix, 32, 16, c.comps, c.v, c.checked, c.nChannels, c.expected);
+        }
     }
-    {
-        // #90: an Alpha-only source with A checked: a 1-channel image of the alpha
-        const float v[4] = { 0.7f, 0.f, 0.f, 0.f };
-        const bool chk[4] = { false, false, false, true };
-        const int exp[4] = { 179, 0, 0, 0 };
-        std::printf("==== WriteOIIO PNG, Alpha source, A checked (issue #90) ====\n");
-        failures += testWriteOIIOChannelSelection(outFile + ".i90b.png", 32, 16, kOfxImageComponentAlpha, v, chk, 1, exp);
-    }
-    std::printf("==== WriteFFmpeg Codec Options and Format Options (issue #71) ====\n");
-    failures += testWriteFFmpegOptions(outFile + ".i71.mp4", 64, 48, N);
+    // issue #90, in WriteFFmpeg: the start index of the packed channels (dstNCompsStartIndex of encode()) for an
+    // Alpha source; a different function from the table above, because it reads the movie back with FFmpeg
     std::printf("==== WriteFFmpeg, Alpha source, A checked (issue #90) ====\n");
     failures += testWriteFFmpegAlphaSource(outFile + ".i90c.mov", 64, 48, 3);
+    std::printf("==== WriteFFmpeg Codec Options and Format Options (issue #71) ====\n");
+    failures += testWriteFFmpegOptions(outFile + ".i71.mp4", 64, 48, N);
     {
         // #135: ProRes 4444 and 4444 XQ are Y'CbCr 4:4:4 (SMPTE RDD 36), like the 422 profiles: they must be
         // tagged with the Y'CbCr matrix they were converted with (SD: SMPTE 170M), and are in limited range.
@@ -14908,24 +14988,6 @@ main(int argc, char** argv)
             e.center = { c.black, c.white };
             e.tolerance = c.bits > 8 ? 4 : 1;
             failures += testWriteFFmpegColor(outFile + ".i135.dnxhd.mov", c.w, c.h, wp, e);
-        }
-        std::printf("==== WriteFFmpeg DNxHR HQX and 444 hints: 10 bit (issue #135) ====\n");
-        failures += testDNxHDProfileHints();
-    }
-    {
-        // #136: libx265, Alpha unchecked, Bit Depth 10 or 12: never a format with alpha, even with an 8-bit-only libx265
-        const struct { const char* label; int coding; int depth; } cases[] = {
-            { "YUV422, 10 bit", 1, 1 }, { "YUV422, 12 bit", 1, 2 }, { "YUV420, 10 bit", 0, 1 }, { "YUV444, 10 bit", 2, 1 },
-        };
-        for (const auto& c : cases) {
-            std::printf("==== WriteFFmpeg libx265 %s, no alpha: closest pixel format without alpha (issue #136) ====\n", c.label);
-            failures += testWriteFFmpegX265(outFile + ".i136.mp4", W, H, c.coding, c.depth);
-        }
-        // #136: libx265, Alpha checked, YUV420: the encode must succeed, even if libx265 lists yuva420p but was
-        // built without alpha support (then alpha is dropped, with a warning)
-        for (int depth = 0; depth < 3; ++depth) {
-            std::printf("==== WriteFFmpeg libx265 YUV420, %d bit, alpha: encodes (issue #136) ====\n", depth == 0 ? 8 : (depth == 1 ? 10 : 12));
-            failures += testWriteFFmpegX265(outFile + ".i136.mp4", W, H, 0, depth, /*alpha=*/true);
         }
     }
 
@@ -15141,7 +15203,7 @@ main(int argc, char** argv)
 
     {
         // a bitrate above 2147 Mbit/s (its conversion to int overflowed) and a PAR out of range from the host (its
-        // conversion to int overflowed): found by -fsanitize=float-cast-overflow; the movie must be written
+        // conversion to int overflowed): found by -fsanitize=float-cast-overflow; the movie must be written (PR #183)
         WriterParams wp;
         // libx264 with CRF None uses the Bitrate param (FFmpeg's own encoders here use qscale instead); skipped without
         // libx264
