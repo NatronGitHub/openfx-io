@@ -415,6 +415,8 @@ if(TARGET io_tests_ofx)
   # test-writeffmpeg-quicktime (#335): the compressor names of the QuickTime sample descriptions, and the depth of
   # DNxHD with Alpha checked
   io_render_test(test-writeffmpeg-quicktime --quicktime)
+  # test-writeffmpeg-prores-rates (#335): the data rates of the ProRes profiles, each larger than the one before
+  io_render_test(test-writeffmpeg-prores-rates --prores-rates)
   # test-writeffmpeg-rawvideo-riff (#344): the rawvideo pixel formats of AVI and Matroska (the RIFF table) round-trip
   # through FFmpeg exactly, and the formats that WriteFFmpeg selects (unchanged for 8-bit 4:2:0 and 4:2:2) through ReadFFmpeg
   io_render_test(test-writeffmpeg-rawvideo-riff --rawvideo-riff)

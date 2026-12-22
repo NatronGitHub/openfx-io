@@ -159,9 +159,9 @@
  *       resized image keeps its shape: its sample aspect ratio is scaled (issue #514)
  *
  *   WriteFFmpeg Field Order (issue #332), with --field-order; Codec menu FourCCs and Y'CbCr tags (issues #344, #340),
- *   with --generic-tags; the QuickTime sample description (issue #335), with --quicktime; refusal reasons of
- *   WriteFFmpeg and ReadFFmpeg (issue #209), with --refusal-messages; the alpha follow-ups (issue #149), with
- *   --alpha-follow-ups: see tests/README.md
+ *   with --generic-tags; the QuickTime sample description (issue #335), with --quicktime; the data rates of the ProRes
+ *   profiles (issue #335), with --prores-rates; refusal reasons of WriteFFmpeg and ReadFFmpeg (issue #209), with
+ *   --refusal-messages; the alpha follow-ups (issue #149), with --alpha-follow-ups: see tests/README.md
  *
  *   WriteFFmpeg, a frame is not encoded while other threads wait (issue #288), with the option --encode-failure (only
  *   this test):
@@ -655,6 +655,8 @@ struct WriterParams {
         eColor, // colorPattern(), opaque
         eColorAlpha, // colorPattern(), with its alpha ramp
         eBinaryNoise, // binaryNoise()
+        eNoisyColor, // noisyColor(), opaque
+        eNoisyColorAlpha, // noisyColor(), with noise on the alpha ramp too
         eRedBlueLines, // redBlue() lines
         eRedBlueColumns, // redBlue() columns
     };
@@ -702,6 +704,24 @@ void binaryNoise(int x, int r, int t, float* rgba)
         rgba[k] = (h & 1u) ? 1.f : 0.f;
     }
     rgba[3] = 1.f;
+}
+
+// #335: colorPattern() with uniform noise of +-0.1 on each of R, G and B (and alpha, if alpha), from a hash of
+// (x, r, t, channel), so that the image is the same on every run: a picture that an encoder's rate control must
+// compress (binary noise can not be compressed: prores_ks then writes the same size in each profile, the size of its
+// packet buffer).
+void noisyColor(int x, int r, int t, int W, int H, bool alpha, float* rgba)
+{
+    colorPattern(x, r, t, W, H, alpha, rgba, 0);
+    for (int k = 0; k < (alpha ? 4 : 3); ++k) {
+        uint32_t h = (uint32_t)x * 0x9E3779B1u ^ (uint32_t)r * 0x85EBCA77u ^ (uint32_t)t * 0xC2B2AE3Du ^ (uint32_t)k * 0x27D4EB2Fu;
+        h ^= h >> 15;
+        h *= 0x2C1B3C6Du;
+        h ^= h >> 12;
+        h *= 0x297A2D39u;
+        h ^= h >> 15;
+        rgba[k] = std::clamp(rgba[k] + 0.2f * ((float)(h & 0xFFFFu) / 65535.f - 0.5f), 0.f, 1.f);
+    }
 }
 
 // #207: opaque red (R' = 1) and blue (B' = 1) pixels, in alternating lines (red on the even rows of the image buffer)
@@ -949,6 +969,10 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
             if (wp.pattern == Pattern::eBinaryNoise) {
                 for (int r = 0; r < rh; ++r) {
                     for (int x = 0; x < rw; ++x) binaryNoise(x, r, t, &fp[((size_t)r * rw + x) * 4]);
+                }
+            } else if ((wp.pattern == Pattern::eNoisyColor) || (wp.pattern == Pattern::eNoisyColorAlpha)) {
+                for (int r = 0; r < rh; ++r) {
+                    for (int x = 0; x < rw; ++x) noisyColor(x, r, t, rw, rh, wp.pattern == Pattern::eNoisyColorAlpha, &fp[((size_t)r * rw + x) * 4]);
                 }
             } else if ((wp.pattern == Pattern::eRedBlueLines) || (wp.pattern == Pattern::eRedBlueColumns)) {
                 for (int r = 0; r < rh; ++r) {
@@ -13402,6 +13426,26 @@ int testWriteFFmpegGenericTags(const std::string& outFile)
     return failures;
 }
 
+// The number of bytes of the video packets of file, or -1 if it can not be read
+int64_t videoPacketBytes(const std::string& file)
+{
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, file.c_str(), nullptr, nullptr) < 0) return -1;
+    int64_t bytes = -1;
+    AVPacket* pkt = av_packet_alloc();
+    const int si = (avformat_find_stream_info(fmt, nullptr) >= 0) ? av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0) : -1;
+    if (si >= 0 && pkt) {
+        bytes = 0;
+        while (av_read_frame(fmt, pkt) >= 0) {
+            if (pkt->stream_index == si) bytes += pkt->size;
+            av_packet_unref(pkt);
+        }
+    }
+    av_packet_free(&pkt);
+    avformat_close_input(&fmt);
+    return bytes;
+}
+
 // #335: the QuickTime sample description of WriteFFmpeg's movies.
 // - The compressor name of the sample description is the QuickTime name of the codec (e.g. "Apple ProRes 422 HQ"):
 //   the mov muxer writes the 'encoder' metadata of the stream there (libavformat/movenc.c:2737-2749 in FFmpeg n9.0.2),
@@ -13494,6 +13538,78 @@ int testWriteFFmpegQuickTime(const std::string& outFile)
             expect(software == vt, std::string("the \\251swr atom is \"") + software + "\", expected \"" + vt + "\"");
             expect(v.tag == c.tag, "the FourCC is " + v.tag + ", expected " + c.tag + " (the profile that the name says)");
             std::remove(file.c_str());
+        }
+    }
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// #335: the ProRes profiles keep their own data rates (prores_ks's rate tables, n9.0.2
+// libavcodec/proresenc_kostya_common.c:245-252): WriteFFmpeg set 8000 bits per macroblock for every profile, which
+// made Proxy, LT and 422 several times larger than their rates, and 4444 as large as 4444 XQ. On a noisy picture (the
+// encoder's rate control then sets the size), each profile is at least 1.25 times larger than the one before (with
+// the ffmpeg CLI on noise at 1080p24, prores_ks writes 38, 86, 123, 186, 277 and 413 Mb/s, ratios of 1.43 or more;
+// with 8000 bits per macroblock, 303, 752, 860, 994, 1300 and 1300 Mb/s).
+// With alpha, prores_ks multiplies the rate of the profile by 20 (proresenc_kostya_common.c:250-252), so that its
+// rate control stops at its lowest quantizer, and 4444 XQ is as large as 4444, as with the ffmpeg CLI. The alpha case
+// measures it and prints a NOTE (not a failure, since CI installs a rolling FFmpeg); if the note says that 4444 XQ is
+// now larger, FFmpeg changed, and the comments of WriteFFmpeg.cpp and tests/README.md must say so.
+int testWriteFFmpegProResRates(const std::string& outFile)
+{
+    int failures = 0;
+    Expect expect { failures };
+    if (!avcodec_find_encoder_by_name("prores_ks")) {
+        std::printf("SKIP: no prores_ks encoder: the data rates of the ProRes profiles\n");
+    } else {
+        std::printf("  -- the data rates of the ProRes profiles, 1280x720, noisy picture\n");
+        const char* const profiles[][2] = {
+            { "prores_ksapco", "Proxy" }, { "prores_ksapcs", "LT" }, { "prores_ksapcn", "422" }, { "prores_ksapch", "HQ" },
+            { "prores_ksap4h", "4444" }, { "prores_ksap4x", "4444 XQ" },
+        };
+        const int N = 2;
+        int64_t previous = 0;
+        const char* previousName = nullptr;
+        for (const auto& prof : profiles) {
+            const std::string file = outFile + ".i335.prores.mov";
+            WriterParams wp;
+            wp.strings = { { "codecShortName", prof[0] } };
+            wp.pattern = WriterParams::Pattern::eNoisyColor;
+            if (testWriteFFmpeg(file, 1280, 720, N, wp)) { ++failures; continue; }
+            const int64_t bytes = videoPacketBytes(file);
+            std::remove(file.c_str());
+            const int64_t mbs = int64_t(1280 / 16) * (720 / 16) * N;
+            std::printf("  ProRes %s: %lld bytes, %lld bits per macroblock\n", prof[1], (long long)bytes, (long long)(bytes * 8 / mbs));
+            expect(bytes > 0, std::string("the video packets of the ProRes ") + prof[1] + " movie are read back");
+            if (previousName && bytes > 0 && previous > 0) {
+                expect(bytes >= previous * 5 / 4, std::string("ProRes ") + prof[1] + " is at least 1.25 times larger than " + previousName);
+            }
+            previous = bytes;
+            previousName = prof[1];
+        }
+
+        std::printf("  -- ProRes 4444 and 4444 XQ with alpha, 1280x720, noisy picture and alpha\n");
+        int64_t alphaBytes[2] = { 0, 0 };
+        const char* const alphaProfiles[2] = { "prores_ksap4h", "prores_ksap4x" };
+        for (int i = 0; i < 2; ++i) {
+            const std::string file = outFile + ".i335.prores.mov";
+            WriterParams wp;
+            wp.strings = { { "codecShortName", alphaProfiles[i] } };
+            wp.ints = { { "enableAlpha", 1 } };
+            wp.pattern = WriterParams::Pattern::eNoisyColorAlpha;
+            if (testWriteFFmpeg(file, 1280, 720, N, wp)) { ++failures; continue; }
+            alphaBytes[i] = videoPacketBytes(file);
+            std::remove(file.c_str());
+            std::printf("  ProRes %s with alpha: %lld bytes\n", i ? "4444 XQ" : "4444", (long long)alphaBytes[i]);
+            expect(alphaBytes[i] > 0, std::string("the video packets of the ProRes ") + (i ? "4444 XQ" : "4444") + " movie with alpha are read back");
+        }
+        if (alphaBytes[0] > 0 && alphaBytes[1] > 0) {
+            // a note, not a failure: a change in FFmpeg must not fail an unrelated PR's CI (the weekly review reads it)
+            if (alphaBytes[1] < alphaBytes[0] * 5 / 4) {
+                std::printf("  NOTE: with alpha, ProRes 4444 XQ is not 1.25 times larger than 4444 (prores_ks multiplies the rates by 20)\n");
+            } else {
+                std::printf("  NOTE: with alpha, ProRes 4444 XQ is now at least 1.25 times larger than 4444: FFmpeg changed its alpha rate; "
+                            "update the comments of WriteFFmpeg.cpp, tests/README.md and this test\n");
+            }
         }
     }
     if (!failures) std::printf("  PASS\n");
@@ -14343,6 +14459,9 @@ main(int argc, char** argv)
         } else if (mode == "--quicktime") {
             std::printf("==== WriteFFmpeg: QuickTime compressor names and DNxHD depth (issue #335) ====\n");
             failures = testWriteFFmpegQuickTime(outFile);
+        } else if (mode == "--prores-rates") {
+            std::printf("==== WriteFFmpeg: the ProRes profiles keep their data rates (issue #335) ====\n");
+            failures = testWriteFFmpegProResRates(outFile);
         } else if (mode == "--refusal-messages") {
             std::printf("==== WriteFFmpeg and ReadFFmpeg: a refused codec says why (issue #209) ====\n");
             failures = testRefusalMessages(outFile);

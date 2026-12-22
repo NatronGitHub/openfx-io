@@ -6593,9 +6593,10 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
         }
         if (isProresKs(codec)) {
             av_opt_set(avCodecContext->priv_data, "profile", getProfileStringFromShortName(codecShortName), 0);
-            av_opt_set(avCodecContext->priv_data, "bits_per_mb", "8000", 0);
-            // (the vendor ID of the frame headers is Apple's, as in the files of Apple's encoder, instead of FFmpeg's
-            // "Lavc", n9.0.2 libavcodec/proresenc_kostya.c:776, 992-993, doc/encoders.texi:3693-3696)
+            // (no bits_per_mb: the profile's own rate table sets the bits per macroblock, n9.0.2
+            // libavcodec/proresenc_kostya_common.c:245-252, as with the ffmpeg CLI; and the vendor ID of the frame
+            // headers is Apple's, as in the files of Apple's encoder, instead of FFmpeg's "Lavc", n9.0.2
+            // proresenc_kostya.c:776, 992-993, doc/encoders.texi:3693-3696)
             av_opt_set(avCodecContext->priv_data, "vendor", "apl0", 0);
         }
         // Activate multithreaded decoding. This must be done before opening the codec; see
