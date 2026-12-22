@@ -1408,10 +1408,10 @@ leaves alpha alone). The input is 6x1, with the alphas 0.7 (on a pixel whose R i
   persistent error (OCIOLogConvert, which then uses the current config: a persistent warning that says so), which
   the Help button, a param change that doesn't render, no longer clears; once the config file loads again, the
   message is gone. OCIOCDLTransform and OCIOFileTransform use the current config, which always loads.
-- The (un)premult rule (#765): with (Un)premult checked, on a 10x1 input of colour (0.2, 0.1, 0.15) and alphas 0, -0,
+- The (un)premult rule (#765): with (Un)premult checked, on a 10x1 input of colour (0.2, 0.1, 0.15), then its negation (whose op is negative where d <= 0), and alphas 0, -0,
   -1, -inf, 0.25, 0.5, 1, 1.5, +inf and NaN, version 2 of the six plug-ins above and OCIONamedTransform (`v2.ocio`) use
   SupportExt's Reference rule (`PremultRuleEnum::ePremultRuleReference`): with d the alpha (1 - alpha with Invert),
-  black where d is 0 or less (a zero of either sign), op(c / d) d where 0 < d < 1, op(c) where d is 1 or more, +inf
+  black (+0) where d is 0 or less (d a zero of either sign), op(c / d) d where 0 < d < 1, op(c) where d is 1 or more, +inf
   and NaN included, and the source's alpha, bit for bit, where op is the plug-in's transform rendered by the same
   instance with (Un)premult off. The comparison is exact (the same bits go to OCIO, and the premult is one float
   multiplication); a NaN colour is accepted only where op is NaN and d is 1 or more (OCIODisplay's 4x4 matrix at the
