@@ -112,3 +112,67 @@ def test_check_reference_fails(tmp_path, monkeypatch, status, nuke):
     (work / "check_reference.json").write_text("0.5", encoding="utf-8")
     with pytest.raises(harness.ReferenceUnavailable, match="REFHOST_RUN"):
         harness.check_reference(str(work))
+
+
+# a stand-in for hostDemo: it writes the --report of one render per time of
+# $FAKE_TIMES (by default, those of --frames), each output in a file named
+# after its time, and records its --frames argument
+FAKE_HOSTDEMO = """\
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+report = args[args.index("--report") + 1]
+frames = args[args.index("--frames") + 1]
+with open("frames.txt", "w") as f:
+    f.write(frames)
+times = os.environ.get("FAKE_TIMES") or frames
+renders = []
+for t in times.split(","):
+    renders.append({"time": float(t), "output": {
+        "bounds": [0, 0, 1, 1], "comps": "RGBA",
+        "files": ["out.%s.pfm" % t]}})
+with open(report, "w") as f:
+    json.dump({"renders": renders}, f)
+"""
+
+
+def _hostdemo(tmp_path):
+    """Writes the stand-in hostDemo and returns its path."""
+    path = tmp_path / "hostdemo"
+    path.write_text("#!%s\n%s" % (sys.executable, FAKE_HOSTDEMO),
+                    encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_run_hostdemo_frames(tmp_path, monkeypatch):
+    """run_hostdemo_frames() gives the outputs in the order of the frames."""
+    monkeypatch.delenv("IO_TEST_WRAPPER", raising=False)
+    monkeypatch.setenv("FAKE_TIMES", "16,0,1")
+    outputs = harness.run_hostdemo_frames(_hostdemo(tmp_path), "plugins", [],
+                                          "out", str(tmp_path), (0, 1, 16))
+    assert (tmp_path / "frames.txt").read_text() == "0,1,16"
+    assert [o["files"] for o in outputs] == [
+        ["out.0.pfm"], ["out.1.pfm"], ["out.16.pfm"]]
+
+
+@pytest.mark.parametrize("times", ["0,0,16", "0,1", "0,1,2"])
+def test_run_hostdemo_frames_fails(tmp_path, monkeypatch, times):
+    """A time rendered twice, missing or unasked for raises CaseError."""
+    monkeypatch.delenv("IO_TEST_WRAPPER", raising=False)
+    monkeypatch.setenv("FAKE_TIMES", times)
+    with pytest.raises(harness.CaseError):
+        harness.run_hostdemo_frames(_hostdemo(tmp_path), "plugins", [], "out",
+                                    str(tmp_path), (0, 1, 16))
+
+
+def test_run_hostdemo(tmp_path, monkeypatch):
+    """run_hostdemo() renders frame 0 and gives its output, as before."""
+    monkeypatch.delenv("IO_TEST_WRAPPER", raising=False)
+    monkeypatch.delenv("FAKE_TIMES", raising=False)
+    output = harness.run_hostdemo(_hostdemo(tmp_path), "plugins", [], "out",
+                                  str(tmp_path))
+    assert (tmp_path / "frames.txt").read_text() == "0"
+    assert output["files"] == ["out.0.pfm"]

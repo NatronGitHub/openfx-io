@@ -11,12 +11,19 @@ parity/grainstats.py measures and compares them:
   Fourier transform, normalised to a sum of 1. Its centroid, the mean
   spatial frequency, gives the grain size, and the L1 distance between
   two normalised spectra the difference of their shapes. Its integral is
-  the variance (Parseval), already compared by the histogram.
+  the variance (Parseval), already compared by the histogram;
+- its correlations: between the channels (red and green, red and blue,
+  green and blue), and in time, between the grain of a frame and that of
+  the frame LAGS later in each channel (1 for flicker, 16 for a repeat
+  every 16 frames, which the reference's lattice has at irregularity 0),
+  each grainstats.pair_correlation().
 
 Each case (grain_cases.py) renders, for each of its brightness levels, a
 flat grey image of that level through SeGrain in openfx's hostDemo and
 through the reference's Grain node (one reference process for all the
-cases), with the same parameters, at each seed of SEEDS on each side. The
+cases), with the same parameters, at each seed of SEEDS on each side, at
+a frame and at the frames LAGS later (hostDemo's frames 0, 1 and 16, the
+reference's 1, 2 and 17: both move the noise along z by the frame). The
 image is opaque, except in the alpha-mask cases, whose alpha is
 alpha_ramp() (read from the same float values on both sides). The seeds
 of one side differ only by the sampling of the grain: their largest
@@ -30,9 +37,10 @@ measured differences don't change from run to run.
 The reference runs through SupportExt's parity/refhost.py: $REFHOST_RUN
 names a program called as `$REFHOST_RUN SCRIPT.py LOG`, which runs the
 script headless in the reference host's Python. hostDemo runs through
-harness.run_hostdemo(), with $IO_TEST_WRAPPER.
+harness.run_hostdemo_frames(), with $IO_TEST_WRAPPER.
 """
 
+import itertools
 import json
 import os
 
@@ -56,12 +64,21 @@ WIDTH, HEIGHT = 720, 576
 # SeGrain's widths by PAR: both sides then have the grain of PAR 1.
 PAR = 768. / 720.
 SEEDS = (134., 7., 31., 1000.)  # SeGrain's default seed, then others
+# the lags of the temporal correlations, in frames (each seed is rendered
+# at its frame and at these frames after it)
+LAGS = (1, 16)
+# the first frame of each side: hostDemo's time 0, the reference's frame 1
+OFX_FRAME, REF_FRAME = 0, 1
 CHANNELS = "rgb"
-REFERENCE_TIMEOUT = 1200  # seconds, for all the cases
+REFERENCE_TIMEOUT = 3600  # seconds, for all the cases
 # the statistics of each check of the tests (measure())
 CHECKS = {"histogram": ("mean", "intensity", "shape"),
-          "spectrum": ("size", "spectrum")}
-STATISTICS = CHECKS["histogram"] + CHECKS["spectrum"]
+          "spectrum": ("size", "spectrum"),
+          "correlation": ("channels",) + tuple("lag %d" % lag
+                                               for lag in LAGS)}
+STATISTICS = CHECKS["histogram"] + CHECKS["spectrum"] + CHECKS["correlation"]
+# the channel pairs of the "channels" correlation
+PAIRS = ((0, 1), (0, 2), (1, 2))
 # grainstats.compare()'s tolerances in measure(): no floor and twice the
 # sampling spread, the largest difference between two seeds of one side
 # (grainstats.sample_spread()). measure() uses compare() only for its
@@ -131,33 +148,51 @@ def _sources(case, case_dir, level):
     return "%s+%s" % (source, alpha), reference
 
 
-def statistics(output, level):
-    """The grain statistics of a render of a flat image of level.
+def statistics(outputs, level):
+    """The grain statistics of the renders of a flat image of level.
 
     Args:
-        output: the render, an array of rows (h, w, 3 or more).
+        outputs: the renders of a frame and of the frames LAGS later, each
+            an array of rows (h, w, 3 or more).
         level: the grey level of the input.
 
     Returns:
-        {channel: grainstats.grain_statistics() of its grain}.
+        {channel: grainstats.grain_statistics() of its grain in the first
+        frame, "correlation": {"channels": the correlations of PAIRS in the
+        first frame, "lag <n>": the correlation of each channel's grain
+        with its grain n frames later}}.
 
     Raises:
-        harness.CaseError: the render has a NaN or an infinite value (it
+        harness.CaseError: a render has a NaN or an infinite value (it
             would make every statistic NaN, and a NaN never compares as
             larger than a tolerance).
     """
-    rgb = output[..., :len(CHANNELS)].astype(np.float64)
-    if not np.isfinite(rgb).all():
-        raise harness.CaseError("%d pixel values are not finite"
-                                % int((~np.isfinite(rgb)).sum()))
+    grains = []
+    for output in outputs:
+        rgb = output[..., :len(CHANNELS)].astype(np.float64)
+        if not np.isfinite(rgb).all():
+            raise harness.CaseError("%d pixel values are not finite"
+                                    % int((~np.isfinite(rgb)).sum()))
+        grains.append(rgb - level)
+    first = grains[0]
     stats = {}
     for c, name in enumerate(CHANNELS):
-        stats[name] = grainstats.grain_statistics(rgb[..., c] - level)
+        stats[name] = grainstats.grain_statistics(first[..., c])
+    correlation = {"channels": [
+        grainstats.pair_correlation(first[..., i], first[..., j])
+        for i, j in PAIRS]}
+    for lag, later in zip(LAGS, grains[1:]):
+        correlation["lag %d" % lag] = [
+            grainstats.pair_correlation(first[..., c], later[..., c])
+            for c in range(len(CHANNELS))]
+    stats["correlation"] = correlation
     return stats
 
 
 def run_segrain(hostdemo, plugin_path, case, level, seed, case_dir):
     """Renders a flat image of level through SeGrain in hostDemo.
+
+    It renders OFX_FRAME and the frames LAGS after it, in one run.
 
     Args:
         hostdemo: openfx's hostDemo.
@@ -168,7 +203,8 @@ def run_segrain(hostdemo, plugin_path, case, level, seed, case_dir):
         case_dir: the directory of the case.
 
     Returns:
-        The output, an array of rows from the bottom (HEIGHT, WIDTH, 3).
+        The output of each frame, arrays of rows from the bottom (HEIGHT,
+        WIDTH, 3).
 
     Raises:
         harness.CaseError: hostDemo failed, or rendered another size.
@@ -186,24 +222,31 @@ def run_segrain(hostdemo, plugin_path, case, level, seed, case_dir):
             "-i", "Source=file:%s" % source, "-i", "Mask=none"]
     for item in sorted(params.items()):
         args += ["-s", "%s=%s" % item]
-    output = harness.run_hostdemo(hostdemo, plugin_path, args,
-                                  "ofx_%g_%g" % (level, seed), case_dir)
-    if output is None:
-        raise harness.CaseError("SeGrain rendered nothing, in %s" % case_dir)
-    pixels = harness.read_pfm(os.path.join(case_dir, output["files"][0]))
-    if pixels.shape[:2] != (HEIGHT, WIDTH):
-        raise harness.CaseError("SeGrain rendered %dx%d, not %dx%d"
-                                % (pixels.shape[1], pixels.shape[0], WIDTH,
-                                   HEIGHT))
-    return pixels
+    frames = (OFX_FRAME,) + tuple(OFX_FRAME + lag for lag in LAGS)
+    outputs = harness.run_hostdemo_frames(hostdemo, plugin_path, args,
+                                          "ofx_%g_%g" % (level, seed),
+                                          case_dir, frames)
+    renders = []
+    for output in outputs:
+        if output is None:
+            raise harness.CaseError("SeGrain rendered nothing, in %s"
+                                    % case_dir)
+        pixels = harness.read_pfm(os.path.join(case_dir, output["files"][0]))
+        if pixels.shape[:2] != (HEIGHT, WIDTH):
+            raise harness.CaseError("SeGrain rendered %dx%d, not %dx%d"
+                                    % (pixels.shape[1], pixels.shape[0],
+                                       WIDTH, HEIGHT))
+        renders.append(pixels)
+    return renders
 
 
 # The script of the reference: for each case, the Grain node with the case's
 # knobs, on a Constant of each level (or, in the alpha-mask cases, a Read
-# node of its input file), at each seed, written by a Write node (32-bit
-# float OpenEXR). Its config is written into the script, so that it takes
-# no argument, and every case runs in the same four nodes: a Non-Commercial
-# session allows only 10 node objects, and a deleted node still counts.
+# node of its input file), at each seed and frame, written by a Write node
+# (32-bit float OpenEXR). Its config is written into the script, so that it
+# takes no argument, and every case runs in the same four nodes: a
+# Non-Commercial session allows only 10 node objects, and a deleted node
+# still counts.
 # Every case sets the same knobs (grain_cases._case()), so none keeps the
 # value of the case before.
 REFERENCE_SCRIPT = """\
@@ -231,8 +274,9 @@ for case in cfg["cases"]:
             grain.setInput(0, constant)
         for seed in cfg["seeds"]:
             grain["seed"].setValue(seed)
-            write["file"].setValue(case["files"] %% (level, seed))
-            nuke.execute(write, 1, 1)
+            for frame in cfg["frames"]:
+                write["file"].setValue(case["files"] %% (level, seed, frame))
+                nuke.execute(write, frame, frame)
 print("DONE")
 """
 
@@ -253,8 +297,9 @@ def run_reference(cases, work):
             case for the images).
 
     Returns:
-        {case name: {(level, seed): the output, an array of rows from the
-        bottom (HEIGHT, WIDTH, 3)}}.
+        {case name: {(level, seed): the outputs of REF_FRAME and of the
+        frames LAGS after it, arrays of rows from the bottom (HEIGHT, WIDTH,
+        3)}}.
 
     Raises:
         harness.CaseError: the reference failed.
@@ -263,23 +308,27 @@ def run_reference(cases, work):
     if len({frozenset(case["ref"]) for case in cases}) > 1:
         raise ValueError("the cases set different knobs of the reference's"
                          " Grain node, which they share")
+    frames = (REF_FRAME,) + tuple(REF_FRAME + lag for lag in LAGS)
     config = []
     for case in cases:
         case_dir = _case_dir(case, work)
-        files = os.path.join(case_dir, "ref_%g_%g.exr")
+        files = os.path.join(case_dir, "ref_%g_%g_%d.exr")
         # the reference's input file of each level, or None (a Constant)
         sources = []
         for level in case["levels"]:
             sources.append(_sources(case, case_dir, level)[1])
             for seed in SEEDS:
-                if os.path.exists(files % (level, seed)):
-                    os.remove(files % (level, seed))
+                for frame in frames:
+                    if os.path.exists(files % (level, seed, frame)):
+                        os.remove(files % (level, seed, frame))
         config.append({"knobs": case["ref"], "levels": list(case["levels"]),
                        "files": files, "sources": sources})
     script = os.path.join(work, "ref_grain.py")
     with open(script, "w") as f:
         f.write(REFERENCE_SCRIPT % {"w": WIDTH, "h": HEIGHT,
-                                    "seeds": list(SEEDS), "cases": config})
+                                    "seeds": list(SEEDS),
+                                    "frames": list(frames),
+                                    "cases": config})
     log = os.path.join(work, "ref_grain.log")
     try:
         status = refhost.run(script, log, REFERENCE_TIMEOUT)
@@ -297,12 +346,16 @@ def run_reference(cases, work):
         renders[case["name"]] = {}
         for level in case["levels"]:
             for seed in SEEDS:
-                image = harness.read_exr(cfg["files"] % (level, seed))
-                if image.bounds != (0, 0, WIDTH, HEIGHT):
-                    raise harness.CaseError(
-                        "the reference rendered the bounds %r, not %r"
-                        % (image.bounds, (0, 0, WIDTH, HEIGHT)))
-                renders[case["name"]][level, seed] = image.pixels[..., :3]
+                outputs = []
+                for frame in frames:
+                    image = harness.read_exr(cfg["files"]
+                                             % (level, seed, frame))
+                    if image.bounds != (0, 0, WIDTH, HEIGHT):
+                        raise harness.CaseError(
+                            "the reference rendered the bounds %r, not %r"
+                            % (image.bounds, (0, 0, WIDTH, HEIGHT)))
+                    outputs.append(image.pixels[..., :3])
+                renders[case["name"]][level, seed] = outputs
     return renders
 
 
@@ -355,6 +408,8 @@ def measure(stats, check):
         with grain, and makes the spread 0; where neither has grain, only
         the mean is compared, in absolute value.
     """
+    if check == "correlation":
+        return _measure_correlation(stats)
     worst = {k: (0., "nowhere") for k in CHECKS[check]}
     spread = dict.fromkeys(CHECKS[check], 0.)
     for level, ref_seeds in stats["ref"].items():
@@ -379,6 +434,65 @@ def measure(stats, check):
                 spread[k] = max(spread[k],
                                 grainstats.sample_spread((ref, ofx), k))
     return worst, spread
+
+
+def _correlation_names():
+    """{statistic: the names of its values} of CHECKS["correlation"]."""
+    names = {"channels": [CHANNELS[i] + CHANNELS[j] for i, j in PAIRS]}
+    for lag in LAGS:
+        names["lag %d" % lag] = list(CHANNELS)
+    return names
+
+
+def _measure_correlation(stats):
+    """measure() of the correlations: their absolute differences.
+
+    Each level compares each correlation of the seed s of the reference
+    with that of the seed s of SeGrain; the spread of a correlation is the
+    largest difference between two seeds of one side.
+    """
+    names = _correlation_names()
+    worst = {k: (0., "nowhere") for k in CHECKS["correlation"]}
+    spread = dict.fromkeys(CHECKS["correlation"], 0.)
+    for level, ref_seeds in stats["ref"].items():
+        ofx_seeds = stats["ofx"][level]
+        for k in CHECKS["correlation"]:
+            ref = [s["correlation"][k] for s in ref_seeds]
+            ofx = [s["correlation"][k] for s in ofx_seeds]
+            for seed, r, o in zip(SEEDS, ref, ofx):
+                for name, a, b in zip(names[k], r, o):
+                    if abs(a - b) > worst[k][0]:
+                        worst[k] = (abs(a - b),
+                                    "%s at level %g, seed %g (reference"
+                                    " %.3f, SeGrain %.3f)"
+                                    % (name, level, seed, a, b))
+            for side in (ref, ofx):
+                for a, b in itertools.combinations(side, 2):
+                    spread[k] = max(spread[k], max(
+                        abs(x - y) for x, y in zip(a, b)))
+    return worst, spread
+
+
+def own_worst(stats, statistic):
+    """SeGrain's largest absolute value of a correlation, over a case.
+
+    Args:
+        stats: run_case()'s statistics of the case.
+        statistic: a statistic of CHECKS["correlation"].
+
+    Returns:
+        (the largest absolute value of SeGrain's correlation, where), over
+        the channels (or channel pairs), the levels and the seeds.
+    """
+    names = _correlation_names()[statistic]
+    worst = (0., "nowhere")
+    for level, seeds in stats["ofx"].items():
+        for seed, s in zip(SEEDS, seeds):
+            for name, value in zip(names, s["correlation"][statistic]):
+                if abs(value) > worst[0]:
+                    worst = (abs(value), "%s at level %g, seed %g"
+                             % (name, level, seed))
+    return worst
 
 
 class GrainRenderer:

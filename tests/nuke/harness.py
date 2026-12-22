@@ -340,12 +340,31 @@ def run_hostdemo(hostdemo, plugin_path, args, name, case_dir, env=None):
     Raises:
         CaseError: hostDemo failed.
     """
+    return run_hostdemo_frames(hostdemo, plugin_path, args, name, case_dir,
+                               (0,), env)[0]
+
+
+def run_hostdemo_frames(hostdemo, plugin_path, args, name, case_dir, frames,
+                        env=None):
+    """Renders frames with hostDemo, as 32-bit float PFM files.
+
+    As run_hostdemo(), at each time of frames (distinct numbers), in one
+    hostDemo run.
+
+    Returns:
+        The "output" of each render of hostDemo's report, in the order of
+        frames, each None if it rendered nothing.
+
+    Raises:
+        CaseError: hostDemo failed, or didn't render each frame once.
+    """
     for old in os.listdir(case_dir):
         if old.startswith(name + "."):
             os.remove(os.path.join(case_dir, old))
     command = wrapped([
         hostdemo, "--no-std-paths", "--no-cache", "--quiet",
-        "-d", "float", "--format", "pfm", "--frames", "0",
+        "-d", "float", "--format", "pfm",
+        "--frames", ",".join("%g" % f for f in frames),
         "--report", name + ".json", "-o", name] + list(args))
     environment = dict(os.environ, OFX_PLUGIN_PATH=plugin_path)
     environment.update(env or {})
@@ -359,10 +378,21 @@ def run_hostdemo(hostdemo, plugin_path, args, name, case_dir, env=None):
     with open(report_path) as f:
         report = json.load(f)
     renders = report.get("renders") or []
-    output = renders[0].get("output") if renders else None
-    if not output or not output.get("files"):
-        return None
-    return output
+    if len(frames) == 1:
+        # (one frame: its render, whatever its time)
+        renders = renders[:1] or [{}]
+    else:
+        by_time = {r.get("time"): r for r in renders}
+        if len(by_time) != len(renders) or set(by_time) != set(frames):
+            raise CaseError("hostDemo rendered the times %r, not %r, see %s"
+                            % ([r.get("time") for r in renders],
+                               list(frames), log))
+        renders = [by_time[f] for f in frames]
+    outputs = []
+    for render in renders:
+        output = render.get("output")
+        outputs.append(output if output and output.get("files") else None)
+    return outputs
 
 
 def run_reader(hostdemo, plugin_path, path, scale, case_dir,
