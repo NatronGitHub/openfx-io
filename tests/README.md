@@ -248,6 +248,14 @@ No `.ofx` bundle, no `dlopen`, no external host.
 
 Current result: all five plugins pass Load/Describe/DescribeInContext/Unload.
 
+`test-ofx-actions` prints the extensions of ReadFFmpeg and WriteFFmpeg, and checks them (issue
+[#335](https://github.com/NatronGitHub/openfx-io/issues/335)): those of the usual video containers, also of the
+demuxers that declare none (mpeg, mpegts, mxf, asf, and the extensions of the files that WriteFFmpeg writes in
+their formats, e.g. `vob`, `m2t`, `wmv`), and no demuxer or muxer name (`matroska`, `image2`,
+`png_pipe`, `md5`), none of a sample of the audio, music, subtitle and playlist formats that
+`FFmpeg/FFmpegFile.cpp` leaves out (`wav`, `ec3`, `wma`, `mid`, `m3u8`, `scc`, ...), no image format of the OIIO
+and PFM plug-ins, all in lower case.
+
 `test-ofx-actions` also checks WriteOIIO's extensions: only those that OpenImageIO can write, without the formats
 that it only reads or that are not files, and with the common ones. `jph` must be absent, unless the configure-time
 check of OpenImageIO's `.jph` output passed, and then it must be present (issues #732, #733). That check

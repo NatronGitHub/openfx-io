@@ -34,6 +34,7 @@
 #include "PixelFormat.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -227,7 +228,259 @@ isInList(const char* name, const char* const (&list)[N])
     return std::any_of(std::begin(list), std::end(list), [name](const char* e) { return std::strcmp(name, e) == 0; });
 }
 
+// The extensions that the FFmpeg plug-ins do not offer, although a demuxer, or a muxer that has a default video codec,
+// declares them: the audio, music, subtitle and caption formats of FFmpeg n9.0.2 (FFmpeg's demuxers and muxers say
+// nothing of the media types of their streams), the playlist and manifest formats (hls, dash), and the formats that
+// they do not offer for other reasons (wtv, xmv). The comments give the FFmpeg format names (and long names).
+const char* const kNonVideoExtensions[] = {
+    "aa", // aa (Audible AA format files)
+    "aax", // aax (CRI AAX)
+    "aac", // aac (raw ADTS AAC (Advanced Audio Coding))
+    "ac3", // ac3 (raw AC-3)
+    "ac4", // ac4 (raw AC-4)
+    "acm", // acm (Interplay ACM)
+    "adp", "dtk", // adp (ADP) Audio format used on the Nintendo Gamecube.
+    "ads", "ss2", // ads (Sony PS2 ADS)
+    "adx", // adx (CRI ADX) Audio-only format used in console video games.
+    "aea", // aea (MD STUDIO audio)
+    "afc", // afc (AFC) Audio format used on the Nintendo Gamecube.
+    "aif", "aiff", "aifc", // aiff (Audio IFF; its muxer, which declares a video codec, writes a cover picture only)
+    "aix", // aix (CRI AIX)
+    "amr", // amr (3GPP AMR)
+    "apc", // apc (CRYO APC)
+    "ape", "apl", "mac", // ape (Monkey's Audio)
+    "aptx", // aptx (raw aptX)
+    "aptxhd", // aptx_hd (raw aptX HD)
+    "aqt", // aqtitle (AQTitle subtitles)
+    "ass", // ass (SSA (SubStation Alpha) subtitle)
+    "ast", // ast (AST (Audio Stream))
+    "au", // au (Sun AU)
+    "avr", // avr (AVR (Audio Visual Research)) Audio format used on Mac.
+    "bit", // bit (G.729 BIT file format)
+    "binka", // binka (Bink Audio)
+    "bonk", // bonk (raw Bonk)
+    "bfstm", "bcstm", // bfstm (BFSTM (Binary Cafe Stream)) Audio format used on the Nintendo WiiU (based on BRSTM).
+    "brstm", // brstm (BRSTM (Binary Revolution Stream)) Audio format used on the Nintendo Wii.
+    "caf", // caf (Apple CAF (Core Audio Format))
+    "c2", // codec2 (codec2 .c2), codec2raw (raw codec2)
+    "cdata", // ea_cdata (Electronic Arts cdata)
+    "302", "daud", // daud (D-Cinema audio)
+    "dss", // dss (Digital Speech Standard (DSS))
+    "dfpwm", // dfpwm (raw DFPWM1a)
+    "dts", // dts (raw DTS)
+    "dtshd", // dtshd (raw DTS-HD)
+    "eac3", "ec3", // eac3 (raw E-AC-3)
+    "paf", "fap", // epaf (Ensoniq Paris Audio File)
+    "flac", // flac (raw FLAC)
+    "fsb", // fsb (FMOD Sample Bank)
+    "fwse", // fwse (Capcom's MT Framework sound)
+    "g722", "722", // g722 (raw G.722)
+    "tco", "rco", "g723_1", // g723_1 (G.723.1)
+    "g729", // g729 (G.729 raw format demuxer)
+    "g728", // g728 (raw G.728)
+    "genh", // genh (GENeric Header)
+    "gsm", // gsm (raw GSM)
+    "hca", // hca (CRI HCA)
+    "iamf", // iamf (Raw Immersive Audio Model and Formats)
+    "sf", "ircam", // ircam (Berkeley/IRCAM/CARL Sound Format)
+    "laf", // laf (LAF (Limitless Audio Format))
+    "latm", // latm (raw LOAS/LATM)
+    "lc3", // lc3 (LC3 (Low Complexity Communication Codec))
+    "loas", // loas (LOAS AudioSyncStream)
+    "lrc", // lrc (LRC lyrics)
+    // libmodplug (ModPlug music modules, libavformat/libmodplug.c:365), without mod: the .MOD files of SD camcorders
+    // are MPEG-PS, see kVideoDemuxerExtensions
+    "669", "abc", "amf", "ams", "dbm", "dmf", "dsm", "far", "it", "mdl", "med", "mid", "mt2", "mtm", "okt", "psm",
+    "ptm", "s3m", "stm", "ult", "umx", "xm", "itgz", "itr", "itz", "mdgz", "mdr", "mdz", "s3gz", "s3r", "s3z", "xmgz",
+    "xmr", "xmz",
+    // libopenmpt (tracker modules, libavformat/libopenmpt.c:295), those that the lines above do not list (also not
+    // mod; ice is above, ppm is an image extension of kOIIOAndPFMExtensions)
+    "digi", "dtm", "gdm", "imf", "j2b", "m15", "mmcmp", "mms", "mo3", "mptm", "nst", "plm", "pt36", "sfx", "sfx2",
+    "st26", "stk", "stp", "wow", "xpk",
+    "m3u8", // hls (Apple HTTP Live Streaming: its muxer writes a playlist and segment files, not one movie)
+    "mka", "mks", // matroska (Matroska audio and subtitles)
+    "mlp", // mlp (raw MLP)
+    "mca", // mca (MCA Audio Format)
+    "mcc", // mcc (MacCaption)
+    "mmf", // mmf (Yamaha SMAF)
+    "m4a", "m4b", // mov (MPEG-4 audio, MPEG-4 audiobook)
+    "mp2", "mp3", "m2a", "mpa", // mp3 (MP2/3 (MPEG audio layer 2/3))
+    "mpc", // mpc (Musepack)
+    "mpd", // dash (DASH Muxer: a manifest and segment files, not one movie)
+    "msf", // msf (Sony PS3 MSF)
+    "mtaf", // mtaf (Konami PS2 MTAF)
+    "musx", // musx (Eurocom MUSX)
+    "mpl2", // mpl2 (MPL2 subtitles)
+    "sub", // mpsub (MPlayer subtitles), subviewer1 (SubViewer v1 subtitles), subviewer (SubViewer subtitles)
+    "nist", "sph", // nistsphere (NIST SPeech HEader REsources)
+    "nsp", // nsp (Computerized Speech Lab NSP)
+    "oma", "omg", "aa3", // oma (Sony OpenMG audio)
+    "osq", // osq (raw OSQ)
+    "al", // alaw (PCM A-law)
+    "ul", // mulaw (PCM mu-law)
+    "sw", // s16le (PCM signed 16-bit little-endian)
+    "sb", // s8 (PCM signed 8-bit)
+    "uw", // u16le (PCM unsigned 16-bit little-endian)
+    "ub", // u8 (PCM unsigned 8-bit)
+    "pjs", // pjs (PJS (Phoenix Japanimation Society) subtitles)
+    "pvf", // pvf (PVF (Portable Voice Format))
+    "qoa", // qoa (QOA)
+    "ra", // rm (RealAudio; the rm muxer declares "rm,ra")
+    "rt", // realtext (RealText subtitle format)
+    "rka", // rka (RKA (RK Audio))
+    "rsd", // redspark (RedSpark), rsd (GameCube RSD)
+    "rso", // rso (Lego Mindstorms RSO)
+    "smi", "sami", // sami (SAMI subtitle format)
+    "sbc", "msbc", // sbc (raw SBC (low-complexity subband codec))
+    "scc", // scc (Scenarist Closed Captions)
+    "sbg", // sbg (SBaGen binaural beats script)
+    "sdns", // sdns (Xbox SDNS)
+    "sds", // sds (MIDI Sample Dump Standard)
+    "sdx", // sdx (Sample Dump eXchange)
+    "shn", // shn (raw Shorten)
+    "sln", // sln (raw PCM signed linear)
+    "sox", // sox (SoX native)
+    "spdif", // spdif (IEC 61937 (compressed data in S/PDIF))
+    "srt", // srt (SubRip subtitle)
+    "stl", // stl (Spruce subtitle format)
+    "sup", // sup (raw HDMV Presentation Graphic Stream subtitles)
+    "svag", // svag (Konami PS2 SVAG)
+    "svs", // svs (Square SVS)
+    "tak", // tak (raw TAK)
+    "thd", // truehd (raw TrueHD)
+    "tta", // tta (TTA (True Audio))
+    "ans", "art", "asc", "diz", "ice", "nfo", "vt", // tty (Tele-typewriter)
+    "txt", // mpl2 (MPL2 subtitles), tty (Tele-typewriter), vplayer (VPlayer subtitles)
+    "idx", // vobsub (VobSub subtitle format)
+    "vag", // vag (Sony PS2 VAG), kvag (Simon & Schuster Interactive VAG)
+    "voc", // voc (Creative Voice)
+    "vpk", // vpk (Sony PS2 VPK)
+    "vqf", "vql", "vqe", // vqf (Nippon Telegraph and Telephone Corporation (NTT) TwinVQ)
+    "w64", // w64 (Sony Wave64)
+    "wa", // wavarc (Waveform Archiver)
+    "wav", // wav (WAV / WAVE (Waveform Audio))
+    "way", // wady (Marble WADY)
+    "vtt", "webvtt", // webvtt (WebVTT subtitle)
+    "wma", // asf (Windows Media Audio; the asf muxer declares "asf,wmv,wma")
+    "wsd", // wsd (Wideband Single-bit Data (WSD))
+    "wtv", // wtv (Windows Television (WTV))
+    "wv", // wv (WavPack)
+    "xmd", // xmd (Konami XMD)
+    "xmv", // xmv (Microsoft XMV)
+    "xvag", // xvag (Sony PS3 XVAG)
+};
+
+// The usual extensions of the files of the video demuxers that declare no extension (AVInputFormat::extensions is
+// NULL: the demuxer probes the contents of the file), with the demuxer and its file in FFmpeg n9.0.2 libavformat.
+// Most are the name of their demuxer; the others are those of the muxer of the same format, which WriteFFmpeg writes,
+// and two usual extensions that their demuxers, which probe the file contents, do not list (qt, rmvb).
+const char* const kVideoDemuxerExtensions[] = {
+    "4xm", // 4xm (4X Technologies), 4xm.c:404
+    "anm", // anm (Deluxe Paint Animation), anm.c:219
+    "apng", // apng (Animated Portable Network Graphics), apngdec.c:427
+    "asf", "wmv", // asf (ASF), asfdec_f.c:1627; the asf muxer, asfenc.c:1125
+    "bfi", // bfi (Brute Force & Ignorance), bfi.c:180
+    "c93", // c93 (Interplay C93), c93.c:191
+    "cine", // cine (Phantom Cine), cinedec.c:364
+    "dfa", // dfa (Chronomaster DFA), dfa.c:125
+    "dirac", "drc", "vc2", // dirac (raw Dirac), diracdec.c:43; the dirac muxer, rawenc.c:219
+    "dnxhd", "dnxhr", // dnxhd (raw DNxHD), dnxhddec.c:46; the dnxhd muxer, rawenc.c:234
+    "dxa", // dxa (DXA), dxa.c:236
+    "frm", // frm (Megalux Frame), frmdec.c:107
+    "gdv", // gdv (Gremlin Digital Video), gdv.c:199
+    "gxf", // gxf (General eXchange Format), gxf.c:603
+    "h263", // h263 (raw H.263), h263dec.c:78
+    "hnm", // hnm (Cryo HNM v4), hnm.c:165
+    "ivf", // ivf (On2 IVF), ivfdec.c:93
+    "lxf", // lxf (VR native stream), lxfdec.c:339
+    "mlv", // mlv (Magic Lantern Video), mlvdec.c:635
+    "mpg", "mpeg", "vob", // mpeg (MPEG-PS), mpeg.c:705; the vob muxer, mpegenc.c:1357
+    // mod: the MPEG-PS files of SD camcorders (JVC, Panasonic, Canon); mpegps_probe() scores them above the
+    // extension score of libmodplug's probe (mpeg.c:109, libmodplug.c:367-375)
+    "mod", // mpeg (MPEG-PS), mpeg.c:705
+    "ts", "m2t", "m2ts", "mts", // mpegts (MPEG-TS), mpegts.c:3878; the mpegts muxer, mpegtsenc.c:2412
+    "tod", // mpegts (the MPEG-TS files of JVC HD camcorders), mpegts.c:3878
+    "m1v", "m2v", // mpegvideo (raw MPEG video), mpegvideodec.c:91; the mpeg1video, mpeg2video muxers, rawenc.c:542, 557
+    "msp", // msp (Microsoft Paint), mspdec.c:111
+    "mtv", // mtv (MTV), mtv.c:231
+    "mv", // mv (Silicon Graphics Movie), mvdec.c:546
+    "mxf", // mxf (Material eXchange Format), mxfdec.c:4366
+    "nsv", // nsv (Nullsoft Streaming Video), nsvdec.c:753
+    "nuv", // nuv (NuppelVideo), nuv.c:404
+    "ogv", // ogg (Ogg video; oggdec.c:996 declares "ogg" only)
+    "qt", // mov (QuickTime; mov.c:12214 does not list it, mov_probe() reads the atoms), mov.c:12211
+    "r3d", // r3d (REDCODE R3D), r3d.c:406
+    "rl2", // rl2 (RL2), rl2.c:307
+    "rm", "rmvb", // rm (RealMedia, RealMedia variable bitrate), rmdec.c:1172 (rm_probe() reads the file header)
+    "roq", // roq (id RoQ), idroqdec.c:241
+    "rpl", // rpl (RPL / ARMovie), rpl.c:408
+    "swf", // swf (ShockWave Flash), swfdec.c:567
+    "txd", // txd (Renderware TeXture Dictionary), txd.c:100
+};
+
+// Adds the comma-separated extensions of a demuxer or a muxer (AVInputFormat::extensions, AVOutputFormat::extensions;
+// some have spaces: "a64, A64", n9.0.2 libavformat/a64.c:66), in lower case.
+void
+addExtensions(const char* list, std::vector<string>& extensions)
+{
+    if (!list) {
+        return;
+    }
+    std::istringstream ss(list);
+    string e;
+    while (std::getline(ss, e, ',')) {
+        e.erase(std::remove(e.begin(), e.end(), ' '), e.end());
+        std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!e.empty()) {
+            extensions.push_back(e);
+        }
+    }
+}
+
+// Removes the extensions that the FFmpeg plug-ins do not offer, then sorts the list and removes its duplicates.
+void
+finishExtensions(std::vector<string>& extensions)
+{
+    auto unoffered = [](const string& e) { return isInList(e.c_str(), kNonVideoExtensions) || isInList(e.c_str(), kOIIOAndPFMExtensions); };
+    extensions.erase(std::remove_if(extensions.begin(), extensions.end(), unoffered), extensions.end());
+    std::sort(extensions.begin(), extensions.end());
+    extensions.erase(std::unique(extensions.begin(), extensions.end()), extensions.end());
+}
 } // namespace {
+
+// The extensions of the demuxers (a demuxer name is not an extension: "matroska", "mpegts", "image2"), and the usual
+// extensions of the video demuxers that probe the file contents and declare none, kVideoDemuxerExtensions.
+std::vector<string>
+FFmpegFile::readerExtensions()
+{
+    std::vector<string> extensions;
+    void* opaque = nullptr;
+    while (const AVInputFormat* iformat = av_demuxer_iterate(&opaque)) {
+        addExtensions(iformat->extensions, extensions);
+    }
+    extensions.insert(extensions.end(), std::begin(kVideoDemuxerExtensions), std::end(kVideoDemuxerExtensions));
+    finishExtensions(extensions);
+
+    return extensions;
+}
+
+// The extensions of the muxers that have a default video codec (the others, of audio, subtitles or data, can not write
+// a video stream), also of those that are not in the Container menu (WriteFFmpeg.cpp FFmpegSingleton): with the Format
+// "default", av_guess_format() picks the muxer from the extension of the file name.
+std::vector<string>
+FFmpegFile::writerExtensions()
+{
+    std::vector<string> extensions;
+    void* opaque = nullptr;
+    while (const AVOutputFormat* oformat = av_muxer_iterate(&opaque)) {
+        if (oformat->video_codec != AV_CODEC_ID_NONE) {
+            addExtensions(oformat->extensions, extensions);
+        }
+    }
+    finishExtensions(extensions);
+
+    return extensions;
+}
 
 bool
 FFmpegFile::isFormatAllowedForWriting(const char* formatName)

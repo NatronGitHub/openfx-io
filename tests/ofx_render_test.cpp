@@ -10609,7 +10609,7 @@ int testWriteFFmpegFormatFromFilename(const std::string& outFile)
 {
     std::printf("==== WriteFFmpeg: the Format menu entry chosen from the output filename (issue #382) ====\n");
     const struct { const char* ext; const char* format; } table[] = {
-        { "mkv", "matroska" }, { "MKV", "matroska" }, { "matroska", "matroska" }, { "webm", "matroska" }, // webm: no webm muxer in the menu
+        { "mkv", "matroska" }, { "MKV", "matroska" }, { "webm", "matroska" }, // webm: no webm muxer in the menu
         { "WebM", "matroska" },
         { "mpg", "mpeg" }, { "mpeg", "mpeg" }, { "ts", "mpegts" }, { "m2t", "mpegts" }, { "m2ts", "mpegts" },
         { "mts", "mpegts" }, { "mov", "mov" }, { "mp4", "mp4" }, { "3gp", "3gp" }, { "3g2", "3g2" }, // 3gp, 3g2: their own muxers, not mp4 (#382)
