@@ -106,7 +106,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "scan (4096), 0.94 for HD (1920), after choosing the preset, which resets it to 1. Size > All doesn't change the " \
     "grain's strength, but a scan of the same film at another resolution may have stronger or weaker grain per pixel: " \
     "match the intensities to the plate. Proxy and render scales are handled automatically.\n" \
-    "Note that some presets require applying per-channel Blur to the output (see the Presets documentation).\n"
+    "Two presets, Kodak 5213 and 5245, are meant to be followed by a per-channel Blur of the output, given in their " \
+    "entry of the Presets menu; SeGrain doesn't apply it.\n"
 // (version 2: the width is in square pixels)
 #define kPluginDescriptionAnamorphic \
     "The presets' grain is round in square pixels: on an anamorphic image, multiply the width of each size by the " \
@@ -125,7 +126,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "the Source's alpha (clamped to [0, 1]).\n" \
     "The presets are fitted to SeGrain's noise, which is weaker and finer for the same values: each channel's size and " \
     "intensity are fitted to the grain that the original values give in the Grain node whose presets menu the first " \
-    "six come from (the other five, added later, are taken in the same units), from its standard deviation and its " \
+    "six come from (the other five come from the presets menu of Chad Buehler's Grain_CB gizmo, which extends that " \
+    "one, and are taken in the same units), from its standard deviation and its " \
     "correlations between neighbouring pixels. The shape of its histogram is not matched: SeGrain's grain is " \
     "symmetric about its mean, where that node's is slightly skewed (its tail is longer above the mean). At even " \
     "irregularities (0, 2...), the plane is parallel to the planes of the noise lattice, which shows the lattice; " \
@@ -209,9 +211,21 @@ struct PresetStruct {
 
 #define NUMPRESETS 11
 // The original presets, in the units of the reference's Grain (its noise): the first 6 are the "presets" menu of its
-// Grain2.gizmo (shipped in readable form); the last 5 were added to SeGrain in f63c2731, with no recorded source, and
-// are taken in the same units. Version 1 uses them as they are. tools/segrain_presets.py's PRESETS is a copy of this
-// table: keep the two equal.
+// Grain2.gizmo (shipped in readable form). All 11, the last 5 included, are the "Presets" menu of Chad Buehler's
+// Grain_CB gizmo (version 2.5; the gizmo points to nukepedia.com for its releases), with the same values. A third
+// party's copy of its presets file, Grain_CB_presets.txt, and of the gizmo, with no licence, is in
+// https://github.com/throb/vfxpipe/tree/e5462dc3e56d9c21905b46939245946345f4ace3/nuke/gizmos/Draw: only the numeric
+// preset values are taken from it, and the gizmo was read as published, in readable form. Grain_CB is not Grain2: it
+// computes its noise with an Expression node's 2-octave fBm, clamped to [-1, 1], moves it in x and y every frame, and
+// has a Soften knob (the fBm's gain, 0.5 in every preset) and an STMap displacement. But it uses Grain2's size (the
+// pixel divided by the size), intensity (v + F v m, Black 0) and depth along z (frame + k seed + irregularity / 2),
+// without Grain2's rotation: its irregularity only moves the noise along z. So the last 5 are taken in Grain2's units
+// for their sizes and intensities, and their irregularities have the effect that Grain2 gives them. Grain_CB also sets,
+// per preset, a Blur|Sharpen of each channel's output, negative for a Blur of that size: Kodak 5213's (-1, -1, -1.1)
+// and Kodak 5245's (0, -1.2, -1.15) are the Blur hints below, which SeGrain doesn't apply; and its Digital Noise gangs
+// the seeds of the three channels (the same grain in red, green and blue), which a SeGrain preset doesn't set
+// (SeGrain's Correlation is not part of a preset). Version 1 uses them as they are. tools/segrain_presets.py's PRESETS
+// is a copy of this table: keep the two equal.
 static const PresetStruct gReferenceGrainPresets[NUMPRESETS] = {
     { /*red_size*/ 3.30, /*green_size*/ 2.90, /*blue_size*/ 2.50, /*red_i*/ 0.60, /*green_i*/ 0.60, /*blue_i*/ 0.60, /*red_m*/ 0.42, /*green_m*/ 0.46, /*blue_m*/ 0.85, /*label*/ "Kodak 5248", /* hint*/ nullptr },
     { /*red_size*/ 2.70, /*green_size*/ 2.60, /*blue_size*/ 2.40, /*red_i*/ 1.00, /*green_i*/ 0.76, /*blue_i*/ 0.65, /*red_m*/ 0.37, /*green_m*/ 0.60, /*blue_m*/ 1.65, /*label*/ "Kodak 5279", /* hint*/ nullptr },
@@ -227,7 +241,7 @@ static const PresetStruct gReferenceGrainPresets[NUMPRESETS] = {
 };
 
 // SeGrain's presets (version 2): the sizes and intensities fitted by tools/segrain_presets.py (#653) to the reference's
-// Grain rendering each original preset (the last 5 taken in its units too), with SupportExt's grain fit
+// Grain rendering each original preset (the last 5, from Grain_CB, in its units too), with SupportExt's grain fit
 // (parity/grainfit.py), on SeGrain's noise on its planes: SeGrain's noise is weaker and finer for the same values. The
 // intensities are about 1.21 times the original ones above 2 pixels and 1.08 times below (where that node computes one
 // octave), and the fitted sizes up to 15 % larger (the geometric mean of the sizes fitted along x and y, which differ by

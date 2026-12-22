@@ -3000,24 +3000,31 @@ statistics of the grain, never its pixels. The cases ([`nuke/grain_cases.py`](nu
 presets, a large grain, irregularities 0 and 2, Black, Minimum, and the alpha mask (Apply Only Through Alpha, without
 and with Invert Alpha, on an input whose alpha goes from -0.5 to 1.5 across the image). Each case renders flat grey
 720x576 images of a few brightness levels through SeGrain in openfx's hostDemo and through the reference host's Grain
-node, at four seeds on each side (hostDemo's clips have PAL's pixel aspect ratio, 768/720, which SeGrain applies to
-the grain width and the reference's Grain ignores, so SeGrain's widths are multiplied by it): the reference with the
+node, at four seeds on each side, each at a frame and at the frames 1 and 16 after it (hostDemo's clips have PAL's pixel
+aspect ratio, 768/720, which SeGrain applies to the grain width and the reference's Grain ignores, so SeGrain's widths
+are multiplied by it): the reference with the
 case's params, SeGrain with the values that
 `tools/segrain_presets.py` fits to the reference's renders of those params (with SupportExt's grain fit,
 [`parity/grainfit.py`](../SupportExt/parity/grainfit.py); the same script fits SeGrain's presets).
 [`nuke/grain.py`](nuke/grain.py) takes the grain (the output minus the input) of each channel and level and compares
-two statistics, measured and compared by SupportExt's [`parity/grainstats.py`](../SupportExt/parity/grainstats.py):
+three kinds of statistics, measured and compared by SupportExt's
+[`parity/grainstats.py`](../SupportExt/parity/grainstats.py):
 
 - the histogram (the `histogram` tests): the mean in standard deviations, the standard deviation (the intensity) and
   the shape, the quantiles minus the mean, divided by the standard deviation;
 - the power spectrum (the `spectrum` tests): its radial average, normalised to a sum of 1, whose centroid gives the
   grain size and whose L1 distance between the two sides gives the difference of their shapes; its integral is the
-  variance, already compared by the histogram.
+  variance, already compared by the histogram;
+- the correlations (the `correlation` tests): between the channels (red and green, red and blue, green and blue), and
+  between the grain of a frame and that of the frame 1 later (flicker) and 16 later (a repeat), in each channel.
 
 Both sides scale one grain pattern by the level, so the levels check that scaling. Each case's standard tolerances are
 twice its sampling spread, the largest difference between two seeds of one side. A known difference is a strict expected
 failure, and its twin, `<case>/<check>, bound`, must pass at a tolerance set just above the measured difference, so that
-a difference that grows still fails (a change that brings SeGrain closer passes it). Measured with the reference host's
+a difference that grows still fails (a change that brings SeGrain closer passes it). A reference defect that differs at
+every channel, level and seed, by far more than a tight bound (at irregularity 0, the reference's flicker and its repeat
+every 16 frames, correlations off by 0.4 to 1), is left out of the twin, which checks instead that SeGrain's own
+correlations stay near 0, so that copying the defect fails. Measured with the reference host's
 current release ([`nuke/grain_cases.py`](nuke/grain_cases.py) has the numbers): with the fitted params, SeGrain's
 grain has the reference's intensity (within 1.4 %, but up to 4.5 % where Minimum clamps it, and with it the mean in
 standard deviations) at every irregularity, and its size, the centroid of the spectrum, within 1.1 % for Kodak 5248,
@@ -3025,7 +3032,11 @@ standard deviations) at every irregularity, and its size, the centroid of the sp
 presets, 6.8 % at irregularity 2 and 2.8 % for Black at level 0, where the output is clamped: the fit matches the
 reference's correlations between neighbouring pixels, not the centroid. Its histogram is symmetric where the
 reference's is skewed (a longer tail above the mean), and the shape of its spectrum differs for every preset but Kodak
-5248. These differences come from SeExpr's noise, which SeGrain keeps: they are accepted under option (c) of
+5248. The channels are uncorrelated on both sides. The grain of one frame and that of the next are anticorrelated on
+both sides, but more in the reference, the more so the lower the irregularity (-0.06 against -0.04 at irregularity 0.6,
+-0.15 to -0.22 against 0 to -0.03 at 0.3); 16 frames apart they are uncorrelated on both sides, but at irregularity 0,
+where the reference's grain flickers (-0.37) and repeats every 16 frames, defects that SeGrain doesn't copy. These
+differences come from SeExpr's noise, which SeGrain keeps: they are accepted under option (c) of
 [#653](https://github.com/NatronGitHub/openfx-io/issues/653), where SeGrain keeps SeExpr's noise, its presets are fitted
 to the reference's grain, and the other shape (the skew) is accepted. Through the alpha mask, the grain fades in the
 same way on both sides, and the alpha-mask cases differ only by that skew. SeGrain's Correlation has no knob in the
