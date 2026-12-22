@@ -514,7 +514,7 @@ rawvideoFallbackMessage(const AVOutputFormat* fmt,
     "\n"                                                                                                                         \
     "A movie is written to a temporary file next to it (its name with \".writing-\" and letters before the extension), which replaces the file only when the movie is complete: a render that fails or is cancelled keeps the previous movie and leaves no partial movie. The directory must be writable, and the disk must hold both movies during the render. A *.writing-* file is a movie that is being written, an unfinished one left by a crash (which can be deleted if no render is writing it), or a complete one that could not replace the file (the error of its render names it).\n" \
     "\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  \
-    "The preferred pixel coding (Pref. Pixel Coding) and bit depth (Pref. Bit Depth) can be selected. This is especially useful for codecs that propose multiple pixel formats (e.g. ffv1, ffvhuff, huffyuv, jpeg2000, mjpeg, mpeg2video, vc2, libopenjpeg, png, qtrle, targa, tiff, libschroedinger, libtheora, libvpx, libvpx-vp9, libx264, libx265).\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                \
+    "The preferred pixel coding (Pref. Pixel Coding) and bit depth (Pref. Bit Depth) can be selected. This is especially useful for codecs that propose multiple pixel formats (e.g. ffv1, ffvhuff, huffyuv, jpeg2000, mjpeg, mpeg2video, vc2, libopenjpeg, png, qtrle, targa, tiff, libtheora, libvpx, libvpx-vp9, libx264, libx265).\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                \
     "The pixel format is selected from the available choices for the chosen codec using the following rules:\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           \
     "- First, try to find the format with the smallest BPP (bits per pixel) that fits into the preferences.\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            \
     "- Second, if the bit depth is not available (e.g. with a libx265 compiled for 8-bit only), get the format that fits the pixel coding and alpha preferences with the highest bit depth.\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            \
@@ -764,7 +764,7 @@ codecReplacedMessage(const MissingCodecReplacement& replacement,
 
 #define kParamCRF "crf"
 #define kParamCRFLabel "Output Quality"
-#define kParamCRFHint "Constant Rate Factor (CRF); tradeoff between video quality and file size. Used by the encoders with a crf option, e.g. libx264 and libx264rgb (avc1), libx265 (hev1), libvpx (VP80), libvpx-vp9 (VP9), libaom-av1 (AV1) and libxavs (CAVS). libvpx and libaom-av1 use a 0-63 scale. Lossless (CRF 0) is only lossless with the encoders that have a lossless mode, e.g. libx264 and libvpx-vp9.\n" \
+#define kParamCRFHint "Constant Rate Factor (CRF); tradeoff between video quality and file size. Used by the encoders with a crf option, e.g. libx264 and libx264rgb (avc1), libx265 (hev1), libvpx (VP80), libvpx-vp9 (VP9) and libaom-av1 (AV1). libvpx and libaom-av1 use a 0-63 scale. Lossless (CRF 0) is only lossless with the encoders that have a lossless mode, e.g. libx264 and libvpx-vp9.\n" \
                       "Option -crf in ffmpeg."
 #define kParamCRFOptionNone "None", "Use constant bit-rate rather than constant output quality", "none"
 #define kParamCRFOptionLossless "Lossless", "Corresponds to CRF = 0.", "crf0"
@@ -999,11 +999,6 @@ enum X26xSpeedEnum {
 // Frame size: 1440x1080i; bitrate: 100Mbps; pixel format: yuv422p
 // Frame size: 1440x1080i; bitrate: 110Mbps; pixel format: yuv422p
 
-#ifdef DNXHD_444
-#pragma message WARN("This version of FFmpeg seems to support DNxHD 444")
-#endif
-
-//#define AVID_DNXHD_444_440X_NAME "DNxHD 444 10-bit 440Mbit"
 #define AVID_DNXHD_422_440X_NAME "DNxHD 422 10-bit 440Mbit"
 #define AVID_DNXHD_422_220X_NAME "DNxHD 422 10-bit 220Mbit"
 #define AVID_DNXHD_422_220_NAME "DNxHD 422 8-bit 220Mbit"
@@ -1444,8 +1439,10 @@ isJpegCodec(AVCodecID codecId)
     return (codecId == AV_CODEC_ID_MJPEG) || (codecId == AV_CODEC_ID_MJPEGB);
 }
 
-// check if codec is compatible with format.
-// libavformat may not implement query_codec for all formats
+// Whether the muxer ofmt can store the codec. avformat_query_codec() (libavformat/mux_utils.c:32-68 in FFmpeg n9.0.2)
+// is negative if the muxer can not tell (it has no query_codec and no codec_tag table, and the codec is not one of its
+// defaults), and only a trial avformat_init_output() could answer: the mxf, mpegts and mpeg muxers then accept the
+// codecs that are known to work in them.
 static bool
 codecCompatible(const AVOutputFormat* ofmt,
                 enum AVCodecID codec_id)
@@ -3293,7 +3290,7 @@ struct EncoderRateControl {
 // RateControl::eQRange. This is wrong for snow (mpegvideo rate control without mpv_flags, FFmpeg n9.1
 // libavcodec/snowenc.c:236 and :1833), asv1/asv2 (global_quality, asvenc.c:384-388) and a64multi
 // (a64multienc.c:217-220), which are not in the Codec menu (FFmpegFile.cpp's allowlist). Only the mpegvideo encoders
-// (ratecontrol.c:994) and libxavs (libxavs.c:320) read bit_rate_tolerance; libopenh264 reads bit_rate, qmax and qmin
+// (ratecontrol.c:994) read bit_rate_tolerance; libopenh264 reads bit_rate, qmax and qmin
 // (libopenh264enc.c:142-148). svq1, jpeg2000, cinepak and libxvid read Global Quality from the quality of each frame
 // (AVFrame.quality), which encode() copies from global_quality, as fftools does (fftools/ffmpeg_enc.c:887).
 const EncoderRateControl kEncoderRateControl[] = {
@@ -3302,7 +3299,6 @@ const EncoderRateControl kEncoderRateControl[] = {
     { "cinepak", RateControl::eQScale }, // cinepakenc.c:1173
     { "libxvid", RateControl::eBitrate | RateControl::eQScale | RateControl::eQRange }, // libxvid.c:548-551, 607, 799
     { "libtheora", RateControl::eBitrate | RateControl::eQScale }, // libtheoraenc.c:232-241
-    { "libxavs", RateControl::eBitrate | RateControl::eBitrateTol | RateControl::eQRange }, // libxavs.c:232, 286-287, 320
     { "vc2", RateControl::eBitrate }, // vc2enc.c:969
     // no rate control field: options of their own, or none
     { "libopenjpeg", RateControl::eNone }, // its rate is compression_level (libopenjpegenc.c:339)
@@ -4191,6 +4187,7 @@ WriteFFmpegPlugin::getPixelFormats(const AVOutputFormat* fmt,
         *outDroppedAlphaFormat = AV_PIX_FMT_NONE;
     }
     getPixelFormatsFromList(fmt, videoCodec, prefPixelCoding, prefBitDepth, prefAlpha, outRgbBufferPixelFormat, outTargetPixelFormat, codecShortName);
+    // (not for prores_ks: its profile sets the pixel format, with or without alpha, see getPixelFormatsFromList())
     if (!videoCodec || !prefAlpha || !FFmpeg::pixelFormatAlpha(outTargetPixelFormat) || isProresKs(videoCodec)) {
         return;
     }
@@ -4538,8 +4535,8 @@ WriteFFmpegPlugin::GetCodecSupportedParams(const AVCodec* codec)
     // the encoders that have a "crf" option, e.g. libx264.c:1544, libx265.c:1047, libvpxenc.c:2011, libaomenc.c:1599
     p.crf = (encoderOption(codec, "crf") != nullptr);
     // CRF 0 may be lossless if the encoder has a "lossless" option (libvpxenc.c:2049, which configureVideoStream()
-    // sets), or if the codec has a lossless mode (e.g. H.264; HEVC and AV1 since FFmpeg 9); not with libvpx (VP8) or
-    // libxavs, where it may fail (openCodec() then says it)
+    // sets), or if the codec has a lossless mode (e.g. H.264; HEVC and AV1 since FFmpeg 9); not with libvpx (VP8),
+    // where it may fail (openCodec() then says it)
     p.crfLossless = p.crf && (encoderOption(codec, "lossless") || (codecDesc->props & AV_CODEC_PROP_LOSSLESS));
     // the encoders that have a "preset" string option take the names of the x264 and x265 presets (libx264.c:1535,
     // libx265.c:1050), which the Encoding Speed sets; the other "preset" options are integers, with other names
@@ -6600,8 +6597,8 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
         if (isProresKs(codec)) {
             av_opt_set(avCodecContext->priv_data, "profile", getProfileStringFromShortName(codecShortName), 0);
             av_opt_set(avCodecContext->priv_data, "bits_per_mb", "8000", 0);
-            // ProRes vendor should be apl0
-            // ref: https://ffmpeg.org/ffmpeg-all.html#toc-Private-Options-for-prores_002dks
+            // (the vendor ID of the frame headers is Apple's, as in the files of Apple's encoder, instead of FFmpeg's
+            // "Lavc", n9.0.2 libavcodec/proresenc_kostya.c:776, 992-993, doc/encoders.texi:3693-3696)
             av_opt_set(avCodecContext->priv_data, "vendor", "apl0", 0);
         }
         // Activate multithreaded decoding. This must be done before opening the codec; see
@@ -6865,23 +6862,14 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     if (AV_CODEC_ID_SVQ1 == videoCodec->id) {
         encoder = "Sorenson Video";
     }
-    if (AV_CODEC_ID_SVQ3 == videoCodec->id) {
-        encoder = "Sorenson Video 3";
-    }
     if (AV_CODEC_ID_MJPEG == videoCodec->id) {
         encoder = "Photo - JPEG";
     }
     if (AV_CODEC_ID_JPEG2000 == videoCodec->id) {
         encoder = "JPEG 2000";
     }
-    if (AV_CODEC_ID_H263 == videoCodec->id) {
-        encoder = "H.263";
-    }
     if (AV_CODEC_ID_H264 == videoCodec->id) {
         encoder = "H.264";
-    }
-    if (AV_CODEC_ID_GIF == videoCodec->id) {
-        encoder = "GIF";
     }
     if (AV_CODEC_ID_PNG == videoCodec->id) {
         encoder = "PNG";
@@ -6897,18 +6885,6 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     }
     if (AV_CODEC_ID_QTRLE == videoCodec->id) {
         encoder = "Animation";
-    }
-    if (AV_CODEC_ID_8BPS == videoCodec->id) {
-        encoder = "Planar RGB";
-    }
-    if (AV_CODEC_ID_SMC == videoCodec->id) {
-        encoder = "Graphics";
-    }
-    if (AV_CODEC_ID_MSRLE == videoCodec->id) {
-        encoder = "BMP";
-    }
-    if (AV_CODEC_ID_RPZA == videoCodec->id) {
-        encoder = "Video";
     }
     // FFmpeg sets the encoder for XDCAM (see libavformat/movenc.c:find_compressor)
     if (encoder != nullptr) {
