@@ -1478,6 +1478,61 @@ testSeGrain()
         }
     }
 
+    // the grain of Correlation 1 is the Rec. 709 luminance of the three channels' noises, independent and of the same
+    // strength: its standard deviation is 0.7496 times one channel's, which the Digital Noise preset's intensity (0.216,
+    // fitted at 0.162 without Correlation) makes up for (#653). The values are gPresets' Digital Noise row and its
+    // fitted intensity (SeGrain.cpp): update them with a refit of the presets.
+    {
+        std::printf("==== SeGrain 2: Digital Noise, Correlation 1 at intensity 0.216, as strong as Correlation 0 at 0.162 ====\n");
+        const int N = 256;
+        const GrainSource grey = [](int, int, int c) { return (c == 3) ? 1.f : 0.5f; };
+        const auto digitalNoise = [](double m, double corr) {
+            return [=](Effect& ctx) {
+                const char* const names[3][3] = { { "grainSizeRed", "grainIrregularityRed", "grainIntensityRed" },
+                                                  { "grainSizeGreen", "grainIrregularityGreen", "grainIntensityGreen" },
+                                                  { "grainSizeBlue", "grainIrregularityBlue", "grainIntensityBlue" } };
+                const double size[3] = { 1.92, 1.93, 1.94 };
+                for (int c = 0; c < 3; ++c) {
+                    ctx.params[names[c][0]].hasOv = true;
+                    ctx.params[names[c][0]].ov.d = { size[c], size[c] };
+                    ctx.params[names[c][1]].hasOv = true;
+                    ctx.params[names[c][1]].ov.d = { 0.3 };
+                    ctx.params[names[c][2]].hasOv = true;
+                    ctx.params[names[c][2]].ov.d = { m };
+                }
+                ctx.params["colorCorr"].hasOv = true;
+                ctx.params["colorCorr"].ov.d = { corr };
+            };
+        };
+        std::vector<float> fitted, ganged;
+        const OfxStatus st0 = renderGrain(p, kOfxImageComponentRGBA, N, N, grey, digitalNoise(0.162, 0.), time, 1., &fitted);
+        const OfxStatus st1 = renderGrain(p, kOfxImageComponentRGBA, N, N, grey, digitalNoise(0.216, 1.), time, 1., &ganged);
+        check(ok(st0) && ok(st1), "renders = %d, %d", st0, st1);
+        if (ok(st0) && ok(st1)) {
+            // the standard deviation of a channel's grain (its mean is about 0)
+            const auto deviation = [&](const std::vector<float>& px, int c) {
+                double sum = 0., sum2 = 0.;
+                for (int i = 0; i < N * N; ++i) {
+                    const double g = px[i * 4 + c] - 0.5;
+                    sum += g;
+                    sum2 += g * g;
+                }
+                const double mean = sum / (N * N);
+                return std::sqrt(sum2 / (N * N) - mean * mean);
+            };
+            bool same = true;
+            for (int i = 0; i < N * N; ++i) {
+                same = same && (ganged[i * 4] == ganged[i * 4 + 1]) && (ganged[i * 4] == ganged[i * 4 + 2]);
+            }
+            check(same, "Correlation 1: the same grain in the three channels");
+            for (int c = 0; c < 3; ++c) {
+                const double ratio = deviation(ganged, c) / deviation(fitted, c);
+                // (65536 pixels of a grain about 2 pixels wide: a sampling error of about 1 %)
+                check(std::fabs(ratio - 1.) <= 0.03, "channel %d: standard deviation ratio %.4f (expected 1 within 0.03)", c, ratio);
+            }
+        }
+    }
+
     // a width of 1e-9 is clamped to 0.001, as before (a grain smaller than a pixel), and a seed of 1e15 puts the
     // noise coordinates past the range of SeExpr's int lattice index, where the grain is 0: no NaN or infinite value
     {
@@ -2258,6 +2313,36 @@ testSeGrainAnalyze()
             check(gMessages.find(k.message) != std::string::npos, "%s: the message (%s)", k.what, gMessages.c_str());
             check(ctx.params["grainSizeRed"].nSet == before, "%s: no param set", k.what);
             k.reset();
+        }
+    }
+
+    {
+        // (#653: Grain_CB's Digital Noise gangs the seeds of the three channels)
+        std::printf("==== SeGrain 2: Digital Noise sets Correlation to 1, the other presets to 0 ====\n");
+        // its entry in the Presets menu
+        const int digitalNoise = [&] {
+            OfxPropertySetHandle presets = PH(ctx.params["grainPresets"].props);
+            int n = 0;
+            pGetDimension(presets, kOfxParamPropChoiceOption, &n);
+            for (int i = 0; i < n; ++i) {
+                const char* option = nullptr;
+                pGetString(presets, kOfxParamPropChoiceOption, i, &option);
+                if (option && (std::string(option) == "Digital Noise")) {
+                    return i;
+                }
+            }
+            return -1;
+        }();
+        check(digitalNoise > 0, "Presets has Digital Noise (%d)", digitalNoise);
+        for (const int preset : { digitalNoise, 0, digitalNoise, digitalNoise - 1 }) {
+            if (digitalNoise <= 0) {
+                break;
+            }
+            ctx.params["grainPresets"].hasOv = true;
+            ctx.params["grainPresets"].ov.i = { preset };
+            check(ok(userChangedParam(p, inst, "grainPresets")), "preset %d: instanceChanged(grainPresets)", preset);
+            const double want = (preset == digitalNoise) ? 1. : 0.;
+            check(value("colorCorr", 0) == want, "preset %d: colorCorr = %g (expected %g)", preset, value("colorCorr", 0), want);
         }
     }
 

@@ -19,8 +19,9 @@ ofxsGrainFit.h; its method is in SupportExt's doc/film-grain.md):
   1234 between the octaves; a numpy port of its SeNoise.cpp with its
   gradient table, read from SeNoiseTables.h), at Rx(-a) Ry(-a) (X, Y, z),
   a = 45 irregularity degrees, z = 1 + (channel + 1) 134 + irregularity / 2
-  (frame 1, SeGrain's default seed), no mix (SeGrain's Correlation is not
-  part of a preset), the black fixed at 0 (a preset has none);
+  (frame 1, SeGrain's default seed), no mix (Correlation 0; a preset with
+  a Correlation, CORRELATIONS, gets its intensities divided by
+  correlation_factor()), the black fixed at 0 (a preset has none);
 - the fit: per channel, the size along x and y, the intensity, and a
   Gaussian blur of the grain (one for the three channels, 0 unless the
   sample identifies it), with the fit's flags. SeGrain has no blur: where
@@ -87,7 +88,8 @@ DESCRIPTION = "Fits SeGrain's presets to the reference host's Grain node."
 # https://github.com/throb/vfxpipe/tree/e5462dc3e56d9c21905b46939245946345f4ace3/nuke/gizmos/Draw),
 # which uses Grain2's size and intensity but another noise, without
 # Grain2's rotation: its last 5 are rendered here by Grain2 as they are
-# (gReferenceGrainPresets' comment has the details).
+# (gReferenceGrainPresets' comment has the details). Its colorCorr column,
+# 0 in every row, is not copied (version 1's presets set no Correlation).
 PRESETS = (
     ("Kodak 5248", (3.30, 2.90, 2.50), (0.60, 0.60, 0.60), (0.42, 0.46, 0.85)),
     ("Kodak 5279", (2.70, 2.60, 2.40), (1.00, 0.76, 0.65), (0.37, 0.60, 1.65)),
@@ -106,6 +108,32 @@ PRESETS = (
     ("Digital Noise", (1.70, 1.70, 1.70), (0.30, 0.30, 0.30),
      (0.15, 0.15, 0.15)),
 )
+# The Correlation of SeGrain 2's presets (0 for the others): Grain_CB's
+# Digital Noise gangs the seeds of the three channels, the same grain in
+# red, green and blue (gReferenceGrainPresets' comment)
+CORRELATIONS = {"Digital Noise": 1.}
+# The weights of SeGrain's Correlation mix (SeGrain.cpp's kRec709)
+REC709 = (0.2126, 0.7152, 0.0722)
+
+
+def correlation_factor(correlation, channel):
+    """The standard deviation of a channel's grain at a Correlation, in that
+    of its own noise: SeGrain mixes the channel's noise n_c with the
+    Rec. 709 luminance of the three, (1 - k) n_c + k sum(w_i n_i), whose
+    noises are independent and, in a preset, of about the same strength.
+    """
+    own = 1. - correlation + correlation * REC709[channel]
+    others = sum((correlation * w) ** 2
+                 for i, w in enumerate(REC709) if i != channel)
+    return math.sqrt(own * own + others)
+
+
+def _cpp_double(value):
+    """A double as the C++ tables write it: 1. for 1, 0.5 for 0.5."""
+    text = "%g" % value
+    return text if "." in text or "e" in text else text + "."
+
+
 # The parity tests' cases that are not presets (tests/nuke/grain_cases.py;
 # its "black" and "minimum" cases have the params of Kodak 5248): name,
 # sizes, irregularities, intensities
@@ -430,15 +458,19 @@ def main():
             "blue_i", "red_m", "green_m", "blue_m")
     for name, _, irregularities, _, *hint in PRESETS:
         fitted = results[name]
+        correlation = CORRELATIONS.get(name, 0.)
         values = (["%.2f" % s for s in fitted["sizes"]]
                   + ["%.2f" % i for i in irregularities]
-                  + ["%.3f" % m for m in fitted["intensities"]])
-        print("    { %s, /*label*/ \"%s\", /* hint*/ %s }," % (", ".join(
-            "/*%s*/ %s" % kv for kv in zip(keys, values)), name,
-            '"%s"' % hint[0] if hint else "nullptr"))
+                  + ["%.3f" % (m / correlation_factor(correlation, c))
+                     for c, m in enumerate(fitted["intensities"])])
+        print("    { %s, /*label*/ \"%s\", /* hint*/ %s, /*colorCorr*/ %s },"
+              % (", ".join("/*%s*/ %s" % kv for kv in zip(keys, values)),
+                 name, '"%s"' % hint[0] if hint else "nullptr",
+                 _cpp_double(correlation)))
     if args.cases:
         for name, _, _, intensities, *_ in PRESETS:
-            # the presets as gPresets rounds them
+            # the presets as gPresets rounds them, without their Correlation
+            # (the parity cases render them at Correlation 0)
             fitted = results[name]
             print(_fitted_line(
                 name, [float("%.2f" % s) for s in fitted["sizes"]],
