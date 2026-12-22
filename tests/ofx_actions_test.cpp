@@ -29,6 +29,7 @@
 #include <OpenImageIO/imageio.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -341,6 +342,39 @@ main()
 #endif
                                  }) {
                 if (!has(e)) { std::printf("  FAIL: WriteOIIO does not declare extension \"%s\"\n", e); ++failures; }
+            }
+        }
+
+        // ReadFFmpeg and WriteFFmpeg declare the extensions of FFmpeg's demuxers and muxers (printed, so that a
+        // change of the lists shows in the log)
+        const bool readFFmpeg = (std::strcmp(p->pluginIdentifier, "fr.inria.openfx.ReadFFmpeg") == 0);
+        if (readFFmpeg || (std::strcmp(p->pluginIdentifier, "fr.inria.openfx.WriteFFmpeg") == 0)) {
+            auto it = describeEffect.props.props.find(kTuttleOfxImageEffectPropSupportedExtensions);
+            const std::vector<std::string> none;
+            const std::vector<std::string>& exts = (it != describeEffect.props.props.end()) ? it->second.s : none;
+            std::printf("  %zu extensions:", exts.size());
+            for (const std::string& e : exts) std::printf(" %s", e.c_str());
+            std::printf("\n");
+            // (#335) the extensions of the usual video containers (also of the demuxers that declare none: mpeg,
+            // mpegts, mxf, asf, and of the files that WriteFFmpeg writes in their formats), and no demuxer or muxer
+            // name ("matroska", "mpegts", "image2", "png_pipe", "md5", "null"), none of the audio, music, subtitle and
+            // playlist formats of FFmpegFile.cpp kNonVideoExtensions (a sample of them), no image format of the OIIO
+            // and PFM plug-ins
+            auto has = [&exts](const char* e) { return std::find(exts.begin(), exts.end(), std::string(e)) != exts.end(); };
+            std::vector<const char*> present = { "avi", "flv", "mkv", "webm", "mov", "mp4", "mpg", "mpeg", "ts", "m2ts", "mts", "mxf", "ogv" };
+            if (readFFmpeg) {
+                // (and those of the files that WriteFFmpeg writes in these formats, and qt, rmvb and the camcorder mod and tod)
+                for (const char* e : { "asf", "wmv", "vob", "m2t", "m2v", "dnxhr", "qt", "rmvb", "mod", "tod" }) present.push_back(e);
+            }
+            for (const char* e : present) {
+                if (!has(e)) { std::printf("  FAIL: %s does not declare extension \"%s\"\n", p->pluginIdentifier, e); ++failures; }
+            }
+            for (const char* e : { "matroska", "mpegts", "image2", "png_pipe", "md5", "null", "wav", "mp3", "flac", "aac", "aif", "ec3", "wma", "ra", "m4b", "mid", "xm", "m3u8", "stk", "srt", "scc", "exr", "png" }) {
+                if (has(e)) { std::printf("  FAIL: %s declares extension \"%s\"\n", p->pluginIdentifier, e); ++failures; }
+            }
+            for (const std::string& e : exts) {
+                const bool lowerCase = std::none_of(e.begin(), e.end(), [](unsigned char c) { return std::isupper(c) || std::isspace(c); });
+                if (e.empty() || !lowerCase) { std::printf("  FAIL: %s declares extension \"%s\"\n", p->pluginIdentifier, e.c_str()); ++failures; }
             }
         }
 

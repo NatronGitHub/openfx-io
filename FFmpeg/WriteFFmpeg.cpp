@@ -514,7 +514,7 @@ rawvideoFallbackMessage(const AVOutputFormat* fmt,
     "\n"                                                                                                                         \
     "A movie is written to a temporary file next to it (its name with \".writing-\" and letters before the extension), which replaces the file only when the movie is complete: a render that fails or is cancelled keeps the previous movie and leaves no partial movie. The directory must be writable, and the disk must hold both movies during the render. A *.writing-* file is a movie that is being written, an unfinished one left by a crash (which can be deleted if no render is writing it), or a complete one that could not replace the file (the error of its render names it).\n" \
     "\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  \
-    "The preferred pixel coding (Pref. Pixel Coding) and bit depth (Pref. Bit Depth) can be selected. This is especially useful for codecs that propose multiple pixel formats (e.g. ffv1, ffvhuff, huffyuv, jpeg2000, mjpeg, mpeg2video, vc2, libopenjpeg, png, qtrle, targa, tiff, libschroedinger, libtheora, libvpx, libvpx-vp9, libx264, libx265).\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                \
+    "The preferred pixel coding (Pref. Pixel Coding) and bit depth (Pref. Bit Depth) can be selected. This is especially useful for codecs that propose multiple pixel formats (e.g. ffv1, ffvhuff, huffyuv, jpeg2000, mjpeg, mpeg2video, vc2, libopenjpeg, png, qtrle, targa, tiff, libtheora, libvpx, libvpx-vp9, libx264, libx265).\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                \
     "The pixel format is selected from the available choices for the chosen codec using the following rules:\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           \
     "- First, try to find the format with the smallest BPP (bits per pixel) that fits into the preferences.\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            \
     "- Second, if the bit depth is not available (e.g. with a libx265 compiled for 8-bit only), get the format that fits the pixel coding and alpha preferences with the highest bit depth.\n"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            \
@@ -764,7 +764,7 @@ codecReplacedMessage(const MissingCodecReplacement& replacement,
 
 #define kParamCRF "crf"
 #define kParamCRFLabel "Output Quality"
-#define kParamCRFHint "Constant Rate Factor (CRF); tradeoff between video quality and file size. Used by the encoders with a crf option, e.g. libx264 and libx264rgb (avc1), libx265 (hev1), libvpx (VP80), libvpx-vp9 (VP9), libaom-av1 (AV1) and libxavs (CAVS). libvpx and libaom-av1 use a 0-63 scale. Lossless (CRF 0) is only lossless with the encoders that have a lossless mode, e.g. libx264 and libvpx-vp9.\n" \
+#define kParamCRFHint "Constant Rate Factor (CRF); tradeoff between video quality and file size. Used by the encoders with a crf option, e.g. libx264 and libx264rgb (avc1), libx265 (hev1), libvpx (VP80), libvpx-vp9 (VP9) and libaom-av1 (AV1). libvpx and libaom-av1 use a 0-63 scale. Lossless (CRF 0) is only lossless with the encoders that have a lossless mode, e.g. libx264 and libvpx-vp9.\n" \
                       "Option -crf in ffmpeg."
 #define kParamCRFOptionNone "None", "Use constant bit-rate rather than constant output quality", "none"
 #define kParamCRFOptionLossless "Lossless", "Corresponds to CRF = 0.", "crf0"
@@ -999,11 +999,6 @@ enum X26xSpeedEnum {
 // Frame size: 1440x1080i; bitrate: 100Mbps; pixel format: yuv422p
 // Frame size: 1440x1080i; bitrate: 110Mbps; pixel format: yuv422p
 
-#ifdef DNXHD_444
-#pragma message WARN("This version of FFmpeg seems to support DNxHD 444")
-#endif
-
-//#define AVID_DNXHD_444_440X_NAME "DNxHD 444 10-bit 440Mbit"
 #define AVID_DNXHD_422_440X_NAME "DNxHD 422 10-bit 440Mbit"
 #define AVID_DNXHD_422_220X_NAME "DNxHD 422 10-bit 220Mbit"
 #define AVID_DNXHD_422_220_NAME "DNxHD 422 8-bit 220Mbit"
@@ -1444,8 +1439,10 @@ isJpegCodec(AVCodecID codecId)
     return (codecId == AV_CODEC_ID_MJPEG) || (codecId == AV_CODEC_ID_MJPEGB);
 }
 
-// check if codec is compatible with format.
-// libavformat may not implement query_codec for all formats
+// Whether the muxer ofmt can store the codec. avformat_query_codec() (libavformat/mux_utils.c:32-68 in FFmpeg n9.0.2)
+// is negative if the muxer can not tell (it has no query_codec and no codec_tag table, and the codec is not one of its
+// defaults), and only a trial avformat_init_output() could answer: the mxf, mpegts and mpeg muxers then accept the
+// codecs that are known to work in them.
 static bool
 codecCompatible(const AVOutputFormat* ofmt,
                 enum AVCodecID codec_id)
@@ -3293,7 +3290,7 @@ struct EncoderRateControl {
 // RateControl::eQRange. This is wrong for snow (mpegvideo rate control without mpv_flags, FFmpeg n9.1
 // libavcodec/snowenc.c:236 and :1833), asv1/asv2 (global_quality, asvenc.c:384-388) and a64multi
 // (a64multienc.c:217-220), which are not in the Codec menu (FFmpegFile.cpp's allowlist). Only the mpegvideo encoders
-// (ratecontrol.c:994) and libxavs (libxavs.c:320) read bit_rate_tolerance; libopenh264 reads bit_rate, qmax and qmin
+// (ratecontrol.c:994) read bit_rate_tolerance; libopenh264 reads bit_rate, qmax and qmin
 // (libopenh264enc.c:142-148). svq1, jpeg2000, cinepak and libxvid read Global Quality from the quality of each frame
 // (AVFrame.quality), which encode() copies from global_quality, as fftools does (fftools/ffmpeg_enc.c:887).
 const EncoderRateControl kEncoderRateControl[] = {
@@ -3302,7 +3299,6 @@ const EncoderRateControl kEncoderRateControl[] = {
     { "cinepak", RateControl::eQScale }, // cinepakenc.c:1173
     { "libxvid", RateControl::eBitrate | RateControl::eQScale | RateControl::eQRange }, // libxvid.c:548-551, 607, 799
     { "libtheora", RateControl::eBitrate | RateControl::eQScale }, // libtheoraenc.c:232-241
-    { "libxavs", RateControl::eBitrate | RateControl::eBitrateTol | RateControl::eQRange }, // libxavs.c:232, 286-287, 320
     { "vc2", RateControl::eBitrate }, // vc2enc.c:969
     // no rate control field: options of their own, or none
     { "libopenjpeg", RateControl::eNone }, // its rate is compression_level (libopenjpegenc.c:339)
@@ -4191,6 +4187,7 @@ WriteFFmpegPlugin::getPixelFormats(const AVOutputFormat* fmt,
         *outDroppedAlphaFormat = AV_PIX_FMT_NONE;
     }
     getPixelFormatsFromList(fmt, videoCodec, prefPixelCoding, prefBitDepth, prefAlpha, outRgbBufferPixelFormat, outTargetPixelFormat, codecShortName);
+    // (not for prores_ks: its profile sets the pixel format, with or without alpha, see getPixelFormatsFromList())
     if (!videoCodec || !prefAlpha || !FFmpeg::pixelFormatAlpha(outTargetPixelFormat) || isProresKs(videoCodec)) {
         return;
     }
@@ -4538,8 +4535,8 @@ WriteFFmpegPlugin::GetCodecSupportedParams(const AVCodec* codec)
     // the encoders that have a "crf" option, e.g. libx264.c:1544, libx265.c:1047, libvpxenc.c:2011, libaomenc.c:1599
     p.crf = (encoderOption(codec, "crf") != nullptr);
     // CRF 0 may be lossless if the encoder has a "lossless" option (libvpxenc.c:2049, which configureVideoStream()
-    // sets), or if the codec has a lossless mode (e.g. H.264; HEVC and AV1 since FFmpeg 9); not with libvpx (VP8) or
-    // libxavs, where it may fail (openCodec() then says it)
+    // sets), or if the codec has a lossless mode (e.g. H.264; HEVC and AV1 since FFmpeg 9); not with libvpx (VP8),
+    // where it may fail (openCodec() then says it)
     p.crfLossless = p.crf && (encoderOption(codec, "lossless") || (codecDesc->props & AV_CODEC_PROP_LOSSLESS));
     // the encoders that have a "preset" string option take the names of the x264 and x265 presets (libx264.c:1535,
     // libx265.c:1050), which the Encoding Speed sets; the other "preset" options are integers, with other names
@@ -5020,12 +5017,9 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
             }
         }
 
-        // If alpha is to be encoded, then the following must
-        // be set to 32. This will ensure the correct bit depth
-        // information will be embedded in the QuickTime movie.
-        // Otherwise the following must be set to 24.
-        const bool hasAlpha = alphaEnabled();
-        avCodecContext->bits_per_coded_sample = (hasAlpha) ? 32 : 24;
+        // (bits_per_coded_sample stays 0: DNxHD has no alpha, its pixel formats are yuv422p, yuv422p10, yuv444p10 and
+        // gbrp10, n9.0.2 libavcodec/dnxhdenc.c:1355-1356, and the mov muxer writes the depth 24 of a sample
+        // description without alpha, libavformat/movenc.c:2852-2856)
         int mbs = 0;
         switch (dnxhdCodecProfile) {
         case eDNxHDCodecProfileHR444:
@@ -6599,9 +6593,10 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
         }
         if (isProresKs(codec)) {
             av_opt_set(avCodecContext->priv_data, "profile", getProfileStringFromShortName(codecShortName), 0);
-            av_opt_set(avCodecContext->priv_data, "bits_per_mb", "8000", 0);
-            // ProRes vendor should be apl0
-            // ref: https://ffmpeg.org/ffmpeg-all.html#toc-Private-Options-for-prores_002dks
+            // (no bits_per_mb: the profile's own rate table sets the bits per macroblock, n9.0.2
+            // libavcodec/proresenc_kostya_common.c:245-252, as with the ffmpeg CLI; and the vendor ID of the frame
+            // headers is Apple's, as in the files of Apple's encoder, instead of FFmpeg's "Lavc", n9.0.2
+            // proresenc_kostya.c:776, 992-993, doc/encoders.texi:3693-3696)
             av_opt_set(avCodecContext->priv_data, "vendor", "apl0", 0);
         }
         // Activate multithreaded decoding. This must be done before opening the codec; see
@@ -6751,81 +6746,45 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     }
     const bool hasFormatOptions = av_dict_count(formatOptions.get()) > 0;
 
-    // avformat_init_output may set the "encoder" metadata (see libavformat/muc.c:init_muxer)
-    // It applies the options and removes the recognized ones from header_params
-    // (avformat_write_header does not initialize the muxer again).
-    int error = avformat_init_output(_formatContext, header_params.ptr());
-    if (error < 0) {
-        // Report the error.
-        persistentErrorAndThrow(*this, string("Unable to initialize output: ") + avErrorString(error) + (hasFormatOptions ? string("\nCheck the values in ") + kParamFormatOptionsLabel + "." : string()));
-    }
-    if (timecodeTrack) {
-        const AVRational rate = _streamVideo.stream->avg_frame_rate;
-        const int tmcdRate = wrongTimecodeTrackRate(rate, startTimecode.find(';') != string::npos, _streamVideo.stream->time_base.den);
-        if (tmcdRate > 0) {
-            char rateStr[64];
-            std::snprintf(rateStr, sizeof(rateStr), "%g", av_q2d(rate));
-            _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + string("This FFmpeg's QuickTime muxer writes the timecode track at ")
-                               + std::to_string(tmcdRate) + " fps instead of " + rateStr + " fps (an FFmpeg bug), so players that read it show a "
-                               "timecode that drifts from the frames: use another frame rate, or write_tmcd=0 in " + kParamFormatOptionsLabel
-                               + " to write no timecode track.";
-            setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
-        }
-    }
-    // Only report the user options: non-QuickTime muxers ignore the plug-in movflags.
-    if (hasFormatOptions) {
-        string left = dictToString(header_params.get(), formatOptions.get());
-        if (!left.empty()) {
-            unrecognizedOptions += string(kParamFormatOptionsLabel) + " not applied by the " + _formatContext->oformat->name + " muxer: " + left + "\n";
-        }
-    }
-
-    error = avformat_write_header(_formatContext, header_params.ptr());
-    if (error < 0) {
-        // Report the error.
-        persistentErrorAndThrow(*this, string("Unable to write file header: ") + avErrorString(error));
-    }
-
-    if (!unrecognizedOptions.empty()) {
-        // Not a persistent message: GenericWriterPlugin::render() clears it after each frame.
-        // This is sent during beginSequenceRender, and may pop up a dialog in interactive hosts.
-        sendMessage(Message::eMessageWarning, "", unrecognizedOptions + "These options were ignored.");
-    }
-
-    // The mov muxer writes the 'encoder' metadata (the libavformat version) as the \251swr atom of 'udta'
-    // (mov_write_udta_tag(), n8.0 libavformat/movenc.c:4926, n9.0.2 movenc.c:5093). Replace it with the name of
-    // the video codec. (An empty value would not be written: mov_write_string_tag(), n8.0 movenc.c:4479, n9.0.2
-    // movenc.c:4606.)
-    AVDictionaryEntry* tag = av_dict_get(_formatContext->metadata, "encoder", nullptr, AV_DICT_IGNORE_SUFFIX);
-    if (tag) {
-        av_dict_set(&_formatContext->metadata, "encoder", videoCodec->name, 0);
-    }
-
-    // Set the stream encoder to proper values for ProRes, DNxHD/DNxHR, and others (used in MOV)
-    // see:
+    // The QuickTime compressor names of ProRes, DNxHD/DNxHR, and others: the mov muxer writes the 'encoder' metadata of
+    // the video stream as the compressor name of its sample description, or else nothing (or an XDCAM name for MPEG-2)
+    // (find_compressor(), n9.0.2 libavformat/movenc.c:2737-2749, called at :2846), when it writes the 'moov' atom: at
+    // the end, or in avformat_write_header() for a fragmented movie (movflags empty_moov, implied by frag_keyframe,
+    // movenc.c:8155-8186, 8895-8897), so it is set before. The mov demuxer reads it back as the 'encoder' metadata of
+    // the stream (mov.c:2853-2858). The ffmpeg CLI also sets it on the stream, to the encoder name, when it creates the
+    // stream (set_encoder_id(), fftools/ffmpeg_mux_init.c:1112-1129, called at :1403); the matroska muxer then writes
+    // it as the ENCODER tag of the track, as for the CLI. FFmpeg has none of these names. The ProRes and H.264 names are
+    // those that Apple's encoder writes (the AVFoundation AVAssetWriter of macOS 27, with each AVVideoCodecType).
+    // The DNxHR 444 and HQX names are those of the sample files below, and the others follow them. The other names
+    // are those of the QuickTime 7 codecs; they were not checked against a file of Apple's encoder.
+    // The ProRes profile is that of the Codec menu entry for prores_ks, and for another ProRes encoder
+    // (prores_videotoolbox) that of its "profile" option in the Codec Options, or of its pixel format for auto
+    // (proresKsProfileOfHardware()). See:
     // - https://trac.ffmpeg.org/ticket/6465
     // - https://lists.ffmpeg.org/pipermail/ffmpeg-user/2015-May/026742.html
     // - https://forum.blackmagicdesign.com/viewtopic.php?f=21&t=51457#p355458
     const char* encoder = nullptr;
-    if (isProresKs(videoCodec)) {
-        switch (getProfileFromShortName(codecShortName)) {
+    if (AV_CODEC_ID_PRORES == videoCodec->id) {
+        const int proresProfile = isProresKs(videoCodec) ? getProfileFromShortName(codecShortName)
+                                                         : proresKsProfileOfHardware(videoCodec, codecOptions.get(), targetPixelFormat);
+        switch (proresProfile) {
         case kProresProfile4444XQ:
-            encoder = "Apple ProRes 4444 (XQ)";
+            encoder = "Apple ProRes 4444 XQ";
             break;
         case kProresProfile4444:
             encoder = "Apple ProRes 4444";
             break;
         case kProresProfileHQ:
-            encoder = "Apple ProRes 422 (HQ)";
+            encoder = "Apple ProRes 422 HQ";
             break;
         case kProresProfileSQ:
             encoder = "Apple ProRes 422";
             break;
         case kProresProfileLT:
-            encoder = "Apple ProRes 422 (LT)";
+            encoder = "Apple ProRes 422 LT";
             break;
         case kProresProfileProxy:
-            encoder = "Apple ProRes 422 (Proxy)";
+            encoder = "Apple ProRes 422 Proxy";
             break;
         }
     }
@@ -6865,23 +6824,14 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     if (AV_CODEC_ID_SVQ1 == videoCodec->id) {
         encoder = "Sorenson Video";
     }
-    if (AV_CODEC_ID_SVQ3 == videoCodec->id) {
-        encoder = "Sorenson Video 3";
-    }
     if (AV_CODEC_ID_MJPEG == videoCodec->id) {
         encoder = "Photo - JPEG";
     }
     if (AV_CODEC_ID_JPEG2000 == videoCodec->id) {
         encoder = "JPEG 2000";
     }
-    if (AV_CODEC_ID_H263 == videoCodec->id) {
-        encoder = "H.263";
-    }
     if (AV_CODEC_ID_H264 == videoCodec->id) {
         encoder = "H.264";
-    }
-    if (AV_CODEC_ID_GIF == videoCodec->id) {
-        encoder = "GIF";
     }
     if (AV_CODEC_ID_PNG == videoCodec->id) {
         encoder = "PNG";
@@ -6898,21 +6848,59 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     if (AV_CODEC_ID_QTRLE == videoCodec->id) {
         encoder = "Animation";
     }
-    if (AV_CODEC_ID_8BPS == videoCodec->id) {
-        encoder = "Planar RGB";
-    }
-    if (AV_CODEC_ID_SMC == videoCodec->id) {
-        encoder = "Graphics";
-    }
-    if (AV_CODEC_ID_MSRLE == videoCodec->id) {
-        encoder = "BMP";
-    }
-    if (AV_CODEC_ID_RPZA == videoCodec->id) {
-        encoder = "Video";
-    }
-    // FFmpeg sets the encoder for XDCAM (see libavformat/movenc.c:find_compressor)
     if (encoder != nullptr) {
-        av_dict_set(&_formatContext->metadata, "encoder", encoder, 0);
+        av_dict_set(&_streamVideo.stream->metadata, "encoder", encoder, 0);
+    }
+
+    // avformat_init_output may set the "encoder" metadata (libavformat/mux.c:353, init_muxer(), n9.0.2)
+    // It applies the options and removes the recognized ones from header_params
+    // (avformat_write_header does not initialize the muxer again).
+    int error = avformat_init_output(_formatContext, header_params.ptr());
+    if (error < 0) {
+        // Report the error.
+        persistentErrorAndThrow(*this, string("Unable to initialize output: ") + avErrorString(error) + (hasFormatOptions ? string("\nCheck the values in ") + kParamFormatOptionsLabel + "." : string()));
+    }
+    if (timecodeTrack) {
+        const AVRational rate = _streamVideo.stream->avg_frame_rate;
+        const int tmcdRate = wrongTimecodeTrackRate(rate, startTimecode.find(';') != string::npos, _streamVideo.stream->time_base.den);
+        if (tmcdRate > 0) {
+            char rateStr[64];
+            std::snprintf(rateStr, sizeof(rateStr), "%g", av_q2d(rate));
+            _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + string("This FFmpeg's QuickTime muxer writes the timecode track at ")
+                               + std::to_string(tmcdRate) + " fps instead of " + rateStr + " fps (an FFmpeg bug), so players that read it show a "
+                               "timecode that drifts from the frames: use another frame rate, or write_tmcd=0 in " + kParamFormatOptionsLabel
+                               + " to write no timecode track.";
+            setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
+        }
+    }
+    // Only report the user options: non-QuickTime muxers ignore the plug-in movflags.
+    if (hasFormatOptions) {
+        string left = dictToString(header_params.get(), formatOptions.get());
+        if (!left.empty()) {
+            unrecognizedOptions += string(kParamFormatOptionsLabel) + " not applied by the " + _formatContext->oformat->name + " muxer: " + left + "\n";
+        }
+    }
+
+    // The mov muxer writes the 'encoder' metadata (the libavformat version) as the \251swr atom of 'udta'
+    // (mov_write_udta_tag(), n8.0 libavformat/movenc.c:4926, n9.0.2 movenc.c:5093). Replace it with the name of
+    // the video codec. (An empty value would not be written: mov_write_string_tag(), n8.0 movenc.c:4479, n9.0.2
+    // movenc.c:4606.) avformat_init_output() sets it (init_muxer(), n9.0.2 libavformat/mux.c:353), and a fragmented
+    // movie writes the atom in avformat_write_header() (movenc.c:8895-8897), so it is replaced between the two.
+    AVDictionaryEntry* tag = av_dict_get(_formatContext->metadata, "encoder", nullptr, AV_DICT_IGNORE_SUFFIX);
+    if (tag) {
+        av_dict_set(&_formatContext->metadata, "encoder", videoCodec->name, 0);
+    }
+
+    error = avformat_write_header(_formatContext, header_params.ptr());
+    if (error < 0) {
+        // Report the error.
+        persistentErrorAndThrow(*this, string("Unable to write file header: ") + avErrorString(error));
+    }
+
+    if (!unrecognizedOptions.empty()) {
+        // Not a persistent message: GenericWriterPlugin::render() clears it after each frame.
+        // This is sent during beginSequenceRender, and may pop up a dialog in interactive hosts.
+        sendMessage(Message::eMessageWarning, "", unrecognizedOptions + "These options were ignored.");
     }
 
     // Flag that we didn't encode any frame yet
@@ -7576,11 +7564,10 @@ WriteFFmpegPlugin::beginEdit()
 
 // The index in the Format menu of the muxer for filename, or -1 if none is in the menu (keep the Format).
 // av_guess_format() guesses it from the extension, as the ffmpeg CLI does for an output file without -f
-// (avformat_alloc_output_context2() at fftools/ffmpeg_mux_init.c:3335, libavformat/mux.c:114 in n9.0.2), or from the
-// extension as a muxer name, since load() declares the muxer names as extensions too. GenericWriter rejects the
-// extensions that load() does not declare before onOutputFileChanged(); a declared extension whose muxer is not built
-// in this FFmpeg (one of load()'s hard-coded extensions) gives no muxer, and keeps the Format. If the muxer is not in
-// the menu (webm), this is the first menu entry that is a name of the demuxer of the same name ("matroska,webm").
+// (avformat_alloc_output_context2() at fftools/ffmpeg_mux_init.c:3335, libavformat/mux.c:114 in n9.0.2), preferring
+// the muxer named as the extension. GenericWriter rejects the extensions that load() does not declare (the extensions
+// of the muxers, FFmpegFile::writerExtensions()) before onOutputFileChanged(). If the muxer is not in the menu (webm),
+// this is the first menu entry that is a name of the demuxer of the same name ("matroska,webm").
 static int
 guessFormatIndex(const string& filename)
 {
@@ -7880,312 +7867,12 @@ WriteFFmpegPlugin::freeFormat(bool commitOutput,
 }
 
 mDeclareWriterPluginFactory(WriteFFmpegPluginFactory, {}, true);
-static std::list<string>&
-split(const string& s,
-      char delim,
-      std::list<string>& elems)
-{
-    stringstream ss(s);
-    string item;
-
-    while (std::getline(ss, item, delim)) {
-        elems.push_back(item);
-    }
-
-    return elems;
-}
 
 void
 WriteFFmpegPluginFactory::load()
 {
     requireSupportedFFmpegRuntime(kPluginIdentifier);
-    _extensions.clear();
-    {
-        std::list<string> extensionsl;
-        void* opaqueMuxerIter = nullptr;
-        const AVOutputFormat* oFormat = nullptr;
-        while ((oFormat = av_muxer_iterate(&opaqueMuxerIter))) { // DBG(std::printf("WriteFFmpeg: \"%s\", // %s (%s)\n", oFormat->extensions ? oFormat->extensions : oFormat->name, oFormat->name, oFormat->long_name));
-            if (oFormat->extensions != nullptr) {
-                string extStr(oFormat->extensions);
-                split(extStr, ',', extensionsl);
-            }
-            {
-                // name's format defines (in general) extensions
-                // require to fix extension in LibAV/FFMpeg to don't use it.
-                string extStr(oFormat->name);
-                split(extStr, ',', extensionsl);
-            }
-        }
-
-        // Hack: Add basic video container extensions
-        // as some versions of LibAV doesn't declare properly all extensions...
-        extensionsl.push_back("avi"); // AVI (Audio Video Interleaved)
-        extensionsl.push_back("flv"); // flv (FLV (Flash Video))
-        extensionsl.push_back("mkv"); // matroska,webm (Matroska / WebM)
-        extensionsl.push_back("webm"); // matroska,webm (Matroska / WebM)
-        extensionsl.push_back("mov"); // QuickTime / MOV
-        extensionsl.push_back("mp4"); // MP4 (MPEG-4 Part 14)
-        extensionsl.push_back("mpg"); // MPEG-1 Systems / MPEG program stream
-        extensionsl.push_back("m2ts"); // mpegts (MPEG-TS (MPEG-2 Transport Stream))
-        extensionsl.push_back("mts"); // mpegts (MPEG-TS (MPEG-2 Transport Stream))
-        extensionsl.push_back("ts"); // mpegts (MPEG-TS (MPEG-2 Transport Stream))
-        extensionsl.push_back("mxf"); // mxf (MXF (Material eXchange Format))
-
-        // remove audio and subtitle-only formats
-        const char* extensions_denylist[] = {
-            "aa", // aa (Audible AA format files)
-            "aac", // aac (raw ADTS AAC (Advanced Audio Coding))
-            "ac3", // ac3 (raw AC-3)
-            "act", // act (ACT Voice file format)
-            // "adf", // adf (Artworx Data Format)
-            "adp", "dtk", // adp (ADP) Audio format used on the Nintendo Gamecube.
-            "adx", // adx (CRI ADX) Audio-only format used in console video games.
-            "aea", // aea (MD STUDIO audio)
-            "afc", // afc (AFC) Audio format used on the Nintendo Gamecube.
-            "aiff", // aiff (Audio IFF)
-            "amr", // amr (3GPP AMR)
-            // "anm", // anm (Deluxe Paint Animation)
-            "apc", // apc (CRYO APC)
-            "ape", "apl", "mac", // ape (Monkey's Audio)
-            // "apng", // apng (Animated Portable Network Graphics)
-            "aqt", "aqtitle", // aqtitle (AQTitle subtitles)
-            // "asf", // asf (ASF (Advanced / Active Streaming Format))
-            // "asf_o", // asf_o (ASF (Advanced / Active Streaming Format))
-            "ass", // ass (SSA (SubStation Alpha) subtitle)
-            "ast", // ast (AST (Audio Stream))
-            "au", // au (Sun AU)
-            // "avi", // avi (AVI (Audio Video Interleaved))
-            "avr", // avr (AVR (Audio Visual Research)) Audio format used on Mac.
-            // "avs", // avs (AVS)
-            // "bethsoftvid", // bethsoftvid (Bethesda Softworks VID)
-            // "bfi", // bfi (Brute Force & Ignorance)
-            "bin", // bin (Binary text)
-            // "bink", // bink (Bink)
-            "bit", // bit (G.729 BIT file format)
-            // "bmv", // bmv (Discworld II BMV)
-            "bfstm", "bcstm", // bfstm (BFSTM (Binary Cafe Stream)) Audio format used on the Nintendo WiiU (based on BRSTM).
-            "brstm", // brstm (BRSTM (Binary Revolution Stream)) Audio format used on the Nintendo Wii.
-            "boa", // boa (Black Ops Audio)
-            // "c93", // c93 (Interplay C93)
-            "caf", // caf (Apple CAF (Core Audio Format))
-            // "cavsvideo", // cavsvideo (raw Chinese AVS (Audio Video Standard))
-            // "cdg", // cdg (CD Graphics)
-            // "cdxl,xl", // cdxl (Commodore CDXL video)
-            // "cine", // cine (Phantom Cine)
-            // "concat", // concat (Virtual concatenation script)
-            // "data", // data (raw data)
-            "302", "daud", // daud (D-Cinema audio)
-            // "dfa", // dfa (Chronomaster DFA)
-            // "dirac", // dirac (raw Dirac)
-            // "dnxhd", // dnxhd (raw DNxHD (SMPTE VC-3))
-            "dsf", // dsf (DSD Stream File (DSF))
-            // "dsicin", // dsicin (Delphine Software International CIN)
-            "dss", // dss (Digital Speech Standard (DSS))
-            "dts", // dts (raw DTS)
-            "dtshd", // dtshd (raw DTS-HD)
-            // "dv,dif", // dv (DV (Digital Video))
-            "dvbsub", // dvbsub (raw dvbsub)
-            // "dxa", // dxa (DXA)
-            // "ea", // ea (Electronic Arts Multimedia)
-            // "cdata", // ea_cdata (Electronic Arts cdata)
-            "eac3", // eac3 (raw E-AC-3)
-            "paf", "fap", "epaf", // epaf (Ensoniq Paris Audio File)
-            "ffm", // ffm (FFM (FFserver live feed))
-            "ffmetadata", // ffmetadata (FFmpeg metadata in text)
-            // "flm", // filmstrip (Adobe Filmstrip)
-            "flac", // flac (raw FLAC)
-            // "flic", // flic (FLI/FLC/FLX animation)
-            // "flv", // flv (FLV (Flash Video))
-            // "flv", // live_flv (live RTMP FLV (Flash Video))
-            // "4xm", // 4xm (4X Technologies)
-            // "frm", // frm (Megalux Frame)
-            "g722", "722", // g722 (raw G.722)
-            "tco", "rco", "g723_1", // g723_1 (G.723.1)
-            "g729", // g729 (G.729 raw format demuxer)
-            // "gif", // gif (CompuServe Graphics Interchange Format (GIF))
-            "gsm", // gsm (raw GSM)
-            // "gxf", // gxf (GXF (General eXchange Format))
-            // "h261", // h261 (raw H.261)
-            // "h263", // h263 (raw H.263)
-            // "h26l,h264,264,avc", // h264 (raw H.264 video)
-            // "hevc,h265,265", // hevc (raw HEVC video)
-            // "hls,applehttp", // hls,applehttp (Apple HTTP Live Streaming)
-            // "hnm", // hnm (Cryo HNM v4)
-            // "ico", // ico (Microsoft Windows ICO)
-            // "idcin", // idcin (id Cinematic)
-            // "idf", // idf (iCE Draw File)
-            // "iff", // iff (IFF (Interchange File Format))
-            "ilbc", // ilbc (iLBC storage)
-            // "image2", // image2 (image2 sequence)
-            "image2pipe", // image2pipe (piped image2 sequence)
-            "alias_pix", // alias_pix (Alias/Wavefront PIX image)
-            "brender_pix", // brender_pix (BRender PIX image)
-            // "cgi", // ingenient (raw Ingenient MJPEG)
-            "ipmovie", // ipmovie (Interplay MVE)
-            "sf", "ircam", // ircam (Berkeley/IRCAM/CARL Sound Format)
-            "iss", // iss (Funcom ISS)
-            // "iv8", // iv8 (IndigoVision 8000 video)
-            // "ivf", // ivf (On2 IVF)
-            "jacosub", // jacosub (JACOsub subtitle format)
-            "jv", // jv (Bitmap Brothers JV)
-            "latm", // latm (raw LOAS/LATM)
-            "lmlm4", // lmlm4 (raw lmlm4)
-            "loas", // loas (LOAS AudioSyncStream)
-            "lrc", // lrc (LRC lyrics)
-            // "lvf", // lvf (LVF)
-            // "lxf", // lxf (VR native stream (LXF))
-            // "m4v", // m4v (raw MPEG-4 video)
-            "mka", "mks", // "mkv,mk3d,mka,mks", // matroska,webm (Matroska / WebM)
-            "mgsts", // mgsts (Metal Gear Solid: The Twin Snakes)
-            "microdvd", // microdvd (MicroDVD subtitle format)
-            // "mjpg,mjpeg,mpo", // mjpeg (raw MJPEG video)
-            "mlp", // mlp (raw MLP)
-            // "mlv", // mlv (Magic Lantern Video (MLV))
-            "mm", // mm (American Laser Games MM)
-            "mmf", // mmf (Yamaha SMAF)
-            "m4a", // "mov,mp4,m4a,3gp,3g2,mj2", // mov,mp4,m4a,3gp,3g2,mj2 (QuickTime / MOV)
-            "mp2", "mp3", "m2a", "mpa", // mp3 (MP2/3 (MPEG audio layer 2/3))
-            "mpc", // mpc (Musepack)
-            "mpc8", // mpc8 (Musepack SV8)
-            // "mpeg", // mpeg (MPEG-PS (MPEG-2 Program Stream))
-            "mpegts", // mpegts (MPEG-TS (MPEG-2 Transport Stream))
-            "mpegtsraw", // mpegtsraw (raw MPEG-TS (MPEG-2 Transport Stream))
-            "mpegvideo", // mpegvideo (raw MPEG video)
-            // "mjpg", // mpjpeg (MIME multipart JPEG)
-            "txt", "mpl2", // mpl2 (MPL2 subtitles)
-            "sub", "mpsub", // mpsub (MPlayer subtitles)
-            "msnwctcp", // msnwctcp (MSN TCP Webcam stream)
-            // "mtv", // mtv (MTV)
-            // "mv", // mv (Silicon Graphics Movie)
-            // "mvi", // mvi (Motion Pixels MVI)
-            // "mxf", // mxf (MXF (Material eXchange Format))
-            // "mxg", // mxg (MxPEG clip)
-            // "v", // nc (NC camera feed)
-            "nist", "sph", "nistsphere", // nistsphere (NIST SPeech HEader REsources)
-            // "nsv", // nsv (Nullsoft Streaming Video)
-            // "nut", // nut (NUT)
-            // "nuv", // nuv (NuppelVideo)
-            // "ogg", // ogg (Ogg)
-            "oma", "omg", "aa3", // oma (Sony OpenMG audio)
-            // "paf", // paf (Amazing Studio Packed Animation File)
-            "al", "alaw", // alaw (PCM A-law)
-            "ul", "mulaw", // mulaw (PCM mu-law)
-            "f64be", // f64be (PCM 64-bit floating-point big-endian)
-            "f64le", // f64le (PCM 64-bit floating-point little-endian)
-            "f32be", // f32be (PCM 32-bit floating-point big-endian)
-            "f32le", // f32le (PCM 32-bit floating-point little-endian)
-            "s32be", // s32be (PCM signed 32-bit big-endian)
-            "s32le", // s32le (PCM signed 32-bit little-endian)
-            "s24be", // s24be (PCM signed 24-bit big-endian)
-            "s24le", // s24le (PCM signed 24-bit little-endian)
-            "s16be", // s16be (PCM signed 16-bit big-endian)
-            "sw", "s16le", // s16le (PCM signed 16-bit little-endian)
-            "sb", "s8", // s8 (PCM signed 8-bit)
-            "u32be", // u32be (PCM unsigned 32-bit big-endian)
-            "u32le", // u32le (PCM unsigned 32-bit little-endian)
-            "u24be", // u24be (PCM unsigned 24-bit big-endian)
-            "u24le", // u24le (PCM unsigned 24-bit little-endian)
-            "u16be", // u16be (PCM unsigned 16-bit big-endian)
-            "uw", "u16le", // u16le (PCM unsigned 16-bit little-endian)
-            "ub", "u8", // u8 (PCM unsigned 8-bit)
-            "pjs", // pjs (PJS (Phoenix Japanimation Society) subtitles)
-            "pmp", // pmp (Playstation Portable PMP)
-            "pva", // pva (TechnoTrend PVA)
-            "pvf", // pvf (PVF (Portable Voice Format))
-            "qcp", // qcp (QCP)
-            // "r3d", // r3d (REDCODE R3D)
-            // "yuv,cif,qcif,rgb", // rawvideo (raw video)
-            "rt", "realtext", // realtext (RealText subtitle format)
-            "rsd", "redspark", // redspark (RedSpark)
-            // "rl2", // rl2 (RL2)
-            // "rm", // rm (RealMedia)
-            // "roq", // roq (id RoQ)
-            // "rpl", // rpl (RPL / ARMovie)
-            "rsd", // rsd (GameCube RSD)
-            "rso", // rso (Lego Mindstorms RSO)
-            "rtp", // rtp (RTP input)
-            "rtsp", // rtsp (RTSP input)
-            "smi", "sami", // sami (SAMI subtitle format)
-            "sap", // sap (SAP input)
-            "sbg", // sbg (SBaGen binaural beats script)
-            "sdp", // sdp (SDP)
-            // "sdr2", // sdr2 (SDR2)
-            "film_cpk", // film_cpk (Sega FILM / CPK)
-            "shn", // shn (raw Shorten)
-            // "vb,son", // siff (Beam Software SIFF)
-            // "sln", // sln (Asterisk raw pcm)
-            "smk", // smk (Smacker)
-            // "mjpg", // smjpeg (Loki SDL MJPEG)
-            "smush", // smush (LucasArts Smush)
-            "sol", // sol (Sierra SOL)
-            "sox", // sox (SoX native)
-            "spdif", // spdif (IEC 61937 (compressed data in S/PDIF))
-            "srt", // srt (SubRip subtitle)
-            "psxstr", // psxstr (Sony Playstation STR)
-            "stl", // stl (Spruce subtitle format)
-            "sub", "subviewer1", // subviewer1 (SubViewer v1 subtitle format)
-            "sub", "subviewer", // subviewer (SubViewer subtitle format)
-            "sup", // sup (raw HDMV Presentation Graphic Stream subtitles)
-            // "swf", // swf (SWF (ShockWave Flash))
-            "tak", // tak (raw TAK)
-            "tedcaptions", // tedcaptions (TED Talks captions)
-            "thp", // thp (THP)
-            "tiertexseq", // tiertexseq (Tiertex Limited SEQ)
-            "tmv", // tmv (8088flex TMV)
-            "thd", "truehd", // truehd (raw TrueHD)
-            "tta", // tta (TTA (True Audio))
-            // "txd", // txd (Renderware TeXture Dictionary)
-            "ans", "art", "asc", "diz", "ice", "nfo", "txt", "vt", // tty (Tele-typewriter)
-            // "vc1", // vc1 (raw VC-1)
-            "vc1test", // vc1test (VC-1 test bitstream)
-            // "viv", // vivo (Vivo)
-            "vmd", // vmd (Sierra VMD)
-            "idx", "vobsub", // vobsub (VobSub subtitle format)
-            "voc", // voc (Creative Voice)
-            "txt", "vplayer", // vplayer (VPlayer subtitles)
-            "vqf", "vql", "vqe", // vqf (Nippon Telegraph and Telephone Corporation (NTT) TwinVQ)
-            "w64", // w64 (Sony Wave64)
-            "wav", // wav (WAV / WAVE (Waveform Audio))
-            "wc3movie", // wc3movie (Wing Commander III movie)
-            "webm_dash_manifest", // webm_dash_manifest (WebM DASH Manifest)
-            "vtt", "webvtt", // webvtt (WebVTT subtitle)
-            "wsaud", // wsaud (Westwood Studios audio)
-            "wsvqa", // wsvqa (Westwood Studios VQA)
-            "wtv", // wtv (Windows Television (WTV))
-            "wv", // wv (WavPack)
-            "xa", // xa (Maxis XA)
-            "xbin", // xbin (eXtended BINary text (XBIN))
-            "xmv", // xmv (Microsoft XMV)
-            "xwma", // xwma (Microsoft xWMA)
-            // "yop", // yop (Psygnosis YOP)
-            // "y4m", // yuv4mpegpipe (YUV4MPEG pipe)
-            "bmp_pipe", // bmp_pipe (piped bmp sequence)
-            "dds_pipe", // dds_pipe (piped dds sequence)
-            "dpx_pipe", // dpx_pipe (piped dpx sequence)
-            "exr_pipe", // exr_pipe (piped exr sequence)
-            "j2k_pipe", // j2k_pipe (piped j2k sequence)
-            "jpeg_pipe", // jpeg_pipe (piped jpeg sequence)
-            "jpegls_pipe", // jpegls_pipe (piped jpegls sequence)
-            "pictor_pipe", // pictor_pipe (piped pictor sequence)
-            "png_pipe", // png_pipe (piped png sequence)
-            "qdraw_pipe", // qdraw_pipe (piped qdraw sequence)
-            "sgi_pipe", // sgi_pipe (piped sgi sequence)
-            "sunrast_pipe", // sunrast_pipe (piped sunrast sequence)
-            "tiff_pipe", // tiff_pipe (piped tiff sequence)
-            "webp_pipe", // webp_pipe (piped webp sequence)
-        };
-        for (const char* e : extensions_denylist) {
-            extensionsl.remove(e);
-        }
-        for (const char* e : kOIIOAndPFMExtensions) {
-            extensionsl.remove(e);
-        }
-
-        _extensions.assign(extensionsl.begin(), extensionsl.end());
-        // sort / unique
-        std::sort(_extensions.begin(), _extensions.end());
-        _extensions.erase(std::unique(_extensions.begin(), _extensions.end()), _extensions.end());
-    }
+    _extensions = FFmpegFile::writerExtensions();
 } // WriteFFmpegPluginFactory::load
 
 /** @brief The basic describe function, passed a plugin descriptor */

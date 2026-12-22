@@ -34,6 +34,7 @@
 #include "PixelFormat.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +42,7 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -120,16 +122,8 @@ FFmpegFile::isImageFile(const string& filename)
 }
 
 namespace {
-struct FilterEntry {
-    const char* name;
-    bool enableReader;
-    bool enableWriter;
-};
-
-// Bug 11027 - Nuke write: ffmpeg codec fails has details on individual codecs
-
-// Container formats the writer offers (only isFormatAllowedForWriting() uses this table).
-// For a full list of formats, define OFX_FFMPEG_PRINT_CODECS in WriteFFmpeg.cpp.
+// Container formats the writer offers in its Container menu (FFmpegFile::isFormatAllowedForWriting()). For a full
+// list of formats, define OFX_FFMPEG_PRINT_CODECS in WriteFFmpeg.cpp.
 // Not offered for writing:
 // - dv: DV (Digital Video), no HD support
 // - gif: GIF Animation - write not supported as 8-bit only.
@@ -137,94 +131,79 @@ struct FilterEntry {
 // - hevc: raw HEVC video. hevc codec cannot be read in official qt
 // - m4v: raw MPEG-4 video. prefer a proper container (mp4, mov, avi)
 // - mxf: not readable in Qt but may be used with other software, however MXF has too many constraints to be easyly
-//   writable (for H264 it requires avctx.profile = FF_PROFILE_H264_BASELINE, FF_PROFILE_H264_HIGH_10 or
-//   FF_PROFILE_H264_HIGH_422). it is better to transcode with an external tool
+//   writable (for H264 it requires avctx.profile = AV_PROFILE_H264_BASELINE, AV_PROFILE_H264_HIGH_10 or
+//   AV_PROFILE_H264_HIGH_422, libavcodec/defs.h). it is better to transcode with an external tool
 // - ogg: Ogg, for theora codec (use ogv for writing)
-const FilterEntry kFormatAllowlist[] = {
-    { "3gp", true, true },
-    { "3g2", true, true },
-    { "avi", true, true },
-    { "flv", true, true }, // FLV (Flash Video), only used with flv codec. cannot be read in official Qt
-    { "matroska", true, true }, // not readable in Qt but may be used with other software
-    { "mov", true, true },
-    { "mp4", true, true },
-    { "mpeg", true, true },
-    { "mpegts", true, true },
-    { "ogv", true, true }, // Ogg Video, for theora codec
-    { nullptr, false, false }
+const char* const kFormatAllowlist[] = {
+    "3gp",
+    "3g2",
+    "avi",
+    "flv", // FLV (Flash Video), only used with flv codec. cannot be read in official Qt
+    "matroska", // not readable in Qt but may be used with other software
+    "mov",
+    "mp4",
+    "mpeg",
+    "mpegts",
+    "ogv", // Ogg Video, for theora codec
 };
 
-// For a full list of codecs, define OFX_FFMPEG_PRINT_CODECS in WriteFFmpeg.cpp.
-// A range of codecs are omitted for licensing reasons, or because they support obsolete/unnecessary
-// formats that confuse the interface.
-
-#define UNSAFEQT0 true // set to true: not really harmful
-#define UNSAFEQT false // set to false: we care about QuickTime, because it is used widely - mainly colorshift issues
-#define UNSAFEVLC true // set to true: we don't care much about being playable in VLC
-#define TERRIBLE false
-//#define SHOULDWORK true
-#define SHOULDWORK false
-// The reader column is unused since #339 (see #344).
-const FilterEntry kCodecAllowlist[] = {
-    // Video codecs.
-    { "aic", true, false }, // Apple Intermediate Codec (no encoder)
-    { "av1", true, false }, // Alliance for Open Media AV1 (encoders: libaom-av1 librav1e)
-    { "avrp", true, UNSAFEQT0&& UNSAFEVLC }, // Avid 1:1 10-bit RGB Packer - write not supported as not official qt readable with relevant 3rd party codec.
-    { "avui", true, false }, // Avid Meridien Uncompressed - write not supported as this is an SD only codec. Only 720x486 and 720x576 are supported. Experimental (AV_CODEC_CAP_EXPERIMENTAL, n8.0 libavcodec/avuienc.c:100).
-    { "ayuv", true, UNSAFEQT0&& UNSAFEVLC }, // Uncompressed packed MS 4:4:4:4 - write not supported as not official qt readable.
-    { "cfhd", true, true }, // GoPro Cineform HD.
-    { "cinepak", true, true }, // Cinepak.
-    { "cllc", true, false }, // Canopus Lossless Codec
-    { "dnxhd", true, true }, // VC3/DNxHD
-    { "dpx", true, true }, // DPX (Digital Picture Exchange) image
-    { "dxv", true, false }, // Resolume DXV
-    { "exr", true, true }, // EXR image
-    { "ffv1", true, UNSAFEQT0&& UNSAFEVLC }, // FFmpeg video codec #1 - write not supported as not official qt readable.
-    { "ffvhuff", true, UNSAFEQT0&& UNSAFEVLC }, // Huffyuv FFmpeg variant - write not supported as not official qt readable.
-    { "flv", true, UNSAFEQT0 }, // FLV / Sorenson Spark / Sorenson H.263 (Flash Video) - write not supported as not official qt readable.
-    { "gif", true, false }, // GIF (Graphics Interchange Format) - write not supported as 8-bit only.
-    { "h263p", true, true }, // H.263+ / H.263-1998 / H.263 version 2
-    { "h264", true, false }, // H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (the encoder is libx264)
-    { "hap", true, true }, // Vidvox Hap
-    { "hevc", true, false }, // H.265 / HEVC (High Efficiency Video Coding) (the encoder is libx265)
-    { "hq_hqa", true, false }, // Canopus HQ/HQA
-    { "hqx", true, false }, // Canopus HQX
-    { "huffyuv", true, UNSAFEQT0&& UNSAFEVLC }, // HuffYUV - write not supported as not official qt readable.
-    { "jpeg2000", true, UNSAFEQT0 }, // JPEG 2000 - write not supported as not official qt readable.
-    { "jpegls", true, UNSAFEQT0 }, // JPEG-LS - write not supported as can't be read in in official qt.
-    { "libaom-av1", true, true }, // Alliance for Open Media AV1 encoder
-    { "libdav1d", true, false }, // Alliance for Open Media AV1 (encoder: libaom-av1)
-    { "libopenh264", true, true }, // Cisco libopenh264 H.264/MPEG-4 AVC encoder
-    { "libopenjpeg", true, true }, // OpenJPEG JPEG 2000
-    { "librav1e", true, true }, // rav1e AV1 encoder
-    { "libschroedinger", true, UNSAFEQT0&& UNSAFEVLC }, // libschroedinger Dirac - write untested. VLC plays with a wrong format
-    { "libtheora", true, UNSAFEQT0 }, // libtheora Theora - write untested.
-    { "libvpx", true, UNSAFEQT0 }, // On2 VP8
-    { "libvpx-vp9", true, UNSAFEQT0 }, // Google VP9
-    { "libx264", true, UNSAFEQT0 }, // H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (encoder)
-    { "libx264rgb", true, UNSAFEQT0 }, // H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 RGB (encoder)
-    { "libx265", true, UNSAFEQT0 }, // H.265 / HEVC (High Efficiency Video Coding) (encoder) - resizes the image
-    { "libxavs", true, false }, // Chinese AVS (Audio Video Standard) (encoder) - untested
-    { "libxvid", true, true }, // MPEG-4 part 2
-    { "ljpeg", true, UNSAFEQT0 }, // Lossless JPEG - write not supported as can't be read in in official qt.
-    { "mjpeg", true, true }, // MJPEG (Motion JPEG) - this looks to be MJPEG-A. MJPEG-B encoding is not supported by FFmpeg so is not included here. To avoid confusion over the MJPEG-A and MJPEG-B variants, this codec is displayed as 'Photo JPEG'. This is done to i) avoid the confusion of the naming, ii) be consistent with Apple QuickTime, iii) the term 'Photo JPEG' is recommend for progressive frames which is appropriate to Nuke/NukeStudio as it does not have interlaced support.
-    { "mpeg1video", true, TERRIBLE }, // MPEG-1 video - write not supported as it gives random 8x8 blocky errors
-    { "mpeg2video", true, true }, // MPEG-2 video
-    { "mpeg4", true, true }, // MPEG-4 part 2
-    { "msmpeg4v2", true, UNSAFEQT0 }, // MPEG-4 part 2 Microsoft variant version 2 - write not supported as doesn't read in official qt.
-    { "msmpeg4", true, UNSAFEQT0 }, // MPEG-4 part 2 Microsoft variant version 3 - write not supported as doesn't read in official qt.
-    { "png", true, true }, // PNG (Portable Network Graphics) image
-    { "prores", true, false }, // Apple ProRes (the encoder is prores_ks)
-    { "qtrle", true, true }, // QuickTime Animation (RLE) video
-    { "r10k", true, UNSAFEQT&& UNSAFEVLC }, // AJA Kono 10-bit RGB - write not supported as not official qt readable without colourshifts.
-    { "r210", true, UNSAFEQT&& UNSAFEVLC }, // Uncompressed RGB 10-bit - write not supported as not official qt readable with relevant 3rd party codec without colourshifts.
+// The video encoders that the Codec menu offers (FFmpegFile::isCodecAllowedForWriting()), by encoder name (the menu
+// lists the video encoders, WriteFFmpeg.cpp FFmpegSingleton). For a full list of codecs, define OFX_FFMPEG_PRINT_CODECS
+// in WriteFFmpeg.cpp. A range of encoders are omitted for licensing reasons, or because they support
+// obsolete/unnecessary formats that confuse the interface. Not offered:
+// - avui: Avid Meridien Uncompressed, an SD only codec (only 720x486 and 720x576 are supported), experimental
+//   (AV_CODEC_CAP_EXPERIMENTAL, n9.0.2 libavcodec/avuienc.c:100).
+// - dxv: Resolume DXV.
+// - gif: GIF (Graphics Interchange Format), 8-bit only.
+// - libxavs: Chinese AVS (Audio Video Standard), untested.
+// - mpeg1video: MPEG-1 video, gives random 8x8 blocky errors.
+// - prores, prores_aw: the Codec menu has the profiles of prores_ks instead (WriteFFmpeg.cpp, kProresProfile*).
+// - r10k (AJA Kono 10-bit RGB) and r210 (Uncompressed RGB 10-bit): not read in QuickTime without colour shifts.
+const char* const kCodecAllowlist[] = {
+    "avrp", // Avid 1:1 10-bit RGB Packer, not read by QuickTime without a third-party codec
+    "cfhd", // GoPro Cineform HD
+    "cinepak", // Cinepak
+    "dnxhd", // VC3/DNxHD
+    "dpx", // DPX (Digital Picture Exchange) image
+    "exr", // EXR image
+    "ffv1", // FFmpeg video codec #1, not read by QuickTime
+    "ffvhuff", // Huffyuv FFmpeg variant, not read by QuickTime
+    "flv", // FLV / Sorenson Spark / Sorenson H.263 (Flash Video), not read by QuickTime
+    "h263p", // H.263+ / H.263-1998 / H.263 version 2
+    "hap", // Vidvox Hap
+    "huffyuv", // HuffYUV, not read by QuickTime
+    "jpeg2000", // JPEG 2000, not read by QuickTime
+    "jpegls", // JPEG-LS, not read by QuickTime
+    "libaom-av1", // Alliance for Open Media AV1 encoder
+    "libopenh264", // Cisco libopenh264 H.264/MPEG-4 AVC encoder
+    "libopenjpeg", // OpenJPEG JPEG 2000
+    "librav1e", // rav1e AV1 encoder
+    "libtheora", // libtheora Theora
+    "libvpx", // On2 VP8
+    "libvpx-vp9", // Google VP9
+    "libx264", // H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (encoder)
+    "libx264rgb", // H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 RGB (encoder)
+    "libx265", // H.265 / HEVC (High Efficiency Video Coding) (encoder) - resizes the image
+    "libxvid", // MPEG-4 part 2
+    "ljpeg", // Lossless JPEG, not read by QuickTime
+    // MJPEG (Motion JPEG) - this looks to be MJPEG-A. MJPEG-B encoding is not supported by FFmpeg so is not included
+    // here. To avoid confusion over the MJPEG-A and MJPEG-B variants, this codec is displayed as 'Photo JPEG'. This is
+    // done to i) avoid the confusion of the naming, ii) be consistent with Apple QuickTime, iii) the term 'Photo JPEG'
+    // is recommend for progressive frames which is appropriate to Nuke/NukeStudio as it does not have interlaced
+    // support.
+    "mjpeg",
+    "mpeg2video", // MPEG-2 video
+    "mpeg4", // MPEG-4 part 2
+    "msmpeg4v2", // MPEG-4 part 2 Microsoft variant version 2, not read by QuickTime
+    "msmpeg4", // MPEG-4 part 2 Microsoft variant version 3, not read by QuickTime
+    "png", // PNG (Portable Network Graphics) image
+    "qtrle", // QuickTime Animation (RLE) video
     // rawvideo: WriteFFmpeg only writes it in a pixel format that the container has a tag for (rawvideoPixelFormats()
     // in WriteFFmpeg.cpp), e.g. in QuickTime 2vuy and raw (RGB24, ARGB), and from FFmpeg 8 v308, v408 and v410.
-    { "rawvideo", true, true }, // raw video
-    { "svq1", true, true }, // Sorenson Vector Quantizer 1 / Sorenson Video 1 / SVQ1
-    { "targa", true, true }, // Truevision Targa image.
-    { "theora", true, false }, // Theora (decoder).
-    { "tiff", true, true }, // TIFF Image
+    "rawvideo", // raw video
+    "svq1", // Sorenson Vector Quantizer 1 / Sorenson Video 1 / SVQ1
+    "targa", // Truevision Targa image.
+    "tiff", // TIFF Image
     // v210: Uncompressed 4:2:2 10-bit. It was disabled because of QuickTime "colourshifts", which came from the missing
     // colour tags: WriteFFmpeg tags v210 with the Y'CbCr matrix, primaries and transfer function of the usual video
     // formats (setColorTags()) and with video range, and always sets the write_colr movflag, so that the mov muxer
@@ -232,95 +211,287 @@ const FilterEntry kCodecAllowlist[] = {
     // writes the version 2 sample description, lossless spatial quality and 'clap' atom that Apple's TN2162 asks for
     // uncompressed Y'CbCr (n9.0 movenc.c:2804-2831, 3040-3041), and the encoder pads each row to 48 pixels (128 bytes),
     // as TN2162 requires (n9.0 libavcodec/v210enc.c:72-73).
-    { "v210", true, true },
+    "v210",
     // v308, v408 and v410: FFmpeg 9 removed these encoders (FFmpeg n8.0 libavcodec/allcodecs.c:354-358 lists them, n9.0
     // does not), and from FFmpeg 8 the mov muxer writes rawvideo in the VYU444, UYVA and V30XLE pixel formats with the
     // same tags (n8.0 libavformat/movenc.c:1963-1965): WriteFFmpeg uses rawvideo when these encoders are missing.
-    { "v308", true, UNSAFEQT0&& UNSAFEVLC }, // Uncompressed packed 4:4:4 - 8-bit only.
-    { "v408", true, UNSAFEQT0&& UNSAFEVLC }, // Uncompressed packed QT 4:4:4:4 - 8-bit only.
-    { "v410", true, UNSAFEQT0&& UNSAFEVLC }, // Uncompressed 4:4:4 10-bit.
-    { "vc2", true, UNSAFEQT0&& UNSAFEVLC }, // SMPTE VC-2 (previously BBC Dirac Pro).
-    { "vp8", true, false }, // On2 VP8 (decoder)
-    { "vp9", true, false }, // Google VP9 (decoder)
-
-    // Audio codecs.
-    { "pcm_alaw", true, true }, // PCM A-law / G.711 A-law
-    { "pcm_f32be", true, true }, // PCM 32-bit floating point big-endian
-    { "pcm_f32le", true, true }, // PCM 32-bit floating point little-endian
-    { "pcm_f64be", true, true }, // PCM 64-bit floating point big-endian
-    { "pcm_f64le", true, true }, // PCM 64-bit floating point little-endian
-    { "pcm_mulaw", true, true }, // PCM mu-law / G.711 mu-law
-    { "pcm_s16be", true, true }, // PCM signed 16-bit big-endian
-    { "pcm_s16le", true, true }, // PCM signed 16-bit little-endian
-    { "pcm_s24be", true, true }, // PCM signed 24-bit big-endian
-    { "pcm_s24le", true, true }, // PCM signed 24-bit little-endian
-    { "pcm_s32be", true, true }, // PCM signed 32-bit big-endian
-    { "pcm_s32le", true, true }, // PCM signed 32-bit little-endian
-    { "pcm_s8", true, true }, // PCM signed 8-bit
-    { "pcm_u16be", true, true }, // PCM unsigned 16-bit big-endian
-    { "pcm_u16le", true, true }, // PCM unsigned 16-bit little-endian
-    { "pcm_u24be", true, true }, // PCM unsigned 24-bit big-endian
-    { "pcm_u24le", true, true }, // PCM unsigned 24-bit little-endian
-    { "pcm_u32be", true, true }, // PCM unsigned 32-bit big-endian
-    { "pcm_u32le", true, true }, // PCM unsigned 32-bit little-endian
-    { "pcm_u8", true, true }, // PCM unsigned 8-bit
-    { nullptr, false, false }
+    "v308", // Uncompressed packed 4:4:4 - 8-bit only.
+    "v408", // Uncompressed packed QT 4:4:4:4 - 8-bit only.
+    "v410", // Uncompressed 4:4:4 10-bit.
+    "vc2", // SMPTE VC-2 (previously BBC Dirac Pro).
 };
 
-const FilterEntry*
-getEntry(const char* name,
-         const FilterEntry* allowlist,
-         const FilterEntry* denylist = nullptr)
+template <size_t N>
+bool
+isInList(const char* name, const char* const (&list)[N])
 {
-    const FilterEntry* iterAllowlist = allowlist;
-    const size_t nameLength = strlen(name);
+    return std::any_of(std::begin(list), std::end(list), [name](const char* e) { return std::strcmp(name, e) == 0; });
+}
 
-    // check for normal mode
-    while (iterAllowlist->name != nullptr) {
-        size_t iteNameLength = strlen(iterAllowlist->name);
-        size_t maxLength = (nameLength > iteNameLength) ? nameLength : iteNameLength;
-        if (strncmp(name, iterAllowlist->name, maxLength) == 0) {
-            // Found in allowlist, now check denylist
-            if (denylist) {
-                const FilterEntry* iterDenylist = denylist;
+// The extensions that the FFmpeg plug-ins do not offer, although a demuxer, or a muxer that has a default video codec,
+// declares them: the audio, music, subtitle and caption formats of FFmpeg n9.0.2 (FFmpeg's demuxers and muxers say
+// nothing of the media types of their streams), the playlist and manifest formats (hls, dash), and the formats that
+// they do not offer for other reasons (wtv, xmv). The comments give the FFmpeg format names (and long names).
+const char* const kNonVideoExtensions[] = {
+    "aa", // aa (Audible AA format files)
+    "aax", // aax (CRI AAX)
+    "aac", // aac (raw ADTS AAC (Advanced Audio Coding))
+    "ac3", // ac3 (raw AC-3)
+    "ac4", // ac4 (raw AC-4)
+    "acm", // acm (Interplay ACM)
+    "adp", "dtk", // adp (ADP) Audio format used on the Nintendo Gamecube.
+    "ads", "ss2", // ads (Sony PS2 ADS)
+    "adx", // adx (CRI ADX) Audio-only format used in console video games.
+    "aea", // aea (MD STUDIO audio)
+    "afc", // afc (AFC) Audio format used on the Nintendo Gamecube.
+    "aif", "aiff", "aifc", // aiff (Audio IFF; its muxer, which declares a video codec, writes a cover picture only)
+    "aix", // aix (CRI AIX)
+    "amr", // amr (3GPP AMR)
+    "apc", // apc (CRYO APC)
+    "ape", "apl", "mac", // ape (Monkey's Audio)
+    "aptx", // aptx (raw aptX)
+    "aptxhd", // aptx_hd (raw aptX HD)
+    "aqt", // aqtitle (AQTitle subtitles)
+    "ass", // ass (SSA (SubStation Alpha) subtitle)
+    "ast", // ast (AST (Audio Stream))
+    "au", // au (Sun AU)
+    "avr", // avr (AVR (Audio Visual Research)) Audio format used on Mac.
+    "bit", // bit (G.729 BIT file format)
+    "binka", // binka (Bink Audio)
+    "bonk", // bonk (raw Bonk)
+    "bfstm", "bcstm", // bfstm (BFSTM (Binary Cafe Stream)) Audio format used on the Nintendo WiiU (based on BRSTM).
+    "brstm", // brstm (BRSTM (Binary Revolution Stream)) Audio format used on the Nintendo Wii.
+    "caf", // caf (Apple CAF (Core Audio Format))
+    "c2", // codec2 (codec2 .c2), codec2raw (raw codec2)
+    "cdata", // ea_cdata (Electronic Arts cdata)
+    "302", "daud", // daud (D-Cinema audio)
+    "dss", // dss (Digital Speech Standard (DSS))
+    "dfpwm", // dfpwm (raw DFPWM1a)
+    "dts", // dts (raw DTS)
+    "dtshd", // dtshd (raw DTS-HD)
+    "eac3", "ec3", // eac3 (raw E-AC-3)
+    "paf", "fap", // epaf (Ensoniq Paris Audio File)
+    "flac", // flac (raw FLAC)
+    "fsb", // fsb (FMOD Sample Bank)
+    "fwse", // fwse (Capcom's MT Framework sound)
+    "g722", "722", // g722 (raw G.722)
+    "tco", "rco", "g723_1", // g723_1 (G.723.1)
+    "g729", // g729 (G.729 raw format demuxer)
+    "g728", // g728 (raw G.728)
+    "genh", // genh (GENeric Header)
+    "gsm", // gsm (raw GSM)
+    "hca", // hca (CRI HCA)
+    "iamf", // iamf (Raw Immersive Audio Model and Formats)
+    "sf", "ircam", // ircam (Berkeley/IRCAM/CARL Sound Format)
+    "laf", // laf (LAF (Limitless Audio Format))
+    "latm", // latm (raw LOAS/LATM)
+    "lc3", // lc3 (LC3 (Low Complexity Communication Codec))
+    "loas", // loas (LOAS AudioSyncStream)
+    "lrc", // lrc (LRC lyrics)
+    // libmodplug (ModPlug music modules, libavformat/libmodplug.c:365), without mod: the .MOD files of SD camcorders
+    // are MPEG-PS, see kVideoDemuxerExtensions
+    "669", "abc", "amf", "ams", "dbm", "dmf", "dsm", "far", "it", "mdl", "med", "mid", "mt2", "mtm", "okt", "psm",
+    "ptm", "s3m", "stm", "ult", "umx", "xm", "itgz", "itr", "itz", "mdgz", "mdr", "mdz", "s3gz", "s3r", "s3z", "xmgz",
+    "xmr", "xmz",
+    // libopenmpt (tracker modules, libavformat/libopenmpt.c:295), those that the lines above do not list (also not
+    // mod; ice is above, ppm is an image extension of kOIIOAndPFMExtensions)
+    "digi", "dtm", "gdm", "imf", "j2b", "m15", "mmcmp", "mms", "mo3", "mptm", "nst", "plm", "pt36", "sfx", "sfx2",
+    "st26", "stk", "stp", "wow", "xpk",
+    "m3u8", // hls (Apple HTTP Live Streaming: its muxer writes a playlist and segment files, not one movie)
+    "mka", "mks", // matroska (Matroska audio and subtitles)
+    "mlp", // mlp (raw MLP)
+    "mca", // mca (MCA Audio Format)
+    "mcc", // mcc (MacCaption)
+    "mmf", // mmf (Yamaha SMAF)
+    "m4a", "m4b", // mov (MPEG-4 audio, MPEG-4 audiobook)
+    "mp2", "mp3", "m2a", "mpa", // mp3 (MP2/3 (MPEG audio layer 2/3))
+    "mpc", // mpc (Musepack)
+    "mpd", // dash (DASH Muxer: a manifest and segment files, not one movie)
+    "msf", // msf (Sony PS3 MSF)
+    "mtaf", // mtaf (Konami PS2 MTAF)
+    "musx", // musx (Eurocom MUSX)
+    "mpl2", // mpl2 (MPL2 subtitles)
+    "sub", // mpsub (MPlayer subtitles), subviewer1 (SubViewer v1 subtitles), subviewer (SubViewer subtitles)
+    "nist", "sph", // nistsphere (NIST SPeech HEader REsources)
+    "nsp", // nsp (Computerized Speech Lab NSP)
+    "oma", "omg", "aa3", // oma (Sony OpenMG audio)
+    "osq", // osq (raw OSQ)
+    "al", // alaw (PCM A-law)
+    "ul", // mulaw (PCM mu-law)
+    "sw", // s16le (PCM signed 16-bit little-endian)
+    "sb", // s8 (PCM signed 8-bit)
+    "uw", // u16le (PCM unsigned 16-bit little-endian)
+    "ub", // u8 (PCM unsigned 8-bit)
+    "pjs", // pjs (PJS (Phoenix Japanimation Society) subtitles)
+    "pvf", // pvf (PVF (Portable Voice Format))
+    "qoa", // qoa (QOA)
+    "ra", // rm (RealAudio; the rm muxer declares "rm,ra")
+    "rt", // realtext (RealText subtitle format)
+    "rka", // rka (RKA (RK Audio))
+    "rsd", // redspark (RedSpark), rsd (GameCube RSD)
+    "rso", // rso (Lego Mindstorms RSO)
+    "smi", "sami", // sami (SAMI subtitle format)
+    "sbc", "msbc", // sbc (raw SBC (low-complexity subband codec))
+    "scc", // scc (Scenarist Closed Captions)
+    "sbg", // sbg (SBaGen binaural beats script)
+    "sdns", // sdns (Xbox SDNS)
+    "sds", // sds (MIDI Sample Dump Standard)
+    "sdx", // sdx (Sample Dump eXchange)
+    "shn", // shn (raw Shorten)
+    "sln", // sln (raw PCM signed linear)
+    "sox", // sox (SoX native)
+    "spdif", // spdif (IEC 61937 (compressed data in S/PDIF))
+    "srt", // srt (SubRip subtitle)
+    "stl", // stl (Spruce subtitle format)
+    "sup", // sup (raw HDMV Presentation Graphic Stream subtitles)
+    "svag", // svag (Konami PS2 SVAG)
+    "svs", // svs (Square SVS)
+    "tak", // tak (raw TAK)
+    "thd", // truehd (raw TrueHD)
+    "tta", // tta (TTA (True Audio))
+    "ans", "art", "asc", "diz", "ice", "nfo", "vt", // tty (Tele-typewriter)
+    "txt", // mpl2 (MPL2 subtitles), tty (Tele-typewriter), vplayer (VPlayer subtitles)
+    "idx", // vobsub (VobSub subtitle format)
+    "vag", // vag (Sony PS2 VAG), kvag (Simon & Schuster Interactive VAG)
+    "voc", // voc (Creative Voice)
+    "vpk", // vpk (Sony PS2 VPK)
+    "vqf", "vql", "vqe", // vqf (Nippon Telegraph and Telephone Corporation (NTT) TwinVQ)
+    "w64", // w64 (Sony Wave64)
+    "wa", // wavarc (Waveform Archiver)
+    "wav", // wav (WAV / WAVE (Waveform Audio))
+    "way", // wady (Marble WADY)
+    "vtt", "webvtt", // webvtt (WebVTT subtitle)
+    "wma", // asf (Windows Media Audio; the asf muxer declares "asf,wmv,wma")
+    "wsd", // wsd (Wideband Single-bit Data (WSD))
+    "wtv", // wtv (Windows Television (WTV))
+    "wv", // wv (WavPack)
+    "xmd", // xmd (Konami XMD)
+    "xmv", // xmv (Microsoft XMV)
+    "xvag", // xvag (Sony PS3 XVAG)
+};
 
-                while (iterDenylist->name != nullptr) {
-                    iteNameLength = strlen(iterDenylist->name);
-                    maxLength = (nameLength > iteNameLength) ? nameLength : iteNameLength;
-                    if (strncmp(name, iterDenylist->name, maxLength) == 0) {
-                        // Found in codec allowlist but denylisted too
-                        return nullptr;
-                    }
+// The usual extensions of the files of the video demuxers that declare no extension (AVInputFormat::extensions is
+// NULL: the demuxer probes the contents of the file), with the demuxer and its file in FFmpeg n9.0.2 libavformat.
+// Most are the name of their demuxer; the others are those of the muxer of the same format, which WriteFFmpeg writes,
+// and two usual extensions that their demuxers, which probe the file contents, do not list (qt, rmvb).
+const char* const kVideoDemuxerExtensions[] = {
+    "4xm", // 4xm (4X Technologies), 4xm.c:404
+    "anm", // anm (Deluxe Paint Animation), anm.c:219
+    "apng", // apng (Animated Portable Network Graphics), apngdec.c:427
+    "asf", "wmv", // asf (ASF), asfdec_f.c:1627; the asf muxer, asfenc.c:1125
+    "bfi", // bfi (Brute Force & Ignorance), bfi.c:180
+    "c93", // c93 (Interplay C93), c93.c:191
+    "cine", // cine (Phantom Cine), cinedec.c:364
+    "dfa", // dfa (Chronomaster DFA), dfa.c:125
+    "dirac", "drc", "vc2", // dirac (raw Dirac), diracdec.c:43; the dirac muxer, rawenc.c:219
+    "dnxhd", "dnxhr", // dnxhd (raw DNxHD), dnxhddec.c:46; the dnxhd muxer, rawenc.c:234
+    "dxa", // dxa (DXA), dxa.c:236
+    "frm", // frm (Megalux Frame), frmdec.c:107
+    "gdv", // gdv (Gremlin Digital Video), gdv.c:199
+    "gxf", // gxf (General eXchange Format), gxf.c:603
+    "h263", // h263 (raw H.263), h263dec.c:78
+    "hnm", // hnm (Cryo HNM v4), hnm.c:165
+    "ivf", // ivf (On2 IVF), ivfdec.c:93
+    "lxf", // lxf (VR native stream), lxfdec.c:339
+    "mlv", // mlv (Magic Lantern Video), mlvdec.c:635
+    "mpg", "mpeg", "vob", // mpeg (MPEG-PS), mpeg.c:705; the vob muxer, mpegenc.c:1357
+    // mod: the MPEG-PS files of SD camcorders (JVC, Panasonic, Canon); mpegps_probe() scores them above the
+    // extension score of libmodplug's probe (mpeg.c:109, libmodplug.c:367-375)
+    "mod", // mpeg (MPEG-PS), mpeg.c:705
+    "ts", "m2t", "m2ts", "mts", // mpegts (MPEG-TS), mpegts.c:3878; the mpegts muxer, mpegtsenc.c:2412
+    "tod", // mpegts (the MPEG-TS files of JVC HD camcorders), mpegts.c:3878
+    "m1v", "m2v", // mpegvideo (raw MPEG video), mpegvideodec.c:91; the mpeg1video, mpeg2video muxers, rawenc.c:542, 557
+    "msp", // msp (Microsoft Paint), mspdec.c:111
+    "mtv", // mtv (MTV), mtv.c:231
+    "mv", // mv (Silicon Graphics Movie), mvdec.c:546
+    "mxf", // mxf (Material eXchange Format), mxfdec.c:4366
+    "nsv", // nsv (Nullsoft Streaming Video), nsvdec.c:753
+    "nuv", // nuv (NuppelVideo), nuv.c:404
+    "ogv", // ogg (Ogg video; oggdec.c:996 declares "ogg" only)
+    "qt", // mov (QuickTime; mov.c:12214 does not list it, mov_probe() reads the atoms), mov.c:12211
+    "r3d", // r3d (REDCODE R3D), r3d.c:406
+    "rl2", // rl2 (RL2), rl2.c:307
+    "rm", "rmvb", // rm (RealMedia, RealMedia variable bitrate), rmdec.c:1172 (rm_probe() reads the file header)
+    "roq", // roq (id RoQ), idroqdec.c:241
+    "rpl", // rpl (RPL / ARMovie), rpl.c:408
+    "swf", // swf (ShockWave Flash), swfdec.c:567
+    "txd", // txd (Renderware TeXture Dictionary), txd.c:100
+};
 
-                    ++iterDenylist;
-                }
-            }
-
-            // Found in allowlist and not in denylist
-            return iterAllowlist;
-        }
-
-        ++iterAllowlist;
+// Adds the comma-separated extensions of a demuxer or a muxer (AVInputFormat::extensions, AVOutputFormat::extensions;
+// some have spaces: "a64, A64", n9.0.2 libavformat/a64.c:66), in lower case.
+void
+addExtensions(const char* list, std::vector<string>& extensions)
+{
+    if (!list) {
+        return;
     }
+    std::istringstream ss(list);
+    string e;
+    while (std::getline(ss, e, ',')) {
+        e.erase(std::remove(e.begin(), e.end(), ' '), e.end());
+        std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!e.empty()) {
+            extensions.push_back(e);
+        }
+    }
+}
 
-    return nullptr;
+// Removes the extensions that the FFmpeg plug-ins do not offer, then sorts the list and removes its duplicates.
+void
+finishExtensions(std::vector<string>& extensions)
+{
+    auto unoffered = [](const string& e) { return isInList(e.c_str(), kNonVideoExtensions) || isInList(e.c_str(), kOIIOAndPFMExtensions); };
+    extensions.erase(std::remove_if(extensions.begin(), extensions.end(), unoffered), extensions.end());
+    std::sort(extensions.begin(), extensions.end());
+    extensions.erase(std::unique(extensions.begin(), extensions.end()), extensions.end());
 }
 } // namespace {
+
+// The extensions of the demuxers (a demuxer name is not an extension: "matroska", "mpegts", "image2"), and the usual
+// extensions of the video demuxers that probe the file contents and declare none, kVideoDemuxerExtensions.
+std::vector<string>
+FFmpegFile::readerExtensions()
+{
+    std::vector<string> extensions;
+    void* opaque = nullptr;
+    while (const AVInputFormat* iformat = av_demuxer_iterate(&opaque)) {
+        addExtensions(iformat->extensions, extensions);
+    }
+    extensions.insert(extensions.end(), std::begin(kVideoDemuxerExtensions), std::end(kVideoDemuxerExtensions));
+    finishExtensions(extensions);
+
+    return extensions;
+}
+
+// The extensions of the muxers that have a default video codec (the others, of audio, subtitles or data, can not write
+// a video stream), also of those that are not in the Container menu (WriteFFmpeg.cpp FFmpegSingleton): with the Format
+// "default", av_guess_format() picks the muxer from the extension of the file name.
+std::vector<string>
+FFmpegFile::writerExtensions()
+{
+    std::vector<string> extensions;
+    void* opaque = nullptr;
+    while (const AVOutputFormat* oformat = av_muxer_iterate(&opaque)) {
+        if (oformat->video_codec != AV_CODEC_ID_NONE) {
+            addExtensions(oformat->extensions, extensions);
+        }
+    }
+    finishExtensions(extensions);
+
+    return extensions;
+}
 
 bool
 FFmpegFile::isFormatAllowedForWriting(const char* formatName)
 {
-    const FilterEntry* allowlistEntry = getEntry(formatName, kFormatAllowlist);
-
-    return (allowlistEntry && allowlistEntry->enableWriter);
+    return isInList(formatName, kFormatAllowlist);
 }
 
 bool
 FFmpegFile::isCodecAllowedForWriting(const char* codecName)
 {
-    const FilterEntry* allowlistEntry = getEntry(codecName, kCodecAllowlist);
-
-    return (allowlistEntry && allowlistEntry->enableWriter);
+    return isInList(codecName, kCodecAllowlist);
 }
 
 // The Y'CbCr matrix of the conversion to RGB (the "YCbCr Matrix" param of ReadFFmpeg):
@@ -2984,7 +3155,10 @@ FFmpegFile::getStreamFrames(Stream& stream)
             // MOV/MP4: the duration is counted from the start. Count it from 0 only if that gives the number of
             // samples of the stream (minus the ones that are not displayed) and counting it from the start does not
             // (with B-frames and no edit list, e.g. in fragmented MP4, the start time is the B-frame delay, and both
-            // may).
+            // may). This test uses no MOV-specific data (nb_frames, the discarded index entries), but it stays limited
+            // to the mov demuxer: it was made and measured for its files, and other demuxers that give nb_frames and a
+            // duration that is not from the timestamps (e.g. AVI, MXF) have not been measured on files where the two
+            // ends differ (#335).
             const int64_t fromStart = _context->start_time + _context->duration;
             const int64_t fromZero = _context->duration;
             const bool startMatches = (streamFrames > 0) && (std::abs(framesUntil(fromStart) - streamFrames) <= 1);

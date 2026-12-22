@@ -1606,6 +1606,12 @@ public:
     // Whether the file holds a single image, from its extension (see FFmpegFile.cpp).
     static bool isImageFile(const std::string& filename);
 
+    //! The file extensions of ReadFFmpeg: those of FFmpeg's demuxers (see FFmpegFile.cpp)
+    static std::vector<std::string> readerExtensions();
+
+    //! The file extensions of WriteFFmpeg: those of FFmpeg's muxers that have a default video codec
+    static std::vector<std::string> writerExtensions();
+
     //! Check whether a named container format is allowed
     static bool isFormatAllowedForWriting(const char* name);
 

@@ -113,6 +113,8 @@ test-writeffmpeg-begin-failure # WriteFFmpeg: a failed beginSequenceRender after
 test-writeffmpeg-dnxhd-profiles # WriteFFmpeg: each DNxHD/DNxHR profile in 1080p and 720p uses the expected CID (#305); DNxHR below 256x120 fails clearly (#248); 1080i (#332), thin raster (#314), DNxHR 444 Y'CbCr (#315); a resized image keeps its shape (#514)
 test-writeffmpeg-field-order # WriteFFmpeg: ProRes and v210 movies have the field order of the Field Order param (#332)
 test-writeffmpeg-generic-tags # WriteFFmpeg: Codec menu FourCCs, Y'CbCr range and NCLC tags from FFmpeg's generic API (#344, #340)
+test-writeffmpeg-quicktime # WriteFFmpeg: QuickTime compressor names, DNxHD depth with Alpha (#335)
+test-writeffmpeg-prores-rates # WriteFFmpeg: each ProRes profile keeps its data rate, larger than the one before (#335)
 test-writeffmpeg-rawvideo-riff # WriteFFmpeg rawvideo in AVI and Matroska: the RIFF pixel formats round-trip, and the selected formats (#344)
 test-ffmpeg-refusal-messages # WriteFFmpeg and ReadFFmpeg: a refused codec or container says why (#209)
 test-readffmpeg-webm-alpha # ReadFFmpeg: the alpha of VP9 in WebM with the libvpx-vp9 decoder, else a warning that it is read as opaque (#642)
@@ -247,6 +249,14 @@ No `.ofx` bundle, no `dlopen`, no external host.
   asserting each returns `kOfxStatOK`/`kOfxStatReplyDefault`.
 
 Current result: all five plugins pass Load/Describe/DescribeInContext/Unload.
+
+`test-ofx-actions` prints the extensions of ReadFFmpeg and WriteFFmpeg, and checks them (issue
+[#335](https://github.com/NatronGitHub/openfx-io/issues/335)): those of the usual video containers, also of the
+demuxers that declare none (mpeg, mpegts, mxf, asf, and the extensions of the files that WriteFFmpeg writes in
+their formats, e.g. `vob`, `m2t`, `wmv`), and no demuxer or muxer name (`matroska`, `image2`,
+`png_pipe`, `md5`), none of a sample of the audio, music, subtitle and playlist formats that
+`FFmpeg/FFmpegFile.cpp` leaves out (`wav`, `ec3`, `wma`, `mid`, `m3u8`, `scc`, ...), no image format of the OIIO
+and PFM plug-ins, all in lower case.
 
 `test-ofx-actions` also checks WriteOIIO's extensions: only those that OpenImageIO can write, without the formats
 that it only reads or that are not files, and with the common ones. `jph` must be absent, unless the configure-time
@@ -552,6 +562,21 @@ the Codec menu start with the FourCC of the codec in QuickTime or AVI (e.g. `avc
 "Photo JPEG"); libx264 and mpeg4 in Matroska are tagged video range (they were not tagged), mjpeg full range; the
 Y'CbCr streams have the Rec. 601 matrix at SD (and mjpeg at 1280x720), and libx264 gets the NCLC metadata when Write
 NCLC is checked (it was only written for a list of encoders that did not include libx264).
+
+`test-writeffmpeg-quicktime` (issue [#335](https://github.com/NatronGitHub/openfx-io/issues/335)) runs
+`ofx_render_test OUT --quicktime`. In MOV, the compressor name of the sample description is the QuickTime name of the
+codec (ProRes 422 HQ, ProRes 4444, DNxHR HQ, Photo JPEG, PNG; ProRes 4444 XQ in a fragmented movie, whose `moov` atom
+is written with the header; prores_videotoolbox, where it opens, with the profile of its Codec Options or its default
+auto), and the software atom keeps the encoder name; DNxHD with Alpha checked has the depth 24
+(it has no alpha; it was 32), ProRes 4444 with alpha 32.
+
+`test-writeffmpeg-prores-rates` (issue [#335](https://github.com/NatronGitHub/openfx-io/issues/335)) runs
+`ofx_render_test OUT --prores-rates`: each ProRes profile (Proxy, LT, 422, HQ, 4444, 4444 XQ), on a noisy 1280x720
+picture, is at least 1.25 times larger than the one before: the profiles keep their own data rates (they all had 8000
+bits per macroblock, which made 4444 and 4444 XQ the same size). With alpha, prores_ks multiplies the rate of the
+profile by 20, so that 4444 and 4444 XQ with a noisy alpha are still the same size, as with the `ffmpeg` command: the
+test measures that too and prints a NOTE line (not a failure, since CI installs a rolling FFmpeg), which says when
+FFmpeg changes it.
 
 `test-writeffmpeg-rawvideo-riff` (issue [#344](https://github.com/NatronGitHub/openfx-io/issues/344), row 18 of
 [#335](https://github.com/NatronGitHub/openfx-io/issues/335)) runs `ofx_render_test OUT --rawvideo-riff`. WriteFFmpeg

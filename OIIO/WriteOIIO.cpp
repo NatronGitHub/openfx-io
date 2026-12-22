@@ -1091,7 +1091,9 @@ WriteOIIOPlugin::getPartsSplittingPreference() const
 
 /**
  * Deduce the best bitdepth when it hasn't been set by the user
- * (by extension: OpenImageIO has no query for the usual bit depth of a format, #335)
+ * (by extension: OpenImageIO has no query for the usual bit depth of a format, #335; and not by the format name of the
+ * writer, ImageOutput::format_name(): the "pnm" writer writes both PNM files, PPM, PGM and PBM, 8-bit by default here,
+ * and PFM files, 32-bit float by default here, from their extension)
  */
 static ETuttlePluginBitDepth
 getDefaultBitDepth(const string& filepath,
@@ -1109,7 +1111,7 @@ getDefaultBitDepth(const string& filepath,
     } else if ((format == ".jpg") || (format == ".jpe") || (format == ".jpeg") || (format == ".jif") || (format == ".jfif") || (format == ".jfi") || (format == ".bmp") || (format == ".dds") || (format == ".ico") || (format == ".pgm") || (format == ".pnm") || (format == ".ppm") || (format == ".pbm") || (format == ".pic") || (format == ".tga") || (format == ".tpic") || (format == ".png")) {
         return eTuttlePluginBitDepth8;
     } else {
-        // cin, dpx, fits, heic, heif, j2k, j2c, jp2, jpe, sgi, tif, tiff, tpic, webp
+        // e.g. dpx, fits, heic, heif, j2k, j2c, jp2, sgi, tif, tiff, webp
         return eTuttlePluginBitDepth16;
     }
 
