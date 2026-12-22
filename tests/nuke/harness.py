@@ -19,8 +19,9 @@ files and plug-in path (e.g. the host's --safe), so that the reference has
 only its own knob defaults. $IO_TEST_WRAPPER, if set, is a command (e.g.
 natron-lldb.sh) that runs hostDemo: `$IO_TEST_WRAPPER program args...`.
 
-Generic parts (run_command, read_pfm) follow openfx-misc's
-tests/nuke/harness.py.
+Generic parts (run_command) follow openfx-misc's tests/nuke/harness.py;
+PFM files are read and written by openfx's HostSupport/examples/python
+ofxhost.pfm.
 """
 
 import json
@@ -35,10 +36,15 @@ import OpenImageIO as oiio
 
 import samples
 
-sys.path.insert(0, os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
-        __file__)))), "SupportExt", "parity"))
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
+    __file__))))
+sys.path.insert(0, os.path.join(_ROOT, "SupportExt", "parity"))
+# (after SupportExt/parity, before site-packages: the pinned submodule's
+# ofxhost, not an installed ofxhost wheel)
+sys.path.insert(1, os.path.join(_ROOT, "openfx", "HostSupport", "examples",
+                                "python"))
 import refhost  # noqa: E402  pylint: disable=wrong-import-position
+from ofxhost import pfm  # noqa: E402  pylint: disable=wrong-import-position
 
 READER = "fr.inria.openfx.ReadOIIO"
 SCALES = (1., .5, .25)
@@ -101,15 +107,10 @@ def run_command(command, log, timeout, **kwargs):
 
 
 def read_pfm(path):
-    """Reads a PFM file: an array of rows from the bottom, (h, w, comps)."""
-    with open(path, "rb") as f:
-        kind = f.readline().strip()
-        width, height = (int(v) for v in f.readline().split())
-        scale = float(f.readline())
-        components = 3 if kind == b"PF" else 1
-        data = np.frombuffer(f.read(4 * width * height * components),
-                             dtype="<f4" if scale < 0 else ">f4")
-    return data.reshape(height, width, components)
+    """Reads a PFM file: an array of rows from the bottom, (h, w, comps)
+    (openfx's ofxhost.pfm.read_pfm(), which returns rows from the top)."""
+    pixels = pfm.read_pfm(path)[::-1]
+    return pixels if pixels.ndim == 3 else pixels[..., np.newaxis]
 
 
 class Image:

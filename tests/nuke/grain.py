@@ -47,8 +47,9 @@ import os
 import numpy as np
 
 import grain_cases
-import harness  # (puts SupportExt/parity on sys.path)
+import harness  # (puts SupportExt/parity and ofxhost on sys.path)
 import grainstats  # pylint: disable=wrong-import-order
+from ofxhost import pfm  # pylint: disable=wrong-import-order
 import refhost  # pylint: disable=wrong-import-order
 
 PLUGIN = "net.sf.openfx.SeGrain"
@@ -89,18 +90,9 @@ SPREAD = grainstats.SPREAD_TOLERANCES._replace(
 
 
 def write_pfm(path, pixels):
-    """Writes a PFM file of an array of rows from the bottom.
-
-    Args:
-        path: the file.
-        pixels: (h, w, 3) for a colour file ("PF"), (h, w) for a grey one
-            ("Pf").
-    """
-    height, width = pixels.shape[:2]
-    with open(path, "wb") as f:
-        f.write(b"%s\n%d %d\n-1\n"
-                % (b"PF" if pixels.ndim == 3 else b"Pf", width, height))
-        f.write(np.ascontiguousarray(pixels, "<f4").tobytes())
+    """Writes a PFM file of an array of rows from the bottom: (h, w, 3)
+    for a colour file ("PF"), (h, w) for a grey one ("Pf")."""
+    pfm.write_pfm(path, pixels[::-1])
 
 
 def write_exr(path, rgba):
@@ -165,7 +157,9 @@ def statistics(outputs, level):
     Raises:
         harness.CaseError: a render has a NaN or an infinite value (it
             would make every statistic NaN, and a NaN never compares as
-            larger than a tolerance).
+            larger than a tolerance). grainstats.grain_statistics()
+            refuses one too, but pair_correlation() doesn't, and the
+            later frames only go through it.
     """
     grains = []
     for output in outputs:

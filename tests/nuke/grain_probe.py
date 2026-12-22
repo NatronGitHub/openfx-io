@@ -170,15 +170,6 @@ def _read(out, name):
         np.float64)
 
 
-def _correlation(a, b, dx, dy):
-    """The correlation of b(x, y) and a(x + dx, y + dy) where both exist
-    (grainstats.pair_correlation() of the overlapping parts)."""
-    h, w = a.shape
-    return grainstats.pair_correlation(
-        a[max(0, dy):h + min(0, dy), max(0, dx):w + min(0, dx)],
-        b[max(0, -dy):h + min(0, -dy), max(0, -dx):w + min(0, -dx)])
-
-
 def analyse(out, log_text, cands):
     """Prints the measurements and returns whether each is as expected."""
     ok = True
@@ -221,7 +212,7 @@ def analyse(out, log_text, cands):
     for cand in cands:
         a = _read(out, "rot_%s_z1" % cand["name"])[..., 0]
         b = _read(out, "rot_%s_z2" % cand["name"])[..., 0]
-        corr = _correlation(a, b, *cand["shift"])
+        corr = grainstats.pair_correlation(b, a, lag=cand["shift"])
         good = (corr > .999) == (cand["label"] == "Rx(-a) Ry(-a)")
         ok = ok and good
         print("  %-14s shift %r: correlation %.4f%s"

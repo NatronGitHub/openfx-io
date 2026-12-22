@@ -212,7 +212,7 @@ test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (neg
 test-ofx14-choices # every Choice param of every plug-in out of its range (-1, its number of options, INT_MAX), with ASan and UBSan's enum check: no crash; the render fails with an error where the option selects what is rendered or written (WritePNG's Bit Depth crashed, #299)
 test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, SeGrain 1's output unchanged (#653), SeGrain 2's PAR and size 0 (#777); SeNoise 2's X Rotate, Y Rotate and sample position as NoiseOFX's, SeNoise 1's kept (#731); SeNoise's Reset Center at a scale near DBL_MAX (#714); SeNoise's noise 0 where its coordinates would overflow SeExpr's lattice index (#779)
 test-seexpr-ubsan # the same, built with UBSan (IO_TESTS_SANITIZERS; libSeExpr's own conversions only with a libSeExpr built with UBSan)
-test-nuke-harness # tests/nuke without the reference host: the rule of its parity fixtures (test_conftest.py), harness.py's runs of the reference host through refhost.py (test_harness.py), ocio.py's search for the reference's OCIO configurations (test_ocio.py), where Python has pytest, NumPy and OpenImageIO's module
+test-nuke-harness # tests/nuke without the reference host: the rule of its parity fixtures (test_conftest.py), harness.py's runs of the reference host through refhost.py (test_harness.py), ocio.py's search for the reference's OCIO configurations (test_ocio.py), where Python, 3.10 or later, has pytest, NumPy and OpenImageIO's module
 test-time-domain # the time domain of SeExpr, SeExprSimple, SeNoise and RunScript (all non-mask inputs optional): the union of the connected non-mask inputs in the general context (an infinite start or end stays infinite), not trapped without inputs or in the other contexts (Natron#3010)
 bench-exr     # not a test: ReadEXR's render time, 2048x1556 RGBA half, ZIP/PIZ/DWAA (EXR_THREADS=n: OpenEXR's threads)
 ```
@@ -2962,8 +2962,8 @@ reports a choice param's value, not its options, so the ReadOIIO change
 ICO, 32-bit float TIFF, PSD and GIF files are left out.
 
 Requirements: a build with openfx's example hosts (`-DBUILD_EXAMPLE_HOSTS=ON`, target `hostDemo`) and the `IO`
-bundle, OpenImageIO's Python module and NumPy, pytest, `maketx` and `exrmaketiled` (the cases that need a missing tool
-are skipped), and the reference host, signed in (a Non-Commercial licence is enough: one process per case), which
+bundle, Python 3.10 or later with OpenImageIO's module, NumPy and pytest, `maketx` and `exrmaketiled` (the cases
+that need a missing tool are skipped), and the reference host, signed in (a Non-Commercial licence is enough: one process per case), which
 runs through SupportExt's [`parity/refhost.py`](../SupportExt/parity/refhost.py), as in section 4c: `$REFHOST_RUN`
 names a program called as `$REFHOST_RUN SCRIPT.py LOG`, which runs the script headless in the reference host's Python,
 without the user's init files and plug-in path (the host's `--safe`), so that the reference has only its own knob
@@ -2971,7 +2971,7 @@ defaults (with a wrapper that runs only the scripts under some directories, give
 Python modules, the bundle, hostDemo or `$REFHOST_RUN`, every test is skipped. With `$REFHOST_RUN` set, a reference
 host that fails to render a Constant node makes every test fail, as in section 4c, so that a broken reference setup is
 not a pass ([`nuke/test_conftest.py`](nuke/test_conftest.py) checks this without the reference host, in the ctest
-`test-nuke-harness`, registered where the Python of the build, `Python_EXECUTABLE`, has pytest, NumPy and
+`test-nuke-harness`, registered where the Python of the build, `Python_EXECUTABLE`, 3.10 or later, has pytest, NumPy and
 OpenImageIO's module: CI's `linux` job runs it; [`nuke/test_harness.py`](nuke/test_harness.py) runs harness.py's
 reference-host calls there too, through `parity/refhost.py` and a `$REFHOST_RUN` that runs the script with a stand-in
 `nuke` module). On the shared Mac, inside the build slot:
