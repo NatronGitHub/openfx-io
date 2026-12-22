@@ -76,7 +76,10 @@ shape of the grain (its skew) is accepted.
 With the alpha mask, the grain is weighted by the alpha clamped to [0, 1]
 (or one minus it) on both sides, so these cases measure the same
 differences as Kodak 5248's, on a grain that fades across the image.
-SeGrain's Correlation has no reference knob, so no case changes it.
+SeGrain's Correlation has no reference knob, so no case changes it: the
+"Digital Noise" case is the preset's grain at Correlation 0 and its fitted
+intensity, 0.162, which SeGrain 2's preset gives at Correlation 1 with
+0.216 (the same strength, tests/seexpr_test.cpp).
 """
 
 # the params of SeGrain and the knobs of the reference's Grain node, in the

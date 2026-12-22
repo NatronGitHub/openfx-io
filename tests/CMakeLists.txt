@@ -1305,12 +1305,14 @@ io_test(io-majors PARALLEL TIMEOUT 300 ENV ${_io_majors_env}
 # (with $REFHOST_RUN set, a reference host that can't render fails the reader and OCIO parity tests; unset, they skip),
 # test_harness.py, harness.py's runs of the reference host through SupportExt's parity/refhost.py, with a stand-in,
 # and test_ocio.py, ocio.py's search for the reference's OCIO configurations, on fake installations.
-# Only where Python has pytest, NumPy and OpenImageIO's module (Python_EXECUTABLE chooses the Python). PARALLEL: it
-# writes only to its own directory (pytest's --basetemp); no __pycache__ in the source tree.
+# Only where Python, 3.10 or later, has pytest, NumPy and OpenImageIO's module (Python_EXECUTABLE chooses the
+# Python). PARALLEL: it writes only to its own directory (pytest's --basetemp); no __pycache__ in the source tree.
 find_package(Python COMPONENTS Interpreter QUIET)
 set(_io_nuke_python OFF)
 if(Python_Interpreter_FOUND AND NOT WIN32)
-  execute_process(COMMAND "${Python_EXECUTABLE}" -c "import numpy, OpenImageIO, pytest"
+  # (Python 3.10 or later: openfx's ofxhost package, which reads and writes the PFM files)
+  execute_process(COMMAND "${Python_EXECUTABLE}" -c
+                          "import sys; assert sys.version_info >= (3, 10); import numpy, OpenImageIO, pytest"
                   RESULT_VARIABLE _io_rv OUTPUT_QUIET ERROR_QUIET TIMEOUT 60)
   if(_io_rv EQUAL 0)
     set(_io_nuke_python ON)
@@ -1322,6 +1324,6 @@ if(_io_nuke_python)
                   "${T}/nuke/test_conftest.py" "${T}/nuke/test_harness.py"
                   "${T}/nuke/test_ocio.py")
 else()
-  message(STATUS "tests: no test-nuke-harness (it needs a Python with pytest, NumPy and OpenImageIO's module, and "
-                 "runs shell-script stubs: not on MS Windows)")
+  message(STATUS "tests: no test-nuke-harness (it needs a Python 3.10 or later with pytest, NumPy and "
+                 "OpenImageIO's module, and runs shell-script stubs: not on MS Windows)")
 endif()
