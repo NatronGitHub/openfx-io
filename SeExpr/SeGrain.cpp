@@ -245,28 +245,30 @@ static const PresetStruct gReferenceGrainPresets[NUMPRESETS] = {
 };
 
 // SeGrain's presets (version 2): the sizes and intensities fitted by tools/segrain_presets.py (#653) to the reference's
-// Grain rendering each original preset (the last 5, from Grain_CB, in its units too), with SupportExt's grain fit
-// (parity/grainfit.py), on SeGrain's noise on its planes: SeGrain's noise is weaker and finer for the same values. The
-// intensities are about 1.21 times the original ones above 2 pixels and 1.08 times below (where that node computes one
-// octave), and the fitted sizes up to 15 % larger (the geometric mean of the sizes fitted along x and y, which differ by
-// about 10 %, the other way at irregularity 2: an anisotropy of the reference's noise lattice, not copied). No preset's
-// grain is blurred (the fit identifies no blur). The sizes finer than the fit's limit (about 1.2 pixels: Kodak GT5274's,
-// 5217's red and green, 5218's red, 5219's red, 5201's, 5213's, 5245's green and blue) keep their original values, and
-// only their intensities are fitted. The irregularities are not fitted. Re-run the script if the noise changes.
+// Grain rendering each original preset (the last 5, from Grain_CB, in its units too; 1920x1080 renders at 8 seeds),
+// with SupportExt's grain fit (parity/grainfit.py), on SeGrain's noise on its planes: SeGrain's noise is weaker and
+// finer for the same values. The intensities are about 1.21 times the original ones above 2 pixels and 1.08 times below
+// (where that node computes one octave), and the fitted sizes up to 15 % larger (the geometric mean of the sizes fitted
+// along x and y, which differ by about 10 %, the other way at irregularity 2: an anisotropy of the reference's noise
+// lattice, not copied). No preset's grain is blurred (the fit identifies no blur). The sizes finer than the fit's limit
+// (about 1.2 pixels: Kodak GT5274's, 5217's red and green, 5218's red, 5219's red, 5201's, 5213's, 5245's green and
+// blue) keep their original values, and only their intensities are fitted. The irregularities are not fitted. Re-run
+// the script if the noise changes.
 // Digital Noise sets Correlation to 1, the same grain in the three channels, as Grain_CB's ganged seeds (the others 0).
 // That grain is the Rec. 709 luminance of the three channels' noises, independent and of the same strength, so its
 // standard deviation is sqrt(0.2126^2 + 0.7152^2 + 0.0722^2) = 0.7496 times one channel's: the script divides the
-// intensities that it fits without Correlation (0.162) by it, 0.216.
+// intensities that it fits without Correlation (0.162) by it, and gives the three channels their mean, 0.216 (the same
+// grain in the three channels needs the same intensity).
 static const PresetStruct gPresets[NUMPRESETS] = {
-    { /*red_size*/ 3.38, /*green_size*/ 2.97, /*blue_size*/ 2.57, /*red_i*/ 0.60, /*green_i*/ 0.60, /*blue_i*/ 0.60, /*red_m*/ 0.507, /*green_m*/ 0.555, /*blue_m*/ 1.029, /*label*/ "Kodak 5248", /* hint*/ nullptr, /*colorCorr*/ 0. },
+    { /*red_size*/ 3.39, /*green_size*/ 2.97, /*blue_size*/ 2.57, /*red_i*/ 0.60, /*green_i*/ 0.60, /*blue_i*/ 0.60, /*red_m*/ 0.507, /*green_m*/ 0.555, /*blue_m*/ 1.029, /*label*/ "Kodak 5248", /* hint*/ nullptr, /*colorCorr*/ 0. },
     { /*red_size*/ 2.73, /*green_size*/ 2.65, /*blue_size*/ 2.47, /*red_i*/ 1.00, /*green_i*/ 0.76, /*blue_i*/ 0.65, /*red_m*/ 0.449, /*green_m*/ 0.727, /*blue_m*/ 1.995, /*label*/ "Kodak 5279", /* hint*/ nullptr, /*colorCorr*/ 0. },
-    { /*red_size*/ 2.09, /*green_size*/ 2.65, /*blue_size*/ 2.49, /*red_i*/ 1.00, /*green_i*/ 0.76, /*blue_i*/ 0.79, /*red_m*/ 0.445, /*green_m*/ 0.727, /*blue_m*/ 2.180, /*label*/ "Kodak FX214", /* hint*/ nullptr, /*colorCorr*/ 0. },
-    { /*red_size*/ 0.04, /*green_size*/ 0.10, /*blue_size*/ 0.90, /*red_i*/ 0.90, /*green_i*/ 0.76, /*blue_i*/ 0.81, /*red_m*/ 0.530, /*green_m*/ 0.542, /*blue_m*/ 1.675, /*label*/ "Kodak GT5274", /* hint*/ nullptr, /*colorCorr*/ 0. },
-    { /*red_size*/ 0.23, /*green_size*/ 1.20, /*blue_size*/ 1.49, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.60, /*red_m*/ 0.518, /*green_m*/ 0.452, /*blue_m*/ 0.942, /*label*/ "Kodak 5217", /* hint*/ nullptr, /*colorCorr*/ 0. },
-    { /*red_size*/ 0.10, /*green_size*/ 1.75, /*blue_size*/ 2.19, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.73, /*red_m*/ 0.410, /*green_m*/ 0.183, /*blue_m*/ 0.941, /*label*/ "Kodak 5218", /* hint*/ nullptr, /*colorCorr*/ 0. },
-    { /*red_size*/ 1.20, /*green_size*/ 1.49, /*blue_size*/ 1.33, /*red_i*/ 1.20, /*green_i*/ 0.60, /*blue_i*/ 0.90, /*red_m*/ 0.399, /*green_m*/ 0.334, /*blue_m*/ 0.919, /*label*/ "Kodak 5219", /* hint*/ nullptr, /*colorCorr*/ 0. },
+    { /*red_size*/ 2.09, /*green_size*/ 2.65, /*blue_size*/ 2.50, /*red_i*/ 1.00, /*green_i*/ 0.76, /*blue_i*/ 0.79, /*red_m*/ 0.445, /*green_m*/ 0.727, /*blue_m*/ 2.182, /*label*/ "Kodak FX214", /* hint*/ nullptr, /*colorCorr*/ 0. },
+    { /*red_size*/ 0.04, /*green_size*/ 0.10, /*blue_size*/ 0.90, /*red_i*/ 0.90, /*green_i*/ 0.76, /*blue_i*/ 0.81, /*red_m*/ 0.531, /*green_m*/ 0.542, /*blue_m*/ 1.676, /*label*/ "Kodak GT5274", /* hint*/ nullptr, /*colorCorr*/ 0. },
+    { /*red_size*/ 0.23, /*green_size*/ 1.20, /*blue_size*/ 1.49, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.60, /*red_m*/ 0.518, /*green_m*/ 0.453, /*blue_m*/ 0.942, /*label*/ "Kodak 5217", /* hint*/ nullptr, /*colorCorr*/ 0. },
+    { /*red_size*/ 0.10, /*green_size*/ 1.75, /*blue_size*/ 2.19, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.73, /*red_m*/ 0.410, /*green_m*/ 0.183, /*blue_m*/ 0.942, /*label*/ "Kodak 5218", /* hint*/ nullptr, /*colorCorr*/ 0. },
+    { /*red_size*/ 1.20, /*green_size*/ 1.49, /*blue_size*/ 1.33, /*red_i*/ 1.20, /*green_i*/ 0.60, /*blue_i*/ 0.90, /*red_m*/ 0.399, /*green_m*/ 0.335, /*blue_m*/ 0.919, /*label*/ "Kodak 5219", /* hint*/ nullptr, /*colorCorr*/ 0. },
     { /*red_size*/ 0.10, /*green_size*/ 1.00, /*blue_size*/ 1.00, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 0.73, /*red_m*/ 0.216, /*green_m*/ 0.259, /*blue_m*/ 0.509, /*label*/ "Kodak 5201", /* hint*/ nullptr, /*colorCorr*/ 0. },
-    { /*red_size*/ 0.60, /*green_size*/ 0.80, /*blue_size*/ 1.00, /*red_i*/ 0.70, /*green_i*/ 1.00, /*blue_i*/ 0.30, /*red_m*/ 0.367, /*green_m*/ 0.413, /*blue_m*/ 0.920, /*label*/ "Kodak 5213", /* hint*/ "Combine with Blur(R,size=1), Blur(G,size=1), Blur(B,size=1.1)", /*colorCorr*/ 0. },
+    { /*red_size*/ 0.60, /*green_size*/ 0.80, /*blue_size*/ 1.00, /*red_i*/ 0.70, /*green_i*/ 1.00, /*blue_i*/ 0.30, /*red_m*/ 0.366, /*green_m*/ 0.413, /*blue_m*/ 0.920, /*label*/ "Kodak 5213", /* hint*/ "Combine with Blur(R,size=1), Blur(G,size=1), Blur(B,size=1.1)", /*colorCorr*/ 0. },
     { /*red_size*/ 1.63, /*green_size*/ 1.00, /*blue_size*/ 1.30, /*red_i*/ 0.60, /*green_i*/ 0.86, /*blue_i*/ 3.43, /*red_m*/ 0.086, /*green_m*/ 0.129, /*blue_m*/ 0.347, /*label*/ "Kodak 5245", /* hint*/ "Combine with Blur(G,size=1.2), Blur(B,size=1.15)", /*colorCorr*/ 0. },
     { /*red_size*/ 1.92, /*green_size*/ 1.93, /*blue_size*/ 1.94, /*red_i*/ 0.30, /*green_i*/ 0.30, /*blue_i*/ 0.30, /*red_m*/ 0.216, /*green_m*/ 0.216, /*blue_m*/ 0.216, /*label*/ "Digital Noise", /* hint*/ nullptr, /*colorCorr*/ 1. },
 };
