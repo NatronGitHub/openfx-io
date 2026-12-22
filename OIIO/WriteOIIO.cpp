@@ -170,11 +170,15 @@ enum ETuttlePluginComponents {
 
 #define kParamOutputLineOrderOptionIncreasingY "increasingY", "First scanline stored in the file is the top of the image (lowest y in the EXR data window). This is the default.", "increasingY"
 #define kParamOutputLineOrderOptionDecreasingY "decreasingY", "First scanline stored in the file is the bottom of the image (highest y in the EXR data window). Requires OpenImageIO 2.6.2 or later.", "decreasingY"
-// randomY is not offered: WriteOIIO always writes tiles in order, so it would not be meaningful.
+// randomY: the lineOrder written in the header of a tiled EXR file (and of a texture, which is tiled), for readers
+// that expect it. OpenImageIO writes it only in a tiled file, and writes a scan-line file as increasingY (OpenImageIO
+// 3.2.3 exroutput.cpp:1357-1368). It says that the tiles may be in any order; WriteOIIO writes them from top to bottom.
+#define kParamOutputLineOrderOptionRandomY "randomY", "Tiled files and textures only: the header says that the tiles may be stored in any order (they are still written from top to bottom). A scan-line file is written increasingY.", "randomY"
 
 enum EParamLineOrder {
     eParamLineOrderIncreasingY = 0,
-    eParamLineOrderDecreasingY
+    eParamLineOrderDecreasingY,
+    eParamLineOrderRandomY
 };
 
 #define kParamOutputOrientation "orientation"
@@ -363,8 +367,16 @@ enum EParamTileSize {
 #define kParamOutputTextureformatHint                                                                                      \
     "Write the image as a tiled, MIP-mapped texture, as made by OpenImageIO's maketx. "                                    \
     "Only available for the formats that OpenImageIO writes with tiles and MIP-map levels, with a single layer and view. " \
-    "Uses the Tile Size param (64x64 if scan-line based)."                                                                 \
+    "Uses the Tile Size param (64x64 if scan-line based). Each level is half the size of the previous one, rounded "     \
+    "down (in EXR, MIP-map levels with the round-down rounding mode)."                                                   \
     " [EXR, TIFF]"
+// (OpenImageIO's make_texture() writes EXR textures with MIP-map levels rounded down, whatever the spec says,
+// OpenImageIO 3.2.3 maketexture.cpp:726-734, and halves each level, :854-857; it has no RIP-map levels and no
+// cube-face environment maps: maketx's --envcube is not implemented, maketx.cpp:339, and MakeTextureMode has no such
+// mode, imagebufalgo.h:2524-2531. The EXR writer writes the tiles of a level only at the levels (n, n),
+// exroutput.cpp:2093-2102, so it can't write the other levels of a RIP-map at all. It does write round-up levels and
+// cube-face environment maps whose levels the caller makes and appends, exroutput.cpp:1211-1242 and :740-760, but
+// WriteOIIO would then have to make and filter every level itself, instead of make_texture().)
 #define kParamOutputTextureformatOptionNone "None", "Write a regular image.", "none"
 #define kParamOutputTextureformatOptionPlain "Plain Texture", "Ordinary MIP-mapped 2D texture (maketx default).", "texture"
 #define kParamOutputTextureformatOptionLatLong "LatLong Environment", "MIP-mapped latitude-longitude environment map (maketx --envlatl).", "envlatl"
@@ -490,6 +502,7 @@ private:
     virtual LayerViewsPartsEnum getPartsSplittingPreference() const OVERRIDE FINAL;
     virtual int getViewToRender() const OVERRIDE FINAL;
     virtual void checkChoiceParams(std::optional<double> time) OVERRIDE FINAL;
+    void checkOutputLayer(double time);
     virtual void onOutputFileChanged(const string& filename, bool setColorSpace) OVERRIDE FINAL;
     virtual void refreshOutputComponentsVisibility() OVERRIDE FINAL;
 
@@ -706,6 +719,12 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
         {
             FetchChoiceParamOptions args = FetchChoiceParamOptions::createFetchChoiceParamOptionsForOutputPlane();
             args.dependsClips.push_back(_inputClip);
+            // When the input loses the selected layer, the menu keeps it (it would otherwise move to another layer,
+            // which the render would write instead), and the render fails (checkOutputLayer()). Limits (see
+            // FetchChoiceParamOptions::keepMissingOption): a project loaded while its input already lacks the layer
+            // has had it replaced by the host before the menu is built, and the kept layer stays selected only if the
+            // host selects the same option name again after the options change, as Natron 2.5.0 and 2.6 do.
+            args.keepMissingOption = true;
             fetchDynamicMultiplaneChoiceParameter(kParamOutputChannels, args);
         }
         onAllParametersFetched();
@@ -945,7 +964,8 @@ WriteOIIOPlugin::getClipComponents(const ClipComponentsArguments& args,
     int channelIndex = -1;
     MultiPlane::MultiPlaneEffect::GetPlaneNeededRetCodeEnum stat = getPlaneNeeded(args.time, _outputLayers->getName(), &clip, &dstPlane, &channelIndex);
     if (stat == MultiPlane::MultiPlaneEffect::eGetPlaneNeededRetCodeFailed) {
-        // only OK or ReplyDefault: no host handles a failure of this action, and the render reports it (#494)
+        // only OK or ReplyDefault: no host handles a failure of this action (#494); the render fails for a selected
+        // layer that the input lacks (checkOutputLayer()), and doesn't write the default plane in its place
         return kOfxStatReplyDefault;
     }
 
@@ -991,7 +1011,46 @@ WriteOIIOPlugin::checkChoiceParams(std::optional<double> time)
             checkChoiceValue(*this, *param, param->getValue());
         }
     }
+    if (time) {
+        checkOutputLayer(*time);
+    }
     GenericWriterPlugin::checkChoiceParams(time);
+}
+
+// Fails the render if the layer selected in Layer(s) is not in the input: the menu keeps a layer that the input lost
+// (keepMissingOption), and getPlaneNeeded() fails for it. getClipComponents() can't fail, so the host then asks for
+// the colour plane, which would be written in its place. An input that gives no planes at all (a host that doesn't
+// list them, or no input) is not checked: the host gives its colour plane, as before. (The planes listed now are
+// read here, while getPlaneNeeded() reads those of the last getClipPreferences, which rebuilt the menu: the same
+// planes on a host that calls it after each change of its input, as Natron does.)
+void
+WriteOIIOPlugin::checkOutputLayer(double time)
+{
+    if (!gIsMultiplanarV2 || !_outputLayers) {
+        return;
+    }
+    vector<string> planesPresent;
+    _inputClip->getPlanesPresent(&planesPresent);
+    if (planesPresent.empty()) {
+        return;
+    }
+    MultiPlane::ImagePlaneDesc plane;
+    OFX::Clip* clip = nullptr;
+    int channelIndex = -1;
+    if (getPlaneNeeded(time, _outputLayers->getName(), &clip, &plane, &channelIndex) != MultiPlane::MultiPlaneEffect::eGetPlaneNeededRetCodeFailed) {
+        return;
+    }
+    int value = 0;
+    _outputLayers->getValueAtTime(time, value);
+    string label;
+    if ((value >= 0) && (value < _outputLayers->getNOptions())) {
+        _outputLayers->getOption(value, label);
+    }
+    if (label.empty()) {
+        // (a value that is not one of the options, as a project or a script can set)
+        persistentErrorAndThrow(*this, "No layer is selected in " kParamOutputChannelsLabel " (its value, " + std::to_string(value) + ", is not one of its options): select a layer.");
+    }
+    persistentErrorAndThrow(*this, "The layer \"" + label + "\" selected in " kParamOutputChannelsLabel " is not in the input: connect an input that has it, or select another layer.");
 }
 
 LayerViewsPartsEnum
@@ -2206,7 +2265,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     const EOutputOrientation orientation = ofxsChoiceToEnum(_orientation->getValue(), eOutputOrientationR90CounterClockwise).value_or(eOutputOrientationNormal);
     const EParamCompression compressionE = ofxsChoiceToEnum(_compression->getValue(), eParamCompressionLJ2K).value_or(eParamCompressionAuto);
     string compression;
-    const EParamLineOrder lineOrderE = ofxsChoiceToEnum(_lineOrder->getValue(), eParamLineOrderDecreasingY).value_or(eParamLineOrderIncreasingY);
+    const EParamLineOrder lineOrderE = ofxsChoiceToEnum(_lineOrder->getValue(), eParamLineOrderRandomY).value_or(eParamLineOrderIncreasingY);
     string lineOrder;
 
     switch (compressionE) {
@@ -2288,6 +2347,9 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         }
 #endif
         lineOrder = "decreasingY";
+        break;
+    case eParamLineOrderRandomY:
+        lineOrder = "randomY";
         break;
     }
 
@@ -3518,6 +3580,8 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         param->appendOption(kParamOutputLineOrderOptionIncreasingY);
         assert(param->getNOptions() == eParamLineOrderDecreasingY);
         param->appendOption(kParamOutputLineOrderOptionDecreasingY);
+        assert(param->getNOptions() == eParamLineOrderRandomY);
+        param->appendOption(kParamOutputLineOrderOptionRandomY);
         param->setDefault(eParamLineOrderIncreasingY);
         if (page) {
             page->addChild(*param);
