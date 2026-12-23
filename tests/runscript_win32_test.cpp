@@ -1,7 +1,8 @@
 /*
  * runscript_win32_test — tests the MS Windows process launching of RunScript (RunScript/RunScriptWin32.cpp):
  * argument quoting (checked with CommandLineToArgvW), running a program directly, a batch file through
- * cmd.exe, and a script with a shebang line; stderr capture and exit code.
+ * cmd.exe, and a script with a shebang line; stderr capture and exit code (the Windows support of RunScript, #70, and
+ * its hardening, 53156203).
  *
  * The test runs itself as the child program: when RUNSCRIPT_TEST_OUT is set, it writes its arguments
  * (parsed from GetCommandLineW() with the MSVC runtime rules, as UTF-8, each followed by a NUL) to that file,

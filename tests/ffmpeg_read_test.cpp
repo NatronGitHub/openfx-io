@@ -222,7 +222,7 @@ recordLog(void* avcl,
 }
 
 // The arguments (the checks are described at the top of this file)
-constexpr const char* kUsage = "--image-files NAME=0|1... | <file> [--tol N] [--monotonic] [--nearest] [--ramp OFFSET,STEP] [--frames N] [--fps F] [--positions P0,P1,...] [--max-seeks N] [--no-seek-check F1,F2,...] [--max-open-bytes N] [--open-only] [--seek-bytes F,N] [--max-indexed-frame N] [--fail F1,F2,...] [--gaps F1,F2,...] [--concealed F1,F2,...] [--fresh F1,F2,...] [--max-seq-bytes N] [--max-reverse-bytes N] [--max-random-bytes N] [--order F1,F2,...] [--order-seek F1,F2,...] [--order-no-seek F1,F2,...] [--order-no-start-seek] [--order-max-seeks N] [--reference CLEAN --reference-frames F1,F2,...] [--matrix N] [--range N] [--rgb R,G,B[,TOL]] [--bit-depth N] [--fine-ramp MAX_STEP,MIN_LEVELS] [--components N] [--alpha A[,TOL]] [--warning TEXT | --no-warning] [--min-sample V] [--log TEXT] [--skip-without-decoder] [--verbose]";
+constexpr const char* kUsage = "--image-files NAME=0|1... | <file> [--tol N] [--monotonic] [--ramp OFFSET,STEP] [--frames N] [--fps F] [--positions P0,P1,...] [--max-seeks N] [--no-seek-check F1,F2,...] [--max-open-bytes N] [--open-only] [--seek-bytes F,N] [--max-indexed-frame N] [--fail F1,F2,...] [--gaps F1,F2,...] [--concealed F1,F2,...] [--fresh F1,F2,...] [--max-seq-bytes N] [--max-reverse-bytes N] [--max-random-bytes N] [--order F1,F2,...] [--order-seek F1,F2,...] [--order-no-seek F1,F2,...] [--order-no-start-seek] [--order-max-seeks N] [--reference CLEAN --reference-frames F1,F2,...] [--matrix N] [--range N] [--rgb R,G,B[,TOL]] [--bit-depth N] [--fine-ramp MAX_STEP,MIN_LEVELS] [--components N] [--alpha A[,TOL]] [--warning TEXT | --no-warning] [--min-sample V] [--log TEXT] [--skip-without-decoder] [--verbose]";
 
 // Whether v contains x
 template <typename T>
@@ -419,7 +419,6 @@ main(int argc, char** argv)
     const std::string filename = argv[1];
     double tol = 2.0;
     bool checkMonotonic = false;
-    bool loadNearest = false;
     double rampOffset = 0.0, rampStep = 0.0; // if rampStep > 0, frame f must have signature rampOffset + rampStep * (f - 1)
     int expectedFrames = -1;
     long maxSeeks = -1;
@@ -536,8 +535,6 @@ main(int argc, char** argv)
             tol = std::atof(argv[++i]);
         } else if (a == "--monotonic") {
             checkMonotonic = true;
-        } else if (a == "--nearest") {
-            loadNearest = true;
         } else if (a == "--ramp" && i + 1 < argc) {
             if (std::sscanf(argv[++i], "%lf,%lf", &rampOffset, &rampStep) != 2 || rampStep <= 0) {
                 std::fprintf(stderr, "bad --ramp value: %s\n", argv[i]);
@@ -688,10 +685,12 @@ main(int argc, char** argv)
     // the size of a decoded frame
     const size_t frameBytes = static_cast<size_t>(w) * h * nComps * sizeOfData;
     // Decodes the 1-based frame f of movie into buf: false if it failed or threw, and then *error (if not null) is
-    // the error message of the frame, or the exception
-    auto tryDecode = [loadNearest](FFmpegFile& movie, int f, std::vector<unsigned char>& buf, std::string* error = nullptr) -> bool {
+    // the error message of the frame, or the exception. A frame outside of the stream throws MissingFrameException
+    // (loadNearest false): decode()'s nearest-frame path, which ReadFFmpeg takes for On Missing Frame Hold previous,
+    // Load next and Load nearest, is tested through ReadFFmpeg by test-render (testReadFFmpegMissingFrame, #134).
+    auto tryDecode = [](FFmpegFile& movie, int f, std::vector<unsigned char>& buf, std::string* error = nullptr) -> bool {
         try {
-            return movie.decode(nullptr, /*streamIndex=*/0, f, loadNearest, buf.data(), error);
+            return movie.decode(nullptr, /*streamIndex=*/0, f, /*loadNearest=*/false, buf.data(), error);
         } catch (const std::exception& e) {
             if (error) {
                 *error = e.what();
@@ -934,7 +933,7 @@ main(int argc, char** argv)
         {
             FFmpegFile clean(referenceFile.c_str());
             for (int f : referenceFrames) {
-                if ((f < 1) || (f > frames) || !clean.decode(nullptr, /*streamIndex=*/0, f, loadNearest, refBuf.data())) {
+                if ((f < 1) || (f > frames) || !clean.decode(nullptr, /*streamIndex=*/0, f, /*loadNearest=*/false, refBuf.data())) {
                     std::fprintf(stderr, "FAIL: --reference: frame %d of %s cannot be decoded\n", f, referenceFile.c_str());
                     return 1;
                 }

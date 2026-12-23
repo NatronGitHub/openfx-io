@@ -4,7 +4,7 @@
  * supports OFX 1.4 and nothing newer, and no extension. In that host, fetchSuite returns NULL for every suite newer
  * than OFX 1.4 or not mandatory (OpenGL render, DrawSuite, MultiThread V2, the Nuke multi-plane suite...), any
  * property that is not defined in the OFX 1.4 headers is unknown (kOfxStatErrUnknown), and the plug-ins get the
- * host from OfxPlugin::setHost (OfxSetHost, OFX 1.5, is never called).
+ * host from OfxPlugin::setHost (OfxSetHost, OFX 1.5, is never called) (#191).
  *
  * Every plug-in must describe, instantiate and render there, with correct output (the newer features of OFX and
  * the extensions are optional extras). For each plug-in, in this order: Load, Describe (and the overlay interact's
@@ -17,14 +17,16 @@
  *     id: OIIOResize v1, and the versions of the masked plug-ins that don't clamp the mask weight) must set
  *     kOfxImageEffectPluginPropObsolete
  *     to 1 (not in the OFX 1.4-only host, which doesn't know it);
+ *   - the file extensions of WriteOIIO, ReadFFmpeg and WriteFFmpeg (#80, #335, #732; full host only, see
+ *     checkDeclaredExtensions());
  *   - a filter or reader must write its whole output image;
  *   - a writer writes a file (in the work directory), which the readers then read: WritePNG -> ReadPNG and ReadOIIO,
  *     WriteEXR -> ReadEXR, WritePFM -> ReadPFM, WriteOIIO (TIFF) -> ReadOIIO, WriteFFmpeg (MOV) -> ReadFFmpeg;
  *   - a reader's image must be the writer's input (a constant colour), within a tolerance;
  *   - the filters that are an identity with their default parameters (OCIOColorSpace, OCIOCDLTransform,
  *     OCIOFileTransform with an identity LUT, with the identity colour spaces of test.ocio) must output their input;
- *   - host quirks (openfx-misc's README-hosts.txt), in every context: every XY or XYAbsolute param with a non-zero
- *     default sets kOfxParamPropDefaultCoordinateSystem (Nuke defaults it to normalised), every int or double param
+ *   - host quirks (openfx-misc's README-hosts.txt, #455), in every context: every XY or XYAbsolute param with a
+ *     non-zero default sets kOfxParamPropDefaultCoordinateSystem (Nuke defaults it to normalised), every int or double param
  *     (1D, 2D or 3D) has a range and display range (Resolve clamps it to 0..0 or -1..1 otherwise), the
  *     GenericReader and GenericWriter frame params range over INT_MIN..INT_MAX, a plug-in whose descriptor sets
  *     kOfxImageEffectInstancePropSequentialRender sets it on its instance too (Resolve and Nuke ignore it on the
@@ -50,7 +52,7 @@
  * Environment variables select other hosts (see tests/README.md): OFX14_LEVEL=11 (OFX 1.1: no property of OFX 1.2 to
  * 1.4, no Message suite V2, no RGB), OFX14_GL=1 (the optional OpenGL render suite), OFX14_SEQSTATUS=0 (the sequential
  * render status), OFX14_SETVALUE_CHANGED=1 or 2 (instanceChanged from inside the plug-ins' setValue, 2: also during
- * CreateInstance, beyond the spec, #459), OFX14_NOSUITE, OFX14_COMPS, OFX14_DEPTHS, OFX14_SCALE...
+ * CreateInstance, beyond the spec, #459), OFX14_NOSUITE, OFX14_COMPS, OFX14_DEPTHS, OFX14_SCALE (#194)...
  * OFX14_ROWBYTES=1 (#456): the source is a pattern instead of a constant colour (so the colour checks are skipped), and
  * each plug-in renders four times, with the images of every RowLayout of ofx_test_host.h: packed bottom-up rows, padded
  * rows, top-down rows (a negative kOfxImagePropRowBytes) and padded top-down rows. Each render must give the same
@@ -83,6 +85,9 @@
 #include "ofx_test_host.h"
 
 #include "ofxKeySyms.h"
+#include "tuttle/ofxReadWrite.h" // kTuttleOfxImageEffectPropSupportedExtensions
+
+#include <OpenImageIO/imageio.h>
 
 #include <IlmThreadPool.h>
 
@@ -100,6 +105,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstdarg>
@@ -1060,6 +1066,98 @@ testChoiceRange(OfxPlugin* p,
     std::printf("  %d Choice params out of range\n", nTested);
 }
 
+// The file extensions that the readers and writers declare (kTuttleOfxImageEffectPropSupportedExtensions, an
+// extension: only in the full host, the OFX 1.4-only host doesn't know the property), from the plug-in's Describe:
+//  - WriteOIIO declares only extensions that OpenImageIO can write (#80: it declared "cin", which OpenImageIO can only
+//    read, and crashed when rendering): ImageOutput::create() must find a writer for each one; and independently of
+//    OpenImageIO's answers, the formats that it only reads, or that are not files, are absent, jph (#732: OpenImageIO
+//    creates and opens its writer, but can't write a .jph file) is present only if the configure-time check of
+//    OpenImageIO's .jph output passed (OFX_IO_OIIO_JPH_OUTPUT_OK, #733), and common writable formats are present;
+//  - ReadFFmpeg and WriteFFmpeg declare the extensions of FFmpeg's demuxers and muxers (#335), printed, so that a
+//    change of the lists shows in the log: those of the usual video containers (also of the demuxers that declare
+//    none: mpeg, mpegts, mxf, asf, and of the files that WriteFFmpeg writes in their formats), in lower case, and no
+//    demuxer or muxer name ("matroska", "mpegts", "image2", "png_pipe", "md5", "null"), none of the audio, music,
+//    subtitle and playlist formats of FFmpegFile.cpp kNonVideoExtensions (a sample of them), and no image format of
+//    the OIIO and PFM plug-ins.
+void
+checkDeclaredExtensions(const OfxPlugin* p,
+                        const Effect& desc)
+{
+    const bool writeOIIO = !std::strcmp(p->pluginIdentifier, "fr.inria.openfx.WriteOIIO");
+    const bool readFFmpeg = !std::strcmp(p->pluginIdentifier, "fr.inria.openfx.ReadFFmpeg");
+    const bool writeFFmpeg = !std::strcmp(p->pluginIdentifier, "fr.inria.openfx.WriteFFmpeg");
+    if (gOfx14Only || !(writeOIIO || readFFmpeg || writeFFmpeg)) {
+        return;
+    }
+    auto it = desc.props.props.find(kTuttleOfxImageEffectPropSupportedExtensions);
+    const std::vector<std::string> none;
+    const std::vector<std::string>& exts = (it != desc.props.props.end()) ? it->second.s : none;
+    auto has = [&exts](const char* e) { return std::find(exts.begin(), exts.end(), std::string(e)) != exts.end(); };
+    if (writeOIIO) {
+        int notWritable = 0;
+        for (const std::string& e : exts) {
+            auto out = OIIO::ImageOutput::create("x." + e);
+            if (!out) {
+                (void)OIIO::geterror(); // clear the error message of ImageOutput::create()
+                fail("WriteOIIO declares extension \"%s\", which OpenImageIO cannot write", e.c_str());
+                ++notWritable;
+            }
+        }
+        std::printf("  WriteOIIO: %zu extensions, %d not writable\n", exts.size(), notWritable);
+        if (exts.empty()) {
+            fail("WriteOIIO declares no extension");
+        }
+        for (const char* e : { "cin", "psd", "dds", "cr2", "dib", "null", "term",
+#ifndef OFX_IO_OIIO_JPH_OUTPUT_OK
+                               "jph",
+#endif
+                             }) {
+            if (has(e)) {
+                fail("WriteOIIO declares extension \"%s\"", e);
+            }
+        }
+        for (const char* e : { "exr", "png", "tif", "jpg", "dpx", "bmp",
+#ifdef OFX_IO_OIIO_JPH_OUTPUT_OK
+                               "jph",
+#endif
+                             }) {
+            if (!has(e)) {
+                fail("WriteOIIO does not declare extension \"%s\"", e);
+            }
+        }
+
+        return;
+    }
+    std::printf("  %zu extensions:", exts.size());
+    for (const std::string& e : exts) {
+        std::printf(" %s", e.c_str());
+    }
+    std::printf("\n");
+    std::vector<const char*> present = { "avi", "flv", "mkv", "webm", "mov", "mp4", "mpg", "mpeg", "ts", "m2ts", "mts", "mxf", "ogv" };
+    if (readFFmpeg) {
+        // (and those of the files that WriteFFmpeg writes in these formats, and qt, rmvb and the camcorder mod and tod)
+        for (const char* e : { "asf", "wmv", "vob", "m2t", "m2v", "dnxhr", "qt", "rmvb", "mod", "tod" }) {
+            present.push_back(e);
+        }
+    }
+    for (const char* e : present) {
+        if (!has(e)) {
+            fail("%s does not declare extension \"%s\"", p->pluginIdentifier, e);
+        }
+    }
+    for (const char* e : { "matroska", "mpegts", "image2", "png_pipe", "md5", "null", "wav", "mp3", "flac", "aac", "aif", "ec3", "wma", "ra", "m4b", "mid", "xm", "m3u8", "stk", "srt", "scc", "exr", "png" }) {
+        if (has(e)) {
+            fail("%s declares extension \"%s\"", p->pluginIdentifier, e);
+        }
+    }
+    for (const std::string& e : exts) {
+        const bool lowerCase = std::none_of(e.begin(), e.end(), [](unsigned char c) { return std::isupper(c) || std::isspace(c); });
+        if (e.empty() || !lowerCase) {
+            fail("%s declares extension \"%s\"", p->pluginIdentifier, e.c_str());
+        }
+    }
+}
+
 // Run the tests of one plug-in.
 void
 testPlugin(OfxPlugin* p,
@@ -1128,6 +1226,7 @@ testPlugin(OfxPlugin* p,
         auto it = desc.props.props.find(kOfxImageEffectPropSupportedContexts);
         if (it != desc.props.props.end()) contexts = it->second.s;
     }
+    checkDeclaredExtensions(p, desc);
     // overlays: an OverlayInteractV2 (OFX 1.5 DrawSuite) needs an OverlayInteractV1 (OpenGL) too
     OfxPluginEntryPoint* overlay = nullptr;
     OfxPluginEntryPoint* overlayV2 = nullptr;

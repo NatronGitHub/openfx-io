@@ -10,7 +10,7 @@ with the compiler, C++ standard (`OFX_CXX_STANDARD`) and FFmpeg (`FFMPEG_PKG_CON
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ...   # from the repository root
 cmake --build build -j4
 ctest --test-dir build --output-on-failure          # everything (with io-load, io-icons, io-majors, io-plugin-unload, io-hostdemo: ../README.md)
-ctest --test-dir build -R '^test-ofx-actions$'        # one test
+ctest --test-dir build -R '^test-ofx-entrypoints$'    # one test
 ctest --test-dir build -R '^test-ofx14([-](11|gl|resolve|full|no-ocio|scale075|scale05|11-setvalue|full-setvalue|full-setvalue-create|full-overlays|overlays-glctx|full-overlays-glctx))?$'   # the 14 runs of the test-ofx14 group below (not test-ofx14-scan*, -rowbytes*, -choices)
 ctest --test-dir build -R '^test-ofx14([-]|$)'          # every test-ofx14* test, those groups too (19; 21 with IO_TESTS_SANITIZERS)
 cmake --build build --target ofx_render_test          # one test program
@@ -18,8 +18,8 @@ cmake --build build --target ofx_render_test          # one test program
 
 The test programs are compiled with their own flags (`-O0 -g` for those that link the plug-ins, `-O2 -g -Wall` for
 the others, and `assert()` enabled), whatever the build type. Each ctest test is one run of a program, and a group
-of runs shares a name prefix (`test-<name>`, plus a suffix for each further run: `test-ofx-entrypoints` and
-`test-ofx-actions` are `test-ofx`; `test-ocio-static-params` and `test-ocio-static-params-not-natron` are
+of runs shares a name prefix (`test-<name>`, plus a suffix for each further run: `test-ofx-entrypoints` is
+`test-ofx`; `test-ocio-static-params` and `test-ocio-static-params-not-natron` are
 `test-ocio-static-params`; `test-ofx14`, `test-ofx14-11`, `test-ofx14-gl`, `test-ofx14-resolve`, `test-ofx14-full`, `test-ofx14-no-ocio`,
 `test-ofx14-11-setvalue`, `test-ofx14-full-setvalue`, `test-ofx14-full-setvalue-create`, `test-ofx14-full-overlays`,
 `test-ofx14-overlays-glctx` and `test-ofx14-full-overlays-glctx` (macOS, and Linux with `OpenGL::EGL`), `test-ofx14-scale075` and
@@ -121,7 +121,7 @@ test-readffmpeg-webm-alpha # ReadFFmpeg: the alpha of VP9 in WebM with the libvp
 test-writeffmpeg-alpha-follow-ups # WriteFFmpeg: alpha-dropped warning, persistent message not set again, silent open test (#149)
 test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while other threads wait (#288)
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
-test-writeoiio-disk-full # WriteOIIO: a write that runs out of space fails the render (#292, #362; not on MS Windows)
+test-writer-disk-full # WriteOIIO and WritePFM: a write that runs out of space fails the render (#292, #362, #294; not on MS Windows)
 test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); JPH files, when OpenImageIO passed the .jph check (#732, #733); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode (#81); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
 test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; the output of each view is its input view (#742), converted when its components differ (#758); with one view selected, another view outputs it and writes nothing (#757); Clip To RoD shown in a format with a display window, any Format Type (#593)
 test-writeoiio-exr-features # WriteOIIO: Tile Size Custom (#682), ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619); a layer that a view lacks, with each Parts option (#680)
@@ -136,7 +136,7 @@ test-writeffmpeg-param-change # WriteFFmpeg: param and clip changes, sync privat
 test-writeffmpeg-codec-params # WriteFFmpeg: the settings and pixel formats of each encoder, and its movies (#343)
 test-writeffmpeg-codec-edit-during-begin # WriteFFmpeg: the Codec edited during beginSequenceRender (#319)
 test-writeffmpeg-codec-edit-during-begin-tsan # the same with ThreadSanitizer: no data race (IO_TESTS_SANITIZERS)
-test-writeffmpeg-pixfmt-choice # WriteFFmpeg: the selected pixel format fits the Pref. Pixel Coding (#218); pixel format codings (#403)
+test-writeffmpeg-pixfmt-choice # WriteFFmpeg: the selected pixel format fits the Pref. Pixel Coding (#218); pixel format codings (#403); libx265 with and without alpha (#136)
 test-writeffmpeg-selected-encoder # WriteFFmpeg encodes with the encoder selected in the Codec menu (#348)
 test-writeffmpeg-missing-encoder # WriteFFmpeg fails the render if the selected encoder is missing (#388)
 test-writeffmpeg-hardware-encoders # WriteFFmpeg: the hardware encoders of the Codec menu, by capability, at its end; a project with a missing one fails (#76)
@@ -148,14 +148,12 @@ test-readffmpeg-timecode # ReadFFmpeg: the Start Timecode param shows the timeco
 test-readffmpeg-info # ReadFFmpeg: the File Info and Frame Info buttons (#520)
 test-readffmpeg-film-grain-h274 # ReadFFmpeg: H.274 film grain in H.264 (also with B-frames) and HEVC: File Info and Probe Film Grain say whether it is applied (#706), and every frame that Apply Film Grain changes; H.264 with B-frames and model 1 (also from a later picture on) unchanged, decoded with one thread from its first frame with grain on the FFmpeg versions whose frame threads break it, and H.264 without grain kept on frame threads (#748)
 test-readffmpeg-destroy-closes-file # ReadFFmpeg: DestroyInstance closes the movie, before Unload (#290)
-test-pfm-write-errors # WritePFM fails the render on a full disk (#294; not on MS Windows)
 test-pfm-read-errors # ReadPFM's RoD fails on a header with an invalid size (#296)
 test-writer-render-scale # a writer at render scales 0.5 and 0.75 fails with an error message (#438, #194); its end succeeds
 test-writer-no-overwrite # WriteFFmpeg, Overwrite unchecked: a new movie is written; an existing one fails the render and is kept (#470)
 test-writer-overlapping-begin-end # WriteFFmpeg: the end of a rejected begin (or none) doesn't end the active movie render (#507)
 test-display-time-offset # ReadFFmpeg and WriteFFmpeg: the frames in their messages include the display time offset (#237)
-test-writer-image-overlapping-begins # two overlapping one-frame sequence renders of an image writer both succeed (#470)
-test-writer-file-change-during-render # WriteFFmpeg: a file change from .mov to .png during a render doesn't block the next one (#470)
+test-writer-sequence-guard # two overlapping one-frame sequence renders of an image writer both succeed; WriteFFmpeg: a file change from .mov to .png during a render doesn't block the next one (#470)
 test-writeffmpeg-interactive # WriteFFmpeg writes a movie when the host sets kOfxPropIsInteractive for several frames (#460)
 test-writer-input-connect # connecting the input keeps the Input Premult that the user set (#457) and the Output Components (#522); WriteFFmpeg follows the input's FPS in a new instance, keeps a saved FPS (#521), and clears an earlier error (#548)
 test-writer-input-connect-ubsan-debug # the same in a DEBUG build, with UBSan (#522; IO_TESTS_SANITIZERS)
@@ -165,10 +163,9 @@ test-readffmpeg-views-concurrent # ReadFFmpeg: concurrent renders of the views o
 test-readffmpeg-views-concurrent-tsan # the same with ThreadSanitizer
 test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs); a multiView attribute that is not an array of strings is ignored (#557); which subimages are layers, and their indexes in the file (#563); which MIP levels ReadOIIO reads at scales below 1, on synthetic specs (decoded levels rounded up, a JPEG 2000 image offset on and off the level grid, stored levels exact only, odd heights; #73)
 test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getFrameBoundsAndMipmapLevel() hooks (#96, #163, #232, #73); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568)
-test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457); the mask weight clamped in version 2, not in version 1
+test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457); the mask weight clamped in version 2, not in version 1; OCIOFileTransform's CCC Id param, and an empty File (the identity: a render copies the source, RGBA and RGB); with AddressSanitizer
 test-ocio-cdl-gl # the same in a host with OpenGL render: the OpenGL render support follows Mix and the Mask
 test-ocio-gl-render-glctx # the OCIO plug-ins' OpenGL render, in an offscreen OpenGL context, matches their CPU render: OCIOFileTransform's alpha-kept and alpha-processed shaders on a matrix that changes alpha, OCIOCDLTransform (a changed grade, bounds off the origin), OCIOFileTransform (1D and 3D LUTs), OCIONamedTransform, OCIODisplay's saturation, inverse direction and Matte overlay, and the working space (#753, #789, #766; macOS, and Linux with OpenGL::EGL)
-test-ocio-filetransform # OCIOFileTransform's CCC Id param, and an empty File (the identity: a render copies the source, RGBA and RGB), with AddressSanitizer
 test-ocio-processor-cache # the OCIO plug-ins' processor caches and configs: concurrent renders, changed config or context, Reload, purge caches (#275, #282-#284, #361, #402); the mask clamp of each masked OCIO plug-in, in both versions
 test-ocio-processor-cache-tsan # the same with ThreadSanitizer (IO_TESTS_SANITIZERS)
 test-ocio-v2 # OCIO 2 features (tests/v2.ocio): OCIODisplay's View menu follows the viewing rules, a view transform renders, named transforms in OCIOColorSpace's menus; the Display menu follows a new config (#354)
@@ -226,31 +223,26 @@ OpenImageIO (+ `fmt`), plus the `ffmpeg` and `oiiotool` CLIs for the media harne
 
 ## The tests
 
-### 1. `test-ofx` — OFX entry points + actions, plugin code linked directly
+### 1. `test-ofx` — OFX entry points, plugin code linked directly
 
 This is the "unit test the OFX entry points / integrate against the real plugin
 code" suite. It compiles the plugin translation units (`ReadFFmpeg`, `WriteFFmpeg`,
-`ReadOIIO`, `WriteOIIO`, `RunScript` + their in-repo deps) and links them with:
-
-* the OFX C++ **Support library** (`openfx/Support/Library/ofxs*.cpp`), which
-  provides the C-ABI entry points `OfxGetNumberOfPlugins` / `OfxGetPlugin`, and
-* a compact **in-process OFX host** (`ofx_actions_test.cpp`) implementing the seven
-  mandatory OFX suites (Property, ImageEffect, Parameter, Memory, MultiThread,
-  Message, Interact) over a generic property bag.
-
+`ReadOIIO`, `WriteOIIO`, `RunScript` + their in-repo deps) and links them with
+the OFX C++ **Support library** (`openfx/Support/Library/ofxs*.cpp`), which
+provides the C-ABI entry points `OfxGetNumberOfPlugins` / `OfxGetPlugin`.
 No `.ofx` bundle, no `dlopen`, no external host.
 
-* `ofx_entrypoints_test.cpp` — verifies the C-ABI: `OfxGetNumberOfPlugins() > 0`,
+* `ofx_entrypoints_test.cpp` (`test-ofx-entrypoints`) — verifies the C-ABI: `OfxGetNumberOfPlugins() > 0`,
   each `OfxGetPlugin(i)` has the expected `pluginApi`, identifier, version, and
   non-null `setHost`/`mainEntry`.
-* `ofx_actions_test.cpp` — drives the action dispatch for every registered plugin:
-  `setHost` -> `kOfxActionLoad` -> `kOfxActionDescribe` (asserts declared contexts)
-  -> `kOfxImageEffectActionDescribeInContext` (per context) -> `kOfxActionUnload`,
-  asserting each returns `kOfxStatOK`/`kOfxStatReplyDefault`.
 
-Current result: all five plugins pass Load/Describe/DescribeInContext/Unload.
+The action dispatch (`setHost` -> `kOfxActionLoad` -> `kOfxActionDescribe` -> `kOfxImageEffectActionDescribeInContext`
+in each context -> `kOfxActionUnload`) is tested for every plug-in of IO.ofx by `test-ofx14` and its variants
+(section 1f3), which also check the declared file extensions of the full host's runs (`test-ofx14-full` and the
+others with `--full`), as described below (`checkDeclaredExtensions()` in `ofx14_host_test.cpp`; it replaced
+`ofx_actions_test.cpp`, #499).
 
-`test-ofx-actions` prints the extensions of ReadFFmpeg and WriteFFmpeg, and checks them (issue
+The full-host runs of `test-ofx14` print the extensions of ReadFFmpeg and WriteFFmpeg, and check them (issue
 [#335](https://github.com/NatronGitHub/openfx-io/issues/335)): those of the usual video containers, also of the
 demuxers that declare none (mpeg, mpegts, mxf, asf, and the extensions of the files that WriteFFmpeg writes in
 their formats, e.g. `vob`, `m2t`, `wmv`), and no demuxer or muxer name (`matroska`, `image2`,
@@ -258,7 +250,7 @@ their formats, e.g. `vob`, `m2t`, `wmv`), and no demuxer or muxer name (`matrosk
 `FFmpeg/FFmpegFile.cpp` leaves out (`wav`, `ec3`, `wma`, `mid`, `m3u8`, `scc`, ...), no image format of the OIIO
 and PFM plug-ins, all in lower case.
 
-`test-ofx-actions` also checks WriteOIIO's extensions: only those that OpenImageIO can write, without the formats
+They also check WriteOIIO's extensions (issue [#80](https://github.com/NatronGitHub/openfx-io/issues/80)): only those that OpenImageIO can write, without the formats
 that it only reads or that are not files, and with the common ones. `jph` must be absent, unless the configure-time
 check of OpenImageIO's `.jph` output passed, and then it must be present (issues #732, #733). That check
 (`cmake/IOCheckOIIOJphOutput.cmake`, which builds and runs `cmake/oiio_jph_output_check.cpp` with the OpenImageIO
@@ -306,9 +298,11 @@ the real render pipeline, linked directly (no host binary):
   `mdat` atom: frame 1 is decoded, and frame N, which is in the movie but can't be
   decoded, fails with a persistent message whatever the option (Black only applies
   to frames outside of the movie).
+* **Container round trips**, one table of cases (a case whose encoder is missing prints a `SKIP:` line, and so does
+  an AV1 case whose container does not take libaom-av1; an AVI case that can not be written fails):
 * **AVI with B-frames** ([#339](https://github.com/NatronGitHub/openfx-io/issues/339)): WriteFFmpeg
   writes H.264 and MPEG-2 with B-frames in AVI, which has no PTS, and ReadFFmpeg must read them back.
-* **Matroska at 24 fps**: WriteFFmpeg writes a 24 fps MKV (millisecond
+* **Matroska at 24 fps** (PR #138): WriteFFmpeg writes a 24 fps MKV (millisecond
   timestamps) and ReadFFmpeg must decode every frame with the right content.
 * **AV1 in Matroska and MP4** ([#247](https://github.com/NatronGitHub/openfx-io/issues/247)): the same with
   libaom-av1 (skipped without the encoder), which gives its packets a duration in the codec time base: the
@@ -377,7 +371,8 @@ the real render pipeline, linked directly (no host binary):
   shows it. Invalid timecodes (syntax, field ranges, drop-frame frame numbers
   and frame rates, more than 255 fps in mov) must make `beginSequenceRender`
   fail without writing a file, and must be reported as soon as the param is
-  edited; an empty one must write no timecode track.
+  edited; an empty one must write no timecode track. The cases are one table, and each prints its own section
+  title (the container, the timecode, the frame rate, and whether it is valid).
   Issue #110: 47.952, 95.904 and 119.88 fps (drop-frame) movies must be written
   at 48000/1001, 96000/1001 and 120000/1001 fps (video stream and tmcd track);
   the 255 fps limit must only apply when a tmcd track is written (not in 3gp,
@@ -520,7 +515,8 @@ Table 8) must be the one of the profile: DNxHR 444, HQX, HQ, SQ and LB are CIDs 
 1235 in 1080p (220x is 1250 in 720p), 220 is 1238 (1251), 145 is 1237 (1252) and 36 is 1253. DNxHD 440x and 36 do not
 exist in 720p: beginSequenceRender must fail with a message that says so. FFmpeg's encoder only uses the bitrate that
 WriteFFmpeg sets to choose the CID (`ff_dnxhd_find_cid()` in `libavcodec/dnxhddata.c`), so a wrong bitrate makes
-`avcodec_open2()` fail.
+`avcodec_open2()` fail. The same run checks that the Codec Profile hints of DNxHR HQX and 444 say 10 bit, not 12
+(issue #135).
 The same test then checks each DNxHR profile at 128x96, 255x120 and 256x119 (issue #248): FFmpeg's encoder refuses
 images smaller than 256x120 ([`libavcodec/dnxhdenc.c:406-410`](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/dnxhdenc.c#L406-L410)),
 so beginSequenceRender must fail with a message that gives this limit and the image size, and 256x120 and 257x121
@@ -630,7 +626,8 @@ written because the file can not grow (`RLIMIT_FSIZE`, as on a full disk: the re
 muxer and `writeToFile()`, without a test hook in the plug-in). It is not run (not registered) on MS Windows, which
 has no `RLIMIT_FSIZE`.
 
-`test-writeoiio-disk-full` (issues #292, #362) runs `ofx_render_test OUT --writeoiio-disk-full`: WriteOIIO writes
+`test-writer-disk-full` (issues #292, #362, #294) runs `ofx_render_test OUT --writer-disk-full`: WritePFM first, in the
+plain host (see the PFM section below), then WriteOIIO, in a Natron-like multi-planar host. WriteOIIO writes
 a 512x512 noise image to EXR (also a 2-view EXR with Parts "Split Views", multi-part), TIFF, DPX, PNG and JPEG files
 that can not grow beyond 16 KB (`RLIMIT_FSIZE`, as on a full disk), so that a write fails after `open()` succeeded.
 The render must fail, with an error that names the file, and the process must survive: OpenImageIO 3.1's PNG writer
@@ -878,7 +875,9 @@ format has the Pref. Pixel Coding or a better one, the Pref. Bit Depth is kept: 
 an 8-bit format for 8 bits and p010 for 10 bits, a list without that depth or alpha gives none, 4:2:2 comes before
 4:2:0 at the same depth (for the 4:4:4 Pref.), without a format of that depth the best coding of the deeper ones is
 taken (cfhd's gbrp12 for XYZ at 8 bits, its yuv422p10 at 10 bits), and a color Pref. never gives a gray format
-(jpegls).
+(jpegls). Last, libx265 (issue [#136](https://github.com/NatronGitHub/openfx-io/issues/136)): with Alpha unchecked and
+Bit Depth 10 or 12, the pixel format has no alpha, even with an 8-bit-only libx265; with Alpha checked (YUV420, 8 to
+12 bits), the encode succeeds, alpha being dropped with a warning by a libx265 built without alpha support.
 
 `test-writeffmpeg-selected-encoder` (issue [#348](https://github.com/NatronGitHub/openfx-io/issues/348)) runs
 `ofx_render_test OUT --selected-encoder`: for each encoder of the Codec menu that is not the default encoder of its codec
@@ -1026,7 +1025,7 @@ at times 1 and 3, a message with the frame of the file, its timecode computed in
 frames 00 and 01 of minute 1 are skipped), the GOP timecode of frame 1, the picture type, the interlaced flags and the
 decode flags; without a timecode, "none".
 
-`test-pfm-write-errors` (issue #294) runs `ofx_render_test OUT --pfm-write-errors`: WritePFM writes a 512x512 file
+In the same `test-writer-disk-full` run (issue #294), first, in the plain host, WritePFM writes a 512x512 file
 that can not grow beyond 16 KB (`RLIMIT_FSIZE`, as on a full disk): the render must fail with an error that names the
 file (`fwrite()` or `fclose()` fails), and the same instance must then write the whole file without the limit. Then,
 with "Overwrite" unchecked, the file exists but can not be read (mode 000): the render must leave it as it is (this
@@ -1084,14 +1083,13 @@ with "Frame 1001 was rendered after frame 1003"; with an offset of 1000000, the 
 ("Frame 1000001", not "1e+06"); without the property, the frames are the times. On master, the messages showed the
 times.
 
-`test-writer-image-overlapping-begins` (issue #470) runs `ofx_render_test OUT --writer-image-overlapping-begins`:
-the guard against overlapping sequence renders is for movies only. A host renders each frame of an image writer as
+`test-writer-sequence-guard` (issue #470) runs `ofx_render_test OUT --writer-sequence-guard`, which tests GenericWriter's
+guard of the active sequence render twice. First, the guard against overlapping sequence renders is for movies only. A host renders each frame of an image writer as
 a sequence render of one frame, `beginSequenceRender(t, t)` ... `endSequenceRender`, and Natron renders them
 concurrently. On one WritePFM instance, `begin(1, 1)`, `begin(2, 2)`, both renders and both ends must succeed, and
 both files must be written.
 
-`test-writer-file-change-during-render` (issue #470) runs `ofx_render_test OUT --writer-file-change-during-render`:
-WriteFFmpeg begins a sequence render of a `.mov`, the file param is changed to a `.png` (an image file for
+Then WriteFFmpeg begins a sequence render of a `.mov`, the file param is changed to a `.png` (an image file for
 WriteFFmpeg), the render ends, and the file is set back to the `.mov`. The next `beginSequenceRender` must succeed
 and write the movie: `endSequenceRender` releases the guard against overlapping movie renders whatever the file is
 then.
@@ -1293,14 +1291,16 @@ The test itself needs OCIO >= 2 (it reads the file back with `Processor::createG
 With OCIO 2, Export used to fail (`GroupTransform::write()` with a nonexistent "CDL"
 format, on an empty group), leaving an empty file. It sets `OCIO=test.ocio`.
 
-### 1d2. `test-ocio-filetransform` — OCIOFileTransform's CCC Id param, with AddressSanitizer
+### 1d2. OCIOFileTransform's CCC Id param, in `test-ocio-cdl`, with AddressSanitizer
 
-`ocio_filetransform_test.cpp`, built with `-fsanitize=address` (not with MinGW), creates an OCIOFileTransform
+`ocio_cdl_test.cpp` (the `filetransform` namespace), which reads the same CDL files and is built with
+`-fsanitize=address` (not with MinGW), also creates an OCIOFileTransform
 instance (whose file name is empty) and changes the file name: the CCC Id param must be shown for a `.cdl`, `.cc` or
 `.ccc` file only (the extension after the last `.`, in any case), not for `cc` or `x.icc`. `updateCCCId()` compared the end of the file name with the extensions with `std::equal` on the reversed
 strings, which read before the start of a file name shorter than the extension, as the default, empty, one (an ASan
 stack-buffer-underflow). With libstdc++ (Linux), ASan doesn't see that read, which stays inside the
-`std::string` object (its short-string buffer): only libc++ (macOS) catches the old bug. It sets `OCIO=test.ocio`.
+`std::string` object (its short-string buffer): only libc++ (macOS) catches the old bug. An empty File is the
+identity, and a render copies the source, RGBA and RGB images (#683).
 
 ### 1d3. `test-ocio-processor-cache` — the processor caches of the OCIO plug-ins (#282, #283, #284, #402) and GenericOCIO's config (#275)
 
@@ -1739,6 +1739,8 @@ PFM, TIFF, MOV), whose images must be the writer's input; the writers' time doma
 (1..3: the default frame range is the time line's, and the host has no TimeLine suite, which is optional), and their
 RoD the input's, also with the input format (`formatType` 0: the host has no `kOfxImageClipPropFormat`); the OCIO
 plug-ins that are an identity with `test.ocio` must output their input. A plug-in of the binary without a test fails.
+In the full host (`--full`), the file extensions that WriteOIIO, ReadFFmpeg and WriteFFmpeg declare are checked
+(section 1; the OFX 1.4-only host doesn't know the property).
 Each filter and reader then renders once more with a half float output image (and source)
 ([#494](https://github.com/NatronGitHub/openfx-io/issues/494)), a depth that only RunScript declares: a plug-in that
 did not declare it must fail with `kOfxStatFailed` and an error message, the code that the OFX spec lists for render
@@ -1950,11 +1952,6 @@ the in-process host of `ofx_test_host.h`, in the Reader context:
   256 lines): exact inside, nothing written outside; render scale 1/2.
 * **render scales 0.75 and 1/2** (#194): every pixel of an RGB file's render is the area-weighted mean of the pixels
   of its render at scale 1 that it covers (GenericReader used to write a crop of the image at 0.75).
-* **alpha 1 for files without alpha** (#234): an RGB and a grey PFM, TIFF, and an RGB PNG, read as RGBA with each
-  `filePremult` (Opaque, PreMultiplied, UnPreMultiplied), without and with an OCIO conversion (from `x2` to `x1` of
-  `swap.ocio`, next to `$OCIO`, which multiplies the colours by 2, so that GenericReader unpremultiplies, converts and
-  premultiplies a PreMultiplied file): the colours are the file's (times 2 with OCIO), and alpha is 1. ReadPFM used
-  to write alpha = 0, so with UnPreMultiplied, or PreMultiplied and OCIO, its colours were 0.
 * **a rewritten file**: with larger and smaller windows, the next RoD and image are the new
   file's (the next render updates the header cache; so does the purge caches action); and
   with the RoD the host got before the rewrite, at scale 1 (straight into the output image,
@@ -2020,6 +2017,11 @@ buffer, which it then premultiplies (UnPreMultiplied files):
 
 * **render scale 1/2**: GenericReader decodes a full-resolution window into its buffer: decode() gets a render scale
   of 1 (ReadPFM asserts it, #160; ReadOIIO gets the scale of the MIP level that it reads, #73).
+* **alpha 1 for files without alpha** (#234, `testRGBAlpha()`): an RGB and a grey PFM, TIFF, and an RGB PNG, read as RGBA with each
+  `filePremult` (Opaque, PreMultiplied, UnPreMultiplied), without and with an OCIO conversion (from `x2` to `x1` of
+  `swap.ocio`, next to `$OCIO`, which multiplies the colours by 2, so that GenericReader unpremultiplies, converts and
+  premultiplies a PreMultiplied file): the colours are the file's (times 2 with OCIO), and alpha is 1. ReadPFM used
+  to write alpha = 0, so with UnPreMultiplied, or PreMultiplied and OCIO, its colours were 0.
 * **multi-resolution files**: tiled MIP-mapped files written with OpenImageIO (EXR "Plain Texture" levels; TIFF MIP
   levels, or reduced-image subimages, as maketx writes them; the log says which), every level with its own pixels
   (level 0's plus 10 times the level), rendered whole at scales 1, 1/2, 1/4 and 1/8: 64x48 RGB EXR and TIFF files, a
@@ -2783,7 +2785,7 @@ DTS of a later packet), frames 1-18 must give the clean images in every order (t
 the stream ends in damage). In an AVI with MPEG-4 B-frames (the reference frames have no PTS) with
 packets 60-62 damaged, frames 1-59 and 73-200 must give the clean images in every order. Clean
 48-frame VP9 clips (issue #159; 256x160, GOP 12, `libvpx-vp9` in 2 passes, since libvpx only makes
-alt-ref frames in 2 passes), in WebM and Matroska, in 8 and 10 bits, with alt-ref frames (superframes,
+alt-ref frames in 2 passes), in WebM (Matroska is the same demuxer), in 8 and 10 bits, with alt-ref frames (superframes,
 which the VP9 decoder splits into a hidden and a shown frame) and without (`-auto-alt-ref 0`), and an
 AV1 clip (`libaom-av1`), must give exactly the images of their lossless copy (FFV1, or lossless VP9
 for 10 bits, which the reader decodes to 8 bits), decoded by the ffmpeg CLI with 1 thread (`--reference`), in every order, with 1, 4 and 8 decoder threads: with frame
@@ -3198,16 +3200,14 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 
 | File | Purpose |
 |------|---------|
-| `ofx_actions_test.cpp`      | In-process OFX host + action-dispatch integration test (all plugins). |
 | `ofx_test_host.h`           | Minimal in-process OFX host (suites, param values, image clips) and test helpers (`check()`, `instanceChanged()`...) shared by the test programs that link the plug-ins; its property and param suite calls lock the host's data (reads shared, writes exclusive), so that render threads may read params while the main thread sets them. |
 | `ofx_render_test.cpp`       | Full WriteFFmpeg encode -> ReadFFmpeg decode round-trip through the plugins, and the tests of WriteOIIO, WritePFM, ReadPFM, WritePNG and GenericWriter (with a test writer). |
 | `seexpr_test.cpp`           | SeExpr's frames needed, `cpixel()` domain and parameter variables at the render time, SeNoise and SeGrain with degenerate params, SeGrain 2's noise transform and alpha mask, SeGrain 1's unchanged output (`test-seexpr`, `test-seexpr-ubsan`); `seexpr_test_pre176.inc`: the frames needed before #176 for the review corpus; `seexpr_test_segrain_v1.inc`: SeGrain 1's output before #653. |
 | `time_domain_test.cpp`      | The time domain of SeExpr, SeExprSimple, SeNoise and RunScript, whose non-mask inputs are all optional, in the general context and the others (`test-time-domain`, Natron#3010). |
 | `reader_hooks_test.cpp`     | GenericReader's `isOutputFrameVarying()`, `getRenderTime()`, `refreshFrameBounds()`, `clipToFile()` and `getFrameBoundsAndMipmapLevel()` hooks, on test readers. |
 | `sequence_parsing_utf8_test.cpp` | SequenceParsing on UTF-8 file names, the cases that SequenceParsing's own test (built as `sequence_parsing_test`) doesn't cover: 3-byte characters, `%v` of an empty view name, `%V` (`test-sequence-parsing`). With UBSan except on MS Windows, for SequenceParsing's arithmetic: UBSan can't detect #357. |
-| `ocio_cdl_test.cpp`         | OCIOCDLTransform's Export param: the .cc file it writes is read back by OCIO. |
+| `ocio_cdl_test.cpp`         | OCIOCDLTransform's Export and "Read from file" params; OCIOFileTransform's CCC Id param and empty File; with AddressSanitizer. |
 | `ocio_processor_cache_test.cpp` | The OCIO plug-ins' processor caches: concurrent renders with an animated param, a changed config or context, Reload and purge caches, and the mask clamp of both versions (`test-ocio-processor-cache`, `test-ocio-processor-cache-tsan`). |
-| `ocio_filetransform_test.cpp` | OCIOFileTransform's CCC Id param, shown only for .cdl/.cc/.ccc files, with AddressSanitizer (`test-ocio-filetransform`). |
 | `exr_read_test.cpp`         | ReadEXR (`test-exr`, `test-exr-tsan`, `test-exr-ubsan`, `test-exr-tsan-debug`, `test-exr-multiplanar`, `-tsan`, `-ubsan`, `bench-exr`): pixels, windows, UINT, luminance/chroma, a truncated file, concurrent renders, layers and views (the same planes as ReadOIIO, `--multiplanar`), and timings. |
 | `reader_window_test.cpp`    | ReadOIIO, ReadPFM and ReadPNG (`test-reader-window`): narrow render windows, windows out of the RoD, render scale 1/2, scales that are not a power of two (#194), PNG offsets near the int limits at scales 1/2 and 1/4, rewritten files, with ASan, UBSan (signed-integer-overflow) and guard pages. |
 | `oiio_layer_menu_test.cpp`  | ReadOIIO's output-layer menu, rebuilt by file changes on the main thread while 4 threads render one instance and call isIdentity, in a Natron-like host (`test-oiio-layer-menu`, `test-oiio-layer-menu-tsan`, #298); the subimages that are layers (#563). |

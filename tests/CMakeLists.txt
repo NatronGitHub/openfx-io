@@ -113,7 +113,7 @@ if(_io_t_ocio AND _io_t_oiio AND _io_t_ffmpeg)
     target_link_libraries(io_tests_ofx INTERFACE PkgConfig::LCMS2)
   endif()
   # WriteOIIO offers .jph when the configure-time check of OpenImageIO's .jph output passed (#732, #733), as in the
-  # bundle: test-ofx-actions then expects jph among its extensions, and test-writeoiio-files writes .jph files
+  # bundle: test-ofx14-full then expects jph among its extensions, and test-writeoiio-files writes .jph files
   if(_io_oiio_jph_output)
     target_compile_definitions(io_tests_ofx INTERFACE OFX_IO_OIIO_JPH_OUTPUT_OK)
   endif()
@@ -322,12 +322,11 @@ if(TARGET io_tests_ofx)
     endif()
   endif()
 
-  # test-ofx: OFX entry points (enumerate) and action dispatch (Load, Describe, DescribeInContext, Unload)
+  # test-ofx-entrypoints: the OFX entry points (enumerate the plug-ins). The action dispatch (Load, Describe,
+  # DescribeInContext, Unload) and the declared file extensions are tested by test-ofx14* for every plug-in (#499).
   io_test_program(ofx_entrypoints_test OFX SOURCES ${T}/ofx_entrypoints_test.cpp ${_io_plugin_srcs})
   io_test(test-ofx-entrypoints COMMAND ofx_entrypoints_test fr.inria.openfx.ReadFFmpeg fr.inria.openfx.WriteFFmpeg
           fr.inria.openfx.ReadOIIO fr.inria.openfx.WriteOIIO fr.inria.openfx.RunScript)
-  io_test_program(ofx_actions_test OFX SOURCES ${T}/ofx_actions_test.cpp ${_io_plugin_srcs})
-  io_test(test-ofx-actions COMMAND ofx_actions_test)
 
   # test-render: WriteFFmpeg encodes, ReadFFmpeg decodes (round trips)
   # (also WritePNG with libpng, for the disk-full part of test-writer-remove-partial-file)
@@ -404,7 +403,8 @@ if(TARGET io_tests_ofx)
   endif()
   # test-writeffmpeg-dnxhd-profiles (#305): each DNxHD/DNxHR Codec Profile in 1080p and 720p at 23.976 to 60 fps: the
   # expected compression ID, or a clear error where the profile does not exist; DNxHR below 256x120 (#248): a clear error;
-  # 1080i with the Field Order (#332), the thin-raster sizes 1440x1080 and 960x720 (#314), DNxHR 444 Y'CbCr (#315)
+  # 1080i with the Field Order (#332), the thin-raster sizes 1440x1080 and 960x720 (#314), DNxHR 444 Y'CbCr (#315); the
+  # Codec Profile hints of DNxHR HQX and 444 say 10 bit (#135)
   io_render_test(test-writeffmpeg-dnxhd-profiles --dnxhd-profiles TIMEOUT 600)
   # test-writeffmpeg-field-order (#332): the movies have the field order of the Field Order param, also with an
   # interlaced input; the encoders that can not code interlaced pictures tag them only; each field is converted alone
@@ -439,10 +439,11 @@ if(TARGET io_tests_ofx)
     # Windows, where it would always be skipped)
     io_render_test(test-writeffmpeg-encode-failure-disk-full --encode-failure-disk-full
                    OUT "${B}/.render_out.mov.i288-disk-full.mov" TIMEOUT 300)
-    # test-writeoiio-disk-full (#292, #362, #378): WriteOIIO, the file can not grow beyond 16 KB (RLIMIT_FSIZE, as on a
-    # full disk): the render fails, and the process survives, also with a tiled EXR file and an EXR texture (#605),
-    # which hung, and a JPEG 2000 file written by OpenJPH (which throws) (not on MS Windows)
-    io_render_test(test-writeoiio-disk-full --writeoiio-disk-full OUT "${B}/.render_out.i292")
+    # test-writer-disk-full: the file can not grow beyond 16 KB (RLIMIT_FSIZE, as on a full disk; not on MS Windows):
+    # WriteOIIO (#292, #362, #378): the render fails, and the process survives, also with a tiled EXR file and an EXR
+    # texture (#605), which hung, and a JPEG 2000 file written by OpenJPH (which throws); WritePFM (#294) fails the
+    # render, and keeps an unreadable file when "Overwrite" is unchecked
+    io_render_test(test-writer-disk-full --writer-disk-full OUT "${B}/.render_out.i292")
   endif()
   # test-writeoiio-files (#362, #171, #476, #81, #82): WriteOIIO, a 2-view multi-part EXR and an htj2k JPEG 2000
   # (OpenJPH), which OpenImageIO writes by name, are written and read back, also with Tile Size 64 (#378: the JPEG 2000
@@ -510,13 +511,9 @@ if(TARGET io_tests_ofx)
                    OUT "${B}/.render_out.mov.i319tsan.mov" PROGRAM ofx_render_test_tsan ENV "${_io_tsan_env}")
   endif()
   # test-writeffmpeg-pixfmt-choice (#218): the pixel format that WriteFFmpeg selects fits the Pref. Pixel Coding
-  # (FFV1: yuv422p, not yuv440p, for 4:2:2), and the Pref. Bit Depth is kept when no format has the coding (#76)
+  # (FFV1: yuv422p, not yuv440p, for 4:2:2), and the Pref. Bit Depth is kept when no format has the coding (#76);
+  # libx265 with alpha encodes, and without alpha gets the closest pixel format without alpha (#136)
   io_render_test(test-writeffmpeg-pixfmt-choice --pixfmt-choice OUT "${B}/.render_out.i218")
-  if(NOT WIN32)
-    # test-pfm-write-errors (#294): WritePFM fails the render when the file can not grow (RLIMIT_FSIZE), and keeps an
-    # unreadable file when "Overwrite" is unchecked (not on MS Windows)
-    io_render_test(test-pfm-write-errors --pfm-write-errors)
-  endif()
   # test-pfm-read-errors (#296): ReadPFM's getRegionOfDefinition fails on a header with an empty, negative or huge size
   io_render_test(test-pfm-read-errors --pfm-read-errors)
   # test-writer-render-scale (#438): a writer (WritePFM) at a render scale other than 1: beginSequenceRender and render
@@ -540,12 +537,10 @@ if(TARGET io_tests_ofx)
   # test-display-time-offset (#237): the frames in ReadFFmpeg's and WriteFFmpeg's messages include the output clip's
   # kOfxImageClipPropDisplayTimeOffset
   io_render_test(test-display-time-offset --display-time-offset)
-  # test-writer-image-overlapping-begins (#470): two overlapping one-frame sequence renders on one WritePFM instance
-  # (as Natron renders image files) both succeed and write their files
-  io_render_test(test-writer-image-overlapping-begins --writer-image-overlapping-begins OUT "${B}/.render_out")
-  # test-writer-file-change-during-render (#470): WriteFFmpeg, the file changes from a movie to an image during a
-  # render: the next sequence render of the movie begins
-  io_render_test(test-writer-file-change-during-render --writer-file-change-during-render OUT "${B}/.render_out")
+  # test-writer-sequence-guard (#470): GenericWriter's guard of the active sequence render: two overlapping one-frame
+  # sequence renders on one WritePFM instance (as Natron renders image files) both succeed and write their files; in
+  # WriteFFmpeg, the file changes from a movie to an image during a render: the next sequence render of the movie begins
+  io_render_test(test-writer-sequence-guard --writer-sequence-guard OUT "${B}/.render_out")
   # test-writeffmpeg-interactive (#460): WriteFFmpeg writes a movie of several frames when the host sets
   # kOfxPropIsInteractive, and refuses a single-frame interactive render
   io_render_test(test-writeffmpeg-interactive --writeffmpeg-interactive)
@@ -637,14 +632,15 @@ if(TARGET io_tests_ofx)
   # that a new OCIO plug-in is in each of them
   list(TRANSFORM _io_src_OCIO PREPEND "${S}/" OUTPUT_VARIABLE _io_ocio_plugin_srcs)
 
-  # test-ocio-cdl: OCIOCDLTransform's Export param writes a .cc file that OCIO reads back
+  # test-ocio-cdl: the CDL files of the OCIO plug-ins: OCIOCDLTransform's Export param writes a .cc file that OCIO reads
+  # back, and its "Read from file" param; OCIOFileTransform's CCC Id param and an empty File; with AddressSanitizer
   set(_io_ocio_cdl_srcs ${S}/OCIO/OCIOCDLTransform.cpp ${S}/OCIO/OCIOPluginBase.cpp ${S}/IOSupport/GenericOCIO.cpp
       ${_io_gl_srcs} ${S}/SupportExt/ofxsThreadSuite.cpp ${S}/SupportExt/ofxsFileOpen.cpp)
-  io_test_program(ocio_cdl_test OFX SOURCES ${T}/ocio_cdl_test.cpp ${_io_ocio_cdl_srcs}
-                  DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} LIBS ${_io_gl_libs})
-  io_test(test-ocio-cdl ENV "${_io_ocio_env}" COMMAND ocio_cdl_test)
+  io_test_program(ocio_cdl_test OFX SOURCES ${T}/ocio_cdl_test.cpp ${S}/OCIO/OCIOFileTransform.cpp ${_io_ocio_cdl_srcs}
+                  DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} SANITIZE ${_io_asan} LIBS ${_io_gl_libs})
+  io_test(test-ocio-cdl ENV "${_io_ocio_env}" "${_io_asan_env}" COMMAND ocio_cdl_test)
   # the same in a host with OpenGL render: the OpenGL render support follows Mix and the Mask
-  io_test(test-ocio-cdl-gl ENV "${_io_ocio_env}" OFX14_GL=1 COMMAND ocio_cdl_test)
+  io_test(test-ocio-cdl-gl ENV "${_io_ocio_env}" "${_io_asan_env}" OFX14_GL=1 COMMAND ocio_cdl_test)
 
   # test-ocio-gl-render-glctx: the OCIO plug-ins' OpenGL render (GenericOCIOOpenGL.cpp, glsl.cpp) compared with their
   # CPU render, in the offscreen OpenGL context (_io_glctx: macOS, and Linux with OpenGL::EGL), with OCIOCDLTransform
@@ -659,14 +655,6 @@ if(TARGET io_tests_ofx)
     io_test(test-ocio-gl-render-glctx ENV "OCIO=${T}/ocio_features.ocio" OFX14_GL=1
             COMMAND ocio_gl_render_test "${T}/ocio_nt/ntA.ocio")
   endif()
-
-  # test-ocio-filetransform: OCIOFileTransform's CCC Id param, and an empty File (the identity, RGBA and RGB), with
-  # AddressSanitizer
-  set(_io_srcs ${_io_ocio_cdl_srcs})
-  list(REMOVE_ITEM _io_srcs ${S}/OCIO/OCIOCDLTransform.cpp)
-  io_test_program(ocio_filetransform_test OFX SOURCES ${T}/ocio_filetransform_test.cpp ${S}/OCIO/OCIOFileTransform.cpp
-                  ${_io_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs} SANITIZE ${_io_asan} LIBS ${_io_gl_libs})
-  io_test(test-ocio-filetransform ENV "${_io_ocio_env}" "${_io_asan_env}" COMMAND ocio_filetransform_test)
 
   # test-ocio-processor-cache: the processor caches of the OCIO plug-ins (#282, #283, #284) and GenericOCIO's config
   # (#275), and with ThreadSanitizer
@@ -1108,15 +1096,19 @@ if(TARGET io_tests_ofx)
     io_test_program(ofx14_host_test OFX THREADS SOURCES ${_io_ofx14_srcs}
                     DEFINITIONS ${_io_gl_defs} ${_io_glctx_defs} INCLUDES ${_io_ofx14_incs} LIBS ${_io_ofx14_libs} ${_io_glctx_libs})
     set(_p $<TARGET_FILE:ofx14_host_test>)
+    # io_ofx14_test(<name> [ENV <var=value>...] [ARGS <arg>...]): a run of ofx14_host_test with $OCIO and the variables
+    # of its host variant (see ofx14_host_test.cpp), in its own work directory
+    function(io_ofx14_test name)
+      cmake_parse_arguments(PARSE_ARGV 1 P "" "" "ENV;ARGS")
+      io_test(${name} DIR "${B}/.${name}" ENV "${_io_ocio_env}" ${P_ENV} COMMAND ${_p} ${P_ARGS} "${B}/.${name}")
+    endfunction()
     # the OFX 1.4-only host; an OFX 1.1 host; OFX 1.4 with the optional OpenGL render suite and a sequential render
-    # status of 0; the full host
-    io_test(test-ofx14 DIR "${B}/.ofx14" ENV "${_io_ocio_env}" COMMAND ${_p} "${B}/.ofx14")
-    io_test(test-ofx14-11 DIR "${B}/.ofx14-11" ENV "${_io_ocio_env}" OFX14_LEVEL=11 COMMAND ${_p} "${B}/.ofx14-11")
-    io_test(test-ofx14-gl DIR "${B}/.ofx14-gl" ENV "${_io_ocio_env}" OFX14_GL=1 OFX14_SEQSTATUS=0
-            COMMAND ${_p} "${B}/.ofx14-gl")
-    io_test(test-ofx14-resolve DIR "${B}/.ofx14-resolve" ENV "${_io_ocio_env}" OFX14_GL=1 OFX14_HOSTNAME=DaVinciResolve
-            COMMAND ${_p} "${B}/.ofx14-resolve")
-    io_test(test-ofx14-full DIR "${B}/.ofx14full" ENV "${_io_ocio_env}" COMMAND ${_p} --full "${B}/.ofx14full")
+    # status of 0; the host of DaVinci Resolve (#455); the full host
+    io_ofx14_test(test-ofx14)
+    io_ofx14_test(test-ofx14-11 ENV OFX14_LEVEL=11)
+    io_ofx14_test(test-ofx14-gl ENV OFX14_GL=1 OFX14_SEQSTATUS=0)
+    io_ofx14_test(test-ofx14-resolve ENV OFX14_GL=1 OFX14_HOSTNAME=DaVinciResolve)
+    io_ofx14_test(test-ofx14-full ARGS --full)
     # test-ofx14-no-ocio: every plug-in with no OCIO config ($OCIO empty, a config that fails to load; MS Windows deletes
     # the variable): no action may crash (OCIOLookTransform's Append dereferenced the NULL config). The OCIO plug-ins and
     # the readers' and writers' colour conversions then fail their renders with an error, as they should, so only the
@@ -1128,41 +1120,34 @@ if(TARGET io_tests_ofx)
     # draw context, the pen, key and focus actions: V2 draws with the DrawSuite only, V1 never with it; on macOS and
     # Linux, also with an offscreen OpenGL context during the overlay actions, in the OFX 1.4-only host (V1 only) and
     # the full host: V1 draws pixels, V2 none
-    io_test(test-ofx14-full-overlays DIR "${B}/.ofx14full-overlays" ENV "${_io_ocio_env}" OFX14_OVERLAYS=1
-            OFX14_DRAWSUITE=1 COMMAND ${_p} --full "${B}/.ofx14full-overlays")
+    io_ofx14_test(test-ofx14-full-overlays ENV OFX14_OVERLAYS=1 OFX14_DRAWSUITE=1 ARGS --full)
     if(_io_glctx)
-      io_test(test-ofx14-overlays-glctx DIR "${B}/.ofx14-overlays-glctx" ENV "${_io_ocio_env}" OFX14_GLCTX=1
-              COMMAND ${_p} "${B}/.ofx14-overlays-glctx")
-      io_test(test-ofx14-full-overlays-glctx DIR "${B}/.ofx14full-overlays-glctx" ENV "${_io_ocio_env}" OFX14_OVERLAYS=1
-              OFX14_DRAWSUITE=1 OFX14_GLCTX=1 COMMAND ${_p} --full "${B}/.ofx14full-overlays-glctx")
+      io_ofx14_test(test-ofx14-overlays-glctx ENV OFX14_GLCTX=1)
+      io_ofx14_test(test-ofx14-full-overlays-glctx ENV OFX14_OVERLAYS=1 OFX14_DRAWSUITE=1 OFX14_GLCTX=1 ARGS --full)
     endif()
     # instanceChanged (kOfxChangePluginEdited) sent from inside the plug-ins' setValue (#459): every plug-in in the
     # full host, once the instance is created (as Natron does on its main thread); SeNoise in the OFX 1.1 host, also
     # during CreateInstance (beyond the spec, ofxCore.h), where its conversion of its default center must not count as
     # a user edit (every plug-in is run so in the full host, test-ofx14-full-setvalue-create)
-    io_test(test-ofx14-full-setvalue DIR "${B}/.ofx14full-setvalue" ENV "${_io_ocio_env}" OFX14_SETVALUE_CHANGED=1
-            COMMAND ${_p} --full "${B}/.ofx14full-setvalue")
+    io_ofx14_test(test-ofx14-full-setvalue ENV OFX14_SETVALUE_CHANGED=1 ARGS --full)
     # test-ofx14-full-setvalue-create (#531, #549): every plug-in in the full host, also during CreateInstance (beyond
     # the spec): the readers and writers (#531) and the OCIO plug-ins (#549) crashed in GenericOCIO's constructor, whose
     # setValue reached their changedParam(). OFX14_SETINT sets a colorspace menu index that doesn't match the
     # colorspace string (as when a project with a non-default colorspace is loaded: the menus are not saved), so
     # GenericOCIO sets the menu there; ofx14_host_test fails if no tested plug-in has that param
-    io_test(test-ofx14-full-setvalue-create DIR "${B}/.ofx14full-setvalue-create" ENV "${_io_ocio_env}"
-            OFX14_SETVALUE_CHANGED=2 OFX14_SETINT=ocioInputSpaceIndex=1
-            COMMAND ${_p} --full "${B}/.ofx14full-setvalue-create")
+    io_ofx14_test(test-ofx14-full-setvalue-create
+      ENV OFX14_SETVALUE_CHANGED=2 OFX14_SETINT=ocioInputSpaceIndex=1 ARGS --full)
     if(_io_t_seexpr)
-      io_test(test-ofx14-11-setvalue DIR "${B}/.ofx14-11-setvalue" ENV "${_io_ocio_env}" OFX14_LEVEL=11
-              OFX14_SETVALUE_CHANGED=2 COMMAND ${_p} --only net.sf.openfx.SeNoise "${B}/.ofx14-11-setvalue")
+      io_ofx14_test(test-ofx14-11-setvalue
+        ENV OFX14_LEVEL=11 OFX14_SETVALUE_CHANGED=2 ARGS --only net.sf.openfx.SeNoise)
     endif()
     # render scales 0.75 (not a power of two) and 0.5, the writers at scale 1 (#194)
-    io_test(test-ofx14-scale075 DIR "${B}/.ofx14-scale075" ENV "${_io_ocio_env}" OFX14_SCALE=0.75
-            COMMAND ${_p} "${B}/.ofx14-scale075")
-    io_test(test-ofx14-scale05 DIR "${B}/.ofx14-scale05" ENV "${_io_ocio_env}" OFX14_SCALE=0.5
-            COMMAND ${_p} "${B}/.ofx14-scale05")
-    # after a plug-in scan (Load and Describe every plug-in, then Unload them all), in the OFX 1.4-only and full hosts
-    io_test(test-ofx14-scan DIR "${B}/.ofx14scan" ENV "${_io_ocio_env}" COMMAND ${_p} --scan "${B}/.ofx14scan")
-    io_test(test-ofx14-scan-full DIR "${B}/.ofx14scanfull" ENV "${_io_ocio_env}"
-            COMMAND ${_p} --full --scan "${B}/.ofx14scanfull")
+    io_ofx14_test(test-ofx14-scale075 ENV OFX14_SCALE=0.75)
+    io_ofx14_test(test-ofx14-scale05 ENV OFX14_SCALE=0.5)
+    # after a plug-in scan (Load and Describe every plug-in, then Unload them all; openfx #174), in the OFX 1.4-only and
+    # full hosts
+    io_ofx14_test(test-ofx14-scan ARGS --scan)
+    io_ofx14_test(test-ofx14-scan-full ARGS --full --scan)
     # test-ofx14-rowbytes: every plug-in renders with its images in packed, padded and top-down rows (a negative
     # kOfxImagePropRowBytes; OFX14_ROWBYTES) and must give the same output in each layout (#456), in the OFX 1.4-only and
     # full hosts; with AddressSanitizer and UBSan's pointer-overflow check, stopping at the first error (none with MinGW,
