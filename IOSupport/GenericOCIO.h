@@ -242,8 +242,13 @@ public:
     void getNewInputColorspace(std::string& v) const;
     void getInputColorspace(std::string& v) const;
     void getInputColorspaceAtTime(double time, std::string& v) const;
-    // the effect has the input colorspace param (getInputColorspace*() assert it)
+    // the effect has the input colorspace param (getInputColorspace*() assert it); false without OpenColorIO, which has
+    // no colorspace params
+#ifdef OFX_IO_USING_OCIO
     bool hasInputColorspace() const { return _inputSpace != NULL; }
+#else
+    bool hasInputColorspace() const { return false; }
+#endif
     void getOutputColorspace(std::string& v) const;
     void getOutputColorspaceAtTime(double time, std::string& v) const;
     bool hasColorspace(const char* name) const;

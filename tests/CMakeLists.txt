@@ -136,6 +136,29 @@ if(_io_t_ocio AND _io_t_oiio AND _io_t_ffmpeg)
   endif()
 endif()
 
+# io_check_no_ocio: IOSupport (GenericOCIO, GenericReader, GenericWriter, SequenceParsing), the PFM reader and writer,
+# and the PNG reader and writer (when libpng is found) compiled without OFX_IO_USING_OCIO, as in a build with
+# -DOFX_IO_WITH_OCIO=OFF (openfx-arena builds IOSupport so too), in a build where the IO target defines it. Not linked:
+# it only catches code that uses OpenColorIO-only members outside #ifdef OFX_IO_USING_OCIO, which fails the build
+# (hasInputColorspace() read _inputSpace). It covers IOSupport, PFM and PNG only: the other plug-ins' code without
+# OpenColorIO is built only by a -DOFX_IO_WITH_OCIO=OFF build.
+# openfx::Support gives it the OFX_EXTENSIONS_* and OFX_SUPPORTS_* definitions and the openfx include directories, as
+# for the IO target (an object library links nothing, but gets the usage requirements). Built by default, so every CI
+# build checks it.
+if(OFX_IO_WITH_OCIO AND TARGET OpenColorIO::OpenColorIO)
+  add_library(io_check_no_ocio OBJECT ${S}/PFM/ReadPFM.cpp ${S}/PFM/WritePFM.cpp)
+  ioSupport_add_sources(io_check_no_ocio ALL NO_OCIO)
+  target_link_libraries(io_check_no_ocio PRIVATE openfx::Support)
+  if(OFX_IO_WITH_PNG AND TARGET io_png)
+    # (libpng's include directories; ReadPNG and WritePNG also use SupportExt's LUT)
+    target_sources(io_check_no_ocio PRIVATE ${S}/PNG/ReadPNG.cpp ${S}/PNG/WritePNG.cpp)
+    supportext_add_sources(io_check_no_ocio COMPONENTS FILEOPEN LUT)
+    target_link_libraries(io_check_no_ocio PRIVATE io_png)
+  endif()
+  set_target_properties(io_check_no_ocio PROPERTIES CXX_STANDARD ${OFX_CXX_STANDARD} CXX_STANDARD_REQUIRED ON
+                        CXX_EXTENSIONS OFF)
+endif()
+
 # io_test_program(<name> [OFX] [THREADS] SOURCES <file>... [DEFINITIONS <def>...] [INCLUDES <dir>...]
 #                 [SANITIZE <flag>...] [LIBS <lib>...])
 # A test program, built from its sources only, each compiled with the flags of the program. OFX: one that links the
