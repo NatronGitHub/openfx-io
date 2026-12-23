@@ -1323,7 +1323,8 @@ It writes its own OCIO configs and CDL files in its directory, and sets `$OCIO` 
   OCIOColorSpace and OCIODisplay between two configs while 3 threads render. Every row must have the value of one
   of the two configs.
 - `OCIOProcessorCache` itself is checked with a build counter: a hit doesn't build, and a failed build leaves the
-  cache unchanged.
+  cache unchanged. The key that it replaces is released after its lock: a key type whose release makes another thread
+  get from the cache, which must not wait for the lock.
 - Before the fixes, three of the plug-ins copied the cached processor after releasing its mutex while another
   thread replaced it, and GenericOCIO reset and reloaded its config without a lock (a crash on a null config).
   `test-ocio-processor-cache-tsan` reports these data races: it is the same test, built with

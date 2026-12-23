@@ -14,7 +14,8 @@
  *    render: their config was reset and reloaded without a lock. OCIOColorSpace is also rendered with its Inverse
  *    param animated.
  *    And OCIOProcessorCache itself: a hit doesn't build (a build counter), a miss replaces the processor, a failed
- *    build leaves the cache unchanged, concurrent gets of one key build it at most once per thread.
+ *    build leaves the cache unchanged, concurrent gets of one key build it at most once per thread, and the key that a
+ *    miss replaces (with the OCIO config that it may hold) is released after the cache's lock (CP.22).
  * 2. A changed config or context gives a new processor (#283, #284): OCIODisplay and OCIOLookTransform render with
  *    the colorspace "ctx", whose transform is the file "scale${S}.cc" (a CDL slope of S), then the context param
  *    sets S to 3, and OCIODisplay is rendered again after its OCIO config file param is set to another config. Before
@@ -72,6 +73,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -415,6 +417,102 @@ testConfigChangeDuringRenders(bool changeConfig,
     check(in.renderRow(1., 0, fA), what + ": after the changes, the render uses the last config, a.ocio");
 }
 
+// A key of an OCIOProcessorCache that, when its value is released (destroyed or overwritten) while probe is set, checks
+// that the cache's lock is free: another thread then gets from the cache (a miss whose build returns no processor, so
+// nothing is cached), and must finish within kProbeWait. Without production-code hooks: a key or processor that the
+// cache replaces must be released after its lock, as an OCIO config held by the key may take long to destroy (CP.22).
+struct ProbeKey {
+    int id = 0;
+    bool probe = false;
+
+    ProbeKey() = default;
+    ProbeKey(int i, bool p) : id(i), probe(p) {}
+    ProbeKey(const ProbeKey&) = default;
+    ProbeKey(ProbeKey&& o) noexcept : id(o.id), probe(std::exchange(o.probe, false)) {}
+    ProbeKey& operator=(const ProbeKey& o)
+    {
+        if (this != &o) {
+            release();
+            id = o.id;
+            probe = o.probe;
+        }
+
+        return *this;
+    }
+    ProbeKey& operator=(ProbeKey&& o) noexcept
+    {
+        if (this != &o) {
+            release();
+            id = o.id;
+            probe = std::exchange(o.probe, false);
+        }
+
+        return *this;
+    }
+    ~ProbeKey() { release(); }
+    friend bool operator==(const ProbeKey& a, const ProbeKey& b) { return a.id == b.id; }
+
+    void release() noexcept;
+};
+
+// (generous: a passing probe returns at once, and only a release under the lock waits it out, so a slow thread start
+// under TSan or on a loaded runner doesn't count as one)
+const auto kProbeWait = std::chrono::seconds(30);
+OFX::IO::OCIOProcessorCache<ProbeKey>* gProbedCache = nullptr;
+int gProbes = 0, gProbesUnderLock = 0; // (main thread only)
+std::vector<std::future<void>> gProbeThreads; // (joined by testCacheReleasesOutsideLock(): a blocked one finishes
+                                              // once the lock is released)
+
+void
+ProbeKey::release() noexcept
+{
+    if (!probe || !gProbedCache) {
+        return;
+    }
+    probe = false;
+    ++gProbes;
+    try {
+        OFX::IO::OCIOProcessorCache<ProbeKey>* cache = gProbedCache;
+        std::future<void> f = std::async(std::launch::async, [cache] {
+            cache->get(ProbeKey(-1, false), [] { return OCIO_NAMESPACE::ConstProcessorRcPtr(); });
+        });
+        if (f.wait_for(kProbeWait) != std::future_status::ready) {
+            ++gProbesUnderLock;
+        }
+        gProbeThreads.push_back(std::move(f));
+    } catch (...) {
+        ++gProbesUnderLock; // (no thread: counted as a failure)
+    }
+}
+
+// OCIOProcessorCache::get() releases the key that it replaces after its lock (the processor is released the same way,
+// which this check can't observe: a Processor can't be probed without a hook)
+void
+testCacheReleasesOutsideLock()
+{
+    namespace OCIO = OCIO_NAMESPACE;
+    const OCIO::ConstConfigRcPtr config = OCIO::GetCurrentConfig();
+    OFX::IO::OCIOProcessorCache<ProbeKey> cache;
+    gProbedCache = &cache;
+    check(cache.get(ProbeKey(1, false), [&config] { return config->getProcessor("x1", "x2"); }) != nullptr,
+          "a probing key: the first processor is cached");
+    {
+        // key 2 replaces it, and the copy of the key that get() caches probes when it is released in turn
+        const ProbeKey probing(2, true);
+        cache.get(probing, [&config] { return config->getProcessor("x1", "ctx"); });
+    }
+    const int before = gProbes; // (the argument's own release, outside the lock)
+    cache.get(ProbeKey(3, false), [&config] { return config->getProcessor("x1", "x2"); });
+    for (std::future<void>& f : gProbeThreads) {
+        f.wait();
+    }
+    gProbeThreads.clear();
+    gProbedCache = nullptr;
+    check(gProbes > before, "the replaced key is released (" + std::to_string(gProbes - before) + " probe)");
+    check(gProbesUnderLock == 0, "the keys that get() replaces are released after its lock (" + std::to_string(gProbesUnderLock)
+                                     + " of " + std::to_string(gProbes) + " releases under it)");
+}
+
 // OCIOProcessorCache itself: a hit doesn't build, a miss builds and replaces the cached processor, a build that throws
 // leaves the cache unchanged; and concurrent gets of one key build it at most once per thread that missed it
 void
@@ -696,6 +794,7 @@ main(int argc,
     }
     std::printf("==== OCIOProcessorCache: hits, misses, a failed build ====\n");
     testCacheDirectly();
+    testCacheReleasesOutsideLock();
 
     std::printf("==== 2. a changed context or config gives a new processor (#283, #284) ====\n");
     {
