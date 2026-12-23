@@ -1934,14 +1934,43 @@ GenericOCIO::colorspaceNameInConfig(const OCIO::ConstConfigRcPtr& config,
     if (!name) {
         return string();
     }
-    if (!config || !*name || config->getColorSpace(name)) {
+    if (!config || !*name) {
         return name;
     }
-    const char* pick = colorSpaceName(config, name);
+    // name if the config has it (a colorspace, an alias or a role), else the pick for a usual name; then the name that
+    // a menu edit and a new node's default save for that colorspace (newColorspaceName()): its own name, not an alias
+    // (e.g. sRGB, an alias of sRGB D65 in natron/config.ocio of OpenColorIO-Configs Natron-v2.6_r2), or the role's
+    // name for a role's colorspace (canonicalizeColorSpace(), e.g. color_picking for sRGB in nuke-default, whose
+    // writers' metadata colorspaceOwnName() gives). A named transform, or a name that resolves to nothing, stays.
+    OCIO::ConstColorSpaceRcPtr cs = config->getColorSpace(name);
+    if (!cs) {
+        cs = config->getColorSpace(colorSpaceName(config, name));
+    }
 
-    return config->getColorSpace(pick) ? string(pick) : string(name);
+    return cs ? canonicalizeColorSpace(config, cs->getName()) : string(name);
 }
 #endif
+
+#ifdef OFX_IO_USING_OCIO
+string
+GenericOCIO::colorspaceOwnName(const OCIO::ConstConfigRcPtr& config,
+                               const string& name)
+{
+    const OCIO::ConstColorSpaceRcPtr cs = (config && !name.empty()) ? config->getColorSpace(name.c_str()) : OCIO::ConstColorSpaceRcPtr();
+
+    return cs ? string(cs->getName()) : name;
+}
+#endif
+
+string
+GenericOCIO::colorspaceOwnName(const string& name) const
+{
+#ifdef OFX_IO_USING_OCIO
+    return colorspaceOwnName(getConfig(), name); // (getConfig(): may be called on a render thread)
+#else
+    return name;
+#endif
+}
 
 string
 GenericOCIO::colorspaceNameInConfig(const char* name) const

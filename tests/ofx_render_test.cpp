@@ -252,6 +252,9 @@
  *     - the output layer menu keeps a selected layer (depth) that the Source clip loses, and the render of an EXR
  *       file then fails with an error that names it, and writes no file; the render succeeds with All Planes, when
  *       the Source clip lists no planes, when depth comes back, and with Color after an RGBA to RGB change
+ *     - with the Source clip disconnected and reporting no components (as Natron 2.6 does), the output layer menu
+ *       still lists Color (not none), with the Output clip's channels (Color.RGB), or RGBA when the Output clip reports
+ *       none either; with Color selected, the output plane is found and getClipComponents asks for the colour plane
  *
  *   WriteOIIO, the Views param hidden by the host for a %V view pattern, with the option --writeoiio-views-hidden
  *   (only this test; a multi-planar host), with 2 views:
@@ -10768,8 +10771,8 @@ int testWriteFFmpegFormatFromFilename(const std::string& outFile)
 // The colorspaces that WriteFFmpeg, WriteOIIO and ReadFFmpeg pick from the usual names (Rec709, sRGB, KodakLog,
 // GenericOCIO::colorspaceNameInConfig()) in $IO_TEST_NATRON_NAMES_OCIO (tests/ocio_default/natron_names.ocio, the
 // names of Natron 2.6's natron config), the node's OCIO config file: a video output file gets "Rec 709 Curve" (before,
-// the colorspace stayed), WriteOIIO's 8-bit file "sRGB D65", its 10-bit DPX file "Cineon Log Curve" and its 16-bit
-// TIFF file "Rec 709 Curve", and ReadFFmpeg reads a movie without colorspace metadata as "Rec 709 Curve" and one whose
+// the colorspace stayed), WriteOIIO's 8-bit file "sRGB D65", its 10-bit DPX file compositing_log (the role of Cineon
+// Log Curve, as a menu edit saves it) and its 16-bit TIFF file "Rec 709 Curve", and ReadFFmpeg reads a movie without colorspace metadata as "Rec 709 Curve" and one whose
 // metadata names sRGB as "sRGB D65" (before, the metadata was ignored: Rec 709 Curve)
 int testUsualColorspaces(const std::string& outFile)
 {
@@ -10792,7 +10795,7 @@ int testUsualColorspaces(const std::string& outFile)
     } cases[] = {
         { ".usual.mkv", "fr.inria.openfx.WriteFFmpeg", nullptr, "Rec 709 Curve" },
         { ".usual.png", "fr.inria.openfx.WriteOIIO", "8i", "sRGB D65" },
-        { ".usual.dpx", "fr.inria.openfx.WriteOIIO", "10i", "Cineon Log Curve" },
+        { ".usual.dpx", "fr.inria.openfx.WriteOIIO", "10i", "compositing_log" }, // (Cineon Log Curve's role)
         { ".usual.tif", "fr.inria.openfx.WriteOIIO", "16i", "Rec 709 Curve" },
     };
     for (const auto& c : cases) {
@@ -10846,6 +10849,162 @@ int testUsualColorspaces(const std::string& outFile)
         p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
     }
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    std::printf(failures ? "  FAIL\n" : "  PASS\n");
+    return failures;
+}
+
+// The writers' file metadata for an Output Colorspace saved as a role's name, as a menu edit saves it (GenericOCIO's
+// canonicalizeColorSpace()): WriteOIIO's oiio:ColorSpace and WritePNG's sRGB chunk come from tables of colorspace
+// names, which now resolve the role to its colorspace (GenericOCIO::colorspaceOwnName()); the role gave no metadata.
+// In $IO_TEST_NATRON_NAMES_OCIO (natron_names.ocio, Natron 2.6's natron config, compositing_log: Cineon Log Curve) and
+// nuke_names.ocio next to it (nuke-default, color_picking: sRGB, compositing_log: Cineon), each file written with the
+// role has the metadata of the file written with its colorspace's own name, and that metadata is not empty: a 10-bit
+// DPX file (WriteOIIO, KodakLog) and an 8-bit PNG file (WriteOIIO's oiio:ColorSpace, and WritePNG's sRGB chunk). A
+// file pick in nuke-default saves the roles of the usual names (8-bit WritePNG: color_picking, 10-bit WriteOIIO DPX:
+// compositing_log), and the files have the sRGB chunk and KodakLog.
+// WriteFFmpeg tags its video with the primaries and transfer function of the role's colorspace (natron_names.ocio:
+// BT.709 primaries, and the transfer functions linear for scene_linear, log for compositing_log and sRGB for
+// color_picking), where scene_linear gave unspecified primaries, and compositing_log and color_picking the SD defaults
+// (SMPTE 170M primaries and the BT.709 transfer function); the alias Display P3 (sRGB Encoded P3-D65) gets the Display
+// P3 primaries (SMPTE 432) and the sRGB transfer function, where it had the SD defaults too. The file's colorspace
+// metadata is the saved name.
+int testWritersResolveRoles(const std::string& outFile)
+{
+    std::printf("==== WriteOIIO, WritePNG and WriteFFmpeg: the file metadata of an Output Colorspace saved as a role ====\n");
+    const char* const natronNames = std::getenv("IO_TEST_NATRON_NAMES_OCIO");
+    if (!natronNames || !*natronNames) {
+        std::printf("  FAIL: $IO_TEST_NATRON_NAMES_OCIO is not set (tests/ocio_default/natron_names.ocio, see tests/CMakeLists.txt)\n");
+        return 1;
+    }
+    const std::string natron = natronNames;
+    const std::string nuke = natron.substr(0, natron.size() - std::strlen("natron_names.ocio")) + "nuke_names.ocio";
+    const struct {
+        const std::string* config;
+        const char* plugin;
+        const char* ext;
+        const char* bitDepth; // WriteOIIO's Bit Depth (WritePNG: its default, 8 bits)
+        const char* role;
+        const char* own; // the role's colorspace
+    } cases[] = {
+        { &natron, "fr.inria.openfx.WriteOIIO", ".dpx", "10i", "compositing_log", "Cineon Log Curve" },
+        { &nuke, "fr.inria.openfx.WriteOIIO", ".dpx", "10i", "compositing_log", "Cineon" },
+        { &nuke, "fr.inria.openfx.WriteOIIO", ".png", "8i", "color_picking", "sRGB" },
+        { &nuke, "fr.inria.openfx.WritePNG", ".png", nullptr, "color_picking", "sRGB" },
+    };
+    int failures = 0;
+    // the metadata of the file written with the Output Colorspace space: WriteOIIO's oiio:ColorSpace read back with
+    // OpenImageIO, WritePNG's sRGB chunk ("sRGB" or ""); "(failed)" if the file was not written
+    auto metadata = [&](const std::string& config, const char* plugin, const char* ext, const char* bitDepth, const char* space, int i) {
+        const std::string file = outFile + ".roles" + std::to_string(i) + "-" + space + ext;
+        const ScopedRemove removeFile { file };
+        std::remove(file.c_str());
+        WriterParams wp;
+        wp.strings = { { "ocioConfigFile", config } };
+        WriterSession s;
+        if (s.create(file, 16, 8, 1, wp, plugin)) return std::string("(failed)");
+        if (bitDepth && !s.setChoice("bitDepth", bitDepth)) return std::string("(failed)");
+        s.setString("ocioInputSpace", "scene_linear");
+        s.setString("ocioOutputSpace", space);
+        if (s.renderAll(1)) { std::printf("  render: \"%s\"\n", persistentError().c_str()); return std::string("(failed)"); }
+        if (!std::strcmp(plugin, "fr.inria.openfx.WritePNG")) {
+            return std::string(hasChunk(pngChunks(readFileBytes(file)), "sRGB") ? "sRGB" : "");
+        }
+        auto in = OIIO::ImageInput::open(file);
+        if (!in) { (void)OIIO::geterror(); return std::string("(failed)"); }
+        const std::string cs = in->spec().get_string_attribute("oiio:ColorSpace");
+        in->close();
+        return cs;
+    };
+    // the file picks (onOutputFileChanged()) in nuke-default: the usual names sRGB and KodakLog
+    // (GenericOCIO::colorspaceNameInConfig()) give the names that a menu edit saves, the roles color_picking and
+    // compositing_log, and the files have the metadata of sRGB and Cineon
+    const struct {
+        const char* plugin;
+        const char* ext;
+        const char* bitDepth;
+        const char* expected; // the Output Colorspace
+        const char* own;
+    } picks[] = {
+        { "fr.inria.openfx.WritePNG", ".png", nullptr, "color_picking", "sRGB" },
+        { "fr.inria.openfx.WriteOIIO", ".dpx", "10i", "compositing_log", "Cineon" },
+    };
+    int k = 0;
+    for (const auto& c : picks) {
+        const std::string file = outFile + ".pick" + std::to_string(k++) + c.ext;
+        const ScopedRemove removeFile { file };
+        std::remove(file.c_str());
+        WriterParams wp;
+        wp.strings = { { "ocioConfigFile", nuke } };
+        WriterSession s;
+        if (s.create(outFile + ".pick.exr", 16, 8, 1, wp, c.plugin)) { ++failures; continue; }
+        s.setString("ocioOutputSpace", "raw"); // (not a pick)
+        if (c.bitDepth && !s.setChoice("bitDepth", c.bitDepth)) { ++failures; continue; }
+        s.setFilename(file);
+        s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName);
+        const std::string outputSpace = paramString(&s.context().params.at("ocioOutputSpace"));
+        s.setString("ocioInputSpace", "scene_linear");
+        std::string got = "(failed)";
+        if (!s.renderAll(1)) {
+            if (!std::strcmp(c.plugin, "fr.inria.openfx.WritePNG")) {
+                got = hasChunk(pngChunks(readFileBytes(file)), "sRGB") ? "sRGB" : "";
+            } else if (auto in = OIIO::ImageInput::open(file)) {
+                got = in->spec().get_string_attribute("oiio:ColorSpace");
+                in->close();
+            } else {
+                (void)OIIO::geterror();
+            }
+        }
+        std::printf("  nuke_names.ocio, %s, %s file picked: Output Colorspace %s, metadata \"%s\"\n", c.plugin, c.ext, outputSpace.c_str(), got.c_str());
+        const bool tagged = !std::strcmp(c.plugin, "fr.inria.openfx.WritePNG") ? (got == "sRGB") : (got == "KodakLog");
+        if ((outputSpace != c.expected) || !tagged) {
+            std::printf("  FAIL: expected %s, and the metadata of %s\n", c.expected, c.own);
+            ++failures;
+        }
+    }
+    int i = 0;
+    for (const auto& c : cases) {
+        const std::string configName = c.config->substr(c.config->find_last_of("/\\") + 1);
+        const std::string withRole = metadata(*c.config, c.plugin, c.ext, c.bitDepth, c.role, i++);
+        const std::string withOwn = metadata(*c.config, c.plugin, c.ext, c.bitDepth, c.own, i++);
+        std::printf("  %s, %s, %s: %s \"%s\", %s \"%s\"\n", configName.c_str(), c.plugin, c.ext, c.role, withRole.c_str(), c.own, withOwn.c_str());
+        if (withOwn.empty() || (withOwn == "(failed)") || (withRole != withOwn)) {
+            std::printf("  FAIL: the file written with %s has the metadata of %s's\n", c.role, c.own);
+            ++failures;
+        }
+    }
+    // WriteFFmpeg (FFmpeg's built-in MPEG-4 Part 2 encoder in Matroska, which writes the tags for any codec) in
+    // natron_names.ocio: the primaries and transfer function of a role, or of an alias, are those of its colorspace
+    // (getColorInfo()), and the file's uk.co.thefoundry.Colorspace metadata is the saved name
+    const struct {
+        const char* role;
+        AVColorPrimaries primaries;
+        AVColorTransferCharacteristic trc;
+    } videos[] = {
+        { "scene_linear", AVCOL_PRI_BT709, AVCOL_TRC_LINEAR }, // (Linear sRGB / REC.709 D65)
+        { "compositing_log", AVCOL_PRI_BT709, AVCOL_TRC_LOG }, // (Cineon Log Curve)
+        { "color_picking", AVCOL_PRI_BT709, AVCOL_TRC_IEC61966_2_1 }, // (sRGB Curve)
+        { "Display P3", AVCOL_PRI_SMPTE432, AVCOL_TRC_IEC61966_2_1 }, // (sRGB Encoded P3-D65)
+    };
+    for (const auto& v : videos) {
+        std::string movieName = v.role;
+        std::replace(movieName.begin(), movieName.end(), ' ', '_');
+        const std::string movie = outFile + ".roles-" + movieName + ".mkv";
+        const ScopedRemove removeMovie { movie };
+        WriterParams wp;
+        wp.strings = { { "ocioConfigFile", natron }, { "codecShortName", "mpeg4" } };
+        wp.stringsAfterCreate = { { "ocioOutputSpace", v.role } };
+        if (testWriteFFmpeg(movie, 64, 48, 1, wp)) { ++failures; continue; }
+        StreamInfo info;
+        if (probeStream(movie, &info)) { ++failures; continue; }
+        const std::string meta = formatColorspaceMetadata(movie);
+        std::printf("  natron_names.ocio, fr.inria.openfx.WriteFFmpeg, .mkv: %s: color_primaries %s, color_transfer %s, %s \"%s\"\n", v.role,
+                    av_color_primaries_name(info.primaries), av_color_transfer_name(info.trc), "uk.co.thefoundry.Colorspace", meta.c_str());
+        if ((info.primaries != v.primaries) || (info.trc != v.trc) || (meta != v.role)) {
+            std::printf("  FAIL: expected color_primaries %s, color_transfer %s, and the metadata %s\n",
+                        av_color_primaries_name(v.primaries), av_color_transfer_name(v.trc), v.role);
+            ++failures;
+        }
+    }
     std::printf(failures ? "  FAIL\n" : "  PASS\n");
     return failures;
 }
@@ -13016,6 +13175,95 @@ int testWriteOIIOLoadedMissingOutputLayer(const std::string& outFile)
     return failures;
 }
 
+// WriteOIIO's output layer menu keeps its Color option while its Source clip is disconnected. A disconnected clip may
+// report no components (kOfxImageEffectPropComponents: "kOfxImageComponentNone (implying a clip is unconnected, not
+// valid for an image)", ofxImageEffect.h), as Natron 2.6 does, while Natron 2.5.0 gave it the components of the clip
+// preferences. The menu mapped its color plane with the Source clip's components, so it became the None plane: the
+// Color option of a project saved at the default was missing, and the output plane could not be found. In a
+// multi-planar host (dynamic choices), General context, an EXR file, the Source clip disconnected with None components
+// and listing the colour plane: after getClipPreferences, which builds the menu, the menu has the colour plane under
+// its option name (not "none"), labelled with the Output clip's channels (Color.RGB), or RGBA when the Output clip
+// reports none either; with it selected, the output plane is found (Output Components is shown), and getClipComponents
+// asks for the colour plane on the Output clip.
+int testWriteOIIODisconnectedInputColor(const std::string& outFile)
+{
+    const int W = 8, H = 4;
+    const std::string file = outFile + ".disconnected_color.exr";
+    std::printf("==== WriteOIIO: the output layer menu keeps Color while the input is disconnected ====\n");
+    std::remove(file.c_str());
+    const ScopedRemove removeFile { file };
+    OfxPlugin* p = findPlugin("fr.inria.openfx.WriteOIIO");
+    if (!p) { std::printf("  FAIL: WriteOIIO not found\n"); return 1; }
+    int failures = 0;
+    const Expect expect { failures };
+    Effect ctx;
+    if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextGeneral) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+    setOverrideString(&ctx, kOfxImageEffectFileParamName, file);
+    if (!ctx.params.count(kNatronOfxParamOutputChannels)) {
+        std::printf("  FAIL: no output layer param (not a multi-planar host)\n");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    PropSet* menu = ctx.params[kNatronOfxParamOutputChannels].props;
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, W, H, 1, kOfxImageEffectContextGeneral);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+        std::printf("  FAIL: CreateInstance\n");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    setDefaultCheckboxesSecret(ctx);
+    Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
+    Clip* dst = ctx.clips[kOfxImageEffectOutputClipName];
+    for (const char* outComps : { kOfxImageComponentRGB, kOfxImageComponentNone }) {
+        const bool none = !std::strcmp(outComps, kOfxImageComponentNone);
+        const std::string what = std::string("Output ") + (none ? "None" : "RGB") + ": ";
+        // the Source clip disconnected, with None components, listing the colour plane; the Output clip with outComps
+        src->connected = false;
+        setupClipImage(src, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+        pSetString(PH(&src->props), kOfxImageEffectPropComponents, 0, kOfxImageComponentNone);
+        pSetString(PH(&src->props), kFnOfxImageEffectPropComponentsPresent, 0, kFnOfxImagePlaneColour);
+        setupClipImage(dst, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+        pSetString(PH(&dst->props), kOfxImageEffectPropComponents, 0, outComps);
+        PropSet outArgs;
+        p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs));
+        const std::vector<std::string>& names = menu->props[kOfxParamPropChoiceEnum].s;
+        const std::vector<std::string>& labels = menu->props[kOfxParamPropChoiceOption].s;
+        const auto it = std::find(names.begin(), names.end(), kFnOfxImagePlaneColour);
+        const bool listed = (it != names.end()) && (std::find(names.begin(), names.end(), "none") == names.end());
+        const std::string label = (it != names.end()) && ((size_t)(it - names.begin()) < labels.size()) ? labels[it - names.begin()] : std::string();
+        expect(listed && (label == (none ? "Color.RGBA" : "Color.RGB")),
+               what + "the output layer menu lists the colour plane, labelled with its channels, and not none (label: \"" + label + "\")");
+        if (it == names.end()) continue;
+        // Color selected, by the index of its option in the rebuilt menu (the second case, Output None, starts with Color
+        // still selected from the first: the menu check reads the options, not the selection); the menu is rebuilt
+        // with it selected
+        setOverrideInt(&ctx, kNatronOfxParamOutputChannels, (int)(it - names.begin()));
+        PropSet outArgs2;
+        p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs2));
+        int secret = 1;
+        const auto oc = ctx.params.find("outputComponents");
+        expect((oc != ctx.params.end()) && (pGetInt(PH(oc->second.props), kOfxParamPropSecret, 0, &secret) == kOfxStatOK) && !secret,
+               what + "Color selected: the output plane is found, Output Components is shown");
+        PropSet a;
+        pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
+        pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, 0);
+        PropSet o;
+        const OfxStatus st = p->mainEntry(kFnOfxImageEffectActionGetClipComponents, EH(inst), PH(&a), PH(&o));
+        const std::string name = std::string(kFnOfxImageEffectActionGetClipComponentsPropString) + kOfxImageEffectOutputClipName;
+        const char* plane = "";
+        int n = 0;
+        const bool got = (st == kOfxStatOK) && (pGetDimension(PH(&o), name.c_str(), &n) == kOfxStatOK) && (n == 1) && (pGetString(PH(&o), name.c_str(), 0, &plane) == kOfxStatOK);
+        expect(got && !std::strcmp(plane, kFnOfxImagePlaneColour),
+               what + "Color selected: getClipComponents asks for the colour plane on the Output clip (status " + std::to_string(st) + ", " + std::to_string(n) + " planes, \"" + plane + "\")");
+    }
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
 // WriteOIIO leaves Views as the host set it, except when the file name changes. Natron hides Views for a %v or %V view
 // pattern in the file name after the instance is created (also by a project load) and after each change of the file
 // name (Node::refreshViewsSelectorVisibility()); the plug-in cannot see the pattern, because Natron replaces it in
@@ -14756,7 +15004,7 @@ main(int argc, char** argv)
         } else if (mode == "--format-from-filename") {
             failures = testWriteFFmpegFormatFromFilename(outFile);
         } else if (mode == "--usual-colorspaces") {
-            failures = testUsualColorspaces(outFile);
+            failures = testUsualColorspaces(outFile) + testWritersResolveRoles(outFile);
         } else if (mode == "--destroy-closes-file") {
             failures = testReadFFmpegDestroyClosesFile(outFile);
         } else if (mode == "--writer-render-scale") {
@@ -14785,7 +15033,7 @@ main(int argc, char** argv)
             setMultiPlanarHost();
             failures = testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextWriter)
                 + testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextGeneral) + testWriteOIIOMissingOutputLayer(outFile)
-                + testWriteOIIOLoadedMissingOutputLayer(outFile);
+                + testWriteOIIOLoadedMissingOutputLayer(outFile) + testWriteOIIODisconnectedInputColor(outFile);
         } else if (mode == "--writeoiio-views-hidden") {
             // a Natron-like host (this test runs by itself): WriteOIIO has the Views param
             setMultiPlanarHost();

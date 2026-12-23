@@ -3111,65 +3111,79 @@ WriteFFmpegPlugin::getColorInfo(AVColorPrimaries* color_primaries,
     *color_trc = AVCOL_TRC_UNSPECIFIED;
 
 #ifdef OFX_IO_USING_OCIO
-    string selection;
+    string saved;
     assert(_ocio.get());
-    _ocio->getOutputColorspace(selection);
-    // The linear colorspaces first: their names often contain the name of their primaries ("Linear sRGB / REC.709
-    // D65" in natron, "Linear Rec.709 (sRGB)" and lin_rec709_srgb in the OCIO 2 configs), which the other tests below
-    // would take for a transfer function. The primaries are only those that the name gives, else unspecified: ITU-T
-    // H.273 has no code for ACES AP0 and AP1, and no tag is better than a wrong one. The exceptions are "linear"
-    // (nuke-default) and "Linear" (blender, Natron 2.5's default config), whose primaries are those of the config's
-    // sRGB and rec709.
-    const bool isLinear = (selection.find("linear") != string::npos) || (selection.find("Linear") != string::npos) || // natron, blender, OCIO 2
-                          (selection.compare(0, 4, "lin_") == 0) || // lin_rec709_srgb, lin_ap0, ... in the OCIO 2 configs
-                          (selection.find("ACES2065-1") != string::npos) || (selection.find("ACEScg") != string::npos) || // aces 1.x, OCIO 2
-                          (selection == "aces") || // aces in aces
-                          (selection == "lnf") || // lnf, lnh, ln16 in spi-anim and spi-vfx
-                          (selection == "lnh") || (selection == "ln16");
-    if (isLinear) {
-        *color_trc = AVCOL_TRC_LINEAR;
-        if (selection.find("2020") != string::npos) {
+    _ocio->getOutputColorspace(saved);
+    // the primaries and transfer function of the colorspace named selection
+    auto colorInfoOfName = [&](const string& selection) {
+        // The linear colorspaces first: their names often contain the name of their primaries ("Linear sRGB / REC.709
+        // D65" in natron, "Linear Rec.709 (sRGB)" and lin_rec709_srgb in the OCIO 2 configs), which the other tests below
+        // would take for a transfer function. The primaries are only those that the name gives, else unspecified: ITU-T
+        // H.273 has no code for ACES AP0 and AP1, and no tag is better than a wrong one. The exceptions are "linear"
+        // (nuke-default) and "Linear" (blender, Natron 2.5's default config), whose primaries are those of the config's
+        // sRGB and rec709.
+        const bool isLinear = (selection.find("linear") != string::npos) || (selection.find("Linear") != string::npos) || // natron, blender, OCIO 2
+                              (selection.compare(0, 4, "lin_") == 0) || // lin_rec709_srgb, lin_ap0, ... in the OCIO 2 configs
+                              (selection.find("ACES2065-1") != string::npos) || (selection.find("ACEScg") != string::npos) || // aces 1.x, OCIO 2
+                              (selection == "aces") || // aces in aces
+                              (selection == "lnf") || // lnf, lnh, ln16 in spi-anim and spi-vfx
+                              (selection == "lnh") || (selection == "ln16");
+        const bool isP3D65 = (selection.find("P3-D65") != string::npos) || (selection.find("P3 D65") != string::npos) || (selection.find("p3d65") != string::npos);
+        if (isLinear) {
+            *color_trc = AVCOL_TRC_LINEAR;
+            if (selection.find("2020") != string::npos) {
+                *color_primaries = AVCOL_PRI_BT2020;
+            } else if (isP3D65) {
+                *color_primaries = AVCOL_PRI_SMPTE432; // Display P3
+            } else if ((selection.find("709") != string::npos) || (selection.find("sRGB") != string::npos) || (selection.find("srgb") != string::npos)) {
+                *color_primaries = AVCOL_PRI_BT709;
+            } else if ((selection == "linear") || (selection == "Linear")) {
+                // reference of nuke-default and blender: Rec.709 primaries, like their sRGB/rec709
+                *color_primaries = AVCOL_PRI_BT709;
+            }
+        } else if ((selection.find("sRGB") != string::npos) || // sRGB in nuke-default and blender
+            (selection.find("srgb") != string::npos) || (selection == "sRGB Curve") || // natron
+            (selection == "sRGB D65") || // blender-cycles
+            (selection == "sRGB (D60 sim.)") || // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
+            (selection == "out_srgbd60sim") || (selection == "rrt_srgb") || // rrt_srgb in aces
+            (selection == "srgb8")) { // srgb8 in spi-vfx
+            *color_primaries = isP3D65 ? AVCOL_PRI_SMPTE432 : AVCOL_PRI_BT709; // "sRGB Encoded P3-D65" (Display P3) in natron
+            *color_trc = AVCOL_TRC_IEC61966_2_1; ///< IEC 61966-2-1 (sRGB or sYCC)
+        } else if ((selection.find("Rec709") != string::npos) || // Rec709 in nuke-default
+                   (selection.find("rec709") != string::npos) || (selection == "Rec 709 Curve") || // natron
+                   (selection == "nuke_rec709") || // nuke_rec709 in blender
+                   (selection == "Rec.709 - Full") || // aces 1.0.0
+                   (selection == "out_rec709full") || // aces 1.0.0
+                   (selection == "rrt_rec709_full_100nits") || // aces 0.7.1
+                   (selection == "rrt_rec709") || // rrt_rec709 in aces
+                   (selection == "hd10")) { // hd10 in spi-anim and spi-vfx
+            *color_primaries = AVCOL_PRI_BT709;
+            *color_trc = AVCOL_TRC_BT709; ///< also ITU-R BT1361
+        } else if ((selection.find("KodakLog") != string::npos) || (selection.find("kodaklog") != string::npos) || (selection.find("Cineon") != string::npos) || // Cineon in nuke-default, blender
+                   (selection.find("cineon") != string::npos) || (selection == "Cineon Log Curve") || // natron
+                   (selection == "REDlogFilm") || // REDlogFilm in aces 1.0.0
+                   (selection == "adx10") || (selection == "lg10") || // lg10 in spi-vfx and blender
+                   (selection == "lm10") || (selection == "lgf")) {
+            *color_primaries = AVCOL_PRI_BT709;
+            *color_trc = AVCOL_TRC_LOG; ///< "Logarithmic transfer characteristic (100:1 range)"
+        } else if ((selection.find("Gamma2.2") != string::npos) || (selection == "rrt_Gamma2.2") || (selection == "vd8") || // vd8, vd10, vd16 in spi-anim and spi-vfx
+                   (selection == "vd10") || (selection == "vd16") || (selection == "VD16")) { // VD16 in blender
+            *color_primaries = AVCOL_PRI_BT709;
+            *color_trc = AVCOL_TRC_GAMMA22; ///< also ITU-R BT470M / ITU-R BT1700 625 PAL & SECAM
+        } else if ((selection.find("Rec2020") != string::npos) || (selection == "Rec 2020 12 Bit Curve")) { // natron
             *color_primaries = AVCOL_PRI_BT2020;
-        } else if ((selection.find("P3-D65") != string::npos) || (selection.find("P3 D65") != string::npos) || (selection.find("p3d65") != string::npos)) {
-            *color_primaries = AVCOL_PRI_SMPTE432; // Display P3
-        } else if ((selection.find("709") != string::npos) || (selection.find("sRGB") != string::npos) || (selection.find("srgb") != string::npos)) {
-            *color_primaries = AVCOL_PRI_BT709;
-        } else if ((selection == "linear") || (selection == "Linear")) {
-            // reference of nuke-default and blender: Rec.709 primaries, like their sRGB/rec709
-            *color_primaries = AVCOL_PRI_BT709;
+            *color_trc = AVCOL_TRC_BT2020_12;
         }
-    } else if ((selection.find("sRGB") != string::npos) || // sRGB in nuke-default and blender
-        (selection.find("srgb") != string::npos) || (selection == "sRGB Curve") || // natron
-        (selection == "sRGB D65") || // blender-cycles
-        (selection == "sRGB (D60 sim.)") || // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
-        (selection == "out_srgbd60sim") || (selection == "rrt_srgb") || // rrt_srgb in aces
-        (selection == "srgb8")) { // srgb8 in spi-vfx
-        *color_primaries = AVCOL_PRI_BT709;
-        *color_trc = AVCOL_TRC_IEC61966_2_1; ///< IEC 61966-2-1 (sRGB or sYCC)
-    } else if ((selection.find("Rec709") != string::npos) || // Rec709 in nuke-default
-               (selection.find("rec709") != string::npos) || (selection == "Rec 709 Curve") || // natron
-               (selection == "nuke_rec709") || // nuke_rec709 in blender
-               (selection == "Rec.709 - Full") || // aces 1.0.0
-               (selection == "out_rec709full") || // aces 1.0.0
-               (selection == "rrt_rec709_full_100nits") || // aces 0.7.1
-               (selection == "rrt_rec709") || // rrt_rec709 in aces
-               (selection == "hd10")) { // hd10 in spi-anim and spi-vfx
-        *color_primaries = AVCOL_PRI_BT709;
-        *color_trc = AVCOL_TRC_BT709; ///< also ITU-R BT1361
-    } else if ((selection.find("KodakLog") != string::npos) || (selection.find("kodaklog") != string::npos) || (selection.find("Cineon") != string::npos) || // Cineon in nuke-default, blender
-               (selection.find("cineon") != string::npos) || (selection == "Cineon Log Curve") || // natron
-               (selection == "REDlogFilm") || // REDlogFilm in aces 1.0.0
-               (selection == "adx10") || (selection == "lg10") || // lg10 in spi-vfx and blender
-               (selection == "lm10") || (selection == "lgf")) {
-        *color_primaries = AVCOL_PRI_BT709;
-        *color_trc = AVCOL_TRC_LOG; ///< "Logarithmic transfer characteristic (100:1 range)"
-    } else if ((selection.find("Gamma2.2") != string::npos) || (selection == "rrt_Gamma2.2") || (selection == "vd8") || // vd8, vd10, vd16 in spi-anim and spi-vfx
-               (selection == "vd10") || (selection == "vd16") || (selection == "VD16")) { // VD16 in blender
-        *color_primaries = AVCOL_PRI_BT709;
-        *color_trc = AVCOL_TRC_GAMMA22; ///< also ITU-R BT470M / ITU-R BT1700 625 PAL & SECAM
-    } else if ((selection.find("Rec2020") != string::npos) || (selection == "Rec 2020 12 Bit Curve")) { // natron
-        *color_primaries = AVCOL_PRI_BT2020;
-        *color_trc = AVCOL_TRC_BT2020_12;
+    };
+    // the tags of the name of the colorspace of the param's value (a role, as a menu edit saves it, an alias or a
+    // colorspace) in the config (GenericOCIO::colorspaceOwnName(): the names above are colorspace names, e.g.
+    // compositing_log is Cineon Log Curve in Natron's natron config), else those of the value itself (e.g. the
+    // alias g24_rec709, whose colorspace is "Gamma 2.4 Encoded Rec.709" in Natron's natron config), as WriteOIIO and
+    // WritePNG match either
+    const string ownName = _ocio->colorspaceOwnName(saved);
+    colorInfoOfName(ownName);
+    if ((*color_trc == AVCOL_TRC_UNSPECIFIED) && (ownName != saved)) {
+        colorInfoOfName(saved);
     }
 #endif // ifdef OFX_IO_USING_OCIO
 } // WriteFFmpegPlugin::getColorInfo

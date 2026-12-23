@@ -237,22 +237,27 @@ enum PNGGammaEnum {
     ePNGGammaLinear,
 };
 
+// saved: the Output Colorspace param's value (a role, as a menu edit saves it, an alias or a colorspace); ownName:
+// the name of its colorspace in the config (GenericOCIO::colorspaceOwnName(), e.g. sRGB for color_picking in
+// nuke-default), which the names below are
 PNGGammaEnum
-pngGammaFromColorspace(const string& ocioColorspace)
+pngGammaFromColorspace(const string& saved,
+                       const string& ownName)
 {
-    if ((ocioColorspace == "sRGB") || (ocioColorspace == "sRGB D65") || (ocioColorspace == "sRGB (D60 sim.)") || (ocioColorspace == "out_srgbd60sim") || (ocioColorspace == "rrt_srgb") || (ocioColorspace == "srgb8")) {
+    auto is = [&](const char* name) { return (saved == name) || (ownName == name); };
+    if (is("sRGB") || is("sRGB D65") || is("sRGB (D60 sim.)") || is("out_srgbd60sim") || is("rrt_srgb") || is("srgb8")) {
         return ePNGGammasRGB;
-    } else if (ocioColorspace == "Gamma1.8") {
+    } else if (is("Gamma1.8")) {
         return ePNGGamma18;
-    } else if ((ocioColorspace == "Gamma2.2") || (ocioColorspace == "vd8") || (ocioColorspace == "vd10") || (ocioColorspace == "vd16") || (ocioColorspace == "VD16")) {
+    } else if (is("Gamma2.2") || is("vd8") || is("vd10") || is("vd16") || is("VD16")) {
         return ePNGGamma22;
     } else if (
 #ifdef OFX_IO_USING_OCIO
-        (ocioColorspace == OCIO::ROLE_SCENE_LINEAR) ||
+        is(OCIO::ROLE_SCENE_LINEAR) ||
 #else
-        (ocioColorspace == "scene_linear") ||
+        is("scene_linear") ||
 #endif
-        (ocioColorspace == "Linear") || (ocioColorspace == "linear") || (ocioColorspace == "ACES2065-1") || (ocioColorspace == "aces") || (ocioColorspace == "lnf") || (ocioColorspace == "ln16")) {
+        is("Linear") || is("linear") || is("ACES2065-1") || is("aces") || is("lnf") || is("ln16")) {
         return ePNGGammaLinear;
     }
 
@@ -757,10 +762,13 @@ WritePNGPlugin::encode(const string& filename,
     string ocioColorspace;
 #ifdef OFX_IO_USING_OCIO
     _ocio->getOutputColorspace(ocioColorspace);
+    const string ocioColorspaceOwnName = _ocio->colorspaceOwnName(ocioColorspace);
+#else
+    const string ocioColorspaceOwnName = ocioColorspace;
 #endif
     // #82: the ICC profile of an RGB or RGBA image (an RGB profile: libpng refuses it in a grey image)
     const ICCProfilePtr icc = (dstNComps >= 3) ? _icc.getProfile(time) : ICCProfilePtr();
-    if (!writePNGHeader(f.png, f.info, f.file, compressionLevel, compressionStrategy, color_type, bounds.x1, bounds.y1, bounds.x2 - bounds.x1, bounds.y2 - bounds.y1, pixelAspectRatio, pngGammaFromColorspace(ocioColorspace), icc.get(), pngDepth)) {
+    if (!writePNGHeader(f.png, f.info, f.file, compressionLevel, compressionStrategy, color_type, bounds.x1, bounds.y1, bounds.x2 - bounds.x1, bounds.y2 - bounds.y1, pixelAspectRatio, pngGammaFromColorspace(ocioColorspace, ocioColorspaceOwnName), icc.get(), pngDepth)) {
         persistentErrorAndThrow(*this, "WritePNG: cannot write " + filename + ": " + f.error.text());
     }
 

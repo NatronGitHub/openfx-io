@@ -242,8 +242,13 @@ public:
     void getNewInputColorspace(std::string& v) const;
     void getInputColorspace(std::string& v) const;
     void getInputColorspaceAtTime(double time, std::string& v) const;
-    // the effect has the input colorspace param (getInputColorspace*() assert it)
+    // the effect has the input colorspace param (getInputColorspace*() assert it); false without OpenColorIO, which has
+    // no colorspace params
+#ifdef OFX_IO_USING_OCIO
     bool hasInputColorspace() const { return _inputSpace != NULL; }
+#else
+    bool hasInputColorspace() const { return false; }
+#endif
     void getOutputColorspace(std::string& v) const;
     void getOutputColorspaceAtTime(double time, std::string& v) const;
     bool hasColorspace(const char* name) const;
@@ -267,6 +272,8 @@ public:
                                                OCIO_NAMESPACE::ColorSpaceVisibility visibility = OCIO_NAMESPACE::COLORSPACE_ALL);
     // colorspaceNameInConfig(name), in config
     static std::string colorspaceNameInConfig(const OCIO_NAMESPACE::ConstConfigRcPtr& config, const char* name);
+    // colorspaceOwnName(name), in config
+    static std::string colorspaceOwnName(const OCIO_NAMESPACE::ConstConfigRcPtr& config, const std::string& name);
 #endif
     // The colorspace of the config that is the colorspace interopID (a Color Interop ID, e.g. lin_p3d65_scene, as
     // OpenImageIO 3 names the colorspace of a file), for a config that has no colorspace, alias or role of that name:
@@ -278,13 +285,21 @@ public:
     // shared), and the result is cached for the current config. Thread-safe.
     std::string equivalentColorspace(const char* interopID) const;
     // The colorspace of the config (getConfig()) for a usual name, to pick a default colorspace or to map a
-    // colorspace from a file's metadata: name if the config has it (a colorspace, an alias or a role); else the
-    // config's colorspace for the usual names sRGB, Rec709, KodakLog, Linear and AdobeRGB (or in lower case),
-    // from the names of the usual configs (e.g. "sRGB D65" and "Rec 709 Curve" in Natron's natron config), if
-    // the config has it; else name unchanged (check it with hasColorspace()). A pick is a reasonable default, not
-    // always the same transform (in an ACES config, "sRGB" gives an output transform). Without OpenColorIO or a
-    // config: name (a null name: an empty string). Thread-safe.
+    // colorspace from a file's metadata: the colorspace of name if the config has it (a colorspace, an alias or a
+    // role); else the config's colorspace for the usual names sRGB, Rec709, KodakLog, Linear and AdobeRGB (or in lower
+    // case), from the names of the usual configs (e.g. "sRGB D65" and "Rec 709 Curve" in Natron's natron config), if
+    // the config has it; else name unchanged (check it with hasColorspace()). A colorspace is returned under the name
+    // that a menu edit saves: its own name (not an alias), or its role's name (scene_linear, ...). A pick is a
+    // reasonable default, not always the same transform (in an ACES config, "sRGB" gives an output transform). Without
+    // OpenColorIO or a config: name (a null name: an empty string). Thread-safe.
     std::string colorspaceNameInConfig(const char* name) const;
+    // The own name of the colorspace that a saved colorspace param value stands for in the config (getConfig()): a
+    // role or an alias gives the name of its colorspace (e.g. compositing_log gives "Cineon Log Curve" in Natron's
+    // natron config, color_picking gives "sRGB" in nuke-default), for the writers' tables of file metadata, which
+    // list colorspace names, while the param keeps the name that a menu edit saves (a role's name). name unchanged if
+    // the config has no such colorspace (a named transform, an unknown name), without a config, or without
+    // OpenColorIO. Thread-safe.
+    std::string colorspaceOwnName(const std::string& name) const;
     // swap the input and output colorspace params
     void swapColorspaces(double time);
     static void describeInContextInverseAndSwap(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page);

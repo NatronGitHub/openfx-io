@@ -3346,6 +3346,20 @@ main(int /*argc*/,
             const float v = renderRed(p, ctx, inst, out, script.c_str(), 10., W, H8, 3, 3);
             check(std::fabs(v - c.value) < 1e-5, "%s at pixel 3: %.6g (expected %.6g, %s)", script.c_str(), v, c.value, c.filter);
         }
+        // an infinite source pixel (column 4, the next one) gives no NaN with any filter, at the pixel centre (where
+        // the weight of column 4 is 0 for Bilinear and 0 or exact for the cubic filters: 0 x inf was NaN) and 0.25 pixel
+        // right of it (inf - inf in the cubic filters' sums was NaN): the filters take the limit of their sums
+        // (SupportExt's ofxsFilter.h, its infinite samples)
+        for (int y = 0; y < H8; ++y) {
+            s[((size_t)y * W + 4) * 4] = std::numeric_limits<float>::infinity();
+        }
+        for (int i = 1; i <= 8; ++i) {
+            for (const char* dx : { "", " + 0.25" }) {
+                const std::string script = "cpixel(1, frame, x" + std::string(dx) + ", y, " + std::to_string(i) + ")";
+                const float v = renderRed(p, ctx, inst, out, script.c_str(), 10., W, H8, 3, 3);
+                check(!std::isnan(v), "%s at pixel 3, next to an infinite pixel: %g (not NaN)", script.c_str(), v);
+            }
+        }
         for (size_t i = 0; i < (size_t)W * H8 * 4; ++i) {
             s[i] = 0.5f;
         }
