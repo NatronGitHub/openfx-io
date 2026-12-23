@@ -125,10 +125,10 @@ colorSpaceName(OCIO::ConstConfigRcPtr config,
     OCIO::ConstColorSpaceRcPtr cs;
     if (!strcmp(colorSpaceNameDefault, "sRGB") || !strcmp(colorSpaceNameDefault, "srgb")) {
         if ((cs = config->getColorSpace("sRGB"))) {
-            // nuke-default, blender, natron
+            // nuke-default, blender
             return cs->getName();
         } else if ((cs = config->getColorSpace("sRGB D65"))) {
-            // blender-cycles
+            // blender-cycles, natron
             return cs->getName();
         } else if ((cs = config->getColorSpace("sRGB (D60 sim.)"))) {
             // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
@@ -145,6 +145,9 @@ colorSpaceName(OCIO::ConstConfigRcPtr config,
         } else if ((cs = config->getColorSpace("srgb8"))) {
             // srgb8 in spi-vfx
             return cs->getName();
+        } else if ((cs = config->getColorSpace("Gamma2.2"))) {
+            // Gamma2.2 in nuke-default
+            return cs->getName();
         } else if ((cs = config->getColorSpace("vd16"))) {
             // vd16 in spi-anim
             return cs->getName();
@@ -154,6 +157,9 @@ colorSpaceName(OCIO::ConstConfigRcPtr config,
         }
     } else if (!strcmp(colorSpaceNameDefault, "AdobeRGB") || !strcmp(colorSpaceNameDefault, "adobergb")) {
         if ((cs = config->getColorSpace("AdobeRGB"))) {
+            // a config that uses OpenImageIO 2's name
+            return cs->getName();
+        } else if ((cs = config->getColorSpace("AdobeRGB D65 Compatible Space"))) {
             // natron
             return cs->getName();
         }
@@ -163,6 +169,9 @@ colorSpaceName(OCIO::ConstConfigRcPtr config,
             return cs->getName();
         } else if ((cs = config->getColorSpace("nuke_rec709"))) {
             // blender
+            return cs->getName();
+        } else if ((cs = config->getColorSpace("Rec 709 Curve"))) {
+            // natron
             return cs->getName();
         } else if ((cs = config->getColorSpace("Rec.709 - Full"))) {
             // out_rec709full or "Rec.709 - Full" in aces 1.0.0
@@ -182,7 +191,10 @@ colorSpaceName(OCIO::ConstConfigRcPtr config,
         }
     } else if (!strcmp(colorSpaceNameDefault, "KodakLog") || !strcmp(colorSpaceNameDefault, "kodaklog")) {
         if ((cs = config->getColorSpace("Cineon"))) {
-            // Cineon in nuke-default
+            // Cineon in nuke-default, blender
+            return cs->getName();
+        } else if ((cs = config->getColorSpace("Cineon Log Curve"))) {
+            // natron
             return cs->getName();
         } else if ((cs = config->getColorSpace("REDlogFilm"))) {
             // REDlogFilm in aces 1.0.0
@@ -1913,6 +1925,33 @@ GenericOCIO::processingColorspaces(const OCIO::ConstConfigRcPtr& config,
     }
 }
 #endif
+
+#ifdef OFX_IO_USING_OCIO
+string
+GenericOCIO::colorspaceNameInConfig(const OCIO::ConstConfigRcPtr& config,
+                                    const char* name)
+{
+    if (!name) {
+        return string();
+    }
+    if (!config || !*name || config->getColorSpace(name)) {
+        return name;
+    }
+    const char* pick = colorSpaceName(config, name);
+
+    return config->getColorSpace(pick) ? string(pick) : string(name);
+}
+#endif
+
+string
+GenericOCIO::colorspaceNameInConfig(const char* name) const
+{
+#ifdef OFX_IO_USING_OCIO
+    return colorspaceNameInConfig(getConfig(), name); // (getConfig(): may be called on a render thread)
+#else
+    return name ? string(name) : string();
+#endif
+}
 
 void
 GenericOCIO::getProcessingColorspacesAtTime(double time,

@@ -854,28 +854,10 @@ WritePNGPlugin::onOutputFileChanged(const string& /*filename*/,
 #ifdef OFX_IO_USING_OCIO
         switch (bitdepth) {
         case ePNGBitDepthUByte: {
-            // use sRGB for PNG
-            if (_ocio->hasColorspace("sRGB")) {
-                // nuke-default, blender, natron
-                _ocio->setOutputColorspace("sRGB");
-            } else if (_ocio->hasColorspace("sRGB D65")) {
-                // blender-cycles
-                _ocio->setOutputColorspace("sRGB D65");
-            } else if (_ocio->hasColorspace("sRGB (D60 sim.)")) {
-                // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
-                _ocio->setOutputColorspace("sRGB (D60 sim.)");
-            } else if (_ocio->hasColorspace("out_srgbd60sim")) {
-                // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
-                _ocio->setOutputColorspace("out_srgbd60sim");
-            } else if (_ocio->hasColorspace("rrt_Gamma2.2")) {
-                // rrt_Gamma2.2 in aces 0.7.1
-                _ocio->setOutputColorspace("rrt_Gamma2.2");
-            } else if (_ocio->hasColorspace("rrt_srgb")) {
-                // rrt_srgb in aces 0.1.1
-                _ocio->setOutputColorspace("rrt_srgb");
-            } else if (_ocio->hasColorspace("srgb8")) {
-                // srgb8 in spi-vfx
-                _ocio->setOutputColorspace("srgb8");
+            // use sRGB for PNG (the colorspace of the config for that usual name, if it has one)
+            const string srgb = _ocio->colorspaceNameInConfig("sRGB");
+            if (_ocio->hasColorspace(srgb.c_str())) {
+                _ocio->setOutputColorspace(srgb.c_str());
             }
             break;
         }

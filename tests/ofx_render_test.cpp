@@ -343,6 +343,11 @@
  *       is written in (the Format menu entry, or with "guess from filename", the muxer that av_guess_format() guesses)
  *       must be the expected one (the guessed muxer, or a matroska, mpeg, mpegts, mov, mp4, 3gp, 3g2, avi, flv or ogv
  *       menu entry)
+ *   WriteFFmpeg, WriteOIIO and ReadFFmpeg pick the colorspaces of the usual names (GenericOCIO::colorspaceNameInConfig())
+ *   in the names of Natron 2.6's natron config ($IO_TEST_NATRON_NAMES_OCIO), with the option --usual-colorspaces (only
+ *   this test): a video output file and a 16-bit TIFF file get "Rec 709 Curve", an 8-bit file "sRGB D65", a 10-bit
+ *   DPX file "Cineon Log Curve", and ReadFFmpeg reads a movie without colorspace metadata as "Rec 709 Curve" and one
+ *   whose uk.co.thefoundry.Colorspace metadata is sRGB as "sRGB D65"
  *
  *   ReadFFmpeg, VP9 with alpha in WebM (issue #642), with the option --webm-alpha (only this test; skipped, exit
  *   status 77, without the libvpx-vp9 encoder):
@@ -10760,6 +10765,91 @@ int testWriteFFmpegFormatFromFilename(const std::string& outFile)
     return 0;
 }
 
+// The colorspaces that WriteFFmpeg, WriteOIIO and ReadFFmpeg pick from the usual names (Rec709, sRGB, KodakLog,
+// GenericOCIO::colorspaceNameInConfig()) in $IO_TEST_NATRON_NAMES_OCIO (tests/ocio_default/natron_names.ocio, the
+// names of Natron 2.6's natron config), the node's OCIO config file: a video output file gets "Rec 709 Curve" (before,
+// the colorspace stayed), WriteOIIO's 8-bit file "sRGB D65", its 10-bit DPX file "Cineon Log Curve" and its 16-bit
+// TIFF file "Rec 709 Curve", and ReadFFmpeg reads a movie without colorspace metadata as "Rec 709 Curve" and one whose
+// metadata names sRGB as "sRGB D65" (before, the metadata was ignored: Rec 709 Curve)
+int testUsualColorspaces(const std::string& outFile)
+{
+    std::printf("==== WriteFFmpeg, WriteOIIO and ReadFFmpeg: the colorspaces of the usual names in the natron config ====\n");
+    const char* const natronNames = std::getenv("IO_TEST_NATRON_NAMES_OCIO");
+    if (!natronNames || !*natronNames) {
+        std::printf("  FAIL: $IO_TEST_NATRON_NAMES_OCIO is not set (tests/ocio_default/natron_names.ocio, see tests/CMakeLists.txt)\n");
+        return 1;
+    }
+    int failures = 0;
+    WriterParams wp;
+    wp.strings = { { "ocioConfigFile", natronNames } };
+    // the output file that the user sets (onOutputFileChanged()), the plug-in, its bit depth (WriteOIIO: -1, the
+    // default) and the expected Output Colorspace
+    const struct {
+        const char* file;
+        const char* plugin;
+        const char* bitDepth;
+        const char* expected;
+    } cases[] = {
+        { ".usual.mkv", "fr.inria.openfx.WriteFFmpeg", nullptr, "Rec 709 Curve" },
+        { ".usual.png", "fr.inria.openfx.WriteOIIO", "8i", "sRGB D65" },
+        { ".usual.dpx", "fr.inria.openfx.WriteOIIO", "10i", "Cineon Log Curve" },
+        { ".usual.tif", "fr.inria.openfx.WriteOIIO", "16i", "Rec 709 Curve" },
+    };
+    for (const auto& c : cases) {
+        WriterSession s;
+        if (s.create(outFile + ".usual.exr", 64, 48, 1, wp, c.plugin)) { ++failures; continue; }
+        s.setString("ocioOutputSpace", "Utility - Raw Data"); // (not a pick)
+        if (c.bitDepth && !s.setChoice("bitDepth", c.bitDepth)) { ++failures; continue; }
+        s.setFilename(outFile + c.file);
+        s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName);
+        const std::string outputSpace = paramString(&s.context().params.at("ocioOutputSpace"));
+        std::printf("  %s, %s: Output Colorspace %s\n", c.plugin, c.file, outputSpace.c_str());
+        if (outputSpace != c.expected) {
+            std::printf("  FAIL: expected %s\n", c.expected);
+            ++failures;
+        }
+    }
+    // ReadFFmpeg: a movie without colorspace metadata (MOV), and one whose uk.co.thefoundry.Colorspace metadata, which
+    // Matroska keeps, is sRGB, a usual name that natron_names.ocio lacks (written by the ffmpeg CLI)
+    const struct {
+        const char* file;
+        const char* metadata;
+        const char* expected;
+    } movies[] = {
+        { ".usual.mov", "", "Rec 709 Curve" },
+        { ".usual-meta.mkv", " -metadata uk.co.thefoundry.Colorspace=sRGB", "sRGB D65" },
+    };
+    OfxPlugin* p = findPlugin("fr.inria.openfx.ReadFFmpeg");
+    if (!p) { std::printf("  FAIL: ReadFFmpeg not found\n"); return failures + 1; }
+    Effect ctx;
+    if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextReader) != 0) { std::printf("  FAIL: load/describe\n"); return failures + 1; }
+    for (const auto& m : movies) {
+        const std::string movie = outFile + m.file;
+        const ScopedRemove removeMovie { movie };
+        const std::string cmd = "ffmpeg -y -loglevel error -f lavfi -i \"testsrc2=s=64x48:r=24\" -frames:v 1 -c:v mpeg4 -q:v 2" + std::string(m.metadata) + " \"" + movie + "\"";
+        if (std::system(cmd.c_str()) != 0) { std::printf("  FAIL: %s\n", cmd.c_str()); ++failures; continue; }
+        Effect inst;
+        inst.delegate = &ctx;
+        setOverrideString(&ctx, "ocioConfigFile", natronNames);
+        setOverrideString(&ctx, kOfxImageEffectFileParamName, movie);
+        setOverrideString(&ctx, "ocioInputSpace", "Utility - Raw Data"); // (not a pick)
+        setOverrideInt(&ctx, "ParamExistingInstance", 0); // (a new instance, which guesses the params of its file)
+        setInstanceProps(inst, 64, 48, 1, kOfxImageEffectContextReader);
+        if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); ++failures; continue; }
+        instanceChanged(p, inst, kOfxImageEffectFileParamName);
+        const std::string inputSpace = paramString(&ctx.params.at("ocioInputSpace"));
+        std::printf("  ReadFFmpeg, %s%s: File Colorspace %s\n", m.file, m.metadata, inputSpace.c_str());
+        if (inputSpace != m.expected) {
+            std::printf("  FAIL: expected %s\n", m.expected);
+            ++failures;
+        }
+        p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    }
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    std::printf(failures ? "  FAIL\n" : "  PASS\n");
+    return failures;
+}
+
 // Issue #206: the Start Timecode param of ReadFFmpeg shows the timecode of the file (the tmcd track of a MOV, which the
 // demuxer gives to the video stream), set when the file name changes (kOfxActionInstanceChanged), and empty for a file
 // without one. The ffmpeg CLI writes the movies.
@@ -14670,6 +14760,8 @@ main(int argc, char** argv)
             failures = testWriteFFmpegVideoToolbox(outFile);
         } else if (mode == "--format-from-filename") {
             failures = testWriteFFmpegFormatFromFilename(outFile);
+        } else if (mode == "--usual-colorspaces") {
+            failures = testUsualColorspaces(outFile);
         } else if (mode == "--destroy-closes-file") {
             failures = testReadFFmpegDestroyClosesFile(outFile);
         } else if (mode == "--writer-render-scale") {

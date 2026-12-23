@@ -4829,8 +4829,9 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     av_dict_set(&_formatContext->metadata, kMetaKeyApplicationVersion, STR(kPluginVersionMajor) "." STR(kPluginVersionMinor), 0);
 
 #ifdef OFX_IO_USING_OCIO
-    // The OCIO output colorspace, which ReadFFmpeg uses as its File Colorspace if its OCIO config has it
-    // (FFmpegFile::getColorspaceMetadata()). The muxers that store any metadata key keep it (e.g. Matroska and
+    // The OCIO output colorspace, which ReadFFmpeg uses as its File Colorspace if its OCIO config has it, or else
+    // the config's pick for it if it is a usual name (GenericOCIO::colorspaceNameInConfig(),
+    // FFmpegFile::getColorspaceMetadata()). The muxers that store any metadata key keep it (e.g. Matroska and
     // NUT); MOV and MP4 only store the keys they know (libavformat/movenc.c mov_write_udta_tag()), unless the
     // movflags option use_metadata_tags is set.
     {
@@ -7597,27 +7598,9 @@ WriteFFmpegPlugin::onOutputFileChanged(const string& filename,
     if (setColorSpace) {
 #ifdef OFX_IO_USING_OCIO
         // Unless otherwise specified, video files are assumed to be rec709.
-        if (_ocio->hasColorspace("Rec709")) {
-            // nuke-default
-            _ocio->setOutputColorspace("Rec709");
-        } else if (_ocio->hasColorspace("nuke_rec709")) {
-            // blender
-            _ocio->setOutputColorspace("nuke_rec709");
-        } else if (_ocio->hasColorspace("Rec.709 - Full")) {
-            // out_rec709full or "Rec.709 - Full" in aces 1.0.0
-            _ocio->setOutputColorspace("Rec.709 - Full");
-        } else if (_ocio->hasColorspace("out_rec709full")) {
-            // out_rec709full or "Rec.709 - Full" in aces 1.0.0
-            _ocio->setOutputColorspace("out_rec709full");
-        } else if (_ocio->hasColorspace("rrt_rec709_full_100nits")) {
-            // rrt_rec709_full_100nits in aces 0.7.1
-            _ocio->setOutputColorspace("rrt_rec709_full_100nits");
-        } else if (_ocio->hasColorspace("rrt_rec709")) {
-            // rrt_rec709 in aces 0.1.1
-            _ocio->setOutputColorspace("rrt_rec709");
-        } else if (_ocio->hasColorspace("hd10")) {
-            // hd10 in spi-anim and spi-vfx
-            _ocio->setOutputColorspace("hd10");
+        const string rec709 = _ocio->colorspaceNameInConfig("Rec709");
+        if (_ocio->hasColorspace(rec709.c_str())) {
+            _ocio->setOutputColorspace(rec709.c_str());
         }
 #endif
     }

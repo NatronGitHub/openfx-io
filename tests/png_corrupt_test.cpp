@@ -41,6 +41,9 @@
  *    fail, without a signed overflow (built with -fsanitize=signed-integer-overflow, which aborts on one), and an
  *    offset that fits gives the RoD;
  *  - the Image Info of a tEXt and a zTXt chunk labels each with its own compression (#297);
+ *  - the colorspaces from the usual names in the names of Natron 2.6's natron config ($IO_TEST_NATRON_NAMES_OCIO,
+ *    tests/ocio_default/natron_names.ocio, the node's OCIO config file): ReadPNG reads a Rec709 file (16 bits, a cHRM
+ *    chunk that is not sRGB's, no gAMA) as "Rec 709 Curve", and WritePNG gives an 8-bit file "sRGB D65";
  *  - an interlaced 16-bit RGBA image of 1000000x1000000 pixels (libpng's limit), read whole: ReadPNG's buffer
  *    (8 TB) can't be allocated (the allocator of AddressSanitizer, with allocator_may_return_null, returns NULL for
  *    more than 1 TB, whatever the memory; MS Windows doesn't overcommit), and the render must fail with
@@ -405,9 +408,11 @@ struct Reader {
     OfxRectI rod = { 0, 0, 0, 0 };
     std::vector<float> data;
 
-    // create the instance and set the filename (guessParamsFromFilename): false if an action fails
+    // create the instance (with ocioConfig, if not empty, as its OCIO config file) and set the filename
+    // (guessParamsFromFilename): false if an action fails
     bool create(OfxPlugin* plugin,
-                const std::string& filename)
+                const std::string& filename,
+                const std::string& ocioConfig = std::string())
     {
         p = plugin;
         PropSet inArgs;
@@ -418,6 +423,9 @@ struct Reader {
             return false;
         }
         setOverrideString(&ctx, kOfxImageEffectFileParamName, filename);
+        if (!ocioConfig.empty()) {
+            setOverrideString(&ctx, "ocioConfigFile", ocioConfig);
+        }
         inst.delegate = &ctx;
         setInstanceProps(inst, 100, 100, 1, kOfxImageEffectContextReader);
         if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
@@ -689,6 +697,93 @@ testWrite(OfxPlugin* p,
     }
 }
 
+// A 16-bit RGB PNG file (kW x kH, grey) with a cHRM chunk and no gAMA, sRGB or iCCP chunk, which ReadPNG reads as
+// Rec709: it takes any cHRM that is not sRGB's (Rec. 709's primaries are sRGB's) without gAMA as Rec709, in a file of
+// more than 8 bits, so the primaries here are Rec. 2020's, only to differ from sRGB's; false if it can't be written
+bool
+writeRec709PNG(const std::string& path)
+{
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+    if (!file) {
+        return false;
+    }
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_infop info = png ? png_create_info_struct(png) : nullptr;
+    std::vector<png_byte> pixels((size_t)kW * kH * 6, 0x80);
+    std::vector<png_bytep> rows(kH);
+    for (int y = 0; y < kH; ++y) {
+        rows[y] = &pixels[(size_t)y * kW * 6];
+    }
+    if (!info || setjmp(png_jmpbuf(png))) {
+        png_destroy_write_struct(&png, info ? &info : nullptr);
+        std::fclose(file);
+
+        return false;
+    }
+    png_init_io(png, file);
+    png_set_IHDR(png, info, kW, kH, 16, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_set_cHRM(png, info, 0.3127, 0.3290, 0.708, 0.292, 0.170, 0.797, 0.131, 0.046);
+    png_write_info(png, info);
+    png_write_image(png, rows.data());
+    png_write_end(png, nullptr);
+    png_destroy_write_struct(&png, &info);
+
+    return std::fclose(file) == 0;
+}
+
+// The colorspaces that ReadPNG and WritePNG pick from the usual names (GenericOCIO::colorspaceNameInConfig()) in
+// natronNames (tests/ocio_default/natron_names.ocio, the names of Natron 2.6's natron config), the node's OCIO config
+// file: a Rec709 file is read as "Rec 709 Curve" (before, the default sRGB), and an 8-bit output file gets "sRGB D65"
+void
+testUsualColorspaces(OfxPlugin* read,
+                     OfxPlugin* write,
+                     const std::string& dir,
+                     const std::string& natronNames)
+{
+    std::printf("== ReadPNG and WritePNG, the usual colorspaces in %s\n", natronNames.c_str());
+    const std::string rec709 = dir + "/rec709.png";
+    if (!writeRec709PNG(rec709)) {
+        check(false, "write %s", rec709.c_str());
+
+        return;
+    }
+    {
+        clearMessages();
+        Reader r;
+        const bool created = r.create(read, rec709, natronNames);
+        const auto it = r.ctx.params.find("ocioInputSpace");
+        const std::string inputSpace = (it != r.ctx.params.end()) ? paramString(&it->second) : "(no param)";
+        check(created && (inputSpace == "Rec 709 Curve"), "ReadPNG: a Rec709 file (16 bits, cHRM of Rec. 2020, no gAMA) is read as Rec 709 Curve (got %s)",
+              inputSpace.c_str());
+    }
+    {
+        Effect ctx;
+        PropSet inArgs;
+        pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextWriter);
+        if (!ok(write->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
+            check(false, "WritePNG describeInContext");
+
+            return;
+        }
+        setOverrideString(&ctx, "ocioConfigFile", natronNames);
+        setOverrideInt(&ctx, "bitDepth", 0); // 8 bits
+        Effect inst;
+        inst.delegate = &ctx;
+        setInstanceProps(inst, kW, kH, 1, kOfxImageEffectContextWriter);
+        if (!ok(write->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+            check(false, "WritePNG createInstance");
+
+            return;
+        }
+        // the user sets the output file: onOutputFileChanged()
+        setOverrideString(&ctx, kOfxImageEffectFileParamName, dir + "/usual-8.png");
+        const OfxStatus st = instanceChanged(write, inst, kOfxImageEffectFileParamName);
+        const std::string outputSpace = paramString(&ctx.params.at("ocioOutputSpace"));
+        check(ok(st) && (outputSpace == "sRGB D65"), "WritePNG: an 8-bit output file gets sRGB D65 (got %s)", outputSpace.c_str());
+        write->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    }
+}
+
 // An image offset (oFFs): the RoD is (x, y, x + kW, y + kH) if x + kW and y + kH are less than INT_MAX
 // (kOfxFlagInfiniteMax, an infinite edge); else the RoD and the render fail with a persistent error message (#297)
 void
@@ -917,6 +1012,14 @@ main(int argc,
     testOffset(read, dir + "/offset-overflow-x.png", one, INT_MAX - kW + 1, 0);
     testOffset(read, dir + "/offset-overflow-y.png", one, 0, INT_MAX);
     testTextLabels(read, dir + "/text.png", one);
+    {
+        const char* const natronNames = std::getenv("IO_TEST_NATRON_NAMES_OCIO");
+        if (natronNames && *natronNames) {
+            testUsualColorspaces(read, write, dir, natronNames);
+        } else {
+            check(false, "$IO_TEST_NATRON_NAMES_OCIO is set (tests/ocio_default/natron_names.ocio, see tests/CMakeLists.txt)");
+        }
+    }
 #if defined(PNG_CORRUPT_TEST_ASAN) || defined(_WIN32)
     // (MS Windows doesn't overcommit: malloc() of 8 TB returns NULL)
     testHugeImage(read, dir + "/huge.png");

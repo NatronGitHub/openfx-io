@@ -1337,91 +1337,23 @@ ReadPNGPlugin::guessParamsFromFilename(const string& filename,
             } else if (_ocio->hasColorspace("vd16")) {
                 // vd16 in spi-anim and spi-vfx
                 *colorspace = "vd16";
-            } else if (_ocio->hasColorspace("sRGB")) {
-                // nuke-default and blender
-                *colorspace = "sRGB";
-            } else if (_ocio->hasColorspace("sRGB D65")) {
-                // blender-cycles
-                *colorspace = "sRGB D65";
-            } else if (_ocio->hasColorspace("sRGB (D60 sim.)")) {
-                // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
-                *colorspace = "sRGB (D60 sim.)";
-            } else if (_ocio->hasColorspace("out_srgbd60sim")) {
-                // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
-                *colorspace = "out_srgbd60sim";
-            } else if (_ocio->hasColorspace("rrt_Gamma2.2")) {
-                // rrt_Gamma2.2 in aces 0.7.1
-                *colorspace = "rrt_Gamma2.2";
-            } else if (_ocio->hasColorspace("rrt_srgb")) {
-                // rrt_srgb in aces 0.1.1
-                *colorspace = "rrt_srgb";
-            } else if (_ocio->hasColorspace("srgb8")) {
-                // srgb8 in spi-vfx
-                *colorspace = "srgb8";
-            } else if (_ocio->hasColorspace("vd16")) {
-                // vd16 in spi-anim
-                *colorspace = "vd16";
+            } else {
+                // (the colorspace of the config for the usual name sRGB, if it has one)
+                const string srgb = _ocio->colorspaceNameInConfig("sRGB");
+                if (_ocio->hasColorspace(srgb.c_str())) {
+                    *colorspace = srgb;
+                }
             }
         }
         break;
     case ePNGColorSpacesRGB:
-        if (_ocio->hasColorspace("sRGB")) {
-            // nuke-default and blender
-            *colorspace = "sRGB";
-        } else if (_ocio->hasColorspace("sRGB D65")) {
-            // blender-cycles
-            *colorspace = "sRGB D65";
-        } else if (_ocio->hasColorspace("sRGB (D60 sim.)")) {
-            // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
-            *colorspace = "sRGB (D60 sim.)";
-        } else if (_ocio->hasColorspace("out_srgbd60sim")) {
-            // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
-            *colorspace = "out_srgbd60sim";
-        } else if (_ocio->hasColorspace("rrt_Gamma2.2")) {
-            // rrt_Gamma2.2 in aces 0.7.1
-            *colorspace = "rrt_Gamma2.2";
-        } else if (_ocio->hasColorspace("rrt_srgb")) {
-            // rrt_srgb in aces 0.1.1
-            *colorspace = "rrt_srgb";
-        } else if (_ocio->hasColorspace("srgb8")) {
-            // srgb8 in spi-vfx
-            *colorspace = "srgb8";
-        } else if (_ocio->hasColorspace("Gamma2.2")) {
-            // nuke-default
-            *colorspace = "Gamma2.2";
-        } else if (_ocio->hasColorspace("srgb8")) {
-            // srgb8 in spi-vfx
-            *colorspace = "srgb8";
-        } else if (_ocio->hasColorspace("vd16")) {
-            // vd16 in spi-anim
-            *colorspace = "vd16";
-        }
-
-        break;
-    case ePNGColorSpaceRec709:
-        if (_ocio->hasColorspace("Rec709")) {
-            // nuke-default
-            *colorspace = "Rec709";
-        } else if (_ocio->hasColorspace("nuke_rec709")) {
-            // blender
-            *colorspace = "nuke_rec709";
-        } else if (_ocio->hasColorspace("Rec.709 - Full")) {
-            // out_rec709full or "Rec.709 - Full" in aces 1.0.0
-            *colorspace = "Rec.709 - Full";
-        } else if (_ocio->hasColorspace("out_rec709full")) {
-            // out_rec709full or "Rec.709 - Full" in aces 1.0.0
-            *colorspace = "out_rec709full";
-        } else if (_ocio->hasColorspace("rrt_rec709_full_100nits")) {
-            // rrt_rec709_full_100nits in aces 0.7.1
-            *colorspace = "rrt_rec709_full_100nits";
-        } else if (_ocio->hasColorspace("rrt_rec709")) {
-            // rrt_rec709 in aces 0.1.1
-            *colorspace = "rrt_rec709";
-        } else if (_ocio->hasColorspace("hd10")) {
-            // hd10 in spi-anim and spi-vfx
-            *colorspace = "hd10";
+    case ePNGColorSpaceRec709: {
+        const string usual = _ocio->colorspaceNameInConfig((pngColorspace == ePNGColorSpacesRGB) ? "sRGB" : "Rec709");
+        if (_ocio->hasColorspace(usual.c_str())) {
+            *colorspace = usual;
         }
         break;
+    }
     case ePNGColorSpaceLinear:
         *colorspace = OCIO::ROLE_SCENE_LINEAR;
         break;

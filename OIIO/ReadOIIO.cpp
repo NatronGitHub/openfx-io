@@ -31,7 +31,6 @@
 #include <cstdint>
 #include <cstring> // memset
 #include <fstream>
-#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <memory> // std::unique_ptr
@@ -1206,76 +1205,17 @@ unconvertedColorspaceWarning(const string& fileColorspace,
 }
 
 #ifdef OFX_IO_USING_OCIO
-// The first of the colorspace names that the OCIO config has, or an empty string
-static string
-firstColorspace(const GenericOCIO& ocio,
-                std::initializer_list<const char*> names)
-{
-    for (const char* name : names) {
-        if (ocio.hasColorspace(name)) {
-            return name;
-        }
-    }
-
-    return string();
-}
-
 // The colorspace of the OCIO config for name (sRGB, Linear, Rec709, KodakLog, AdobeRGB: the colorspace names of
-// OpenImageIO 2 that guessColorspace() uses; it resolves GammaCorrected before), from the names and roles of the usual
-// configs, else name itself if the config has it, else an empty string (never a colorspace that the config lacks)
+// OpenImageIO 2 that guessColorspace() uses; it resolves GammaCorrected before): GenericOCIO::colorspaceNameInConfig(),
+// the usual names of the usual configs, or an empty string if the config has none (never a colorspace that the config
+// lacks)
 static string
 configColorspace(const GenericOCIO& ocio,
                  const char* name)
 {
-    if (!strcmp(name, "sRGB")) {
-        return firstColorspace(ocio, {
-                                         "sRGB", // nuke-default, blender, natron
-                                         "sRGB D65", // blender-cycles
-                                         "sRGB (D60 sim.)", // aces 1.0.0
-                                         "out_srgbd60sim", // aces 1.0.0
-                                         "rrt_Gamma2.2", // aces 0.7.1
-                                         "rrt_srgb", // aces 0.1.1
-                                         "srgb8", // spi-vfx
-                                         "Gamma2.2", // nuke-default
-                                         "vd16", // spi-anim
-                                     });
-    }
-    if (!strcmp(name, "Rec709")) {
-        return firstColorspace(ocio, {
-                                         "Rec709", // nuke-default
-                                         "nuke_rec709", // blender
-                                         "Rec 709 Curve", // natron
-                                         "Rec.709 - Full", // aces 1.0.0
-                                         "out_rec709full", // aces 1.0.0
-                                         "rrt_rec709_full_100nits", // aces 0.7.1
-                                         "rrt_rec709", // aces 0.1.1
-                                         "hd10", // spi-anim and spi-vfx
-                                     });
-    }
-    if (!strcmp(name, "KodakLog")) {
-        const string log = firstColorspace(ocio, {
-                                                     "Cineon", // nuke-default
-                                                     "Cineon Log Curve", // natron
-                                                     "REDlogFilm", // aces 1.0.0
-                                                     "cineon", // aces 0.7.1
-                                                     "adx10", // aces 0.1.1
-                                                     "lg10", // spi-vfx
-                                                     "lm10", // spi-anim
-                                                 });
+    const string colorspace = ocio.colorspaceNameInConfig(name);
 
-        if (!log.empty()) {
-            return log;
-        }
-
-        return ocio.hasColorspace(OCIO::ROLE_COMPOSITING_LOG) ? string(OCIO::ROLE_COMPOSITING_LOG) : string();
-    }
-    if (!strcmp(name, "Linear")) {
-        // (lnf in spi-vfx; hasColorspace() resolves roles)
-        return ocio.hasColorspace(OCIO::ROLE_SCENE_LINEAR) ? string(OCIO::ROLE_SCENE_LINEAR) : string();
-    }
-
-    // e.g. AdobeRGB (natron)
-    return ocio.hasColorspace(name) ? string(name) : string();
+    return ocio.hasColorspace(colorspace.c_str()) ? colorspace : string();
 }
 #endif // OFX_IO_USING_OCIO
 

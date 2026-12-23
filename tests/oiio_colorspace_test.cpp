@@ -39,7 +39,9 @@
  * aliases (Color Interop IDs only), the built-in studio config for OCIO 2.1 (neither: IdentifyBuiltinColorSpace()),
  * the ACES 1.2 config of OpenColorIO-Configs (an OCIO 1 config, also IdentifyBuiltinColorSpace(); a SKIP line unless
  * $IO_TEST_ACES_1_2_OCIO is its config.ocio), $OCIO, tests/test.ocio (none: the warning; its rec709 for the TIFF
- * file, without a warning), and a copy of it without its rec709 colorspace (for the PPM and TIFF files: the warning).
+ * file, without a warning), a copy of it without its rec709 colorspace (for the PPM and TIFF files: the warning), and
+ * tests/ocio_default/natron_names.ocio ($IO_TEST_NATRON_NAMES_OCIO), with the names of Natron 2.6's natron config, which
+ * ReadOIIO finds through GenericOCIO's usual names (AdobeRGB D65 Compatible Space for an AdobeRGB file).
  * The pixels are checked against the conversion that OCIO computes from the expected Input Colorspace to the Output
  * Colorspace of the instance; in tests/test.ocio and its copy, whose colorspaces are all the identity, that checks only
  * the render, and the Input Colorspace check is the assertion.
@@ -571,6 +573,24 @@ main(int argc,
     };
     for (const Case& c : cases) {
         testCase(p, dir, c, Format::EXR);
+    }
+    // the names of Natron 2.6's natron config ($IO_TEST_NATRON_NAMES_OCIO, tests/ocio_default/natron_names.ocio, which
+    // has no Color Interop IDs or interchange roles), through GenericOCIO::colorspaceNameInConfig(): an AdobeRGB file is
+    // AdobeRGB D65 Compatible Space, without a warning (before: the guess from the bit depth, with the warning), an
+    // sRGB one sRGB D65
+    {
+        const char* const natronNames = std::getenv("IO_TEST_NATRON_NAMES_OCIO");
+        if (natronNames && *natronNames) {
+            const Case natronCases[] = {
+                { natronNames, "g22_adobergb_scene", "AdobeRGB D65 Compatible Space", false },
+                { natronNames, "srgb_rec709_scene", "sRGB D65", false },
+            };
+            for (const Case& c : natronCases) {
+                testCase(p, dir, c, Format::EXR);
+            }
+        } else {
+            check(false, "$IO_TEST_NATRON_NAMES_OCIO is set (tests/ocio_default/natron_names.ocio, see tests/CMakeLists.txt)");
+        }
     }
     int skipped = 0;
     // 8-bit files whose colorspace the config lacks: the guess from the bit depth, sRGB (not the default Input
