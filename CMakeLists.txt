@@ -492,10 +492,10 @@ set(_io_groups "PFM")
 # (with its submodules) nor a bundled library's package, as "<name><TAB><sha256><TAB><url>" lines, the -f file of
 # Natron's tools/license/source-archive.sh collect, which lists the corresponding source of a bundle
 # (https://github.com/NatronGitHub/Natron/issues/2664). Today only pocketfft (SeGrain, below), which SupportExt
-# downloads at configure time; "#" lines are comments.
+# downloads at configure time; "#" lines are comments. Its lines are collected in _io_upstream_sources, and the file is
+# written once, after the plug-in groups (below).
 set(IO_UPSTREAM_SOURCES "${PROJECT_BINARY_DIR}/upstream-sources.txt")
-file(WRITE "${IO_UPSTREAM_SOURCES}"
-     "# upstream sources compiled into IO.ofx, for Natron's tools/license/source-archive.sh collect -f\n")
+set(_io_upstream_sources "# upstream sources compiled into IO.ofx, for Natron's tools/license/source-archive.sh collect -f\n")
 set(_io_missing "")
 set(_io_missing_options "")
 set(_io_disabled "")
@@ -622,7 +622,7 @@ if(OFX_IO_WITH_SEEXPR AND TARGET SeExpr::SeExpr)
   if(NOT _io_uses_pocketfft OR NOT _io_pocketfft_source)
     message(FATAL_ERROR "SupportExt's GRAINFIT component gave IO no pocketfft, or no SUPPORTEXT_POCKETFFT_SOURCE line")
   endif()
-  file(APPEND "${IO_UPSTREAM_SOURCES}" "${_io_pocketfft_source}\n")
+  string(APPEND _io_upstream_sources "${_io_pocketfft_source}\n")
   # (kept by the removal of stale resources below)
   list(APPEND _io_resource_names Licenses)
   target_link_libraries(IO PRIVATE SeExpr::SeExpr)
@@ -697,6 +697,11 @@ foreach(_f IN LISTS _io_existing)
     file(REMOVE_RECURSE "${_f}")
   endif()
 endforeach()
+
+# upstream-sources.txt, with LF line ends on every system: on Windows (MSYS2), file(WRITE) and file(APPEND) wrote CRLF,
+# and collect -f rejects the line of a source that ends with a CR. file(CONFIGURE) would also replace an @NAME@ and
+# rewrite a "#cmakedefine" line, which none of its lines has (a name, a SHA-256, a URL, or a "#" comment).
+file(CONFIGURE OUTPUT "${IO_UPSTREAM_SOURCES}" CONTENT "${_io_upstream_sources}" @ONLY NEWLINE_STYLE UNIX)
 
 ofx_deploy_bundle(IO)
 

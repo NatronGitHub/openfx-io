@@ -7,7 +7,8 @@
 # SOURCES: the build tree's upstream-sources.txt, the corresponding sources of that code (the -f file of Natron's
 # tools/license/source-archive.sh collect): each line, other than "#" comments, must be
 # "<name><TAB><sha256><TAB><url>", a subset of what collect -f accepts (its extra_files(): one URL, no size column),
-# and for each prefix of SOURCE_NAMES (a ;-separated list) exactly one line's name must start with it.
+# and for each prefix of SOURCE_NAMES (a ;-separated list) exactly one line's name must start with it. The file must
+# have LF line ends: collect -f rejects a line that ends with a CR, which file(STRINGS) drops.
 #
 #   cmake -DBUNDLE=<.../IO.ofx.bundle> [-DINSTALLED=<.../IO.ofx.bundle>] -DNOTICES=<path>[;<path>...]
 #         [-DSOURCES=<upstream-sources.txt> -DSOURCE_NAMES=<prefix>[;<prefix>...]] -P check_licences.cmake
@@ -47,6 +48,12 @@ if(SOURCES)
   if(NOT EXISTS "${SOURCES}")
     string(APPEND _errors "\n  missing: ${SOURCES}")
   else()
+    # (in hexadecimal: file(READ) drops the CRs too; a CR is a 0d byte at an even position)
+    file(READ "${SOURCES}" _hex HEX)
+    string(REGEX MATCH "^(..)*0d" _cr "${_hex}")
+    if(_cr)
+      string(APPEND _errors "\n  ${SOURCES}: has a CR (CRLF line ends), which collect -f rejects")
+    endif()
     file(STRINGS "${SOURCES}" _lines)
     set(_names "")
     foreach(_l IN LISTS _lines)

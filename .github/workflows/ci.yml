@@ -1108,6 +1108,10 @@ jobs:
           grep -q -- '-march=x86-64-v2' build/build.ninja || { echo "::error::no -march=x86-64-v2 in build/build.ninja"; exit 1; }
           cmake --build build -j"$(nproc)"
           ccache -s
+          # the corresponding sources of the bundle, for Natron's source-archive.sh collect -f, which rejects CRLF
+          # line ends (CMakeLists.txt writes the file with LF ones). io-licences checks it too, but this fails right
+          # after the build, with a clearer error than a ctest failure.
+          if grep -qU $'\r' build/upstream-sources.txt; then echo "::error::build/upstream-sources.txt has CRLF line endings"; exit 1; fi
           # installs Bundle/IO.ofx.bundle
           cmake --install build
       - name: Build (debug, C++20, CMake)
