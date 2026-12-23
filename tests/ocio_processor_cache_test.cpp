@@ -42,12 +42,19 @@
  *
  * The test writes its OCIO configs and CDL files in <dir> and sets $OCIO to the first config.
  * The plug-ins are linked directly and driven through the OFX actions by the in-process host of ofx_test_host.h.
- * Usage: ocio_processor_cache_test [--no-purge-during-renders] <dir>
+ * Usage: ocio_processor_cache_test [--no-purge-during-renders] [--no-config-change-during-renders] <dir>
  * --no-purge-during-renders: without the purges while 3 threads render (part 4), whose only ThreadSanitizer reports
- * with uninstrumented OpenColorIO libraries are false positives in OCIO's file cache
- * (test-ocio-processor-cache-renders-tsan, which CI's linux-sanitizers runs on every pull request; the concurrent
- * renders of the other parts, e.g. the GetEnvVariable() race of OpenColorIO < 2.6 that OCIOOptimizedProcessorLock
- * fixes, are still checked. The weekly linux-tsan job runs the whole test against a TSan-built OpenColorIO, #471).
+ * with uninstrumented OpenColorIO libraries are false positives in OCIO's file cache;
+ * --no-config-change-during-renders: without the changes of the OCIO config file param while 3 threads render (part
+ * 1), whose only ThreadSanitizer reports with uninstrumented OpenColorIO libraries are false positives too: the last
+ * reference to the old config, dropped by the plug-in's cache, destroys the config's own processor cache inside
+ * OpenColorIO, whose atomic reference count decrement TSan doesn't see, so the free of a processor's control block
+ * looks unordered with a render's earlier release of its reference.
+ * With both (test-ocio-processor-cache-renders-tsan, which CI's linux-sanitizers runs on every pull request), the
+ * concurrent renders of part 1 with a param that changes the processor, e.g. the GetEnvVariable() race of
+ * OpenColorIO < 2.6 that OCIOOptimizedProcessorLock fixes, are still checked. The weekly linux-tsan job runs the whole
+ * test against a TSan-built OpenColorIO (#471); it also runs locally on macOS, where TSan ignores uninstrumented
+ * libraries.
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
@@ -356,15 +363,21 @@ testPurgeDuringRenders(const std::string& what,
 // The OCIO config file param of in (what) is set to the other config (kToggles times) by the main thread while
 // kThreads - 1 threads render, with a factor of fA with configA (a.ocio, the first one) and fB with configB: no data race (the config is swapped
 // in under a lock, and each render uses one config), every row is one of the two, and the last config is used once the
-// toggles are done.
+// toggles are done. Unless changeConfig is false (--no-config-change-during-renders): then it only says so.
 void
-testConfigChangeDuringRenders(const std::string& what,
+testConfigChangeDuringRenders(bool changeConfig,
+                              const std::string& what,
                               Instance& in,
                               const std::string& configA,
                               const std::string& configB,
                               double fA,
                               double fB)
 {
+    if (!changeConfig) {
+        std::printf("  (%s: no config change during renders: --no-config-change-during-renders)\n", what.c_str());
+
+        return;
+    }
     const int kToggles = 40;
     std::atomic<bool> stop { false };
     std::atomic<int> bad { 0 };
@@ -538,13 +551,20 @@ main(int argc,
 {
     std::setvbuf(stdout, nullptr, _IOLBF, 0); // (line-buffered: a crash keeps the lines before it, under ctest or a pipe)
     bool purgeDuringRenders = true;
+    bool configChangeDuringRenders = true;
     int arg = 1;
-    if (arg < argc && std::string(argv[arg]) == "--no-purge-during-renders") {
-        purgeDuringRenders = false;
-        ++arg;
+    for (; arg < argc; ++arg) {
+        const std::string option = argv[arg];
+        if (option == "--no-purge-during-renders") {
+            purgeDuringRenders = false;
+        } else if (option == "--no-config-change-during-renders") {
+            configChangeDuringRenders = false;
+        } else {
+            break;
+        }
     }
     if (arg + 1 != argc) {
-        std::printf("usage: %s [--no-purge-during-renders] <dir>\n", argv[0]);
+        std::printf("usage: %s [--no-purge-during-renders] [--no-config-change-during-renders] <dir>\n", argv[0]);
 
         return 2;
     }
@@ -641,7 +661,7 @@ main(int argc,
             param(in.ctx, "operation").numberAtTime = [](double) { return 0.; }; // log2lin
             check(in.create(), "OCIOLogConvert: create instance");
             // (log2lin: x2 of a.ocio, 2, or of b.ocio, 3)
-            testConfigChangeDuringRenders("OCIOLogConvert", in, configA, configB, 2., 3.);
+            testConfigChangeDuringRenders(configChangeDuringRenders, "OCIOLogConvert", in, configA, configB, 2., 3.);
         }
     }
     {
@@ -651,7 +671,7 @@ main(int argc,
             setString(in.ctx, "ocioOutputSpace", "x1");
             check(in.create(), "OCIOColorSpace: create instance");
             // (x2 to x1: 2 with a.ocio, 3 with b.ocio)
-            testConfigChangeDuringRenders("OCIOColorSpace", in, configA, configB, 2., 3.);
+            testConfigChangeDuringRenders(configChangeDuringRenders, "OCIOColorSpace", in, configA, configB, 2., 3.);
         }
     }
     {
@@ -662,7 +682,7 @@ main(int argc,
             setString(in.ctx, "ocioInputSpace", "x2");
             check(in.create(), "OCIODisplay: create instance");
             // (x2 to the view Raw, x1: 2 with a.ocio, 3 with b.ocio)
-            testConfigChangeDuringRenders("OCIODisplay", in, configA, configB, 2., 3.);
+            testConfigChangeDuringRenders(configChangeDuringRenders, "OCIODisplay", in, configA, configB, 2., 3.);
         }
     }
     {
@@ -671,7 +691,7 @@ main(int argc,
             setString(in.ctx, "namedTransform", "nt_x2");
             check(in.create(), "OCIONamedTransform: create instance");
             // (nt_x2: 2 with a.ocio, 3 with b.ocio)
-            testConfigChangeDuringRenders("OCIONamedTransform", in, configA, configB, 2., 3.);
+            testConfigChangeDuringRenders(configChangeDuringRenders, "OCIONamedTransform", in, configA, configB, 2., 3.);
         }
     }
     std::printf("==== OCIOProcessorCache: hits, misses, a failed build ====\n");

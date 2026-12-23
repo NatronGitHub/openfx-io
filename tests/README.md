@@ -44,16 +44,18 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
   `test-readffmpeg-views-concurrent-tsan`, `test-writeffmpeg-codec-edit-during-begin-tsan`, `test-oiio-threads-tsan`,
   `test-oiio-layer-menu-tsan`, `test-ocio-processor-cache-renders-tsan` and `test-reader-hooks-tsan-debug`. It
   excludes (`ctest -E`) `test-ocio-processor-cache-tsan`, `test-exr-tsan`, `test-exr-multiplanar-tsan` and
-  `test-exr-tsan-debug`: TSan reports races that OpenColorIO's file cache (the purges during renders) and OpenEXR
-  order with synchronisation it can't see. CI's `linux-tsan` job (weekly and manual runs only) runs all the
-  ThreadSanitizer tests (`-R '[-]tsan([-]|$)'`) against OpenEXR, OpenColorIO and OpenImageIO built with TSan
-  ([#471](https://github.com/NatronGitHub/openfx-io/issues/471)), at the versions of Ubuntu 26.04's packages
-  (OpenColorIO 2.5.1 keeps the GetEnvVariable() race of OpenColorIO < 2.6 that `test-ocio-processor-cache-tsan`
-  checks): [`.github/workflows/tsan_libs_build.sh`](../.github/workflows/tsan_libs_build.sh) builds them, and CI
-  caches them. `test-ocio-processor-cache-renders-tsan` is `ocio_processor_cache_test_tsan --no-purge-during-renders`:
-  the same tests without the purges while 3 threads render, so that the concurrent renders are checked on every pull
-  request. On macOS, TSan ignores uninstrumented libraries (`ignore_noninstrumented_modules=1` by default on Darwin),
-  so all the TSan tests run with MacPorts' libraries.
+  `test-exr-tsan-debug`: TSan reports races that OpenColorIO's file cache (the purges during renders), its config's
+  processor cache (the config changes during renders) and OpenEXR order with synchronisation it can't see. CI's
+  `linux-tsan` job (weekly and manual runs only) runs all the ThreadSanitizer tests (`-R '[-]tsan([-]|$)'`) against
+  OpenEXR, OpenColorIO and OpenImageIO built with TSan ([#471](https://github.com/NatronGitHub/openfx-io/issues/471)),
+  at the versions of Ubuntu 26.04's packages (OpenColorIO 2.5.1 keeps the GetEnvVariable() race of OpenColorIO < 2.6
+  that `test-ocio-processor-cache-tsan` checks):
+  [`.github/workflows/tsan_libs_build.sh`](../.github/workflows/tsan_libs_build.sh) builds them, and CI caches them.
+  `test-ocio-processor-cache-renders-tsan` is `ocio_processor_cache_test_tsan --no-purge-during-renders
+  --no-config-change-during-renders`: the same tests without the purges and the config changes while 3 threads render,
+  so that the concurrent renders are checked on every pull request; the purges and config changes during renders run
+  only in `linux-tsan` and locally on macOS. On macOS, TSan ignores uninstrumented libraries
+  (`ignore_noninstrumented_modules=1` by default on Darwin), so all the TSan tests run with MacPorts' libraries.
 * `IO_TESTS_ACES_1_2_CONFIG` (empty): the `config.ocio` of [OpenColorIO-Configs](https://github.com/colour-science/OpenColorIO-Configs)' `aces_1.2`, with its `luts` (the `.spi1d` files are enough), for the ACES 1.2 part of `test-oiio-colorspace`; empty: the config of `IO_TESTS_ACES_1_2_DOWNLOAD`, else that part is skipped, with a `SKIP:` line;
 * `IO_TESTS_ACES_1_2_DOWNLOAD` (`OFF`; CI's `linux`, `macos` and `windows` jobs: `ON` in the weekly and manual runs
   only, as every opt-in test that needs a download): without `IO_TESTS_ACES_1_2_CONFIG`, configuring downloads
@@ -1327,8 +1329,8 @@ It writes its own OCIO configs and CDL files in its directory, and sets `$OCIO` 
   `test-ocio-processor-cache-tsan` reports these data races: it is the same test, built with
   [ThreadSanitizer](https://clang.llvm.org/docs/ThreadSanitizer.html) (ctest `test-ocio-processor-cache-tsan`, with
   `IO_TESTS_SANITIZERS`; CI's weekly `linux-tsan` job runs it against a TSan-built OpenColorIO, and
-  `linux-sanitizers` runs `test-ocio-processor-cache-renders-tsan`, without the purges during renders, on every pull
-  request).
+  `linux-sanitizers` runs `test-ocio-processor-cache-renders-tsan`, without the purges and the config changes during
+  renders, on every pull request).
 - A changed context or config: OCIODisplay and OCIOLookTransform render the colorspace `ctx`, a CDL file whose name
   has the context variable `S`; setting `S` with the context params, or OCIODisplay's OCIO config file param, must
   change the output. Before the fix, OCIODisplay kept its old processor, and OCIOLookTransform ignored the context

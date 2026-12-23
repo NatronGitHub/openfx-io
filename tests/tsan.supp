@@ -19,8 +19,10 @@
 # edges of the library's mutexes: data of ours that relied on them would show as a race (none so far), and a mutex
 # that the library locks and code that TSan sees unlocks (or the reverse) is reported as "unlock of an unlocked mutex".
 # What it hides: a race of which one side is such an interceptor call, e.g. the library freeing memory that our code
-# still reads, or our code freeing memory that the library still uses. The libraries have no symbols in these
-# reports, so no entry can name a function.
+# still reads, or our code freeing memory that the library still uses. These reports name at most an exported
+# library function (e.g. OpenColorIO_v2_5::Config::~Config, below), never the internal code that synchronises; and a
+# race: entry on such a function would also hide a real race of ours of which it is one side (on a destroyed config,
+# for ~Config), so none is used either.
 
 # OpenImageIO's thread pool: a task (a heap-allocated std::function) is allocated by one worker and deleted by another
 # (both stacks: operator new / operator delete called from libOpenImageIO_Util.so.2.5, no other frame). The queue that
@@ -33,9 +35,13 @@ called_from_lib:libOpenImageIO_Util.so
 # false positives with Ubuntu's uninstrumented libraries, but called_from_lib:libOpenEXR- and
 # called_from_lib:libOpenColorIO.so hid those libraries' own mutex interceptors while the same mutexes were unlocked
 # from code that TSan sees (inline header code in our programs, or OpenImageIO), which TSan then reports as "unlock of
-# an unlocked mutex". So the TSan tests that go through them (test-ocio-processor-cache-tsan, whose purges during
-# renders give those reports; test-exr-tsan, test-exr-multiplanar-tsan, test-exr-tsan-debug) don't pass with Ubuntu's
-# libraries: CI's linux-sanitizers job excludes them (ctest -E in .github/workflows/ci.yml). CI's linux-tsan job
-# (weekly and manual runs) runs all the TSan tests against OpenEXR, OpenColorIO and OpenImageIO built with TSan (#471,
-# .github/workflows/tsan_libs_build.sh), with tests/tsan-libs.supp instead of this file. They also run on
-# macOS, where TSan ignores uninstrumented libraries.
+# an unlocked mutex". So the TSan tests that go through them don't pass with Ubuntu's libraries:
+# test-ocio-processor-cache-tsan, whose purges during renders give those reports, and so do its config changes during
+# renders, where the last reference to the old config frees processors of OCIO's own processor cache with a reference
+# count decrement that TSan doesn't see (Config::~Config, a flake of CI run 51293960303); test-exr-tsan,
+# test-exr-multiplanar-tsan, test-exr-tsan-debug. CI's linux-sanitizers job excludes them (ctest -E in
+# .github/workflows/ci.yml), and runs test-ocio-processor-cache-renders-tsan, without the purges and the config
+# changes during renders, instead. CI's linux-tsan job (weekly and manual runs) runs all the TSan tests against
+# OpenEXR, OpenColorIO and OpenImageIO built with TSan (#471, .github/workflows/tsan_libs_build.sh), with
+# tests/tsan-libs.supp instead of this file. They also run locally on macOS, where TSan ignores uninstrumented
+# libraries.

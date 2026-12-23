@@ -684,12 +684,13 @@ if(TARGET io_tests_ofx)
     io_test(test-ocio-processor-cache-tsan DIR "${B}/.ocio_processor_cache_tsan"
             ENV "${_io_tsan_env}"
             COMMAND $<TARGET_FILE:ocio_processor_cache_test_tsan> "${B}/.ocio_processor_cache_tsan")
-    # test-ocio-processor-cache-renders-tsan: the same without the purges during renders, whose only reports with
-    # uninstrumented OpenColorIO libraries are false positives (CI's linux-sanitizers runs this one on every pull
-    # request; the weekly linux-tsan runs both, against a TSan-built OpenColorIO: #471)
+    # test-ocio-processor-cache-renders-tsan: the same without the purges and the config changes during renders, whose
+    # only reports with uninstrumented OpenColorIO libraries are false positives (CI's linux-sanitizers runs this one on
+    # every pull request; the purges and config changes during renders run only in the weekly linux-tsan, which runs
+    # both tests against a TSan-built OpenColorIO, #471, and locally on macOS)
     io_test(test-ocio-processor-cache-renders-tsan DIR "${B}/.ocio_processor_cache_renders_tsan"
             ENV "${_io_tsan_env}"
-            COMMAND $<TARGET_FILE:ocio_processor_cache_test_tsan> --no-purge-during-renders
+            COMMAND $<TARGET_FILE:ocio_processor_cache_test_tsan> --no-purge-during-renders --no-config-change-during-renders
                     "${B}/.ocio_processor_cache_renders_tsan")
   endif()
 
