@@ -10,8 +10,8 @@ name: Continuous Integration
 # natron_testing jobs (#541): linux-natron (a rockylinux/rockylinux:9 container with Natron's Linux SDK, the one that
 # Natron's tools/sdk-pins.txt pins, read in natron-sdks and downloaded by sdk_release.sh:
 # openfx-io-build-rocky9-testing), linux-ubuntu24 (ubuntu-24.04 with
-# Ubuntu's libraries, and FFmpeg (with the patches of Natron's Linux SDK), OpenColorIO and OpenImageIO built from
-# source by ubuntu24_libs_build.sh, for hosts built on Ubuntu 24.04 such as Natron's Linux CI:
+# Ubuntu's libraries, and FFmpeg (with the patches of Natron's Linux SDK), OpenColorIO, libjxl and OpenImageIO built
+# from source by ubuntu24_libs_build.sh, for hosts built on Ubuntu 24.04 such as Natron's Linux CI:
 # openfx-io-build-ubuntu_24-testing), windows-natron (MSYS2 UCRT64 with Natron's package repository, installed by
 # install_natron_pacman_repo.sh: openfx-io-build-windows_ucrt64-testing)
 # and macos-natron (macOS 15 targeting macOS 14.0, arm64, and x86_64 on weekly, manual and tag runs, with the pinned
@@ -1687,10 +1687,10 @@ jobs:
     # GLib, libpng... already loaded when it loads IO.ofx. The rocky9 bundle doesn't load there: Natron's Linux SDK's
     # librsvg chain needs a newer fontconfig and its OpenImageIO a newer libpng than Ubuntu 24.04's, whose copies
     # the process uses (same sonames). So this bundle is built on ubuntu-24.04 against Ubuntu's libraries, which it
-    # carries (identical to the system's, so they can't clash), with FFmpeg, OpenColorIO and OpenImageIO, which
-    # Ubuntu 24.04 has too old, built from source in the SDK's versions (ubuntu24_libs_build.sh, cached; FFmpeg 9.1
-    # and OpenImageIO 3.2.3 with the SDK's patches, FFmpeg without librsvg and libtheora; see the script for how it
-    # differs from rocky9), and SeExpr 2.11. It is checked
+    # carries (identical to the system's, so they can't clash), with FFmpeg, OpenColorIO, libjxl and OpenImageIO,
+    # which Ubuntu 24.04 has too old, built from source in the SDK's versions (ubuntu24_libs_build.sh, cached; FFmpeg
+    # 9.1 and OpenImageIO 3.2.3 with the SDK's patches, FFmpeg without librsvg and libtheora, libjxl 0.13.0 with
+    # highway built into it; see the script for how it differs from rocky9), and SeExpr 2.11. It is checked
     # without LD_LIBRARY_PATH: loaded (verify_plugin_loads), also with
     # Ubuntu's cairo, fontconfig, GLib and libpng16 preloaded, as in Natron; its symbols resolved against Ubuntu's
     # libraries (check_host_symbols.py); every plug-in rendered (hostDemo); and loaded in a clean ubuntu:24.04
@@ -1705,15 +1705,16 @@ jobs:
       # OIIOText's default font (FreeMono, from fonts-freefont-ttf), as in the "linux" job
       OPENIMAGEIO_FONTS: /usr/share/fonts/truetype/freefont
       # The -dev packages that ubuntu24_libs_build.sh builds against (FFmpeg: nasm and the SDK's external libraries but
-      # librsvg, libtheora and the hardware encoders' headers; OpenColorIO: expat, yaml-cpp, Imath; OpenImageIO:
-      # OpenEXR, libtiff (and libdeflate and zstd, which OpenImageIO's TIFF plug-in links too), libjpeg-turbo, libpng,
-      # libwebp, OpenJPEG, giflib, FreeType, LibRaw): their versions are in the libraries' cache key
+      # librsvg, libtheora and the hardware encoders' headers; OpenColorIO: expat, yaml-cpp, Imath; libjxl: brotli,
+      # Little CMS; OpenImageIO: OpenEXR, libtiff (and libdeflate and zstd, which OpenImageIO's TIFF plug-in links
+      # too), libjpeg-turbo, libpng, libwebp, OpenJPEG, giflib, FreeType, LibRaw): their versions are in the
+      # libraries' cache key
       UBUNTU24_LIBS_DEPS: >-
         nasm zlib1g-dev libbz2-dev libvpl-dev libmp3lame-dev libvorbis-dev libopus-dev libopenh264-dev libopenjp2-7-dev
         libsnappy-dev libmodplug-dev libvpx-dev libsoxr-dev libspeex-dev liblzma-dev libaom-dev libdav1d-dev
         liblcms2-dev libwebp-dev libx264-dev libx265-dev libxvidcore-dev libexpat1-dev libyaml-cpp-dev libimath-dev
         libopenexr-dev libtiff-dev libdeflate-dev libzstd-dev libjpeg-turbo8-dev libpng-dev libgif-dev libfreetype-dev
-        libraw-dev
+        libraw-dev libbrotli-dev
       # The libraries that Natron, built on Ubuntu 24.04, has loaded before the plug-ins (with their dependencies:
       # freetype, pixman, expat...): the load check preloads them
       HOST_PRELOAD: libcairo.so.2 libfontconfig.so.1 libglib-2.0.so.0 libpng16.so.16
@@ -1777,13 +1778,13 @@ jobs:
         # outside the source tree: INSTALL_RPATH_USE_LINK_PATH then puts them into the rpath of the build-tree and
         # installed IO.ofx (see CMakeLists.txt); the same path as the cache's below
         run: echo "UBUNTU24_LIBS=$RUNNER_TEMP/ubuntu24-libs" >> "$GITHUB_ENV"
-      - name: Cache FFmpeg, OpenColorIO and OpenImageIO
+      - name: Cache FFmpeg, OpenColorIO, libjxl and OpenImageIO
         id: cache-libs
         uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/ubuntu24-libs
           key: ubuntu24-libs-${{ hashFiles('.github/workflows/ubuntu24_libs_build.sh') }}-${{ env.NATRON_CI_COMMIT }}-${{ steps.libs-key.outputs.deps }}
-      - name: Build FFmpeg, OpenColorIO and OpenImageIO (ubuntu24_libs_build.sh)
+      - name: Build FFmpeg, OpenColorIO, libjxl and OpenImageIO (ubuntu24_libs_build.sh)
         if: steps.cache-libs.outputs.cache-hit != 'true'
         run: .github/workflows/ubuntu24_libs_build.sh "$UBUNTU24_LIBS" natron-ci
       - name: Cache SeExpr
@@ -1822,16 +1823,16 @@ jobs:
       - name: Generate testing bundle
         run: |
           cp -r Bundle TestingBundle
-          printf '%s\n' "Ubuntu 24.04 testing build (FFmpeg 9.1, OpenColorIO 2.6.0, OpenImageIO 3.2.3), not a release." \
+          printf '%s\n' "Ubuntu 24.04 testing build (FFmpeg 9.1, OpenColorIO 2.6.0, libjxl 0.13.0, OpenImageIO 3.2.3), not a release." \
             "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-            "For hosts built on Ubuntu 24.04's libraries (Natron's Linux CI). It carries FFmpeg, OpenColorIO, OpenImageIO," \
-            "SeExpr and Ubuntu's libraries, but no system libraries: glibc, libstdc++, libgcc_s, libgomp, libatomic," \
+            "For hosts built on Ubuntu 24.04's libraries (Natron's Linux CI). It carries FFmpeg, OpenColorIO, libjxl," \
+            "OpenImageIO, SeExpr and Ubuntu's libraries, but no system libraries: glibc, libstdc++, libgcc_s, libgomp, libatomic," \
             "libGL (GLVND), libdrm, libselinux, libudev and the desktop libraries (libX11, libxcb...) come from the" \
             "system, and those of Ubuntu 24.04 (glibc 2.39) or later are needed. Ubuntu packages:" \
             "$(.github/workflows/check_testing_bundle.sh --packages)" \
             "The licences of the bundled libraries are in IO.ofx.bundle/Contents/Resources/Licenses: the Debian" \
             "copyright file of each Ubuntu package, and the licences they refer to in common-licenses, and the licence" \
-            "files of FFmpeg, OpenColorIO, OpenImageIO and SeExpr (LIBRARIES.txt: the package of each library)." \
+            "files of FFmpeg, OpenColorIO, libjxl, OpenImageIO and SeExpr (LIBRARIES.txt: the package of each library)." \
             "Release builds target Rocky Linux 9." \
             "openfx-io is licensed under the GPL 2.0 or later. This bundle also carries libraries under licences" \
             "compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO: Apache 2.0; libheif: LGPL 3.0;" \
@@ -1841,8 +1842,9 @@ jobs:
           # Its libraries (from the prefixes of ubuntu24_libs_build.sh, SeExprBuild and Ubuntu) and their licences,
           # checked (see the script)
           bash .github/workflows/make_linux_testing_bundle.sh ${BINARY_PATH} "$UBUNTU24_LIBS/FFmpeg/lib" \
-            "$UBUNTU24_LIBS/OpenColorIO/lib" "$UBUNTU24_LIBS/OpenImageIO/lib" SeExprBuild/lib /usr/lib /usr/lib/x86_64-linux-gnu
-          for l in avformat avcodec avutil swscale OpenImageIO OpenColorIO SeExpr; do
+            "$UBUNTU24_LIBS/OpenColorIO/lib" "$UBUNTU24_LIBS/libjxl/lib" "$UBUNTU24_LIBS/OpenImageIO/lib" SeExprBuild/lib \
+            /usr/lib /usr/lib/x86_64-linux-gnu
+          for l in avformat avcodec avutil swscale OpenImageIO OpenColorIO jxl jxl_cms jxl_threads SeExpr; do
             ls ${BINARY_PATH}/lib${l}.so* > /dev/null || { echo "lib${l} is not in the bundle"; exit 1; }
           done
           ls ${BINARY_PATH}
@@ -1857,7 +1859,7 @@ jobs:
           unset LD_LIBRARY_PATH
           ldd ${BINARY_PATH}/IO.ofx | tee "$RUNNER_TEMP/ldd.txt"
           if grep 'not found' "$RUNNER_TEMP/ldd.txt"; then exit 1; fi
-          if grep -E 'lib(av|sw|OpenImageIO|OpenColorIO|SeExpr)' "$RUNNER_TEMP/ldd.txt" | grep -v -F 'IO.ofx.bundle/Contents/Linux-x86-64/'; then
+          if grep -E 'lib(av|sw|OpenImageIO|OpenColorIO|jxl|SeExpr)' "$RUNNER_TEMP/ldd.txt" | grep -v -F 'IO.ofx.bundle/Contents/Linux-x86-64/'; then
             echo "these libraries are not the bundle's"; exit 1
           fi
           # A library that the host may have loaded is only bundled as the system's own file, which can't clash with
@@ -1872,6 +1874,13 @@ jobs:
           done
           # Every undefined symbol of the bundle is defined, with the system's copies of its libraries
           python3 .github/workflows/check_host_symbols.py ${BINARY_PATH}
+          # The bundle's OpenImageIO reads and writes JPEG XL (oiiotool, with the bundle's libraries first): it has the
+          # jpegxl format, and a 64x64 checker written at quality 100 reads back the same
+          oiiotool() { LD_LIBRARY_PATH="$PWD/${BINARY_PATH}" "$UBUNTU24_LIBS/OpenImageIO/bin/oiiotool" "$@"; }
+          oiiotool --list-formats | tee "$RUNNER_TEMP/formats.txt"
+          grep -q '^ *jpegxl : ' "$RUNNER_TEMP/formats.txt" || { echo "::error::the bundle's OpenImageIO has no jpegxl plug-in"; exit 1; }
+          oiiotool --pattern checker 64x64 3 --compression jpegxl:100 -o "$RUNNER_TEMP/checker.jxl"
+          oiiotool "$RUNNER_TEMP/checker.jxl" --pattern checker 64x64 3 --diff
           hd=$(find build -type f -name hostDemo -perm -u+x | head -1)
           vp="$PWD/build/io_verify_plugin_loads"
           test -n "$hd" && test -x "$vp"
