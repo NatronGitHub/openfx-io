@@ -56,6 +56,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 #include <string>
 
 namespace OCIO = OCIO_NAMESPACE;
@@ -470,7 +471,13 @@ renderedRed(Instance& in)
 // OFX::IO::GenericOCIO::colorspaceNameInConfig(), the lookup of the usual names that the readers and writers use for their
 // defaults and the colorspaces of files, in natron_names.ocio, which has the names of Natron 2.6's natron config: the
 // usual names give those (before, colorSpaceName() had no "Rec 709 Curve", "Cineon Log Curve" or "AdobeRGB D65
-// Compatible Space"); a name that the config has, an alias included, stays, as does an unknown name
+// Compatible Space"); a colorspace is returned under the name that a menu edit and a new node's default save
+// (newColorspaceName()): its own name for an alias, or its role's name for a role's colorspace (Linear, an alias of
+// the scene_linear colorspace, is scene_linear; KodakLog, Cineon Log Curve, is compositing_log); an unknown name stays.
+// In a config where "sRGB" is an alias of "sRGB D65" (as in natron/config.ocio of OpenColorIO-Configs Natron-v2.6_r2,
+// whose sRGB D65 has the aliases sRGB and sRGBf; natron_names.ocio leaves them out, to check the pick), "sRGB" gives
+// "sRGB D65", the name that a new reader starts with: before, the alias stayed, so that picking a file changed the
+// saved name of the same colorspace.
 void
 testUsualNames(const std::string& path)
 {
@@ -490,9 +497,11 @@ testUsualNames(const std::string& path)
         { "srgb", "sRGB D65" },
         { "Rec709", "Rec 709 Curve" },
         { "rec709", "Rec 709 Curve" },
-        { "KodakLog", "Cineon Log Curve" },
+        { "KodakLog", "compositing_log" }, // (Cineon Log Curve, the colorspace of the compositing_log role)
+        { "Cineon Log Curve", "compositing_log" },
         { "AdobeRGB", "AdobeRGB D65 Compatible Space" },
-        { "Linear", "Linear" }, // (an alias)
+        { "Linear", "scene_linear" }, // (an alias of the scene_linear colorspace)
+        { "Linear sRGB / REC.709 D65", "scene_linear" }, // (the scene_linear colorspace)
         { "sRGB D65", "sRGB D65" },
         { "scene_linear", "scene_linear" }, // (a role)
         { "NoSuchSpace", "NoSuchSpace" },
@@ -503,6 +512,32 @@ testUsualNames(const std::string& path)
         check(got == c.expected, "natron_names.ocio: the usual name \"%s\" is \"%s\" (got \"%s\")", c.name, c.expected, got.c_str());
     }
     check(OFX::IO::GenericOCIO::colorspaceNameInConfig(OCIO::ConstConfigRcPtr(), "sRGB") == "sRGB", "without a config, the usual name sRGB stays");
+    // "sRGB" an alias of "sRGB D65"
+    {
+        std::istringstream text("ocio_profile_version: 2\n"
+                                "roles:\n"
+                                "  scene_linear: Linear\n"
+                                "  default: Linear\n"
+                                "colorspaces:\n"
+                                "  - !<ColorSpace>\n"
+                                "    name: Linear\n"
+                                "  - !<ColorSpace>\n"
+                                "    name: sRGB D65\n"
+                                "    aliases: [sRGB]\n"
+                                "    to_scene_reference: !<MatrixTransform> {matrix: [0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1]}\n");
+        OCIO::ConstConfigRcPtr aliased;
+        try {
+            aliased = OCIO::Config::CreateFromStream(text);
+        } catch (const OCIO::Exception& e) {
+            check(false, "the config with the alias sRGB: %s", e.what());
+        }
+        if (aliased) {
+            for (const char* name : { "sRGB", "srgb", "sRGB D65" }) {
+                const std::string got = OFX::IO::GenericOCIO::colorspaceNameInConfig(aliased, name);
+                check(got == "sRGB D65", "sRGB an alias of sRGB D65: \"%s\" is \"sRGB D65\", the name a menu edit saves (got \"%s\")", name, got.c_str());
+            }
+        }
+    }
     check(OFX::IO::GenericOCIO::colorspaceNameInConfig(config, nullptr).empty(), "a null name gives an empty string");
 }
 

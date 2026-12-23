@@ -10771,8 +10771,8 @@ int testWriteFFmpegFormatFromFilename(const std::string& outFile)
 // The colorspaces that WriteFFmpeg, WriteOIIO and ReadFFmpeg pick from the usual names (Rec709, sRGB, KodakLog,
 // GenericOCIO::colorspaceNameInConfig()) in $IO_TEST_NATRON_NAMES_OCIO (tests/ocio_default/natron_names.ocio, the
 // names of Natron 2.6's natron config), the node's OCIO config file: a video output file gets "Rec 709 Curve" (before,
-// the colorspace stayed), WriteOIIO's 8-bit file "sRGB D65", its 10-bit DPX file "Cineon Log Curve" and its 16-bit
-// TIFF file "Rec 709 Curve", and ReadFFmpeg reads a movie without colorspace metadata as "Rec 709 Curve" and one whose
+// the colorspace stayed), WriteOIIO's 8-bit file "sRGB D65", its 10-bit DPX file compositing_log (the role of Cineon
+// Log Curve, as a menu edit saves it) and its 16-bit TIFF file "Rec 709 Curve", and ReadFFmpeg reads a movie without colorspace metadata as "Rec 709 Curve" and one whose
 // metadata names sRGB as "sRGB D65" (before, the metadata was ignored: Rec 709 Curve)
 int testUsualColorspaces(const std::string& outFile)
 {
@@ -10795,7 +10795,7 @@ int testUsualColorspaces(const std::string& outFile)
     } cases[] = {
         { ".usual.mkv", "fr.inria.openfx.WriteFFmpeg", nullptr, "Rec 709 Curve" },
         { ".usual.png", "fr.inria.openfx.WriteOIIO", "8i", "sRGB D65" },
-        { ".usual.dpx", "fr.inria.openfx.WriteOIIO", "10i", "Cineon Log Curve" },
+        { ".usual.dpx", "fr.inria.openfx.WriteOIIO", "10i", "compositing_log" }, // (Cineon Log Curve's role)
         { ".usual.tif", "fr.inria.openfx.WriteOIIO", "16i", "Rec 709 Curve" },
     };
     for (const auto& c : cases) {
@@ -10859,7 +10859,9 @@ int testUsualColorspaces(const std::string& outFile)
 // In $IO_TEST_NATRON_NAMES_OCIO (natron_names.ocio, Natron 2.6's natron config, compositing_log: Cineon Log Curve) and
 // nuke_names.ocio next to it (nuke-default, color_picking: sRGB, compositing_log: Cineon), each file written with the
 // role has the metadata of the file written with its colorspace's own name, and that metadata is not empty: a 10-bit
-// DPX file (WriteOIIO, KodakLog) and an 8-bit PNG file (WriteOIIO's oiio:ColorSpace, and WritePNG's sRGB chunk).
+// DPX file (WriteOIIO, KodakLog) and an 8-bit PNG file (WriteOIIO's oiio:ColorSpace, and WritePNG's sRGB chunk). A
+// file pick in nuke-default saves the roles of the usual names (8-bit WritePNG: color_picking, 10-bit WriteOIIO DPX:
+// compositing_log), and the files have the sRGB chunk and KodakLog.
 // WriteFFmpeg tags its video with the primaries and transfer function of the role's colorspace (natron_names.ocio:
 // BT.709 primaries, and the transfer functions linear for scene_linear, log for compositing_log and sRGB for
 // color_picking), where scene_linear gave unspecified primaries, and compositing_log and color_picking the SD defaults
@@ -10913,6 +10915,52 @@ int testWritersResolveRoles(const std::string& outFile)
         in->close();
         return cs;
     };
+    // the file picks (onOutputFileChanged()) in nuke-default: the usual names sRGB and KodakLog
+    // (GenericOCIO::colorspaceNameInConfig()) give the names that a menu edit saves, the roles color_picking and
+    // compositing_log, and the files have the metadata of sRGB and Cineon
+    const struct {
+        const char* plugin;
+        const char* ext;
+        const char* bitDepth;
+        const char* expected; // the Output Colorspace
+        const char* own;
+    } picks[] = {
+        { "fr.inria.openfx.WritePNG", ".png", nullptr, "color_picking", "sRGB" },
+        { "fr.inria.openfx.WriteOIIO", ".dpx", "10i", "compositing_log", "Cineon" },
+    };
+    int k = 0;
+    for (const auto& c : picks) {
+        const std::string file = outFile + ".pick" + std::to_string(k++) + c.ext;
+        const ScopedRemove removeFile { file };
+        std::remove(file.c_str());
+        WriterParams wp;
+        wp.strings = { { "ocioConfigFile", nuke } };
+        WriterSession s;
+        if (s.create(outFile + ".pick.exr", 16, 8, 1, wp, c.plugin)) { ++failures; continue; }
+        s.setString("ocioOutputSpace", "raw"); // (not a pick)
+        if (c.bitDepth && !s.setChoice("bitDepth", c.bitDepth)) { ++failures; continue; }
+        s.setFilename(file);
+        s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName);
+        const std::string outputSpace = paramString(&s.context().params.at("ocioOutputSpace"));
+        s.setString("ocioInputSpace", "scene_linear");
+        std::string got = "(failed)";
+        if (!s.renderAll(1)) {
+            if (!std::strcmp(c.plugin, "fr.inria.openfx.WritePNG")) {
+                got = hasChunk(pngChunks(readFileBytes(file)), "sRGB") ? "sRGB" : "";
+            } else if (auto in = OIIO::ImageInput::open(file)) {
+                got = in->spec().get_string_attribute("oiio:ColorSpace");
+                in->close();
+            } else {
+                (void)OIIO::geterror();
+            }
+        }
+        std::printf("  nuke_names.ocio, %s, %s file picked: Output Colorspace %s, metadata \"%s\"\n", c.plugin, c.ext, outputSpace.c_str(), got.c_str());
+        const bool tagged = !std::strcmp(c.plugin, "fr.inria.openfx.WritePNG") ? (got == "sRGB") : (got == "KodakLog");
+        if ((outputSpace != c.expected) || !tagged) {
+            std::printf("  FAIL: expected %s, and the metadata of %s\n", c.expected, c.own);
+            ++failures;
+        }
+    }
     int i = 0;
     for (const auto& c : cases) {
         const std::string configName = c.config->substr(c.config->find_last_of("/\\") + 1);

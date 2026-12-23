@@ -285,12 +285,13 @@ public:
     // shared), and the result is cached for the current config. Thread-safe.
     std::string equivalentColorspace(const char* interopID) const;
     // The colorspace of the config (getConfig()) for a usual name, to pick a default colorspace or to map a
-    // colorspace from a file's metadata: name if the config has it (a colorspace, an alias or a role); else the
-    // config's colorspace for the usual names sRGB, Rec709, KodakLog, Linear and AdobeRGB (or in lower case),
-    // from the names of the usual configs (e.g. "sRGB D65" and "Rec 709 Curve" in Natron's natron config), if
-    // the config has it; else name unchanged (check it with hasColorspace()). A pick is a reasonable default, not
-    // always the same transform (in an ACES config, "sRGB" gives an output transform). Without OpenColorIO or a
-    // config: name (a null name: an empty string). Thread-safe.
+    // colorspace from a file's metadata: the colorspace of name if the config has it (a colorspace, an alias or a
+    // role); else the config's colorspace for the usual names sRGB, Rec709, KodakLog, Linear and AdobeRGB (or in lower
+    // case), from the names of the usual configs (e.g. "sRGB D65" and "Rec 709 Curve" in Natron's natron config), if
+    // the config has it; else name unchanged (check it with hasColorspace()). A colorspace is returned under the name
+    // that a menu edit saves: its own name (not an alias), or its role's name (scene_linear, ...). A pick is a
+    // reasonable default, not always the same transform (in an ACES config, "sRGB" gives an output transform). Without
+    // OpenColorIO or a config: name (a null name: an empty string). Thread-safe.
     std::string colorspaceNameInConfig(const char* name) const;
     // The own name of the colorspace that a saved colorspace param value stands for in the config (getConfig()): a
     // role or an alias gives the name of its colorspace (e.g. compositing_log gives "Cineon Log Curve" in Natron's
