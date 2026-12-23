@@ -146,7 +146,7 @@ bundles](#natrons-testing-bundles)).
 CI's Linux testing bundles (see [Natron's testing bundles](#natrons-testing-bundles)) follow the same rules: the
 `rocky9` one with the libraries of Natron's Linux SDK and Rocky Linux 9 (and the symbol version limits above, which
 `linuxCheckBundle.sh` checks), and the `ubuntu_24` and `ubuntu_26` ones with Ubuntu's libraries (and, for `ubuntu_24`,
-FFmpeg, OpenColorIO and OpenImageIO built by CI). Each bundled library comes with its
+FFmpeg, OpenColorIO, libjxl and OpenImageIO built by CI). Each bundled library comes with its
 licence, in `IO.ofx.bundle/Contents/Resources/Licenses` (see [Natron's testing bundles](#natrons-testing-bundles)).
 The `rocky9` bundle is checked in the container that builds it (`linuxCheckBundle.sh`, and `verify_plugin_loads` and
 hostDemo without `LD_LIBRARY_PATH`), and, weekly and on demand, in a clean Rocky Linux 9 container (the `rocky9-clean`
@@ -337,19 +337,20 @@ is bumped:
   Ubuntu 24.04's libpng 1.6.43 lacks, and its FFmpeg's librsvg needs `FcConfigSetDefaultSubstitute`, which Ubuntu
   24.04's fontconfig 2.15 lacks). So this bundle
   is built on `ubuntu-24.04` against Ubuntu's libraries, which it carries as Ubuntu's own files, with FFmpeg 9,
-  OpenColorIO and OpenImageIO, which Ubuntu 24.04 has too old, built from source
+  OpenColorIO, libjxl and OpenImageIO, which Ubuntu 24.04 has too old, built from source
   ([`ubuntu24_libs_build.sh`](.github/workflows/ubuntu24_libs_build.sh), in the versions of Natron's Linux SDK:
-  FFmpeg 9.1 and OpenImageIO 3.2.3 with the SDK's patches, and OpenColorIO 2.6.0), and
+  FFmpeg 9.1 and OpenImageIO 3.2.3 with the SDK's patches, OpenColorIO 2.6.0, and libjxl 0.13.0 with highway 1.4.0
+  built into it), and
   SeExpr 2.11. It differs from the `rocky9` bundle in its other libraries, which are Ubuntu 24.04's: FFmpeg has all
   the SDK's external libraries except librsvg and libtheora (no SVG decoding, which the plug-ins don't use, and no
   Theora encoder: Ubuntu's libtheora links cairo), OpenEXR is 3.1 (no HTJ2K compression) and LibRaw 0.21 (fewer
-  cameras than 0.22), and OpenImageIO reads and writes neither JPEG XL, HEIF, HTJ2K JPEG 2000 nor Ultra HDR JPEG, and
+  cameras than 0.22), and OpenImageIO reads and writes neither HEIF, HTJ2K JPEG 2000 nor Ultra HDR JPEG, and
   no PNG CICP (Ubuntu 24.04's libpng 1.6.43 has no cICP chunk).
   The job loads it (with `RTLD_NOW`) without `LD_LIBRARY_PATH`, also in a process that has loaded Ubuntu's cairo,
   fontconfig, GLib and libpng16 first; checks that every undefined symbol of the bundle is defined when the libraries
   that Ubuntu also has come from Ubuntu
-  ([`check_host_symbols.py`](.github/workflows/check_host_symbols.py)); renders every plug-in with hostDemo; and loads
-  it in a clean `ubuntu:24.04` container.
+  ([`check_host_symbols.py`](.github/workflows/check_host_symbols.py)); checks that its OpenImageIO has the `jpegxl`
+  format; renders every plug-in with hostDemo; and loads it in a clean `ubuntu:24.04` container.
 - Windows: [MSYS2](https://www.msys2.org) UCRT64 with Natron's package repository (`natron_package_repo-<version>.zip`
   on Natron's [`windows-mingw-package-repo`](https://github.com/NatronGitHub/Natron/releases/tag/windows-mingw-package-repo)
   release, at the version that Natron pins in `tools/MINGW-packages/windows_pacman_repo_version.txt`), downloaded and
