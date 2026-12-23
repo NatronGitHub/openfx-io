@@ -50,6 +50,7 @@
 #include <iterator> // std::size
 #include <map>
 #include <mutex>
+#include <new> // std::bad_alloc
 #include <optional>
 #include <random> // std::random_device
 #include <system_error> // std::error_code
@@ -1254,49 +1255,6 @@ frameRateFromFps(double fps)
     return frame_rate;
 }
 
-// #255: the timescale of the timecode (tmcd) track of the mov muxer, for a non-drop-frame timecode, is not always
-// one that represents its rate (avg_frame_rate), and its frame duration is that timescale times den / num, rounded
-// (FFmpeg n9.1 libavformat/movenc.c:3214, n9.0.3 movenc.c:3132): the track then runs at the rounded rate, and the
-// timecode drifts from the frames.
-// - FFmpeg 9.1 (commit 30359442a7; 63.7.100 is the first libavformat version after it) uses the rounded rate when the
-//   denominator is not 1 or 1001 (n9.1 movenc.c:8044-8049, still in master), e.g. 13 fps for 12.5 fps (25/2).
-// - FFmpeg 8.0.4, 8.1.4 and 9.0.3 (commit c5f7919a2c, backported) copy the timescale of the video track, as the
-//   earlier releases do, only if it is at most 100000; above it, they use the rounded rate when the denominator is
-//   not 1 (num <= 1000) or 1001 (num <= 100000) (n9.0.3 movenc.c:7863-7872, n8.0.4 movenc.c:7572-7581), e.g. 120 fps
-//   for 119.88 fps (120000/1001, whose video track timescale is 120000).
-// No avg_frame_rate avoids it: frameRateFromFps() already gives the NTSC rates as x/1001, and the other ones have no
-// such form. videoTimescale is the timescale of the video track (its time base, once the muxer is initialized:
-// mov_init() sets it, n9.0.3 movenc.c:8659), which the muxer copies in the other cases. (It also copies it in ISM
-// mode, whatever its value, but the ismv and isma muxers are not in the Container menu, FFmpegFile.cpp's
-// kFormatAllowlist.) Returns the rate of the tmcd track if it is wrong (the timecode's own rounding,
-// libavutil/timecode.c:189-194), or 0. Once upstream fixes it, apply this only below that LIBAVFORMAT_VERSION.
-static int
-wrongTimecodeTrackRate(AVRational rate,
-                       bool dropFrame,
-                       int videoTimescale)
-{
-    if (dropFrame || (rate.num <= 0) || (rate.den <= 1)) {
-        return 0;
-    }
-    const unsigned version = avformat_version();
-    const unsigned major = AV_VERSION_MAJOR(version);
-    const unsigned minor = AV_VERSION_MINOR(version);
-    const unsigned micro = AV_VERSION_MICRO(version);
-    bool wrong = false;
-    if (version >= AV_VERSION_INT(63, 7, 100)) {
-        wrong = (rate.den != 1001);
-    } else if (((major == 62) && (minor == 3) && (micro >= 104)) // 8.0.4 and later 8.0 releases
-               || ((major == 62) && (minor == 12) && (micro >= 104)) // 8.1.4 and later 8.1 releases
-               || ((major == 63) && (minor == 1) && (micro >= 103))) { // 9.0.3 and later 9.0 releases
-        wrong = (videoTimescale > 100000) && !((rate.den == 1001) && (rate.num <= 100000));
-    }
-    if (!wrong) {
-        return 0;
-    }
-
-    return (int)((rate.num + rate.den / 2LL) / rate.den);
-}
-
 // The minimum bitrate tolerance (in Mbit/s), bitrate / min(fps, 4) rounded up to 1 bit/s, from ffserver.c
 // (bit_rate_tolerance = FFMAX(bit_rate / 4, bit_rate * time_base)). The frame rate param may be 0: bitrate / 0 was inf
 // (or NaN for a bitrate of 0), converted to int. A frame rate of 0 or less gives bitrate / 4, and the result is at
@@ -1820,6 +1778,279 @@ public:
 private:
     AVDictionary* _dict = nullptr;
 };
+
+// #255: the timecode (tmcd) track that the mov muxers write does not always run at the rate of the timecode (the video
+// stream's avg_frame_rate). Its sample description has a timescale and a frame duration, which is that timescale times
+// den / num, rounded (mov_write_tmcd_tag(), FFmpeg n9.1 libavformat/movenc.c:3214), and for a non-drop-frame timecode
+// the timescale depends on the release (mov_create_timecode_track(), n9.1 movenc.c:8044-8049):
+// - FFmpeg 9.1 (commit 30359442a7) uses the rounded rate unless the denominator is 1 or 1001: 13 fps for 12.5 fps (25/2);
+// - FFmpeg 8.0.4, 8.1.4 and 9.0.3 (commit c5f7919a2c, backported) copy the timescale of the video track, as the earlier
+//   releases do, only if it is at most 100000; above it, they use the rounded rate unless the denominator is 1
+//   (num <= 1000) or 1001 (num <= 100000) (n9.0.3 movenc.c:7863-7872, n8.0.4 movenc.c:7572-7581): 120 fps for
+//   119.88 fps (120000/1001), whose video track timescale is 120000;
+// - a patched FFmpeg, such as that of Natron's SDKs, may use rate.num.
+// The track then runs at the rounded rate, and players that read it show a timecode that drifts from the frames. A
+// copied video track timescale is right, even where the encoder's rate is not the timecode's (MPEG-4 part 2 at 119.88
+// fps, whose time base is reduced to 342/40999, clipFrameRate()): the tmcd track then runs at the video's frame rate.
+// The tmcd track is also a single sample that lasts the whole movie, in ticks of its timescale, and the muxer aborts the
+// process if that is above INT_MAX ticks (av_assert0(next_dts <= INT_MAX) in get_cluster_duration(), n9.1
+// movenc.c:1343, through the stts of the tmcd track, whose duration mov_write_moov_tag() sets to the video track's,
+// movenc.c:5549-5557): with a timescale of 120000 (119.88 fps), past about 4.97 hours.
+// Instead of a table of the FFmpeg versions, which a patched or later FFmpeg makes wrong, the muxer in use writes a
+// movie with the same timecode, rate and video track timescale in memory, and the demuxer reads its tmcd track back.
+
+// A seekable file in memory, for the AVIOContext of that probe: the mov muxer refuses a non-seekable output unless it
+// writes a fragmented movie (mov_init(), n9.1 movenc.c:8443-8450), and it seeks back to write the mdat size.
+struct MemoryFile {
+    std::vector<uint8_t> data;
+    size_t pos = 0;
+};
+
+static int
+memoryFileRead(void* opaque,
+               uint8_t* buf,
+               int size)
+{
+    MemoryFile* f = static_cast<MemoryFile*>(opaque);
+    if ((size <= 0) || (f->pos >= f->data.size())) {
+        return AVERROR_EOF;
+    }
+    const size_t n = std::min((size_t)size, f->data.size() - f->pos);
+    std::memcpy(buf, f->data.data() + f->pos, n);
+    f->pos += n;
+
+    return (int)n;
+}
+
+static int
+memoryFileWrite(void* opaque,
+                const uint8_t* buf,
+                int size)
+{
+    MemoryFile* f = static_cast<MemoryFile*>(opaque);
+    if (size <= 0) {
+        return 0;
+    }
+    try {
+        if (f->pos + size > f->data.size()) {
+            f->data.resize(f->pos + size);
+        }
+    } catch (const std::bad_alloc&) {
+        return AVERROR(ENOMEM);
+    }
+    std::memcpy(f->data.data() + f->pos, buf, size);
+    f->pos += size;
+
+    return size;
+}
+
+static int64_t
+memoryFileSeek(void* opaque,
+               int64_t offset,
+               int whence)
+{
+    MemoryFile* f = static_cast<MemoryFile*>(opaque);
+    int64_t base;
+    switch (whence & ~AVSEEK_FORCE) {
+    case AVSEEK_SIZE:
+        return (int64_t)f->data.size();
+    case SEEK_SET:
+        base = 0;
+        break;
+    case SEEK_CUR:
+        base = (int64_t)f->pos;
+        break;
+    case SEEK_END:
+        base = (int64_t)f->data.size();
+        break;
+    default:
+        return AVERROR(EINVAL);
+    }
+    if ((offset < -base) || (offset > INT64_MAX - base)) {
+        return AVERROR(EINVAL);
+    }
+    f->pos = (size_t)(base + offset);
+
+    return (int64_t)f->pos;
+}
+
+// An AVIOContext on file, or null if it can't be allocated; freeMemoryIO() frees it.
+static AVIOContext*
+allocMemoryIO(MemoryFile* file,
+              bool write)
+{
+    const int bufferSize = 4096;
+    unsigned char* buffer = static_cast<unsigned char*>(av_malloc(bufferSize));
+    if (!buffer) {
+        return nullptr;
+    }
+    AVIOContext* pb = avio_alloc_context(buffer, bufferSize, write ? 1 : 0, file, write ? nullptr : memoryFileRead, write ? memoryFileWrite : nullptr, memoryFileSeek);
+    if (!pb) {
+        av_free(buffer);
+    }
+
+    return pb;
+}
+
+static void
+freeMemoryIO(AVIOContext** pb)
+{
+    if (*pb) {
+        av_freep(&(*pb)->buffer); // the buffer may have been replaced (avio_alloc_context() doc)
+        avio_context_free(pb);
+    }
+}
+
+// The tmcd track of a movie: its timescale, and its frame duration in ticks of that timescale (0 if unknown)
+struct TimecodeTrack {
+    int timescale = 0;
+    int frameDuration = 0;
+};
+
+// The tmcd track that the muxer fmt writes for the timecode at rate, of a video stream with the codec parameters par
+// in a video track of timescale videoTimescale (see above), with the strictness strict of the real muxer (a codec that
+// has no official tag in the format needs it, e.g. n9.1 movenc.c:2209-2216), or 0/0 if the probe fails.
+// The movie has no video packet: the muxer writes the tmcd track and its one sample in avformat_write_header()
+// (mov_create_timecode_track(), n9.1 movenc.c:8064-8072, called by mov_write_header(), movenc.c:9087-9106), and its
+// sample description in av_write_trailer() (mov_write_moov_tag(), which skips the empty video track, movenc.c:5565-5567).
+// The mov demuxer gives the tmcd track's timescale and frame duration as its avg_frame_rate (mov_parse_stsd_data(),
+// n9.1 libavformat/mov.c:3159-3173). The muxer and the demuxer log their usual warnings for that movie (e.g. a
+// non-standard frame rate, or the tmcd track's zero duration), once per cached probe (see timecodeTrackOf()). They
+// can't be silenced for these contexts only: AVFormatContext's class has no log level offset (n9.1
+// libavformat/options.c:130-139, which av_log() would apply, libavutil/log.c:471), and av_log_set_level() and
+// av_log_set_callback() are process-wide (they would change the host's log and that of the other threads).
+static TimecodeTrack
+probeTimecodeTrack(const AVOutputFormat* fmt,
+                   const AVCodecParameters* par,
+                   AVRational rate,
+                   int videoTimescale,
+                   const char* timecode,
+                   int strict)
+{
+    MemoryFile file;
+    {
+        AVFormatContext* oc = nullptr;
+        if ((avformat_alloc_output_context2(&oc, fmt, nullptr, nullptr) < 0) || !oc) {
+            return {};
+        }
+        ScopeExit freeOutput([&oc] { freeMemoryIO(&oc->pb); avformat_free_context(oc); });
+        oc->strict_std_compliance = strict;
+        AVStream* st = avformat_new_stream(oc, nullptr);
+        if (!st || (avcodec_parameters_copy(st->codecpar, par) < 0)) {
+            return {};
+        }
+        st->time_base = AVRational { 1, videoTimescale };
+        st->avg_frame_rate = rate;
+        AVDictionaryHolder options;
+        if ((av_dict_set(&st->metadata, "timecode", timecode, 0) < 0)
+            // the video track timescale of the movie: mov_init() takes the video_track_timescale option, else the
+            // time base, doubled while it is below 10000 (n9.1 movenc.c:8704-8711)
+            || (muxerHasOption(fmt, "video_track_timescale") && (av_dict_set_int(options.ptr(), "video_track_timescale", videoTimescale, 0) < 0))
+            // the tmcd track, also in the formats that write one only with write_tmcd=1 (see writesTimecodeTrack())
+            || (muxerHasOption(fmt, "write_tmcd") && (av_dict_set(options.ptr(), "write_tmcd", "1", 0) < 0))) {
+            return {};
+        }
+        oc->pb = allocMemoryIO(&file, true);
+        if (!oc->pb || (avformat_write_header(oc, options.ptr()) < 0) || (av_write_trailer(oc) < 0)) {
+            return {};
+        }
+    }
+
+    TimecodeTrack tmcd;
+    file.pos = 0;
+    AVIOContext* pb = allocMemoryIO(&file, false);
+    AVFormatContext* ic = pb ? avformat_alloc_context() : nullptr;
+    if (ic) {
+        ic->pb = pb; // a custom AVIOContext, which avformat_open_input() and avformat_close_input() do not free
+        if (avformat_open_input(&ic, nullptr, nullptr, nullptr) >= 0) { // (it frees ic on failure)
+            for (unsigned i = 0; i < ic->nb_streams; ++i) {
+                const AVStream* st = ic->streams[i];
+                if ((st->codecpar->codec_tag == MKTAG('t', 'm', 'c', 'd')) && (st->avg_frame_rate.num > 0) && (st->avg_frame_rate.den > 0)) {
+                    tmcd.timescale = st->avg_frame_rate.num;
+                    tmcd.frameDuration = st->avg_frame_rate.den;
+                }
+            }
+            avformat_close_input(&ic);
+        }
+    }
+    freeMemoryIO(&pb);
+
+    return tmcd;
+}
+
+// probeTimecodeTrack(), cached per muxer, rate, drop-frame flag and video track timescale, which are all that the tmcd
+// timescale depends on (the codec parameters only make the muxer accept the video stream, and the start of the
+// timecode only sets the frame number of its sample). The probe runs without the lock (CP.22: the muxer logs through
+// the host's av_log callback, if it set one), so that two renders may probe the same key, which is harmless; a probe
+// that failed is not cached.
+static TimecodeTrack
+timecodeTrackOf(const AVOutputFormat* fmt,
+                const AVCodecParameters* par,
+                AVRational rate,
+                int videoTimescale,
+                const char* timecode,
+                int strict)
+{
+    if ((rate.num <= 0) || (rate.den <= 0) || (videoTimescale <= 0)) {
+        return {};
+    }
+    static std::mutex cacheMutex;
+    static std::map<std::tuple<const AVOutputFormat*, int, int, bool, int>, TimecodeTrack> cache;
+    const auto key = std::make_tuple(fmt, rate.num, rate.den, std::strchr(timecode, ';') != nullptr, videoTimescale);
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        auto it = cache.find(key);
+        if (it != cache.end()) {
+            return it->second;
+        }
+    }
+    const TimecodeTrack tmcd = probeTimecodeTrack(fmt, par, rate, videoTimescale, timecode, strict);
+    if (tmcd.timescale > 0) {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        cache.emplace(key, tmcd);
+    }
+
+    return tmcd;
+}
+
+// The timescale of the video track, and the strictness, that the muxer fmt gets with the options of the real movie
+// (a copy: avformat_init_output() removes the ones it applies), for a video stream with the codec parameters par and the
+// time base timeBase: a muxer initialized in memory and freed (avformat_init_output() sets the stream's time base to
+// that of the track, mov_init(), n9.1 movenc.c:8850), or 0 if it fails. This is done before the real muxer is
+// initialized, since its tmcd track is decided then (write_tmcd, mov_init(), movenc.c:8558-8588).
+struct MuxerVideoTrack {
+    int timescale = 0; // the timescale of the video track, or 0 if unknown
+    int strict = 0; // the muxer's strict_std_compliance
+};
+
+static MuxerVideoTrack
+muxerVideoTimescale(const AVOutputFormat* fmt,
+                    const AVCodecParameters* par,
+                    AVRational timeBase,
+                    const AVDictionary* realOptions)
+{
+    MemoryFile file;
+    AVFormatContext* oc = nullptr;
+    if ((avformat_alloc_output_context2(&oc, fmt, nullptr, nullptr) < 0) || !oc) {
+        return {};
+    }
+    ScopeExit freeOutput([&oc] { freeMemoryIO(&oc->pb); avformat_free_context(oc); });
+    AVStream* st = avformat_new_stream(oc, nullptr);
+    AVDictionaryHolder options;
+    if (!st || (avcodec_parameters_copy(st->codecpar, par) < 0) || (av_dict_copy(options.ptr(), realOptions, 0) < 0)) {
+        return {};
+    }
+    st->time_base = timeBase;
+    oc->pb = allocMemoryIO(&file, true);
+    if (!oc->pb || (avformat_init_output(oc, options.ptr()) < 0)) {
+        return {};
+    }
+    MuxerVideoTrack video;
+    video.timescale = st->time_base.den;
+    video.strict = oc->strict_std_compliance;
+
+    return video;
+}
 
 static bool
 isOptionSeparator(char c)
@@ -4942,7 +5173,7 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     // With the reduced 40999/342, a 119.88 fps non-drop-frame timecode would be written at 120/1 fps. The other
     // non-integer rates that are not x/1001 (e.g. 12.5, 25/2) are written at the rounded rate (13) whatever the
     // codec, and FFmpeg 8.0.4, 8.1.4 and 9.0.3 do the same above a video track timescale of 100000 (e.g. 120 for
-    // 119.88): beginEncode() warns about it (wrongTimecodeTrackRate(), #255).
+    // 119.88): beginEncode() warns about it where the FFmpeg in use does that (probeTimecodeTrack(), #255).
     // The earlier releases copy the video track's timescale, which gives the video frame rate (40999/342) in both
     // cases.
     // set before avformat_write_header(), as the ffmpeg CLI does (n8.0 fftools/ffmpeg_mux.c:623)
@@ -6867,6 +7098,53 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
         av_dict_set(&_streamVideo.stream->metadata, "encoder", encoder, 0);
     }
 
+    // #255: the tmcd track that this muxer writes (see probeTimecodeTrack()), before the muxer is initialized, which
+    // decides whether it writes one. If its single sample would be longer than INT_MAX ticks, the muxer would abort the
+    // process at the trailer (n9.1 movenc.c:1343): it is left out (write_tmcd=0, an option of every muxer that writes
+    // one, writesTimecodeTrack()). Else, if it does not run at the rate of the timecode, nor at the encoder's (a copied
+    // video track timescale), the muxer writes a timecode that drifts from the frames: a warning says so. If the probe
+    // fails (an allocation failure, or a muxer that refuses the movie without packets), neither is checked: the movie
+    // is written as the muxer writes it.
+    if (timecodeTrack) {
+        const AVRational rate = _streamVideo.stream->avg_frame_rate;
+        const AVRational frameDuration = _streamVideo.codecContext->time_base; // the encoder's, see clipFrameRate()
+        const MuxerVideoTrack video = muxerVideoTimescale(_formatContext->oformat, _streamVideo.stream->codecpar, _streamVideo.stream->time_base, header_params.get());
+        const TimecodeTrack tmcd = timecodeTrackOf(_formatContext->oformat, _streamVideo.stream->codecpar, rate, video.timescale, startTimecode.c_str(), video.strict);
+        // the number of frames that the render writes, as in the frame range set at the end of beginEncode()
+        const int first = clampToInt(frameAtTime(args.frameRange.min), INT_MIN + 1, INT_MAX);
+        const int last = clampToInt(frameAtTime(args.frameRange.max), INT_MIN + 1, INT_MAX);
+        const int64_t frames = (last >= first) ? ((int64_t)last - first) / clampToInt(args.frameStep, 1, INT_MAX) + 1 : 1;
+        // a rate as %g, or as num/den where %g would not tell it from the other one
+        auto rateString = [](AVRational r, AVRational other) {
+            char str[64], otherStr[64];
+            std::snprintf(str, sizeof(str), "%g", av_q2d(r));
+            std::snprintf(otherStr, sizeof(otherStr), "%g", av_q2d(other));
+            if (!std::strcmp(str, otherStr)) {
+                std::snprintf(str, sizeof(str), "%d/%d", r.num, r.den);
+            }
+            return string(str);
+        };
+        if ((tmcd.timescale > 0) && !timecodeTrackFits(frames, frameDuration, tmcd.timescale)) {
+            // (timecodeTrack: the muxer has the write_tmcd option, writesTimecodeTrack())
+            av_dict_set(header_params.ptr(), "write_tmcd", "0", 0);
+            char hours[64];
+            std::snprintf(hours, sizeof(hours), "%.2f", (double)INT_MAX / tmcd.timescale / 3600.);
+            _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + string("No timecode track is written: the movie is too long for this FFmpeg's MOV/MP4 timecode track, which "
+                               "cannot last more than about ") + hours + " hours at " + rateString(rate, AVRational { 0, 1 }) + " fps, and its muxer would stop the "
+                               "program on a longer movie (an FFmpeg bug): render fewer frames for a timecode track.";
+            setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
+        } else if (tmcd.timescale > 0) {
+            const AVRational tmcdRate = { tmcd.timescale, tmcd.frameDuration };
+            if ((av_cmp_q(tmcdRate, rate) != 0) && (av_cmp_q(tmcdRate, av_inv_q(frameDuration)) != 0)) {
+                _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + string("This FFmpeg's MOV/MP4 muxer writes the timecode track at ")
+                                   + rateString(tmcdRate, rate) + " fps instead of " + rateString(rate, tmcdRate) + " fps (an FFmpeg bug), so players that read it show a "
+                                   "timecode that drifts from the frames: use another frame rate, or write_tmcd=0 in " + kParamFormatOptionsLabel
+                                   + " to write no timecode track.";
+                setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
+            }
+        }
+    }
+
     // avformat_init_output may set the "encoder" metadata (libavformat/mux.c:353, init_muxer(), n9.0.2)
     // It applies the options and removes the recognized ones from header_params
     // (avformat_write_header does not initialize the muxer again).
@@ -6874,19 +7152,6 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     if (error < 0) {
         // Report the error.
         persistentErrorAndThrow(*this, string("Unable to initialize output: ") + avErrorString(error) + (hasFormatOptions ? string("\nCheck the values in ") + kParamFormatOptionsLabel + "." : string()));
-    }
-    if (timecodeTrack) {
-        const AVRational rate = _streamVideo.stream->avg_frame_rate;
-        const int tmcdRate = wrongTimecodeTrackRate(rate, startTimecode.find(';') != string::npos, _streamVideo.stream->time_base.den);
-        if (tmcdRate > 0) {
-            char rateStr[64];
-            std::snprintf(rateStr, sizeof(rateStr), "%g", av_q2d(rate));
-            _encodeWarnings += (_encodeWarnings.empty() ? "" : "\n") + string("This FFmpeg's QuickTime muxer writes the timecode track at ")
-                               + std::to_string(tmcdRate) + " fps instead of " + rateStr + " fps (an FFmpeg bug), so players that read it show a "
-                               "timecode that drifts from the frames: use another frame rate, or write_tmcd=0 in " + kParamFormatOptionsLabel
-                               + " to write no timecode track.";
-            setPersistentMessage(Message::eMessageWarning, "", _encodeWarnings);
-        }
     }
     // Only report the user options: non-QuickTime muxers ignore the plug-in movflags.
     if (hasFormatOptions) {

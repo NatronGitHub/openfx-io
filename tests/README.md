@@ -483,14 +483,20 @@ encode, or fail with "Cannot encode frame". It is a test of its own, so that an 
 encoders mishandle, with a warning: `bf` for an encoder without `AV_CODEC_CAP_DELAY` (libxvid lost the frames it
 held back, mjpeg refused to open; every frame must be decoded), a dnxhd `qmax` above 256 (binary noise in DNxHR 444
 must not abort), and dnxhd `mbd=rd` in 10 bits (DNxHR HQX must decode within 0.05 of the image; in 8 bits, DNxHR HQ,
-no warning). Then a Start Timecode at 12.5 fps in QuickTime, with `OFX_IO_TEST_AVFORMAT_VERSION=63.16.100` (FFmpeg
-9.1, whose mov muxer writes that timecode track at 13 fps): the warning must say so, and not at 25 or 23.976 fps, nor
-with the version of FFmpeg 9.0. At 119.88 fps, whose video track timescale is 120000, with the versions of FFmpeg
-8.0.4, 8.1.4 and 9.0.3 (whose mov muxer writes the timecode track at the rounded rate above a video timescale of
-100000): the warning must say 120 fps, and not with FFmpeg 9.1 or the earlier releases, nor at 12.5 or 95.904 fps
-with 9.0.3. The video timescale is the real muxer's: with 9.0.3, 12.5 fps with `video_track_timescale=200000` in
-the Format Options must get the warning (13 fps), and MPEG-4 part 2 at 119.88 fps (time base 342/40999) must not.
-With this FFmpeg's own version, the tmcd track of 119.88 fps is read back: 120000/1001, or 120/1 if it warned. Also: a private encoder option in Codec Options still applies (prores_ks `vendor=`,
+no warning). Then a Start Timecode in QuickTime at 12.5, 25, 23.976, 95.904, 119.88 and 25.025 fps (1000999/40000),
+also with `video_track_timescale=200000` in the Format Options, in MPEG-4 part 2 at 119.88 fps (time base 342/40999)
+and in MP4: the tmcd track of each movie is read back, and WriteFFmpeg must warn, naming the rate of that track,
+exactly when it is neither the frame rate nor the encoder's rate. The mov muxer of FFmpeg 9.1 writes the tmcd track of
+a rate that is neither an integer nor x/1001 (12.5 fps) at the rounded rate, that of FFmpeg 8.0.4, 8.1.4 and 9.0.3 does
+the same for every non-integer rate above a video track timescale of 100000 (119.88 fps, 120000/1001), and that of
+Natron's patched SDK FFmpeg for the rates whose numerator is above 100000 (1000999/40000); the earlier releases copy
+the video track timescale, which gives MPEG-4 part 2 a tmcd track at the encoder's rate, without drift. WriteFFmpeg
+finds out by writing a movie in memory with the muxer in use, so the test holds with every FFmpeg. The tmcd track is
+also a single sample, and the muxer aborts the process if it lasts more than `INT_MAX` ticks (at 119.88 fps, past 4.97
+hours): `timecodeTrackFits()` is checked at that boundary, and a render whose frame range is above it (2200000 frames
+at 119.88 fps, of which only 3 are rendered, so that the movie is not kept) must warn that the timecode track is left
+out, when this FFmpeg's tmcd timescale at 119.88 fps makes it too long.
+Also: a private encoder option in Codec Options still applies (prores_ks `vendor=`,
 read back from the ProRes frame header), an explicit `qmax=1024` for dnxhd is reduced with a warning, and a refused
 render (ProRes 422 at 257x121) keeps the existing movie of the same name. WriteFFmpeg writes a movie to a temporary
 file next to it (`<name>.writing-<letters>.<ext>`) and renames it over the file only once the movie is complete: a
@@ -499,8 +505,7 @@ existing movie, a complete render replaces it, and no temporary file is left. No
 beginSequenceRender refuses it): a complete movie that can not replace the file (a non-empty directory of that name)
 is kept under its temporary name, which the error of endSequenceRender gives; and a symbolic link whose target does not exist yet is written through (the
 target is the movie, and the link is kept). `testWriteFFmpeg()` removes the temporary files of its output that an
-earlier run left (e.g. after a crash) before it renders, and fails if one is left after the render. The test program defines
-`avformat_version()`, so, as for its other overrides, ofx_render_test needs shared FFmpeg libraries. It is a test of
+earlier run left (e.g. after a crash) before it renders, and fails if one is left after the render. It is a test of
 its own, so that an abort only fails it.
 
 `test-writeffmpeg-begin-failure` (issue #289) runs `ofx_render_test OUT --begin-failure`: WriteFFmpeg renders a

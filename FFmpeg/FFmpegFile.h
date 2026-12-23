@@ -33,6 +33,7 @@
 #endif
 
 #include <algorithm>
+#include <climits> // INT_MAX
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -163,6 +164,33 @@ inline int64_t
 PresentationTs(const AVPacket& pkt)
 {
     return (pkt.pts != int64_t(AV_NOPTS_VALUE)) ? pkt.pts : pkt.dts;
+}
+
+// The duration of a movie of frames frames of frameDuration seconds each (the encoder's time base), in ticks of a
+// timescale of tmcdTimescale per second: that of the single sample of its timecode (tmcd) track in the mov muxer, which
+// aborts the process if it is above INT_MAX (FFmpeg n9.1 libavformat/movenc.c:1343, see WriteFFmpeg.cpp). Rounded to
+// the nearest, as av_rescale() does; 0 if an argument is not positive.
+inline int64_t
+timecodeTrackTicks(int64_t frames,
+                   AVRational frameDuration,
+                   int tmcdTimescale)
+{
+    if ((frames <= 0) || (frameDuration.num <= 0) || (frameDuration.den <= 0) || (tmcdTimescale <= 0)) {
+        return 0;
+    }
+
+    return av_rescale(frames, (int64_t)frameDuration.num * tmcdTimescale, frameDuration.den);
+}
+
+// Can the mov muxer write the tmcd track of that movie (timecodeTrackTicks())? The muxer rescales the video track's
+// duration to the tmcd timescale (n9.1 movenc.c:5554-5556), so one second of the tmcd timescale is kept as a margin for
+// the roundings.
+inline bool
+timecodeTrackFits(int64_t frames,
+                  AVRational frameDuration,
+                  int tmcdTimescale)
+{
+    return timecodeTrackTicks(frames, frameDuration, tmcdTimescale) <= (int64_t)INT_MAX - tmcdTimescale;
 }
 
 namespace OFX {
