@@ -12782,11 +12782,6 @@ int testWriteOIIOMissingOutputLayer(const std::string& outFile)
     return failures;
 }
 
-#if !defined(kNatronOfxParamPropChoiceKeepsMissingOption)
-// ofxNatron.h of an openfx without the property (as SupportExt's ofxsMultiPlane.cpp)
-#define kNatronOfxParamPropChoiceKeepsMissingOption "NatronOfxParamPropChoiceKeepsMissingOption"
-#endif
-
 // WriteOIIO's output layer menu also keeps a selected layer that a loaded project or preset names while its input
 // already lacks it. The menu is described with kNatronOfxParamPropChoiceKeepsMissingOption set to 1 (SupportExt's
 // Factory::setChoiceKeepsMissingOption()), with which Natron, loading a saved option that is not among the described
