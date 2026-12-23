@@ -4,7 +4,13 @@
 # kind there is today). The build tree's bundle is checked, and the installed bundle too if it is installed (the one
 # that the packages ship).
 #
-#   cmake -DBUNDLE=<.../IO.ofx.bundle> [-DINSTALLED=<.../IO.ofx.bundle>] -DNOTICES=<path>[;<path>...] -P check_licences.cmake
+# SOURCES: the build tree's upstream-sources.txt, the corresponding sources of that code (the -f file of Natron's
+# tools/license/source-archive.sh collect): each line, other than "#" comments, must be
+# "<name><TAB><sha256><TAB><url>", a subset of what collect -f accepts (its extra_files(): one URL, no size column),
+# and for each prefix of SOURCE_NAMES (a ;-separated list) exactly one line's name must start with it.
+#
+#   cmake -DBUNDLE=<.../IO.ofx.bundle> [-DINSTALLED=<.../IO.ofx.bundle>] -DNOTICES=<path>[;<path>...]
+#         [-DSOURCES=<upstream-sources.txt> -DSOURCE_NAMES=<prefix>[;<prefix>...]] -P check_licences.cmake
 #
 # pocketfft (BSD-3-Clause), compiled with SupportExt's grain fit for SeGrain: clause 2, "Redistributions in binary form
 # must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation
@@ -37,8 +43,48 @@ foreach(_b IN LISTS _bundles)
     endforeach()
   endforeach()
 endforeach()
+if(SOURCES)
+  if(NOT EXISTS "${SOURCES}")
+    string(APPEND _errors "\n  missing: ${SOURCES}")
+  else()
+    file(STRINGS "${SOURCES}" _lines)
+    set(_names "")
+    foreach(_l IN LISTS _lines)
+      if(_l MATCHES "^#" OR _l STREQUAL "")
+        continue()
+      endif()
+      # (no ; in a line: the name, sha256 and URL have none)
+      if(NOT _l MATCHES "^([A-Za-z0-9_+-][A-Za-z0-9._+-]*(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)*)\t[0-9a-f]+\t[a-z]+://[^ \t]+$")
+        string(APPEND _errors "\n  ${SOURCES}: not \"<name><TAB><sha256><TAB><url>\": ${_l}")
+        continue()
+      endif()
+      set(_name "${CMAKE_MATCH_1}")
+      string(REGEX REPLACE "^[^\t]*\t([^\t]*)\t.*$" "\\1" _sha "${_l}")
+      string(LENGTH "${_sha}" _len)
+      if(NOT _len EQUAL 64)
+        string(APPEND _errors "\n  ${SOURCES}: not a SHA-256: ${_l}")
+      endif()
+      list(APPEND _names "${_name}")
+    endforeach()
+    foreach(_p IN LISTS SOURCE_NAMES)
+      set(_n 0)
+      foreach(_name IN LISTS _names)
+        string(FIND "${_name}" "${_p}" _at)
+        if(_at EQUAL 0)
+          math(EXPR _n "${_n} + 1")
+        endif()
+      endforeach()
+      if(NOT _n EQUAL 1)
+        string(APPEND _errors "\n  ${SOURCES}: ${_n} lines whose name starts with ${_p} (1 expected)")
+      endif()
+    endforeach()
+  endif()
+endif()
 if(_errors)
-  message(FATAL_ERROR "licence notices:${_errors}")
+  message(FATAL_ERROR "licence notices and sources:${_errors}")
 endif()
 list(LENGTH _bundles _nb)
 message(STATUS "the licence notices (${NOTICES}) are in ${_nb} bundle(s): ${_bundles}")
+if(SOURCES)
+  message(STATUS "${SOURCES} lists the corresponding sources (${SOURCE_NAMES})")
+endif()

@@ -14,7 +14,8 @@
  *    render: their config was reset and reloaded without a lock. OCIOColorSpace is also rendered with its Inverse
  *    param animated.
  *    And OCIOProcessorCache itself: a hit doesn't build (a build counter), a miss replaces the processor, a failed
- *    build leaves the cache unchanged, concurrent gets of one key build it at most once per thread.
+ *    build leaves the cache unchanged, concurrent gets of one key build it at most once per thread, and the key that a
+ *    miss replaces (with the OCIO config that it may hold) is released after the cache's lock (CP.22).
  * 2. A changed config or context gives a new processor (#283, #284): OCIODisplay and OCIOLookTransform render with
  *    the colorspace "ctx", whose transform is the file "scale${S}.cc" (a CDL slope of S), then the context param
  *    sets S to 3, and OCIODisplay is rendered again after its OCIO config file param is set to another config. Before
@@ -42,12 +43,19 @@
  *
  * The test writes its OCIO configs and CDL files in <dir> and sets $OCIO to the first config.
  * The plug-ins are linked directly and driven through the OFX actions by the in-process host of ofx_test_host.h.
- * Usage: ocio_processor_cache_test [--no-purge-during-renders] <dir>
+ * Usage: ocio_processor_cache_test [--no-purge-during-renders] [--no-config-change-during-renders] <dir>
  * --no-purge-during-renders: without the purges while 3 threads render (part 4), whose only ThreadSanitizer reports
- * with uninstrumented OpenColorIO libraries are false positives in OCIO's file cache
- * (test-ocio-processor-cache-renders-tsan, which CI's linux-sanitizers runs on every pull request; the concurrent
- * renders of the other parts, e.g. the GetEnvVariable() race of OpenColorIO < 2.6 that OCIOOptimizedProcessorLock
- * fixes, are still checked. The weekly linux-tsan job runs the whole test against a TSan-built OpenColorIO, #471).
+ * with uninstrumented OpenColorIO libraries are false positives in OCIO's file cache;
+ * --no-config-change-during-renders: without the changes of the OCIO config file param while 3 threads render (part
+ * 1), whose only ThreadSanitizer reports with uninstrumented OpenColorIO libraries are false positives too: the last
+ * reference to the old config, dropped by the plug-in's cache, destroys the config's own processor cache inside
+ * OpenColorIO, whose atomic reference count decrement TSan doesn't see, so the free of a processor's control block
+ * looks unordered with a render's earlier release of its reference.
+ * With both (test-ocio-processor-cache-renders-tsan, which CI's linux-sanitizers runs on every pull request), the
+ * concurrent renders of part 1 with a param that changes the processor, e.g. the GetEnvVariable() race of
+ * OpenColorIO < 2.6 that OCIOOptimizedProcessorLock fixes, are still checked. The weekly linux-tsan job runs the whole
+ * test against a TSan-built OpenColorIO (#471); it also runs locally on macOS, where TSan ignores uninstrumented
+ * libraries.
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
@@ -65,6 +73,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -356,15 +365,21 @@ testPurgeDuringRenders(const std::string& what,
 // The OCIO config file param of in (what) is set to the other config (kToggles times) by the main thread while
 // kThreads - 1 threads render, with a factor of fA with configA (a.ocio, the first one) and fB with configB: no data race (the config is swapped
 // in under a lock, and each render uses one config), every row is one of the two, and the last config is used once the
-// toggles are done.
+// toggles are done. Unless changeConfig is false (--no-config-change-during-renders): then it only says so.
 void
-testConfigChangeDuringRenders(const std::string& what,
+testConfigChangeDuringRenders(bool changeConfig,
+                              const std::string& what,
                               Instance& in,
                               const std::string& configA,
                               const std::string& configB,
                               double fA,
                               double fB)
 {
+    if (!changeConfig) {
+        std::printf("  (%s: no config change during renders: --no-config-change-during-renders)\n", what.c_str());
+
+        return;
+    }
     const int kToggles = 40;
     std::atomic<bool> stop { false };
     std::atomic<int> bad { 0 };
@@ -400,6 +415,102 @@ testConfigChangeDuringRenders(const std::string& what,
     check(bad == 0, what + ": " + std::to_string(renders.load()) + " renders during the changes: every row is the transform of a.ocio or b.ocio (" + std::to_string(bad.load()) + " wrong)");
     // (kToggles is even: the last config is a.ocio)
     check(in.renderRow(1., 0, fA), what + ": after the changes, the render uses the last config, a.ocio");
+}
+
+// A key of an OCIOProcessorCache that, when its value is released (destroyed or overwritten) while probe is set, checks
+// that the cache's lock is free: another thread then gets from the cache (a miss whose build returns no processor, so
+// nothing is cached), and must finish within kProbeWait. Without production-code hooks: a key or processor that the
+// cache replaces must be released after its lock, as an OCIO config held by the key may take long to destroy (CP.22).
+struct ProbeKey {
+    int id = 0;
+    bool probe = false;
+
+    ProbeKey() = default;
+    ProbeKey(int i, bool p) : id(i), probe(p) {}
+    ProbeKey(const ProbeKey&) = default;
+    ProbeKey(ProbeKey&& o) noexcept : id(o.id), probe(std::exchange(o.probe, false)) {}
+    ProbeKey& operator=(const ProbeKey& o)
+    {
+        if (this != &o) {
+            release();
+            id = o.id;
+            probe = o.probe;
+        }
+
+        return *this;
+    }
+    ProbeKey& operator=(ProbeKey&& o) noexcept
+    {
+        if (this != &o) {
+            release();
+            id = o.id;
+            probe = std::exchange(o.probe, false);
+        }
+
+        return *this;
+    }
+    ~ProbeKey() { release(); }
+    friend bool operator==(const ProbeKey& a, const ProbeKey& b) { return a.id == b.id; }
+
+    void release() noexcept;
+};
+
+// (generous: a passing probe returns at once, and only a release under the lock waits it out, so a slow thread start
+// under TSan or on a loaded runner doesn't count as one)
+const auto kProbeWait = std::chrono::seconds(30);
+OFX::IO::OCIOProcessorCache<ProbeKey>* gProbedCache = nullptr;
+int gProbes = 0, gProbesUnderLock = 0; // (main thread only)
+std::vector<std::future<void>> gProbeThreads; // (joined by testCacheReleasesOutsideLock(): a blocked one finishes
+                                              // once the lock is released)
+
+void
+ProbeKey::release() noexcept
+{
+    if (!probe || !gProbedCache) {
+        return;
+    }
+    probe = false;
+    ++gProbes;
+    try {
+        OFX::IO::OCIOProcessorCache<ProbeKey>* cache = gProbedCache;
+        std::future<void> f = std::async(std::launch::async, [cache] {
+            cache->get(ProbeKey(-1, false), [] { return OCIO_NAMESPACE::ConstProcessorRcPtr(); });
+        });
+        if (f.wait_for(kProbeWait) != std::future_status::ready) {
+            ++gProbesUnderLock;
+        }
+        gProbeThreads.push_back(std::move(f));
+    } catch (...) {
+        ++gProbesUnderLock; // (no thread: counted as a failure)
+    }
+}
+
+// OCIOProcessorCache::get() releases the key that it replaces after its lock (the processor is released the same way,
+// which this check can't observe: a Processor can't be probed without a hook)
+void
+testCacheReleasesOutsideLock()
+{
+    namespace OCIO = OCIO_NAMESPACE;
+    const OCIO::ConstConfigRcPtr config = OCIO::GetCurrentConfig();
+    OFX::IO::OCIOProcessorCache<ProbeKey> cache;
+    gProbedCache = &cache;
+    check(cache.get(ProbeKey(1, false), [&config] { return config->getProcessor("x1", "x2"); }) != nullptr,
+          "a probing key: the first processor is cached");
+    {
+        // key 2 replaces it, and the copy of the key that get() caches probes when it is released in turn
+        const ProbeKey probing(2, true);
+        cache.get(probing, [&config] { return config->getProcessor("x1", "ctx"); });
+    }
+    const int before = gProbes; // (the argument's own release, outside the lock)
+    cache.get(ProbeKey(3, false), [&config] { return config->getProcessor("x1", "x2"); });
+    for (std::future<void>& f : gProbeThreads) {
+        f.wait();
+    }
+    gProbeThreads.clear();
+    gProbedCache = nullptr;
+    check(gProbes > before, "the replaced key is released (" + std::to_string(gProbes - before) + " probe)");
+    check(gProbesUnderLock == 0, "the keys that get() replaces are released after its lock (" + std::to_string(gProbesUnderLock)
+                                     + " of " + std::to_string(gProbes) + " releases under it)");
 }
 
 // OCIOProcessorCache itself: a hit doesn't build, a miss builds and replaces the cached processor, a build that throws
@@ -538,13 +649,20 @@ main(int argc,
 {
     std::setvbuf(stdout, nullptr, _IOLBF, 0); // (line-buffered: a crash keeps the lines before it, under ctest or a pipe)
     bool purgeDuringRenders = true;
+    bool configChangeDuringRenders = true;
     int arg = 1;
-    if (arg < argc && std::string(argv[arg]) == "--no-purge-during-renders") {
-        purgeDuringRenders = false;
-        ++arg;
+    for (; arg < argc; ++arg) {
+        const std::string option = argv[arg];
+        if (option == "--no-purge-during-renders") {
+            purgeDuringRenders = false;
+        } else if (option == "--no-config-change-during-renders") {
+            configChangeDuringRenders = false;
+        } else {
+            break;
+        }
     }
     if (arg + 1 != argc) {
-        std::printf("usage: %s [--no-purge-during-renders] <dir>\n", argv[0]);
+        std::printf("usage: %s [--no-purge-during-renders] [--no-config-change-during-renders] <dir>\n", argv[0]);
 
         return 2;
     }
@@ -641,7 +759,7 @@ main(int argc,
             param(in.ctx, "operation").numberAtTime = [](double) { return 0.; }; // log2lin
             check(in.create(), "OCIOLogConvert: create instance");
             // (log2lin: x2 of a.ocio, 2, or of b.ocio, 3)
-            testConfigChangeDuringRenders("OCIOLogConvert", in, configA, configB, 2., 3.);
+            testConfigChangeDuringRenders(configChangeDuringRenders, "OCIOLogConvert", in, configA, configB, 2., 3.);
         }
     }
     {
@@ -651,7 +769,7 @@ main(int argc,
             setString(in.ctx, "ocioOutputSpace", "x1");
             check(in.create(), "OCIOColorSpace: create instance");
             // (x2 to x1: 2 with a.ocio, 3 with b.ocio)
-            testConfigChangeDuringRenders("OCIOColorSpace", in, configA, configB, 2., 3.);
+            testConfigChangeDuringRenders(configChangeDuringRenders, "OCIOColorSpace", in, configA, configB, 2., 3.);
         }
     }
     {
@@ -662,7 +780,7 @@ main(int argc,
             setString(in.ctx, "ocioInputSpace", "x2");
             check(in.create(), "OCIODisplay: create instance");
             // (x2 to the view Raw, x1: 2 with a.ocio, 3 with b.ocio)
-            testConfigChangeDuringRenders("OCIODisplay", in, configA, configB, 2., 3.);
+            testConfigChangeDuringRenders(configChangeDuringRenders, "OCIODisplay", in, configA, configB, 2., 3.);
         }
     }
     {
@@ -671,11 +789,12 @@ main(int argc,
             setString(in.ctx, "namedTransform", "nt_x2");
             check(in.create(), "OCIONamedTransform: create instance");
             // (nt_x2: 2 with a.ocio, 3 with b.ocio)
-            testConfigChangeDuringRenders("OCIONamedTransform", in, configA, configB, 2., 3.);
+            testConfigChangeDuringRenders(configChangeDuringRenders, "OCIONamedTransform", in, configA, configB, 2., 3.);
         }
     }
     std::printf("==== OCIOProcessorCache: hits, misses, a failed build ====\n");
     testCacheDirectly();
+    testCacheReleasesOutsideLock();
 
     std::printf("==== 2. a changed context or config gives a new processor (#283, #284) ====\n");
     {

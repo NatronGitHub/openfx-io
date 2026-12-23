@@ -12820,6 +12820,117 @@ int testWriteOIIOMissingOutputLayer(const std::string& outFile)
     return failures;
 }
 
+#if !defined(kNatronOfxParamPropChoiceKeepsMissingOption)
+// ofxNatron.h of an openfx without the property (as SupportExt's ofxsMultiPlane.cpp)
+#define kNatronOfxParamPropChoiceKeepsMissingOption "NatronOfxParamPropChoiceKeepsMissingOption"
+#endif
+
+// WriteOIIO's output layer menu also keeps a selected layer that a loaded project or preset names while its input
+// already lacks it. The menu is described with kNatronOfxParamPropChoiceKeepsMissingOption set to 1 (SupportExt's
+// Factory::setChoiceKeepsMissingOption()), with which Natron, loading a saved option that is not among the described
+// options (none, in a multi-planar host), appends it after them with its name as its label and selects it. In a
+// multi-planar host (dynamic choices), General context, an EXR file: the host loads depth so, and the Source clip has
+// only the colour plane; after getClipPreferences, which builds the menu, the menu still has depth, last, with the
+// host's label, and the render fails with an error that names it and writes no file; when depth comes to the Source
+// clip, the render succeeds. Only the check of the property depends on WriteOIIO's call of
+// Factory::setChoiceKeepsMissingOption(): the test appends the saved option whether or not the property is set, so the
+// other checks show the behaviour with a host that honours it.
+int testWriteOIIOLoadedMissingOutputLayer(const std::string& outFile)
+{
+    const int W = 8, H = 4;
+    const std::string file = outFile + ".loaded_missing_layer.exr";
+    std::printf("==== WriteOIIO: a loaded output layer that the input lacks is kept, and the render fails ====\n");
+    std::remove(file.c_str());
+    const ScopedRemove removeFile { file };
+    OfxPlugin* p = findPlugin("fr.inria.openfx.WriteOIIO");
+    if (!p) { std::printf("  FAIL: WriteOIIO not found\n"); return 1; }
+    int failures = 0;
+    const Expect expect { failures };
+    Effect ctx;
+    if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextGeneral) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+    setOverrideString(&ctx, kOfxImageEffectFileParamName, file);
+    if (!ctx.params.count(kNatronOfxParamOutputChannels)) {
+        std::printf("  FAIL: no output layer param (not a multi-planar host)\n");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    PropSet* menu = ctx.params[kNatronOfxParamOutputChannels].props;
+    {
+        const auto k = menu->props.find(kNatronOfxParamPropChoiceKeepsMissingOption);
+        expect((k != menu->props.end()) && (k->second.i == std::vector<int>{1}),
+               "the output layer menu is described with kNatronOfxParamPropChoiceKeepsMissingOption = 1");
+    }
+    // the load: the described options, then the saved depth (its option name, as its label too), selected
+    int nOptions = 0;
+    pGetDimension(PH(menu), kOfxParamPropChoiceOption, &nOptions);
+    menu->props[kOfxParamPropChoiceOption].s.resize(nOptions);
+    menu->props[kOfxParamPropChoiceEnum].s.resize(nOptions);
+    menu->props[kOfxParamPropChoiceOption].s.push_back("depth");
+    menu->props[kOfxParamPropChoiceEnum].s.push_back("depth");
+    setOverrideInt(&ctx, kNatronOfxParamOutputChannels, nOptions);
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, W, H, 1, kOfxImageEffectContextGeneral);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+        std::printf("  FAIL: CreateInstance\n");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    setDefaultCheckboxesSecret(ctx);
+    Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
+    src->connected = true;
+    Clip* dst = ctx.clips[kOfxImageEffectOutputClipName];
+    const std::string depthPlane = std::string(kNatronOfxImageComponentsPlaneName) + "depth" + kNatronOfxImageComponentsPlaneLabel + "depth"
+        + kNatronOfxImageComponentsPlaneChannel + "Z";
+    // the Source clip with the given planes, the menu rebuilt by getClipPreferences, and depth selected again by its
+    // name, as Natron does; whether the menu has it
+    auto setSource = [&](const std::vector<const char*>& planes) {
+        setupClipImage(src, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+        setupClipImage(dst, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+        std::fill(reinterpret_cast<float*>(src->buffer.data()), reinterpret_cast<float*>(src->buffer.data()) + (size_t)W * H * 4, 0.5f);
+        pSetStringN(PH(&src->props), kFnOfxImageEffectPropComponentsPresent, (int)planes.size(), planes.data());
+        PropSet outArgs;
+        p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs));
+        const std::vector<std::string>& names = menu->props[kOfxParamPropChoiceEnum].s;
+        const auto it = std::find(names.begin(), names.end(), "depth");
+        if (it == names.end()) return false;
+        setOverrideInt(&ctx, kNatronOfxParamOutputChannels, (int)(it - names.begin()));
+        return true;
+    };
+    auto render = [&](OfxStatus* status) {
+        std::remove(file.c_str());
+        PropSet a = makeRenderInArgs(1., W, H);
+        *status = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+        std::FILE* f = std::fopen(file.c_str(), "rb");
+        if (f) std::fclose(f);
+        return f != nullptr;
+    };
+    const bool kept = setSource({ kFnOfxImagePlaneColour });
+    expect(kept, "the loaded depth that the Source clip lacks: the output layer menu still has it");
+    if (kept) {
+        const std::vector<std::string>& labels = menu->props[kOfxParamPropChoiceOption].s;
+        expect(!labels.empty() && (labels.back() == "depth") && (menu->props[kOfxParamPropChoiceEnum].s.back() == "depth"),
+               "the kept depth is the last option, with the host's label (its name)");
+        OfxStatus st = kOfxStatOK;
+        const bool wrote = render(&st);
+        const std::string error = persistentError();
+        expect(!ok(st) && (error.find("\"depth\"") != std::string::npos) && (error.find("is not in the input") != std::string::npos),
+               "the render fails with an error that names depth, by the host's label (render: " + std::to_string(st) + ", error: \"" + error + "\")");
+        expect(!wrote, "no file is written");
+    }
+    expect(setSource({ kFnOfxImagePlaneColour, depthPlane.c_str() }), "depth comes to the Source clip: the output layer menu has it");
+    {
+        OfxStatus st = kOfxStatOK;
+        const bool wrote = render(&st);
+        expect(ok(st) && wrote, "depth is in the Source clip: the render succeeds and writes the file (render: " + std::to_string(st)
+                   + ", error: \"" + persistentError() + "\")");
+    }
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
 // WriteOIIO leaves Views as the host set it, except when the file name changes. Natron hides Views for a %v or %V view
 // pattern in the file name after the instance is created (also by a project load) and after each change of the file
 // name (Node::refreshViewsSelectorVisibility()); the plug-in cannot see the pattern, because Natron replaces it in
@@ -14586,7 +14697,8 @@ main(int argc, char** argv)
             // a Natron-like host (this test runs by itself): WriteOIIO has the output layer param
             setMultiPlanarHost();
             failures = testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextWriter)
-                + testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextGeneral) + testWriteOIIOMissingOutputLayer(outFile);
+                + testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextGeneral) + testWriteOIIOMissingOutputLayer(outFile)
+                + testWriteOIIOLoadedMissingOutputLayer(outFile);
         } else if (mode == "--writeoiio-views-hidden") {
             // a Natron-like host (this test runs by itself): WriteOIIO has the Views param
             setMultiPlanarHost();

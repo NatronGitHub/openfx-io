@@ -476,7 +476,8 @@ if(TARGET io_tests_ofx)
   # getClipPreferences that finds the output plane again shows Output Components and sets the clip components and the
   # Process checkboxes from it in the same call (the PNG file has the 3 channels of Output Components RGB); a selected
   # output layer that the input loses stays in the menu, and the render fails with an error that names it (but
-  # succeeds with All Planes, an input without planes, the layer back, and Color after an RGBA to RGB change)
+  # succeeds with All Planes, an input without planes, the layer back, and Color after an RGBA to RGB change); so does
+  # one that a load gives while the input lacks it (the menu sets kNatronOfxParamPropChoiceKeepsMissingOption)
   io_render_test(test-writeoiio-clip-prefs --writeoiio-clip-prefs OUT "${B}/.render_out")
   # test-writeoiio-views-hidden: WriteOIIO in a multi-planar host with 2 views: Views, hidden by the host for a %V view
   # pattern in the file name (Natron), stays hidden after the first getClipPreferences, a change of the project's views
@@ -671,12 +672,13 @@ if(TARGET io_tests_ofx)
     io_test(test-ocio-processor-cache-tsan DIR "${B}/.ocio_processor_cache_tsan"
             ENV "${_io_tsan_env}"
             COMMAND $<TARGET_FILE:ocio_processor_cache_test_tsan> "${B}/.ocio_processor_cache_tsan")
-    # test-ocio-processor-cache-renders-tsan: the same without the purges during renders, whose only reports with
-    # uninstrumented OpenColorIO libraries are false positives (CI's linux-sanitizers runs this one on every pull
-    # request; the weekly linux-tsan runs both, against a TSan-built OpenColorIO: #471)
+    # test-ocio-processor-cache-renders-tsan: the same without the purges and the config changes during renders, whose
+    # only reports with uninstrumented OpenColorIO libraries are false positives (CI's linux-sanitizers runs this one on
+    # every pull request; the purges and config changes during renders run only in the weekly linux-tsan, which runs
+    # both tests against a TSan-built OpenColorIO, #471, and locally on macOS)
     io_test(test-ocio-processor-cache-renders-tsan DIR "${B}/.ocio_processor_cache_renders_tsan"
             ENV "${_io_tsan_env}"
-            COMMAND $<TARGET_FILE:ocio_processor_cache_test_tsan> --no-purge-during-renders
+            COMMAND $<TARGET_FILE:ocio_processor_cache_test_tsan> --no-purge-during-renders --no-config-change-during-renders
                     "${B}/.ocio_processor_cache_renders_tsan")
   endif()
 

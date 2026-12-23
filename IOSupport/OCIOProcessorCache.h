@@ -100,10 +100,19 @@ public:
         }
         OCIO_NAMESPACE::ConstProcessorRcPtr proc = build();
         if (proc) {
-            Key k(key); // (copied before the lock: the moves under it don't throw, so _proc and _key stay a pair)
-            IOAutoMutex guard(_mutex);
-            _proc = proc;
-            _key = std::move(k);
+            // The replaced processor and key are moved out under the lock and released after it, when oldProc and
+            // oldKey go out of scope: their destructors (an OCIO config's, when the key held its last reference) are
+            // unknown code, and would make the other renders wait (CP.22). (k is copied before the lock: the moves
+            // under it don't throw, so _proc and _key stay a pair.)
+            Key k(key);
+            Key oldKey;
+            OCIO_NAMESPACE::ConstProcessorRcPtr oldProc = proc;
+            {
+                IOAutoMutex guard(_mutex);
+                _proc.swap(oldProc);
+                oldKey = std::move(_key);
+                _key = std::move(k);
+            }
         }
 
         return proc;

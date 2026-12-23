@@ -558,10 +558,11 @@ jobs:
           # Not here: the ThreadSanitizer tests whose OpenColorIO or OpenEXR calls give false races with Ubuntu's
           # uninstrumented libraries (their own synchronisation is invisible to TSan), which tests/tsan.supp can't
           # suppress without "unlock of an unlocked mutex" reports (see there): test-ocio-processor-cache-tsan (its
-          # purges during renders; test-ocio-processor-cache-renders-tsan runs the rest) and the exr-*-tsan tests. The
-          # weekly and manual runs' linux-tsan job runs them, with all the other TSan tests, against TSan-built
-          # libraries (#471); they also run locally (e.g. macOS, where TSan ignores uninstrumented libraries). Runs
-          # here: the ASan and UBSan tests (with test-writer-input-connect-ubsan-debug, #522), and 6 TSan tests.
+          # purges and config changes during renders; test-ocio-processor-cache-renders-tsan runs the rest) and the
+          # exr-*-tsan tests. The weekly and manual runs' linux-tsan job runs them, with all the other TSan tests,
+          # against TSan-built libraries (#471); they also run locally (e.g. macOS, where TSan ignores uninstrumented
+          # libraries). Runs here: the ASan and UBSan tests (with test-writer-input-connect-ubsan-debug, #522), and 6
+          # TSan tests.
           ctest --test-dir build --output-on-failure --no-tests=error -R '[-](a|t|ub)san([-]|$)' \
             -E '^test-(ocio-processor-cache-tsan|exr-tsan|exr-multiplanar-tsan|exr-tsan-debug)$'
 

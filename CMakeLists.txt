@@ -488,6 +488,14 @@ io_resources(
   PFM/fr.inria.openfx.WritePFM.png PFM/fr.inria.openfx.WritePFM.svg)
 
 set(_io_groups "PFM")
+# upstream-sources.txt (build tree): the upstream sources compiled into IO.ofx that are in neither openfx-io's git tree
+# (with its submodules) nor a bundled library's package, as "<name><TAB><sha256><TAB><url>" lines, the -f file of
+# Natron's tools/license/source-archive.sh collect, which lists the corresponding source of a bundle
+# (https://github.com/NatronGitHub/Natron/issues/2664). Today only pocketfft (SeGrain, below), which SupportExt
+# downloads at configure time; "#" lines are comments.
+set(IO_UPSTREAM_SOURCES "${PROJECT_BINARY_DIR}/upstream-sources.txt")
+file(WRITE "${IO_UPSTREAM_SOURCES}"
+     "# upstream sources compiled into IO.ofx, for Natron's tools/license/source-archive.sh collect -f\n")
 set(_io_missing "")
 set(_io_missing_options "")
 set(_io_disabled "")
@@ -608,6 +616,13 @@ if(OFX_IO_WITH_SEEXPR AND TARGET SeExpr::SeExpr)
     message(FATAL_ERROR "SupportExt's GRAINFIT component wrote no pocketfft licence notice (${_io_pocketfft_licence})")
   endif()
   ofx_plugin_resources(IO DESTINATION Licenses/pocketfft "${_io_pocketfft_licence}")
+  # its corresponding source, the unpatched header at SupportExt's pin (its patches are in SupportExt's source)
+  get_property(_io_uses_pocketfft TARGET IO PROPERTY SUPPORTEXT_POCKETFFT_THREADS SET)
+  get_property(_io_pocketfft_source GLOBAL PROPERTY SUPPORTEXT_POCKETFFT_SOURCE)
+  if(NOT _io_uses_pocketfft OR NOT _io_pocketfft_source)
+    message(FATAL_ERROR "SupportExt's GRAINFIT component gave IO no pocketfft, or no SUPPORTEXT_POCKETFFT_SOURCE line")
+  endif()
+  file(APPEND "${IO_UPSTREAM_SOURCES}" "${_io_pocketfft_source}\n")
   # (kept by the removal of stale resources below)
   list(APPEND _io_resource_names Licenses)
   target_link_libraries(IO PRIVATE SeExpr::SeExpr)
@@ -692,7 +707,8 @@ ofx_deploy_bundle(IO)
 # - io-icons: each plug-in of the build tree's bundle has its icon, Contents/Resources/<identifier>.png
 #   (tests/check_icons.cmake);
 # - io-licences (with SeGrain): the bundle has the licence notices of the code compiled into IO.ofx that needs them,
-#   pocketfft's (tests/check_licences.cmake), in the build tree and in the installed bundle once it is installed;
+#   pocketfft's (tests/check_licences.cmake), in the build tree and in the installed bundle once it is installed, and
+#   upstream-sources.txt has the corresponding source of each, in source-archive.sh collect -f's format;
 # - io-plugin-unload (not Windows): IO.ofx is really unloaded by dlclose(), and has no thread-local variables (openfx's
 #   plugin-unload-test, below);
 # - io-load-installed (macOS with OFX_DEPLOY_BUNDLES, Linux, FreeBSD): the same on the installed bundle (deployed on
@@ -788,7 +804,8 @@ if(BUILD_TESTING)
   if(" ${_io_groups} " MATCHES " SeGrain ")
     add_test(NAME io-licences
              COMMAND "${CMAKE_COMMAND}" "-DBUNDLE=${_io_bundle}" "-DINSTALLED=${_io_installed_bundle}"
-                     "-DNOTICES=pocketfft/LICENSE_pocketfft.txt" -P "${PROJECT_SOURCE_DIR}/tests/check_licences.cmake")
+                     "-DNOTICES=pocketfft/LICENSE_pocketfft.txt" "-DSOURCES=${IO_UPSTREAM_SOURCES}"
+                     "-DSOURCE_NAMES=pocketfft/" -P "${PROJECT_SOURCE_DIR}/tests/check_licences.cmake")
   endif()
   # io-load-installed: the installed bundle (macOS: deployed, OFX_DEPLOY_BUNDLES; Linux, FreeBSD: with its install
   # rpath, before any patchelf) loads without DYLD_*/LD_LIBRARY_PATH; skipped if it was not installed yet

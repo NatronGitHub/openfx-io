@@ -44,16 +44,18 @@ files. CMake options ([`CMakeLists.txt`](CMakeLists.txt)):
   `test-readffmpeg-views-concurrent-tsan`, `test-writeffmpeg-codec-edit-during-begin-tsan`, `test-oiio-threads-tsan`,
   `test-oiio-layer-menu-tsan`, `test-ocio-processor-cache-renders-tsan` and `test-reader-hooks-tsan-debug`. It
   excludes (`ctest -E`) `test-ocio-processor-cache-tsan`, `test-exr-tsan`, `test-exr-multiplanar-tsan` and
-  `test-exr-tsan-debug`: TSan reports races that OpenColorIO's file cache (the purges during renders) and OpenEXR
-  order with synchronisation it can't see. CI's `linux-tsan` job (weekly and manual runs only) runs all the
-  ThreadSanitizer tests (`-R '[-]tsan([-]|$)'`) against OpenEXR, OpenColorIO and OpenImageIO built with TSan
-  ([#471](https://github.com/NatronGitHub/openfx-io/issues/471)), at the versions of Ubuntu 26.04's packages
-  (OpenColorIO 2.5.1 keeps the GetEnvVariable() race of OpenColorIO < 2.6 that `test-ocio-processor-cache-tsan`
-  checks): [`.github/workflows/tsan_libs_build.sh`](../.github/workflows/tsan_libs_build.sh) builds them, and CI
-  caches them. `test-ocio-processor-cache-renders-tsan` is `ocio_processor_cache_test_tsan --no-purge-during-renders`:
-  the same tests without the purges while 3 threads render, so that the concurrent renders are checked on every pull
-  request. On macOS, TSan ignores uninstrumented libraries (`ignore_noninstrumented_modules=1` by default on Darwin),
-  so all the TSan tests run with MacPorts' libraries.
+  `test-exr-tsan-debug`: TSan reports races that OpenColorIO's file cache (the purges during renders), its config's
+  processor cache (the config changes during renders) and OpenEXR order with synchronisation it can't see. CI's
+  `linux-tsan` job (weekly and manual runs only) runs all the ThreadSanitizer tests (`-R '[-]tsan([-]|$)'`) against
+  OpenEXR, OpenColorIO and OpenImageIO built with TSan ([#471](https://github.com/NatronGitHub/openfx-io/issues/471)),
+  at the versions of Ubuntu 26.04's packages (OpenColorIO 2.5.1 keeps the GetEnvVariable() race of OpenColorIO < 2.6
+  that `test-ocio-processor-cache-tsan` checks):
+  [`.github/workflows/tsan_libs_build.sh`](../.github/workflows/tsan_libs_build.sh) builds them, and CI caches them.
+  `test-ocio-processor-cache-renders-tsan` is `ocio_processor_cache_test_tsan --no-purge-during-renders
+  --no-config-change-during-renders`: the same tests without the purges and the config changes while 3 threads render,
+  so that the concurrent renders are checked on every pull request; the purges and config changes during renders run
+  only in `linux-tsan` and locally on macOS. On macOS, TSan ignores uninstrumented libraries
+  (`ignore_noninstrumented_modules=1` by default on Darwin), so all the TSan tests run with MacPorts' libraries.
 * `IO_TESTS_ACES_1_2_CONFIG` (empty): the `config.ocio` of [OpenColorIO-Configs](https://github.com/colour-science/OpenColorIO-Configs)' `aces_1.2`, with its `luts` (the `.spi1d` files are enough), for the ACES 1.2 part of `test-oiio-colorspace`; empty: the config of `IO_TESTS_ACES_1_2_DOWNLOAD`, else that part is skipped, with a `SKIP:` line;
 * `IO_TESTS_ACES_1_2_DOWNLOAD` (`OFF`; CI's `linux`, `macos` and `windows` jobs: `ON` in the weekly and manual runs
   only, as every opt-in test that needs a download): without `IO_TESTS_ACES_1_2_CONFIG`, configuring downloads
@@ -126,7 +128,7 @@ test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenIm
 test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; the output of each view is its input view (#742), converted when its components differ (#758); with one view selected, another view outputs it and writes nothing (#757); Clip To RoD shown in a format with a display window, any Format Type (#593)
 test-writeoiio-exr-features # WriteOIIO: Tile Size Custom (#682), ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619); a layer that a view lacks, with each Parts option (#680)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the PixelAspectRatio of the output format (Input, Project, Fixed) in EXR, TIFF and DPX, and with Clip To RoD the display window in the source's pixels; the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
-test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
+test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536); a selected output layer that the input loses, or that a load gives while the input lacks it, stays in the menu and fails the render
 test-writeoiio-views-hidden # WriteOIIO: Views, hidden by the host for a %V view pattern, stays hidden after getClipPreferences, a change of the project's views and a compression change, and each view asks for its own input view; an EXR file name shows it, a TIFF one hides it
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
 test-writer-umask # with umask 000 (DaVinci Resolve), WriteOIIO, WritePFM, WritePNG and WriteFFmpeg write files of mode 0644, not writable by everyone, also over an existing 0666 file; with umask 002, 0664; a file that a render keeps (Overwrite unchecked) keeps its mode (#458; not on MS Windows)
@@ -792,6 +794,12 @@ context, where the OFX spec does not let an effect remap them (issue #538), RGB 
 that the clip preferences ask for, must write a PNG file with 3 channels. Before the fix, WriteOIIO showed Output
 Components after GenericWriter had read it as hidden, so that call set none of these, and the file had the 4 channels
 of the input.
+In the General context, the output layer menu keeps a selected layer that the Source clip loses, and the render then
+fails with an error that names it and writes no file (it succeeds with All Planes, a Source clip without planes, the
+layer back, and Color after an RGBA to RGB change). The menu also keeps a layer that a load gives while the Source clip
+already lacks it: the menu is described with `kNatronOfxParamPropChoiceKeepsMissingOption`, and the test appends the
+saved layer after the described options, with its name as its label, and selects it before the instance is created,
+as Natron does; the first `getClipPreferences` keeps it last, and the render fails until the Source clip has it.
 
 `test-writeoiio-views-hidden` runs `ofx_render_test OUT --writeoiio-views-hidden`, in a multi-planar host with 2
 views. Natron hides WriteOIIO's Views param for a `%v` or `%V` view pattern in the file name, after the instance is
@@ -1315,14 +1323,15 @@ It writes its own OCIO configs and CDL files in its directory, and sets `$OCIO` 
   OCIOColorSpace and OCIODisplay between two configs while 3 threads render. Every row must have the value of one
   of the two configs.
 - `OCIOProcessorCache` itself is checked with a build counter: a hit doesn't build, and a failed build leaves the
-  cache unchanged.
+  cache unchanged. The key that it replaces is released after its lock: a key type whose release makes another thread
+  get from the cache, which must not wait for the lock.
 - Before the fixes, three of the plug-ins copied the cached processor after releasing its mutex while another
   thread replaced it, and GenericOCIO reset and reloaded its config without a lock (a crash on a null config).
   `test-ocio-processor-cache-tsan` reports these data races: it is the same test, built with
   [ThreadSanitizer](https://clang.llvm.org/docs/ThreadSanitizer.html) (ctest `test-ocio-processor-cache-tsan`, with
   `IO_TESTS_SANITIZERS`; CI's weekly `linux-tsan` job runs it against a TSan-built OpenColorIO, and
-  `linux-sanitizers` runs `test-ocio-processor-cache-renders-tsan`, without the purges during renders, on every pull
-  request).
+  `linux-sanitizers` runs `test-ocio-processor-cache-renders-tsan`, without the purges and the config changes during
+  renders, on every pull request).
 - A changed context or config: OCIODisplay and OCIOLookTransform render the colorspace `ctx`, a CDL file whose name
   has the context variable `S`; setting `S` with the context params, or OCIODisplay's OCIO config file param, must
   change the output. Before the fix, OCIODisplay kept its old processor, and OCIOLookTransform ignored the context
@@ -3251,7 +3260,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | `hostdemo/run.sh`           | Renders every plug-in of the installed bundle with a host with hostDemo's command line: openfx's Python host, `ofxhost.hostdemo` (ctest `io-hostdemo`), or the C++ hostDemo (ctest `io-hostdemo-ofx11`). |
 | `verify_plugin_loads.cpp`   | Loads an `IO.ofx` with openfx's HostSupport and lists its plug-ins (ctest `io-load`, the CI load checks, `tools/compare_bundles.sh`); linked with a copy of openfx's `ofxhBinary.cpp` that uses `RTLD_NOW` instead of `RTLD_LAZY`, so that a missing symbol makes loading fail, and with `ofxhUtilities.cpp` (its `OFX::Host::logMessage()`). |
 | `check_icons.cmake`         | Every plug-in of the CMake build tree's bundle has its icon, `Contents/Resources/<identifier>.png` (ctest `io-icons`). |
-| `check_licences.cmake`      | The CMake build tree's bundle, and the installed one once it is installed, carry in `Contents/Resources/Licenses` the notices of the code compiled into `IO.ofx` whose licence requires them in a binary distribution: pocketfft's (BSD-3-Clause), compiled with SupportExt's grain fit for SeGrain (ctest `io-licences`). |
+| `check_licences.cmake`      | The CMake build tree's bundle, and the installed one once it is installed, carry in `Contents/Resources/Licenses` the notices of the code compiled into `IO.ofx` whose licence requires them in a binary distribution: pocketfft's (BSD-3-Clause), compiled with SupportExt's grain fit for SeGrain; and the build tree's `upstream-sources.txt` has one `<name><TAB><sha256><TAB><url>` line (the format of Natron's `source-archive.sh collect -f`) for pocketfft's source (ctest `io-licences`). |
 | `check_majors.cmake`        | No plug-in of the CMake build tree's bundle has a major more than 1 above its identifier's highest major in the previous release, `released-versions.txt`, and a plug-in that the release did not ship is major 1, with `io_verify_plugin_loads` (ctest `io-majors`); it warns, without failing, when the git tags have a newer `Natron-X.Y.Z` release than the file's. |
 | `released-versions.txt`     | The highest major of each plug-in identifier in the previous release (its first line names it), for `check_majors.cmake`; after each release (the post-release step in the Maintainer Guide's Releases checklist), `SupportExt/tools/released_versions.py tests/released-versions.json > tests/released-versions.txt` regenerates it from the sources at the release tag. |
 | `released-versions.json`    | The configuration of `SupportExt/tools/released_versions.py` for `released-versions.txt`: the header of the file, the release's `IO/Makefile` (RunScript's conditional objects included, which every OS but MS Windows built), and, for the releases built with CMake, the `.cpp` files that the top-level `CMakeLists.txt` names, outside `tests/`. |

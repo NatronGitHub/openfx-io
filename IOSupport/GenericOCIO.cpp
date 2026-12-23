@@ -1860,8 +1860,12 @@ GenericOCIO::equivalentColorspace(const char* interopID) const
         return string();
     }
     {
+        // (the replaced config is released after the lock, by oldConfig, as in OCIOProcessorCache::get(): its
+        // destructor, when this held its last reference, is unknown code, CP.22)
+        OCIO::ConstConfigRcPtr oldConfig;
         std::lock_guard<std::mutex> lock(_equivalentMutex);
         if (_equivalentConfig != config) {
+            oldConfig = std::move(_equivalentConfig);
             _equivalentConfig = config;
             _equivalents.clear();
         }

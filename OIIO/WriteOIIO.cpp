@@ -720,10 +720,12 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
             FetchChoiceParamOptions args = FetchChoiceParamOptions::createFetchChoiceParamOptionsForOutputPlane();
             args.dependsClips.push_back(_inputClip);
             // When the input loses the selected layer, the menu keeps it (it would otherwise move to another layer,
-            // which the render would write instead), and the render fails (checkOutputLayer()). Limits (see
-            // FetchChoiceParamOptions::keepMissingOption): a project loaded while its input already lacks the layer
-            // has had it replaced by the host before the menu is built, and the kept layer stays selected only if the
-            // host selects the same option name again after the options change, as Natron 2.5.0 and 2.6 do.
+            // which the render would write instead), and the render fails (checkOutputLayer()). So does a project or a
+            // preset loaded while its input already lacks the layer, on a host that gives the saved option to a menu
+            // described with Factory::setChoiceKeepsMissingOption() (Natron's
+            // kNatronOfxParamPropChoiceKeepsMissingOption); other hosts have replaced it before the menu is built.
+            // The kept layer stays selected only if the host selects the same option name again after the options
+            // change, as Natron 2.5.0 and 2.6 do (see FetchChoiceParamOptions::keepMissingOption).
             args.keepMissingOption = true;
             fetchDynamicMultiplaneChoiceParameter(kParamOutputChannels, args);
         }
@@ -3656,7 +3658,11 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
 
     if (gIsMultiplanarV2) {
 
-        MultiPlane::Factory::describeInContextAddPlaneChoice(desc, page, kParamOutputChannels, kParamOutputChannelsLabel, kParamOutputChannelsHint);
+        {
+            ChoiceParamDescriptor* param = MultiPlane::Factory::describeInContextAddPlaneChoice(desc, page, kParamOutputChannels, kParamOutputChannelsLabel, kParamOutputChannelsHint);
+            // the instance fetches it with keepMissingOption: a loaded layer that the input lacks is kept too
+            MultiPlane::Factory::setChoiceKeepsMissingOption(param);
+        }
         MultiPlane::Factory::describeInContextAddAllPlanesOutputCheckbox(desc, page);
         {
             ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamPartsSplitting);
