@@ -1,0 +1,55 @@
+ocio_profile_version: 2
+# tests/ocio_default_test.cpp (mode a) and tests/oiio_colorspace_test.cpp: the names of Natron 2.6's natron config
+# (natron/config.ocio) for the usual names that GenericOCIO::colorspaceNameInConfig() looks up, without "sRGB",
+# "Rec709", "KodakLog", "AdobeRGB" or a compositing_log role, and without Color Interop IDs or interchange roles; the
+# transforms are scales, so that each colorspace differs from the others
+
+search_path: ""
+strictparsing: true
+luma: [0.2126, 0.7152, 0.0722]
+
+roles:
+  reference: Linear sRGB / REC.709 D65
+  scene_linear: Linear sRGB / REC.709 D65
+  default: Utility - Raw Data
+  data: Utility - Raw Data
+
+displays:
+  sRGB:
+    - !<View> {name: Standard, colorspace: sRGB D65}
+
+colorspaces:
+  - !<ColorSpace>
+    name: Utility - Raw Data
+    bitdepth: 32f
+    isdata: true
+
+  - !<ColorSpace>
+    name: Linear sRGB / REC.709 D65
+    aliases: [Linear]
+    bitdepth: 32f
+    isdata: false
+
+  - !<ColorSpace>
+    name: sRGB D65
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: Rec 709 Curve
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: Cineon Log Curve
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: AdobeRGB D65 Compatible Space
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.9, 0.1, 0, 0, 0, 1, 0, 0, 0, 0.1, 0.9, 0, 0, 0, 0, 1]}

@@ -1153,82 +1153,28 @@ WriteOIIOPlugin::onOutputFileChanged(const string& filename,
         // sRGB for 8-bit images
         // Rec709 for 10-bits, 12-bits or 16-bits integer images
         // Linear for anything else
-        switch (finalBitDepth) {
-        case eTuttlePluginBitDepth8: {
-            if (_ocio->hasColorspace("sRGB")) {
-                // nuke-default, blender, natron
-                _ocio->setOutputColorspace("sRGB");
-            } else if (_ocio->hasColorspace("sRGB D65")) {
-                // blender-cycles
-                _ocio->setOutputColorspace("sRGB D65");
-            } else if (_ocio->hasColorspace("rrt_srgb")) {
-                // rrt_srgb in aces
-                _ocio->setOutputColorspace("rrt_srgb");
-            } else if (_ocio->hasColorspace("srgb8")) {
-                // srgb8 in spi-vfx
-                _ocio->setOutputColorspace("srgb8");
+        // (the colorspace of the config for a usual name, GenericOCIO::colorspaceNameInConfig(), if it has one)
+        auto setOutputColorspaceIfInConfig = [this](const char* name) {
+            const string colorspace = _ocio->colorspaceNameInConfig(name);
+            if (_ocio->hasColorspace(colorspace.c_str())) {
+                _ocio->setOutputColorspace(colorspace.c_str());
             }
+        };
+        switch (finalBitDepth) {
+        case eTuttlePluginBitDepth8:
+            setOutputColorspaceIfInConfig("sRGB");
             break;
-        }
         case eTuttlePluginBitDepth10:
         case eTuttlePluginBitDepth12:
-        case eTuttlePluginBitDepth16: {
+        case eTuttlePluginBitDepth16:
             // (by extension: OpenImageIO has no query for the usual transfer function of a format, #335)
             if (has_suffix(filename, ".cin") || has_suffix(filename, ".dpx") || has_suffix(filename, ".CIN") || has_suffix(filename, ".DPX")) {
                 // Cineon or DPX file
-                if (_ocio->hasColorspace("Cineon")) {
-                    // Cineon in nuke-default, blender
-                    _ocio->setOutputColorspace("Cineon");
-                } else if (_ocio->hasColorspace("Cineon Log Curve")) {
-                    // Curves/Cineon Log Curve in natron
-                    _ocio->setOutputColorspace("Cineon Log Curve");
-                } else if (_ocio->hasColorspace("REDlogFilm")) {
-                    // REDlogFilm in aces 1.0.0
-                    _ocio->setOutputColorspace("REDlogFilm");
-                } else if (_ocio->hasColorspace("cineon")) {
-                    // cineon in aces 0.7.1
-                    _ocio->setOutputColorspace("cineon");
-                } else if (_ocio->hasColorspace("adx10")) {
-                    // adx10 in aces 0.1.1
-                    _ocio->setOutputColorspace("adx10");
-                } else if (_ocio->hasColorspace("lg10")) {
-                    // lg10 in spi-vfx
-                    _ocio->setOutputColorspace("lg10");
-                } else if (_ocio->hasColorspace("lm10")) {
-                    // lm10 in spi-anim
-                    _ocio->setOutputColorspace("lm10");
-                } else {
-                    _ocio->setOutputColorspace(OCIO::ROLE_COMPOSITING_LOG);
-                }
+                setOutputColorspaceIfInConfig("KodakLog");
             } else {
-                if (_ocio->hasColorspace("Rec709")) {
-                    // nuke-default
-                    _ocio->setOutputColorspace("Rec709");
-                } else if (_ocio->hasColorspace("nuke_rec709")) {
-                    // blender
-                    _ocio->setOutputColorspace("nuke_rec709");
-                } else if (_ocio->hasColorspace("Rec 709 Curve")) {
-                    // natron
-                    _ocio->setOutputColorspace("Rec 709 Curve");
-                } else if (_ocio->hasColorspace("Rec.709 - Full")) {
-                    // out_rec709full or "Rec.709 - Full" in aces 1.0.0
-                    _ocio->setOutputColorspace("Rec.709 - Full");
-                } else if (_ocio->hasColorspace("out_rec709full")) {
-                    // out_rec709full or "Rec.709 - Full" in aces 1.0.0
-                    _ocio->setOutputColorspace("out_rec709full");
-                } else if (_ocio->hasColorspace("rrt_rec709_full_100nits")) {
-                    // rrt_rec709_full_100nits in aces 0.7.1
-                    _ocio->setOutputColorspace("rrt_rec709_full_100nits");
-                } else if (_ocio->hasColorspace("rrt_rec709")) {
-                    // rrt_rec709 in aces 0.1.1
-                    _ocio->setOutputColorspace("rrt_rec709");
-                } else if (_ocio->hasColorspace("hd10")) {
-                    // hd10 in spi-anim and spi-vfx
-                    _ocio->setOutputColorspace("hd10");
-                }
+                setOutputColorspaceIfInConfig("Rec709");
             }
             break;
-        }
         default:
             _ocio->setOutputColorspace(OCIO::ROLE_SCENE_LINEAR);
         } // switch

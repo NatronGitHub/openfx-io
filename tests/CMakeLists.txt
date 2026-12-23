@@ -614,6 +614,10 @@ if(TARGET io_tests_ofx)
   # skipped (exit status 77) if no row of its table is checkable in this FFmpeg build
   io_render_test(test-writeffmpeg-format-from-filename --format-from-filename OUT "${B}/.render_out.i382")
   set_tests_properties(test-writeffmpeg-format-from-filename PROPERTIES SKIP_RETURN_CODE 77)
+  # test-usual-colorspaces: the colorspaces that WriteFFmpeg, WriteOIIO and ReadFFmpeg pick from the usual names
+  # (GenericOCIO::colorspaceNameInConfig()) in ocio_default/natron_names.ocio, the names of Natron 2.6's natron config
+  io_render_test(test-usual-colorspaces --usual-colorspaces OUT "${B}/.render_out.usual"
+                 ENV "IO_TEST_NATRON_NAMES_OCIO=${T}/ocio_default/natron_names.ocio")
 
   # test-layers: ReadOIIO's EXR channel name -> view/layer mapping (the test includes ReadOIIO.cpp), and a multiView
   # attribute that is not an array of strings (#557)
@@ -718,7 +722,8 @@ if(TARGET io_tests_ofx)
   # OpenColorIO 2.4 and later, else skipped, exit status 77); version 1 keeps reference; no declared default (always
   # saved); -b-not-natron: in a host that is not Natron; also (#783) the readers and writers (ReadPFM, WritePFM), the
   # node's own config file (-a), version 1's menu default and OCIOLookTransform's Look (-d: no reference, two looks;
-  # -d-not-natron: its params with the node's own config file in a host that is not Natron)
+  # -d-not-natron: its params with the node's own config file in a host that is not Natron); -a: the lookup of the usual
+  # colorspace names (GenericOCIO::colorspaceNameInConfig()) in ocio_default/natron_names.ocio, Natron 2.6's names
   io_test_program(ocio_default_test OFX SOURCES ${T}/ocio_default_test.cpp ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp
                   ${S}/OCIO/OCIOLookTransform.cpp ${S}/PFM/ReadPFM.cpp ${S}/PFM/WritePFM.cpp ${S}/IOSupport/GenericWriter.cpp
                   ${_io_reader_srcs} ${_io_ocio_v2_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs}
@@ -848,7 +853,8 @@ if(TARGET io_tests_ofx)
   # lin_rec2020_scene, lin_rec709_scene, srgb_rec709_scene, g22_rec709_scene...): the colorspace of the config by name
   # or alias, by Color Interop ID, or as OCIO identifies it (built-in configs, and the ACES 1.2 config of
   # IO_TESTS_ACES_1_2_CONFIG, else a SKIP line), else the guess from the bit depth with a persistent warning
-  # (tests/test.ocio, and a copy without rec709 for 8-bit PPM and TIFF files); the pixels against OCIO's conversion;
+  # (tests/test.ocio, and a copy without rec709 for 8-bit PPM and TIFF files); the names of Natron 2.6's natron config
+  # (ocio_default/natron_names.ocio: an AdobeRGB file); the pixels against OCIO's conversion;
   # OpenEXR files, Ultra HDR JPEG files (a SKIP line without libuhdr), a PPM file (a SKIP line if OpenImageIO doesn't
   # read it as Rec709), and a TIFF file with an ICC profile name
   # (the test writes its EXR files with OpenEXR, linked by io_tests_ofx when found)
@@ -940,18 +946,21 @@ if(TARGET io_tests_ofx)
     endif()
     io_test(test-oiio-colorspace DIR "${B}/.oiio_colorspace" ENV "${_io_ocio_env}"
             "IO_TEST_ACES_1_2_OCIO=${_io_aces12}"
+            "IO_TEST_NATRON_NAMES_OCIO=${T}/ocio_default/natron_names.ocio"
             COMMAND $<TARGET_FILE:oiio_colorspace_test> "${B}/.oiio_colorspace")
   endif()
 
   # test-png-corrupt: ReadPNG and WritePNG on libpng errors (#235): corrupt PNG files fail cleanly (no crash, no
   # AddressSanitizer report, no leak); an image offset out of range and a huge image (#276, #297). With
-  # AddressSanitizer and UBSan's signed-integer-overflow check, which aborts (not on MS Windows)
+  # AddressSanitizer and UBSan's signed-integer-overflow check, which aborts (not on MS Windows); also the colorspaces
+  # that ReadPNG and WritePNG pick in ocio_default/natron_names.ocio (Natron 2.6's names)
   if(_io_t_png)
     set(_io_png_san ${_io_asan} -fsanitize=signed-integer-overflow -fno-sanitize-recover=signed-integer-overflow)
     io_test_program(png_corrupt_test OFX THREADS SOURCES ${T}/png_corrupt_test.cpp ${S}/PNG/ReadPNG.cpp ${S}/PNG/WritePNG.cpp
                     ${S}/IOSupport/GenericWriter.cpp ${S}/IOSupport/ICCProfile.cpp ${_io_reader_srcs} INCLUDES ${S}/PNG
                     SANITIZE ${_io_png_san} LIBS io_png)
     io_test(test-png-corrupt DIR "${B}/.png_corrupt" ENV "${_io_ocio_env}" "${_io_asan_env}"
+            "IO_TEST_NATRON_NAMES_OCIO=${T}/ocio_default/natron_names.ocio"
             COMMAND $<TARGET_FILE:png_corrupt_test> "${B}/.png_corrupt")
   endif()
 

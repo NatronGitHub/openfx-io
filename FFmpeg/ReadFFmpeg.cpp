@@ -601,32 +601,16 @@ ReadFFmpegPlugin::guessParamsFromFilename(const string& filename,
 
 #ifdef OFX_IO_USING_OCIO
     // Unless otherwise specified, video files are assumed to be rec709.
-    if (_ocio->hasColorspace("Rec709")) {
-        // nuke-default
-        *colorspace = "Rec709";
-    } else if (_ocio->hasColorspace("nuke_rec709")) {
-        // blender
-        *colorspace = "nuke_rec709";
-    } else if (_ocio->hasColorspace("Rec.709 - Full")) {
-        // out_rec709full or "Rec.709 - Full" in aces 1.0.0
-        *colorspace = "Rec.709 - Full";
-    } else if (_ocio->hasColorspace("out_rec709full")) {
-        // out_rec709full or "Rec.709 - Full" in aces 1.0.0
-        *colorspace = "out_rec709full";
-    } else if (_ocio->hasColorspace("rrt_rec709_full_100nits")) {
-        // rrt_rec709_full_100nits in aces 0.7.1
-        *colorspace = "rrt_rec709_full_100nits";
-    } else if (_ocio->hasColorspace("rrt_rec709")) {
-        // rrt_rec709 in aces 0.1.1
-        *colorspace = "rrt_rec709";
-    } else if (_ocio->hasColorspace("hd10")) {
-        // hd10 in spi-anim and spi-vfx
-        *colorspace = "hd10";
+    const string rec709 = _ocio->colorspaceNameInConfig("Rec709");
+    if (_ocio->hasColorspace(rec709.c_str())) {
+        *colorspace = rec709;
     }
-    // The colorspace that WriteFFmpeg (or Nuke) wrote in the metadata of the file, if the OCIO config has it (the
-    // muxers that store any metadata key keep it, e.g. Matroska and NUT, but not MOV and MP4, which only store the
-    // known keys, unless the movflags option use_metadata_tags is set)
-    const string fileColorspace = file->getColorspaceMetadata();
+    // The colorspace that WriteFFmpeg (or Nuke) wrote in the metadata of the file (its uk.co.thefoundry.Colorspace
+    // key, FFmpegFile::getColorspaceMetadata()), if the OCIO config has it, or else the config's pick for that name if
+    // it is a usual name (GenericOCIO::colorspaceNameInConfig(): a name of another config maps to its usual pick,
+    // which is not always the same transform). The muxers that store any metadata key keep it, e.g. Matroska and NUT,
+    // but not MOV and MP4, which only store the known keys, unless the movflags option use_metadata_tags is set.
+    const string fileColorspace = _ocio->colorspaceNameInConfig(file->getColorspaceMetadata().c_str());
     if (!fileColorspace.empty() && _ocio->hasColorspace(fileColorspace.c_str())) {
         *colorspace = fileColorspace;
     }

@@ -39,10 +39,16 @@
  * mode a, the node's own OCIO config file (c1.ocio): the default entry of a colorspace menu comes from it, not from
  * $OCIO (#783).
  *
+ * With mode a, the lookup of the usual names (sRGB, Rec709, KodakLog, AdobeRGB) that the readers and writers use for
+ * their defaults and the colorspaces of files, OFX::IO::GenericOCIO::colorspaceNameInConfig(), in natron_names.ocio, which has
+ * the names of Natron 2.6's natron config (testUsualNames()).
+ *
  * Usage: ocio_default_test <a | b | c1 | c2 | d | builtin> [--not-natron]
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
+
+#include "GenericOCIO.h"
 
 #include <OpenColorIO/OpenColorIO.h>
 
@@ -461,6 +467,45 @@ renderedRed(Instance& in)
     return r;
 }
 
+// OFX::IO::GenericOCIO::colorspaceNameInConfig(), the lookup of the usual names that the readers and writers use for their
+// defaults and the colorspaces of files, in natron_names.ocio, which has the names of Natron 2.6's natron config: the
+// usual names give those (before, colorSpaceName() had no "Rec 709 Curve", "Cineon Log Curve" or "AdobeRGB D65
+// Compatible Space"); a name that the config has, an alias included, stays, as does an unknown name
+void
+testUsualNames(const std::string& path)
+{
+    OCIO::ConstConfigRcPtr config;
+    try {
+        config = OCIO::Config::CreateFromFile(path.c_str());
+    } catch (const OCIO::Exception& e) {
+        check(false, "the config %s: %s", path.c_str(), e.what());
+
+        return;
+    }
+    const struct {
+        const char* name;
+        const char* expected;
+    } cases[] = {
+        { "sRGB", "sRGB D65" },
+        { "srgb", "sRGB D65" },
+        { "Rec709", "Rec 709 Curve" },
+        { "rec709", "Rec 709 Curve" },
+        { "KodakLog", "Cineon Log Curve" },
+        { "AdobeRGB", "AdobeRGB D65 Compatible Space" },
+        { "Linear", "Linear" }, // (an alias)
+        { "sRGB D65", "sRGB D65" },
+        { "scene_linear", "scene_linear" }, // (a role)
+        { "NoSuchSpace", "NoSuchSpace" },
+        { "", "" },
+    };
+    for (const auto& c : cases) {
+        const std::string got = OFX::IO::GenericOCIO::colorspaceNameInConfig(config, c.name);
+        check(got == c.expected, "natron_names.ocio: the usual name \"%s\" is \"%s\" (got \"%s\")", c.name, c.expected, got.c_str());
+    }
+    check(OFX::IO::GenericOCIO::colorspaceNameInConfig(OCIO::ConstConfigRcPtr(), "sRGB") == "sRGB", "without a config, the usual name sRGB stays");
+    check(OFX::IO::GenericOCIO::colorspaceNameInConfig(config, nullptr).empty(), "a null name gives an empty string");
+}
+
 // OCIOLookTransform's Look (#783, with d.ocio, whose looks are Half and Same): a string param without a declared
 // default, which a new instance fills with the first look, so that it is always saved; its menu is saved only by
 // version 1 (by index, as Natron 2.5.0 did): a version 1 project without the string param gets the look of its index.
@@ -672,6 +717,7 @@ main(int argc,
         // (c1.ocio, next to a.ocio)
         const std::string ocio = std::getenv("OCIO");
         testNodeConfig(ocio.substr(0, ocio.size() - std::strlen("a.ocio")) + "c1.ocio");
+        testUsualNames(ocio.substr(0, ocio.size() - std::strlen("a.ocio")) + "natron_names.ocio");
     }
     if (mode == "d") {
         if (notNatron) {
