@@ -477,7 +477,8 @@ if(TARGET io_tests_ofx)
   # Process checkboxes from it in the same call (the PNG file has the 3 channels of Output Components RGB); a selected
   # output layer that the input loses stays in the menu, and the render fails with an error that names it (but
   # succeeds with All Planes, an input without planes, the layer back, and Color after an RGBA to RGB change); so does
-  # one that a load gives while the input lacks it (the menu sets kNatronOfxParamPropChoiceKeepsMissingOption)
+  # one that a load gives while the input lacks it (the menu sets kNatronOfxParamPropChoiceKeepsMissingOption); with a
+  # disconnected input that reports no components, the menu keeps Color, with the Output clip's channels (or RGBA)
   io_render_test(test-writeoiio-clip-prefs --writeoiio-clip-prefs OUT "${B}/.render_out")
   # test-writeoiio-views-hidden: WriteOIIO in a multi-planar host with 2 views: Views, hidden by the host for a %V view
   # pattern in the file name (Natron), stays hidden after the first getClipPreferences, a change of the project's views

@@ -252,6 +252,9 @@
  *     - the output layer menu keeps a selected layer (depth) that the Source clip loses, and the render of an EXR
  *       file then fails with an error that names it, and writes no file; the render succeeds with All Planes, when
  *       the Source clip lists no planes, when depth comes back, and with Color after an RGBA to RGB change
+ *     - with the Source clip disconnected and reporting no components (as Natron 2.6 does), the output layer menu
+ *       still lists Color (not none), with the Output clip's channels (Color.RGB), or RGBA when the Output clip reports
+ *       none either; with Color selected, the output plane is found and getClipComponents asks for the colour plane
  *
  *   WriteOIIO, the Views param hidden by the host for a %V view pattern, with the option --writeoiio-views-hidden
  *   (only this test; a multi-planar host), with 2 views:
@@ -13016,6 +13019,95 @@ int testWriteOIIOLoadedMissingOutputLayer(const std::string& outFile)
     return failures;
 }
 
+// WriteOIIO's output layer menu keeps its Color option while its Source clip is disconnected. A disconnected clip may
+// report no components (kOfxImageEffectPropComponents: "kOfxImageComponentNone (implying a clip is unconnected, not
+// valid for an image)", ofxImageEffect.h), as Natron 2.6 does, while Natron 2.5.0 gave it the components of the clip
+// preferences. The menu mapped its color plane with the Source clip's components, so it became the None plane: the
+// Color option of a project saved at the default was missing, and the output plane could not be found. In a
+// multi-planar host (dynamic choices), General context, an EXR file, the Source clip disconnected with None components
+// and listing the colour plane: after getClipPreferences, which builds the menu, the menu has the colour plane under
+// its option name (not "none"), labelled with the Output clip's channels (Color.RGB), or RGBA when the Output clip
+// reports none either; with it selected, the output plane is found (Output Components is shown), and getClipComponents
+// asks for the colour plane on the Output clip.
+int testWriteOIIODisconnectedInputColor(const std::string& outFile)
+{
+    const int W = 8, H = 4;
+    const std::string file = outFile + ".disconnected_color.exr";
+    std::printf("==== WriteOIIO: the output layer menu keeps Color while the input is disconnected ====\n");
+    std::remove(file.c_str());
+    const ScopedRemove removeFile { file };
+    OfxPlugin* p = findPlugin("fr.inria.openfx.WriteOIIO");
+    if (!p) { std::printf("  FAIL: WriteOIIO not found\n"); return 1; }
+    int failures = 0;
+    const Expect expect { failures };
+    Effect ctx;
+    if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextGeneral) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+    setOverrideString(&ctx, kOfxImageEffectFileParamName, file);
+    if (!ctx.params.count(kNatronOfxParamOutputChannels)) {
+        std::printf("  FAIL: no output layer param (not a multi-planar host)\n");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    PropSet* menu = ctx.params[kNatronOfxParamOutputChannels].props;
+    Effect inst;
+    inst.delegate = &ctx;
+    setInstanceProps(inst, W, H, 1, kOfxImageEffectContextGeneral);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+        std::printf("  FAIL: CreateInstance\n");
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        return 1;
+    }
+    setDefaultCheckboxesSecret(ctx);
+    Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
+    Clip* dst = ctx.clips[kOfxImageEffectOutputClipName];
+    for (const char* outComps : { kOfxImageComponentRGB, kOfxImageComponentNone }) {
+        const bool none = !std::strcmp(outComps, kOfxImageComponentNone);
+        const std::string what = std::string("Output ") + (none ? "None" : "RGB") + ": ";
+        // the Source clip disconnected, with None components, listing the colour plane; the Output clip with outComps
+        src->connected = false;
+        setupClipImage(src, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+        pSetString(PH(&src->props), kOfxImageEffectPropComponents, 0, kOfxImageComponentNone);
+        pSetString(PH(&src->props), kFnOfxImageEffectPropComponentsPresent, 0, kFnOfxImagePlaneColour);
+        setupClipImage(dst, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+        pSetString(PH(&dst->props), kOfxImageEffectPropComponents, 0, outComps);
+        PropSet outArgs;
+        p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs));
+        const std::vector<std::string>& names = menu->props[kOfxParamPropChoiceEnum].s;
+        const std::vector<std::string>& labels = menu->props[kOfxParamPropChoiceOption].s;
+        const auto it = std::find(names.begin(), names.end(), kFnOfxImagePlaneColour);
+        const bool listed = (it != names.end()) && (std::find(names.begin(), names.end(), "none") == names.end());
+        const std::string label = (it != names.end()) && ((size_t)(it - names.begin()) < labels.size()) ? labels[it - names.begin()] : std::string();
+        expect(listed && (label == (none ? "Color.RGBA" : "Color.RGB")),
+               what + "the output layer menu lists the colour plane, labelled with its channels, and not none (label: \"" + label + "\")");
+        if (it == names.end()) continue;
+        // Color selected, by the index of its option in the rebuilt menu (the second case, Output None, starts with Color
+        // still selected from the first: the menu check reads the options, not the selection); the menu is rebuilt
+        // with it selected
+        setOverrideInt(&ctx, kNatronOfxParamOutputChannels, (int)(it - names.begin()));
+        PropSet outArgs2;
+        p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs2));
+        int secret = 1;
+        const auto oc = ctx.params.find("outputComponents");
+        expect((oc != ctx.params.end()) && (pGetInt(PH(oc->second.props), kOfxParamPropSecret, 0, &secret) == kOfxStatOK) && !secret,
+               what + "Color selected: the output plane is found, Output Components is shown");
+        PropSet a;
+        pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
+        pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, 0);
+        PropSet o;
+        const OfxStatus st = p->mainEntry(kFnOfxImageEffectActionGetClipComponents, EH(inst), PH(&a), PH(&o));
+        const std::string name = std::string(kFnOfxImageEffectActionGetClipComponentsPropString) + kOfxImageEffectOutputClipName;
+        const char* plane = "";
+        int n = 0;
+        const bool got = (st == kOfxStatOK) && (pGetDimension(PH(&o), name.c_str(), &n) == kOfxStatOK) && (n == 1) && (pGetString(PH(&o), name.c_str(), 0, &plane) == kOfxStatOK);
+        expect(got && !std::strcmp(plane, kFnOfxImagePlaneColour),
+               what + "Color selected: getClipComponents asks for the colour plane on the Output clip (status " + std::to_string(st) + ", " + std::to_string(n) + " planes, \"" + plane + "\")");
+    }
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
 // WriteOIIO leaves Views as the host set it, except when the file name changes. Natron hides Views for a %v or %V view
 // pattern in the file name after the instance is created (also by a project load) and after each change of the file
 // name (Node::refreshViewsSelectorVisibility()); the plug-in cannot see the pattern, because Natron replaces it in
@@ -14785,7 +14877,7 @@ main(int argc, char** argv)
             setMultiPlanarHost();
             failures = testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextWriter)
                 + testWriteOIIOClipPreferencesAfterPlaneFound(outFile, kOfxImageEffectContextGeneral) + testWriteOIIOMissingOutputLayer(outFile)
-                + testWriteOIIOLoadedMissingOutputLayer(outFile);
+                + testWriteOIIOLoadedMissingOutputLayer(outFile) + testWriteOIIODisconnectedInputColor(outFile);
         } else if (mode == "--writeoiio-views-hidden") {
             // a Natron-like host (this test runs by itself): WriteOIIO has the Views param
             setMultiPlanarHost();
