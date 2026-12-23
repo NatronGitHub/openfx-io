@@ -126,7 +126,7 @@ test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenIm
 test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; the output of each view is its input view (#742), converted when its components differ (#758); with one view selected, another view outputs it and writes nothing (#757); Clip To RoD shown in a format with a display window, any Format Type (#593)
 test-writeoiio-exr-features # WriteOIIO: Tile Size Custom (#682), ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619); a layer that a view lacks, with each Parts option (#680)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the PixelAspectRatio of the output format (Input, Project, Fixed) in EXR, TIFF and DPX, and with Clip To RoD the display window in the source's pixels; the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81)
-test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536)
+test-writeoiio-clip-prefs # WriteOIIO: the getClipPreferences that finds the output plane again sets the clips and the Process checkboxes from Output Components, in the Writer and General contexts (#536); a selected output layer that the input loses, or that a load gives while the input lacks it, stays in the menu and fails the render
 test-writeoiio-views-hidden # WriteOIIO: Views, hidden by the host for a %V view pattern, stays hidden after getClipPreferences, a change of the project's views and a compression change, and each view asks for its own input view; an EXR file name shows it, a TIFF one hides it
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
 test-writer-umask # with umask 000 (DaVinci Resolve), WriteOIIO, WritePFM, WritePNG and WriteFFmpeg write files of mode 0644, not writable by everyone, also over an existing 0666 file; with umask 002, 0664; a file that a render keeps (Overwrite unchecked) keeps its mode (#458; not on MS Windows)
@@ -795,6 +795,12 @@ context, where the OFX spec does not let an effect remap them (issue #538), RGB 
 that the clip preferences ask for, must write a PNG file with 3 channels. Before the fix, WriteOIIO showed Output
 Components after GenericWriter had read it as hidden, so that call set none of these, and the file had the 4 channels
 of the input.
+In the General context, the output layer menu keeps a selected layer that the Source clip loses, and the render then
+fails with an error that names it and writes no file (it succeeds with All Planes, a Source clip without planes, the
+layer back, and Color after an RGBA to RGB change). The menu also keeps a layer that a load gives while the Source clip
+already lacks it: the menu is described with `kNatronOfxParamPropChoiceKeepsMissingOption`, and the test appends the
+saved layer after the described options, with its name as its label, and selects it before the instance is created,
+as Natron does; the first `getClipPreferences` keeps it last, and the render fails until the Source clip has it.
 
 `test-writeoiio-views-hidden` runs `ofx_render_test OUT --writeoiio-views-hidden`, in a multi-planar host with 2
 views. Natron hides WriteOIIO's Views param for a `%v` or `%V` view pattern in the file name, after the instance is
