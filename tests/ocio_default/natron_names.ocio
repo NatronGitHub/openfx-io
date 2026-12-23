@@ -1,8 +1,12 @@
 ocio_profile_version: 2
-# tests/ocio_default_test.cpp (mode a) and tests/oiio_colorspace_test.cpp: the names of Natron 2.6's natron config
-# (natron/config.ocio) for the usual names that GenericOCIO::colorspaceNameInConfig() looks up, without "sRGB",
-# "Rec709", "KodakLog", "AdobeRGB" or a compositing_log role, and without Color Interop IDs or interchange roles; the
-# transforms are scales, so that each colorspace differs from the others
+# tests/ocio_default_test.cpp (mode a), tests/oiio_colorspace_test.cpp, test-usual-colorspaces and test-png-corrupt:
+# the names of Natron 2.6's natron config (natron/config.ocio of OpenColorIO-Configs Natron-v2.6_r2) for the usual
+# names that GenericOCIO::colorspaceNameInConfig() looks up, without "sRGB", "Rec709", "KodakLog" or "AdobeRGB" (r2's
+# aliases sRGB and sRGBf of sRGB D65, Cineon of Cineon Log Curve, and nuke_rec709 and rec709 of Rec 709 Curve are left
+# out here, so that the lookup picks those colorspaces by their names; Linear and Display P3 are the only aliases kept),
+# and without Color Interop IDs or interchange roles; its roles compositing_log, color_timing and color_picking, which
+# the writers resolve to their colorspaces; and sRGB Encoded P3-D65, whose alias Display P3 WriteFFmpeg tags with the
+# Display P3 primaries; the transforms are scales, so that each colorspace differs from the others
 
 search_path: ""
 strictparsing: true
@@ -13,6 +17,9 @@ roles:
   scene_linear: Linear sRGB / REC.709 D65
   default: Utility - Raw Data
   data: Utility - Raw Data
+  color_picking: sRGB Curve
+  compositing_log: Cineon Log Curve
+  color_timing: Cineon Log Curve
 
 displays:
   sRGB:
@@ -37,6 +44,12 @@ colorspaces:
     to_scene_reference: !<MatrixTransform> {matrix: [0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1]}
 
   - !<ColorSpace>
+    name: sRGB Curve
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.75, 0, 0, 0, 0, 0.75, 0, 0, 0, 0, 0.75, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
     name: Rec 709 Curve
     bitdepth: 32f
     isdata: false
@@ -53,3 +66,10 @@ colorspaces:
     bitdepth: 32f
     isdata: false
     to_scene_reference: !<MatrixTransform> {matrix: [0.9, 0.1, 0, 0, 0, 1, 0, 0, 0, 0.1, 0.9, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: sRGB Encoded P3-D65
+    aliases: [Display P3]
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.6, 0, 0, 0, 0, 0.6, 0, 0, 0, 0, 0.6, 0, 0, 0, 0, 1]}

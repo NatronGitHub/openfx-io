@@ -10853,6 +10853,114 @@ int testUsualColorspaces(const std::string& outFile)
     return failures;
 }
 
+// The writers' file metadata for an Output Colorspace saved as a role's name, as a menu edit saves it (GenericOCIO's
+// canonicalizeColorSpace()): WriteOIIO's oiio:ColorSpace and WritePNG's sRGB chunk come from tables of colorspace
+// names, which now resolve the role to its colorspace (GenericOCIO::colorspaceOwnName()); the role gave no metadata.
+// In $IO_TEST_NATRON_NAMES_OCIO (natron_names.ocio, Natron 2.6's natron config, compositing_log: Cineon Log Curve) and
+// nuke_names.ocio next to it (nuke-default, color_picking: sRGB, compositing_log: Cineon), each file written with the
+// role has the metadata of the file written with its colorspace's own name, and that metadata is not empty: a 10-bit
+// DPX file (WriteOIIO, KodakLog) and an 8-bit PNG file (WriteOIIO's oiio:ColorSpace, and WritePNG's sRGB chunk).
+// WriteFFmpeg tags its video with the primaries and transfer function of the role's colorspace (natron_names.ocio:
+// BT.709 primaries, and the transfer functions linear for scene_linear, log for compositing_log and sRGB for
+// color_picking), where scene_linear gave unspecified primaries, and compositing_log and color_picking the SD defaults
+// (SMPTE 170M primaries and the BT.709 transfer function); the alias Display P3 (sRGB Encoded P3-D65) gets the Display
+// P3 primaries (SMPTE 432) and the sRGB transfer function, where it had the SD defaults too. The file's colorspace
+// metadata is the saved name.
+int testWritersResolveRoles(const std::string& outFile)
+{
+    std::printf("==== WriteOIIO, WritePNG and WriteFFmpeg: the file metadata of an Output Colorspace saved as a role ====\n");
+    const char* const natronNames = std::getenv("IO_TEST_NATRON_NAMES_OCIO");
+    if (!natronNames || !*natronNames) {
+        std::printf("  FAIL: $IO_TEST_NATRON_NAMES_OCIO is not set (tests/ocio_default/natron_names.ocio, see tests/CMakeLists.txt)\n");
+        return 1;
+    }
+    const std::string natron = natronNames;
+    const std::string nuke = natron.substr(0, natron.size() - std::strlen("natron_names.ocio")) + "nuke_names.ocio";
+    const struct {
+        const std::string* config;
+        const char* plugin;
+        const char* ext;
+        const char* bitDepth; // WriteOIIO's Bit Depth (WritePNG: its default, 8 bits)
+        const char* role;
+        const char* own; // the role's colorspace
+    } cases[] = {
+        { &natron, "fr.inria.openfx.WriteOIIO", ".dpx", "10i", "compositing_log", "Cineon Log Curve" },
+        { &nuke, "fr.inria.openfx.WriteOIIO", ".dpx", "10i", "compositing_log", "Cineon" },
+        { &nuke, "fr.inria.openfx.WriteOIIO", ".png", "8i", "color_picking", "sRGB" },
+        { &nuke, "fr.inria.openfx.WritePNG", ".png", nullptr, "color_picking", "sRGB" },
+    };
+    int failures = 0;
+    // the metadata of the file written with the Output Colorspace space: WriteOIIO's oiio:ColorSpace read back with
+    // OpenImageIO, WritePNG's sRGB chunk ("sRGB" or ""); "(failed)" if the file was not written
+    auto metadata = [&](const std::string& config, const char* plugin, const char* ext, const char* bitDepth, const char* space, int i) {
+        const std::string file = outFile + ".roles" + std::to_string(i) + "-" + space + ext;
+        const ScopedRemove removeFile { file };
+        std::remove(file.c_str());
+        WriterParams wp;
+        wp.strings = { { "ocioConfigFile", config } };
+        WriterSession s;
+        if (s.create(file, 16, 8, 1, wp, plugin)) return std::string("(failed)");
+        if (bitDepth && !s.setChoice("bitDepth", bitDepth)) return std::string("(failed)");
+        s.setString("ocioInputSpace", "scene_linear");
+        s.setString("ocioOutputSpace", space);
+        if (s.renderAll(1)) { std::printf("  render: \"%s\"\n", persistentError().c_str()); return std::string("(failed)"); }
+        if (!std::strcmp(plugin, "fr.inria.openfx.WritePNG")) {
+            return std::string(hasChunk(pngChunks(readFileBytes(file)), "sRGB") ? "sRGB" : "");
+        }
+        auto in = OIIO::ImageInput::open(file);
+        if (!in) { (void)OIIO::geterror(); return std::string("(failed)"); }
+        const std::string cs = in->spec().get_string_attribute("oiio:ColorSpace");
+        in->close();
+        return cs;
+    };
+    int i = 0;
+    for (const auto& c : cases) {
+        const std::string configName = c.config->substr(c.config->find_last_of("/\\") + 1);
+        const std::string withRole = metadata(*c.config, c.plugin, c.ext, c.bitDepth, c.role, i++);
+        const std::string withOwn = metadata(*c.config, c.plugin, c.ext, c.bitDepth, c.own, i++);
+        std::printf("  %s, %s, %s: %s \"%s\", %s \"%s\"\n", configName.c_str(), c.plugin, c.ext, c.role, withRole.c_str(), c.own, withOwn.c_str());
+        if (withOwn.empty() || (withOwn == "(failed)") || (withRole != withOwn)) {
+            std::printf("  FAIL: the file written with %s has the metadata of %s's\n", c.role, c.own);
+            ++failures;
+        }
+    }
+    // WriteFFmpeg (FFmpeg's built-in MPEG-4 Part 2 encoder in Matroska, which writes the tags for any codec) in
+    // natron_names.ocio: the primaries and transfer function of a role, or of an alias, are those of its colorspace
+    // (getColorInfo()), and the file's uk.co.thefoundry.Colorspace metadata is the saved name
+    const struct {
+        const char* role;
+        AVColorPrimaries primaries;
+        AVColorTransferCharacteristic trc;
+    } videos[] = {
+        { "scene_linear", AVCOL_PRI_BT709, AVCOL_TRC_LINEAR }, // (Linear sRGB / REC.709 D65)
+        { "compositing_log", AVCOL_PRI_BT709, AVCOL_TRC_LOG }, // (Cineon Log Curve)
+        { "color_picking", AVCOL_PRI_BT709, AVCOL_TRC_IEC61966_2_1 }, // (sRGB Curve)
+        { "Display P3", AVCOL_PRI_SMPTE432, AVCOL_TRC_IEC61966_2_1 }, // (sRGB Encoded P3-D65)
+    };
+    for (const auto& v : videos) {
+        std::string movieName = v.role;
+        std::replace(movieName.begin(), movieName.end(), ' ', '_');
+        const std::string movie = outFile + ".roles-" + movieName + ".mkv";
+        const ScopedRemove removeMovie { movie };
+        WriterParams wp;
+        wp.strings = { { "ocioConfigFile", natron }, { "codecShortName", "mpeg4" } };
+        wp.stringsAfterCreate = { { "ocioOutputSpace", v.role } };
+        if (testWriteFFmpeg(movie, 64, 48, 1, wp)) { ++failures; continue; }
+        StreamInfo info;
+        if (probeStream(movie, &info)) { ++failures; continue; }
+        const std::string meta = formatColorspaceMetadata(movie);
+        std::printf("  natron_names.ocio, fr.inria.openfx.WriteFFmpeg, .mkv: %s: color_primaries %s, color_transfer %s, %s \"%s\"\n", v.role,
+                    av_color_primaries_name(info.primaries), av_color_transfer_name(info.trc), "uk.co.thefoundry.Colorspace", meta.c_str());
+        if ((info.primaries != v.primaries) || (info.trc != v.trc) || (meta != v.role)) {
+            std::printf("  FAIL: expected color_primaries %s, color_transfer %s, and the metadata %s\n",
+                        av_color_primaries_name(v.primaries), av_color_transfer_name(v.trc), v.role);
+            ++failures;
+        }
+    }
+    std::printf(failures ? "  FAIL\n" : "  PASS\n");
+    return failures;
+}
+
 // Issue #206: the Start Timecode param of ReadFFmpeg shows the timecode of the file (the tmcd track of a MOV, which the
 // demuxer gives to the video stream), set when the file name changes (kOfxActionInstanceChanged), and empty for a file
 // without one. The ffmpeg CLI writes the movies.
@@ -14848,7 +14956,7 @@ main(int argc, char** argv)
         } else if (mode == "--format-from-filename") {
             failures = testWriteFFmpegFormatFromFilename(outFile);
         } else if (mode == "--usual-colorspaces") {
-            failures = testUsualColorspaces(outFile);
+            failures = testUsualColorspaces(outFile) + testWritersResolveRoles(outFile);
         } else if (mode == "--destroy-closes-file") {
             failures = testReadFFmpegDestroyClosesFile(outFile);
         } else if (mode == "--writer-render-scale") {

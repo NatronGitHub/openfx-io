@@ -2311,43 +2311,48 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
 #ifdef OFX_IO_USING_OCIO
     string ocioColorspace;
     _ocio->getOutputColorspaceAtTime(time, ocioColorspace);
+    // the param's value (a role, as a menu edit saves it, an alias or a colorspace) or the name of its colorspace in
+    // the config (colorspaceOwnName(): the names below are colorspace names, e.g. compositing_log is Cineon Log Curve
+    // in Natron's natron config, color_picking is sRGB in nuke-default)
+    const string ownName = _ocio->colorspaceOwnName(ocioColorspace);
+    auto is = [&](const char* name) { return (ocioColorspace == name) || (ownName == name); };
     float gamma = 0.f;
     string colorSpaceStr;
-    if (ocioColorspace == "Gamma1.8") {
+    if (is("Gamma1.8")) {
         // Gamma1.8 in nuke-default
         colorSpaceStr = "GammaCorrected";
         gamma = 1.8f;
-    } else if ((ocioColorspace == "Gamma2.2") || (ocioColorspace == "vd8") || (ocioColorspace == "vd10") || (ocioColorspace == "vd16") || (ocioColorspace == "VD16")) {
+    } else if (is("Gamma2.2") || is("vd8") || is("vd10") || is("vd16") || is("VD16")) {
         // Gamma2.2 in nuke-default
         // vd8, vd10, vd16 in spi-anim and spi-vfx
         // VD16 in blender
         colorSpaceStr = "GammaCorrected";
         gamma = 2.2f;
-    } else if ((ocioColorspace == "sRGB") || (ocioColorspace == "sRGB D65") || (ocioColorspace == "sRGB (D60 sim.)") || (ocioColorspace == "out_srgbd60sim") || (ocioColorspace == "rrt_srgb") || (ocioColorspace == "srgb8")) {
+    } else if (is("sRGB") || is("sRGB D65") || is("sRGB (D60 sim.)") || is("out_srgbd60sim") || is("rrt_srgb") || is("srgb8")) {
         // sRGB in nuke-default and blender
         // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
         // rrt_srgb in aces
         // srgb8 in spi-vfx
         colorSpaceStr = "sRGB";
-    } else if ((ocioColorspace == "Rec709") || (ocioColorspace == "nuke_rec709") || (ocioColorspace == "Rec 709 Curve") || (ocioColorspace == "Rec.709 - Full") || (ocioColorspace == "out_rec709full") || (ocioColorspace == "rrt_rec709") || (ocioColorspace == "hd10")) {
+    } else if (is("Rec709") || is("nuke_rec709") || is("Rec 709 Curve") || is("Rec.709 - Full") || is("out_rec709full") || is("rrt_rec709") || is("hd10")) {
         // Rec709 in nuke-default
         // nuke_rec709 in blender
         // out_rec709full or "Rec.709 - Full" in aces 1.0.0
         // rrt_rec709 in aces
         // hd10 in spi-anim and spi-vfx
         colorSpaceStr = "Rec709";
-    } else if ((ocioColorspace == "KodakLog") || (ocioColorspace == "Cineon") || (ocioColorspace == "Cineon Log Curve") || (ocioColorspace == "REDlogFilm") || (ocioColorspace == "lg10")) {
+    } else if (is("KodakLog") || is("Cineon") || is("Cineon Log Curve") || is("REDlogFilm") || is("lg10")) {
         // Cineon in nuke-default
         // REDlogFilm in aces 1.0.0
         // lg10 in spi-vfx and blender
         colorSpaceStr = "KodakLog";
-    } else if ((ocioColorspace == OCIO::ROLE_SCENE_LINEAR) || (ocioColorspace == "Linear") || (ocioColorspace == "linear") || (ocioColorspace == "ACES2065-1") || (ocioColorspace == "aces") || (ocioColorspace == "lnf") || (ocioColorspace == "ln16")) {
+    } else if (is(OCIO::ROLE_SCENE_LINEAR) || is("Linear") || is("linear") || is("ACES2065-1") || is("aces") || is("lnf") || is("ln16")) {
         // linear in nuke-default
         // ACES2065-1 in aces 1.0.0
         // aces in aces
         // lnf, ln16 in spi-anim and spi-vfx
         colorSpaceStr = "Linear";
-    } else if ((ocioColorspace == OCIO::ROLE_DATA) || (ocioColorspace == "raw") || (ocioColorspace == "Raw") || (ocioColorspace == "ncf")) {
+    } else if (is(OCIO::ROLE_DATA) || is("raw") || is("Raw") || is("ncf")) {
         // raw in nuke-default
         // raw in aces
         // Raw in blender

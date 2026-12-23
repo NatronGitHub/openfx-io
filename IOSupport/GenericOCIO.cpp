@@ -1943,6 +1943,27 @@ GenericOCIO::colorspaceNameInConfig(const OCIO::ConstConfigRcPtr& config,
 }
 #endif
 
+#ifdef OFX_IO_USING_OCIO
+string
+GenericOCIO::colorspaceOwnName(const OCIO::ConstConfigRcPtr& config,
+                               const string& name)
+{
+    const OCIO::ConstColorSpaceRcPtr cs = (config && !name.empty()) ? config->getColorSpace(name.c_str()) : OCIO::ConstColorSpaceRcPtr();
+
+    return cs ? string(cs->getName()) : name;
+}
+#endif
+
+string
+GenericOCIO::colorspaceOwnName(const string& name) const
+{
+#ifdef OFX_IO_USING_OCIO
+    return colorspaceOwnName(getConfig(), name); // (getConfig(): may be called on a render thread)
+#else
+    return name;
+#endif
+}
+
 string
 GenericOCIO::colorspaceNameInConfig(const char* name) const
 {

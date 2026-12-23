@@ -1,0 +1,55 @@
+ocio_profile_version: 2
+# test-usual-colorspaces: the colorspace names and roles of nuke-default (nuke-default/config.ocio of
+# OpenColorIO-Configs Natron-v2.6_r2, an OCIO 1 config that Natron 2.6 ships): its roles color_picking, matte_paint
+# and texture_paint are sRGB, and compositing_log and color_timing are Cineon. A menu edit saves those roles' names
+# (GenericOCIO's canonicalizeColorSpace(), color_picking first), which the writers resolve to sRGB and Cineon for the
+# metadata of their files. r2's role aces_interchange (ACES2065-1) is left out, since no test uses it. The
+# transforms are scales, so that each colorspace differs from the others.
+
+search_path: ""
+strictparsing: true
+luma: [0.2126, 0.7152, 0.0722]
+
+roles:
+  color_picking: sRGB
+  color_timing: Cineon
+  compositing_log: Cineon
+  data: raw
+  default: raw
+  matte_paint: sRGB
+  reference: linear
+  scene_linear: linear
+  texture_paint: sRGB
+
+displays:
+  default:
+    - !<View> {name: sRGB, colorspace: sRGB}
+
+colorspaces:
+  - !<ColorSpace>
+    name: linear
+    bitdepth: 32f
+    isdata: false
+
+  - !<ColorSpace>
+    name: sRGB
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: rec709
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: Cineon
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: raw
+    bitdepth: 32f
+    isdata: true
