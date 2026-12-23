@@ -3058,8 +3058,8 @@ correlations stay near 0, so that copying the defect fails. Measured with the re
 current release ([`nuke/grain_cases.py`](nuke/grain_cases.py) has the numbers): with the fitted params, SeGrain's
 grain has the reference's intensity (within 1.4 %, but up to 4.5 % where Minimum clamps it, and with it the mean in
 standard deviations) at every irregularity, and its size, the centroid of the spectrum, within 1.1 % for Kodak 5248,
-5279 and irregularity 0 (2.5 % for the large grain, within its sampling spread), but 1.2 to 3.6 % off for the other
-presets, 6.8 % at irregularity 2 and 2.8 % for Black at level 0, where the output is clamped: the fit matches the
+5279 and irregularity 0 (2.1 % for the large grain, within its sampling spread), but 1.2 to 3.7 % off for the other
+presets, 6.8 % at irregularity 2 and 2.6 % for Black at level 0, where the output is clamped: the fit matches the
 reference's correlations between neighbouring pixels, not the centroid. Its histogram is symmetric where the
 reference's is skewed (a longer tail above the mean), and the shape of its spectrum differs for every preset but Kodak
 5248. The channels are uncorrelated on both sides. The grain of one frame and that of the next are anticorrelated on
@@ -3085,12 +3085,12 @@ input and the mask on is printed for information only.
 
 SeGrain's presets (`gPresets` in `SeExpr/SeGrain.cpp`) and the cases' params (`_FITTED` in
 [`nuke/grain_cases.py`](nuke/grain_cases.py)) come from one command, not a test, which renders the reference's Grain at
-the original values (1024x1024, three levels, three seeds) and fits SeGrain's sizes and intensities to its grain on
-SeGrain's noise, with no blur and no mix (the fit reports a blur and its flags, and the sizes along x and y), in about
-10 minutes:
+the original values (1920x1080, eight seeds, at level 1: with Black 0 the grain at another level is the same pattern
+scaled) and fits SeGrain's sizes and intensities to its grain on SeGrain's noise, with no blur and no mix (the fit
+reports a blur and its flags, and the sizes along x and y), in under 2 minutes and about 2.6 GB of renders:
 `REFHOST_RUN=... python3 tools/segrain_presets.py --work "$(mktemp -d /tmp/ff9/segrain_fit.XXXXXX)" --cases` (a
-`$REFHOST_RUN` with a timeout of its own must allow the 10 minutes). It prints the rows of `gPresets` and the lines of
-`_FITTED`, and writes the whole fit to `fit.json` in the work directory.
+`$REFHOST_RUN` with a timeout of its own must allow the script's `REFERENCE_TIMEOUT`). It prints the rows of `gPresets`
+and the lines of `_FITTED`, and writes the whole fit to `fit.json` in the work directory.
 
 Requirements: as section 4b, with the reference host through `$REFHOST_RUN` (all the cases in one process). Without
 `$REFHOST_RUN`, the bundle or hostDemo, every test is skipped; with `$REFHOST_RUN` set, a reference host that fails

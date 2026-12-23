@@ -64,7 +64,11 @@ WIDTH, HEIGHT = 720, 576
 # with the reference host's current release. So run_segrain() multiplies
 # SeGrain's widths by PAR: both sides then have the grain of PAR 1.
 PAR = 768. / 720.
-SEEDS = (134., 7., 31., 1000.)  # SeGrain's default seed, then others
+# SeGrain's default seed, then others. The reference moves each channel's
+# noise along z by frame + (channel + 1) seed, with a period of 16 at
+# irregularity 0: no two seeds are equal modulo 8, so that no channel gets
+# the same grain at two seeds.
+SEEDS = (134., 7., 33., 1000.)
 # the lags of the temporal correlations, in frames (each seed is rendered
 # at its frame and at these frames after it)
 LAGS = (1, 16)

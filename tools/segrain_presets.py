@@ -11,7 +11,7 @@ values, and fits SeGrain's sizes and intensities to the render with
 SupportExt's grain fit (parity/grainfit.py, the numpy twin of
 ofxsGrainFit.h; its method is in SupportExt's doc/film-grain.md):
 - the sample: flat grey images of each level of LEVELS, at each seed of
-  SEEDS (the frames of the sample), WIDTH x HEIGHT pixels, with Minimum -1
+  SEEDS (each rendered at frame 1), WIDTH x HEIGHT pixels, with Minimum -1
   so that no pixel is clamped (the grain is the same), measured level by
   level against the flat source, at the lags 1 to MAX_LAG;
 - the model: SeGrain's noise on each channel's plane, SeExpr 2.11's
@@ -32,7 +32,7 @@ The irregularity is not fitted (the fit uses the model's planes, at the
 preset's irregularity). SeGrain's size is the geometric mean of the sizes
 fitted along x and y. They differ: on SeGrain's planes, the reference's
 grain fits wider along x than along y, by 10 % at irregularity 0.6 (Kodak
-5248's red: x 3.545, y 3.225), 6 % at irregularity 0 and 14 % at 0.3 (the
+5248's red: x 3.553, y 3.227), 6 % at irregularity 0 and 14 % at 0.3 (the
 large grain), but 24 % narrower at irregularity 2 (x 3.241, y 4.259). An
 anisotropy whose sign flips with the irregularity comes from the
 reference's noise lattice and plane, not from its grain, so SeGrain's
@@ -56,7 +56,7 @@ tests/nuke/grain_cases.py's _FITTED. The fit of each channel (sizes along
 x and y, the below-limit flags, the blur, its evidence and flags, the
 residual) goes to stderr, and all of it to DIR/fit.json. --reuse keeps the
 reference's renders already in DIR. It needs numpy and OpenImageIO's
-Python module; the renders take about 1.5 GB, the whole run about 10
+Python module; the renders take about 2.6 GB, the whole run under 2
 minutes.
 """
 
@@ -110,10 +110,23 @@ PRESETS = (
 )
 # The Correlation of SeGrain 2's presets (0 for the others): Grain_CB's
 # Digital Noise gangs the seeds of the three channels, the same grain in
-# red, green and blue (gReferenceGrainPresets' comment)
+# red, green and blue (gReferenceGrainPresets' comment). At Correlation 1,
+# the three channels get the same grain only with the same intensity: such
+# a preset gets the mean of its fitted intensities.
 CORRELATIONS = {"Digital Noise": 1.}
 # The weights of SeGrain's Correlation mix (SeGrain.cpp's kRec709)
 REC709 = (0.2126, 0.7152, 0.0722)
+
+
+def distinct_offsets(seeds, frame=1.):
+    """Whether every channel's z offsets, frame + (channel + 1) seed, are
+    distinct modulo REFERENCE_Z_PERIOD over seeds (else two seeds render
+    the same grain in that channel at irregularity 0)."""
+    for k in (1, 2, 3):
+        offsets = {(frame + k * seed) % REFERENCE_Z_PERIOD for seed in seeds}
+        if len(offsets) != len(seeds):
+            return False
+    return True
 
 
 def correlation_factor(correlation, channel):
@@ -142,11 +155,22 @@ CASES = (
     ("irregularity 0", PRESETS[0][1], (0., 0., 0.), PRESETS[0][3]),
     ("irregularity 2", PRESETS[0][1], (2., 2., 2.), PRESETS[0][3]),
 )
-LEVELS = (.25, .5, 1.)  # the grey levels of the sample
-SEEDS = (134., 7., 31.)  # the reference's seeds, the frames of the sample
-WIDTH = HEIGHT = 1024  # the rendered images, in pixels
+# The sample: 8 seeds of 1920x1080 pixels per entry, the largest image that
+# the reference host's non-commercial mode renders, at one level. With Black
+# 0 and Minimum -1, the grain at a level is that level times one pattern of
+# the seed, so other levels add nothing: the seeds make the sample. The
+# reference moves each channel's noise along z by frame + (channel + 1) seed,
+# and its lattice has a period of 16 along z (at irregularity 0, a period of
+# its grain): the seeds are 8 distinct values modulo 8, so that every
+# channel's 8 offsets are distinct modulo 16 (distinct_offsets()).
+LEVELS = (1.,)  # the grey levels of the sample
+# the reference's seeds, each rendered at frame 1
+SEEDS = (134., 7., 33., 59., 1000., 12., 21., 90.)
+WIDTH, HEIGHT = 1920, 1080  # the rendered images, in pixels
 MAX_LAG = 32  # the largest lag measured, in pixels (grainfit.BLUR_LAGS)
-REFERENCE_TIMEOUT = 1800  # seconds, for all the renders
+REFERENCE_TIMEOUT = 1800  # seconds, for all the renders (about 30 s)
+# the reference's z period, along which its grain repeats at irregularity 0
+REFERENCE_Z_PERIOD = 16
 # SeGrain's noise plane: the frame and the seed of the model
 MODEL_FRAME, MODEL_SEED = 1., 134.
 
@@ -312,8 +336,9 @@ def read_rgb(path):
 def measure(work, name):
     """grainfit.SampleStats of the reference's renders of an entry.
 
-    Each level is measured against its flat source, its seeds being the
-    frames of the sample; the levels make the bins.
+    Each level is measured against its flat source, its seeds (each
+    rendered at frame 1) passed as the frames of grainfit.measure(); the
+    levels make the bins.
     """
     options = grainfit.MeasureOptions(level_bins=1, max_lag=MAX_LAG)
     levels = []
@@ -443,6 +468,8 @@ def main():
     parser.add_argument("--reuse", action="store_true",
                         help="keep the reference's renders already in WORK")
     args = parser.parse_args()
+    if not distinct_offsets(SEEDS):
+        sys.exit("SEEDS: two seeds give a channel the same z offset")
     gradients = load_seexpr_gradients(_tables_path(args.tables))
     entries = PRESETS + (CASES if args.cases else ())
     os.makedirs(args.work, exist_ok=True)
@@ -459,10 +486,13 @@ def main():
     for name, _, irregularities, _, *hint in PRESETS:
         fitted = results[name]
         correlation = CORRELATIONS.get(name, 0.)
+        intensities = [m / correlation_factor(correlation, c)
+                       for c, m in enumerate(fitted["intensities"])]
+        if correlation == 1.:
+            intensities = [sum(intensities) / 3.] * 3
         values = (["%.2f" % s for s in fitted["sizes"]]
                   + ["%.2f" % i for i in irregularities]
-                  + ["%.3f" % (m / correlation_factor(correlation, c))
-                     for c, m in enumerate(fitted["intensities"])])
+                  + ["%.3f" % m for m in intensities])
         print("    { %s, /*label*/ \"%s\", /* hint*/ %s, /*colorCorr*/ %s },"
               % (", ".join("/*%s*/ %s" % kv for kv in zip(keys, values)),
                  name, '"%s"' % hint[0] if hint else "nullptr",
