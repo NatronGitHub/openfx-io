@@ -1957,10 +1957,12 @@ the in-process host of `ofx_test_host.h`, in the Reader context:
 * **a layer of 9 channels** (`--multiplanar`): `depth.R/G/B/A/Z/Zback/u/v/w` is three planes in ReadEXR and ReadOIIO,
   `depth` (R, G, B, A), `depth.2` (Z, Zback, u, v) and `depth.3` (w), since a plane has 4 channels at most, and each
   reads its channels (ReadOIIO rendered the 9-channel plane as nothing, without an error).
-* **render windows**: narrower than the data window (decode()'s buffer, in blocks of
-  256 lines): exact inside, nothing written outside; render scale 1/2.
+* **render windows** (#156): narrower than the data window (decode()'s buffer, in blocks of
+  256 lines): exact inside, nothing written outside.
 * **render scales 0.75 and 1/2** (#194): every pixel of an RGB file's render is the area-weighted mean of the pixels
-  of its render at scale 1 that it covers (GenericReader used to write a crop of the image at 0.75).
+  of its render at scale 1 that it covers (GenericReader used to write a crop of the image at 0.75); the same for an
+  RGBA file whose data window is smaller than its display window (#160: a debug build of ReadEXR 1.0 asserted on the
+  full-resolution render window that GenericReader passes at scale 1/2).
 * **a rewritten file**: with larger and smaller windows, the next RoD and image are the new
   file's (the next render updates the header cache; so does the purge caches action); and
   with the RoD the host got before the rewrite, at scale 1 (straight into the output image,
@@ -2154,9 +2156,6 @@ buffer, which it then premultiplies (UnPreMultiplied files):
 * **a 2-part EXR** (`READER_WINDOW_MULTIPLANE=1`, a second run in a Natron-like host: dynamic choices and the plane
   suite): part 1, smaller than part 0, read into the color plane as Opaque: alpha is 1 in the whole RoD (the union of
   the parts), also out of part 1.
-* **no dependence on `kOfxImageEffectPropSequentialRenderStatus`**: the render of the whole RoD is the same, bit for
-  bit, with a sequential render status of 1. The spec says it is "set to indicate whether the effect is currently
-  being rendered in frame order on a single effect instance", not playback, and the readers don't read it (#200).
 
 `READER_WINDOW_ONLY=text` runs only the tests whose title contains `text`. `READER_WINDOW_DUMP=dir` writes the render
 of the whole RoD of each test to `dir` (raw RGBA float), to compare two builds bit by bit. `test-render` also renders
@@ -2701,9 +2700,9 @@ error ends the damage. The guard against that rule: MPEG-4 Part 2 in a MOV witho
 table (every packet has the keyframe flag) with a damaged first keyframe, where the decoder decodes
 the next P-frame from a gray frame without an error: frames 1-12 must fail and frames 13-48 must be
 those of the clean file, in every order (`--reference` with `--fail`). A seek in such a file lands on
-a P-frame, also without damage: every frame of the undamaged file, of one with 2 B-frames, and of an
-MPEG-2 file with 2 B-frames (when the `ffmpeg` CLI has the `mpeg2video` encoder), must be that of the
-clean file, in every order (issue
+a P-frame, also without damage: every frame of an undamaged file with 2 B-frames must be that of the
+clean file, in every order (the longer MOVs below, 160x120 and 480 frames, check it with the same
+codec options without B-frames, and in MPEG-2 with 2 B-frames; issue
 [#366](https://github.com/NatronGitHub/openfx-io/issues/366): the reader used the P-frames decoded
 from a gray frame after the seek; it now decodes from the start of the file when the frame of the
 packet that a seek landed on is a predicted frame). In such a file with a single 48-frame GOP,
@@ -3210,6 +3209,7 @@ podman run --rm -v "$PWD":/src:ro -w /src docker.io/library/ubuntu:26.04 sh -c '
 | File | Purpose |
 |------|---------|
 | `ofx_test_host.h`           | Minimal in-process OFX host (suites, param values, image clips) and test helpers (`check()`, `instanceChanged()`...) shared by the test programs that link the plug-ins; its property and param suite calls lock the host's data (reads shared, writes exclusive), so that render threads may read params while the main thread sets them. |
+| `ofx_test_reader.h`         | The reader instance (context descriptor, instance, output clip, and the actions that every reader test calls) from which the reader tests (`reader_hooks_test`, `reader_window_test`, `exr_read_test`, `png_corrupt_test`) derive their own `Reader`. |
 | `ofx_render_test.cpp`       | Full WriteFFmpeg encode -> ReadFFmpeg decode round-trip through the plugins, and the tests of WriteOIIO, WritePFM, ReadPFM, WritePNG and GenericWriter (with a test writer). |
 | `seexpr_test.cpp`           | SeExpr's frames needed, `cpixel()` domain and parameter variables at the render time, SeNoise and SeGrain with degenerate params, SeGrain 2's noise transform and alpha mask, SeGrain 1's unchanged output (`test-seexpr`, `test-seexpr-ubsan`); `seexpr_test_pre176.inc`: the frames needed before #176 for the review corpus; `seexpr_test_segrain_v1.inc`: SeGrain 1's output before #653. |
 | `time_domain_test.cpp`      | The time domain of SeExpr, SeExprSimple, SeNoise and RunScript, whose non-mask inputs are all optional, in the general context and the others (`test-time-domain`, Natron#3010). |

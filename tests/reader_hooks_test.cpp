@@ -70,6 +70,7 @@
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
+#include "ofx_test_reader.h"
 
 #include "GenericOCIO.h"
 #include "GenericReader.h"
@@ -543,67 +544,33 @@ setParamInt(Effect& ctx, const char* name, int v)
 
 // An instance of a test reader in the Reader context, with its own clips and params
 // (separate instances can render concurrently).
-struct Reader {
-    OfxPlugin* p = nullptr;
-    Effect ctx; // context descriptor: clips and params
-    Effect inst;
+struct Reader : ReaderInstance {
     TestReaderPlugin* plugin = nullptr;
-    Clip* out = nullptr;
     // optional, set before create(): sets the param values before createInstance, as a host loading a project does
     std::function<void(Effect& ctx)> restore;
     // the reason of the instanceChanged(filename) sent after createInstance, or nullptr for none
     const char* fileChangeReason = kOfxChangeUserEdited;
 
-    // instanceChanged for the param `name`, with the given reason (kOfxChangeUserEdited...)
-    bool changed(const char* name, const char* reason, double time = 1.)
-    {
-        PropSet a;
-        OfxPropertySetHandle ap = PH(&a);
-        pSetString(ap, kOfxPropType, 0, kOfxTypeParameter);
-        pSetString(ap, kOfxPropName, 0, name);
-        pSetString(ap, kOfxPropChangeReason, 0, reason);
-        pSetDouble(ap, kOfxPropTime, 0, time);
-        double rs[2] = { 1., 1. };
-        pSetDoubleN(ap, kOfxImageEffectPropRenderScale, 2, rs);
-        if (!ok(p->mainEntry(kOfxActionBeginInstanceChanged, EH(inst), PH(&a), nullptr))) {
-            return false;
-        }
-        const bool ret = ok(p->mainEntry(kOfxActionInstanceChanged, EH(inst), PH(&a), nullptr));
-
-        return ok(p->mainEntry(kOfxActionEndInstanceChanged, EH(inst), PH(&a), nullptr)) && ret;
-    }
-
     // fileAtTime (optional): the value of the file param at each time, as for an image sequence
     bool create(OfxPlugin* plugin_, const std::string& filename, std::function<std::string(double)> fileAtTime = nullptr)
     {
-        p = plugin_;
-        PropSet inArgs;
-        pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextReader);
-        if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
-            std::printf("  FAIL: describeInContext\n");
-
-            return false;
-        }
-        setOverrideString(&ctx, kOfxImageEffectFileParamName, filename);
-        if (fileAtTime) {
-            ctx.params[kOfxImageEffectFileParamName].stringAtTime = fileAtTime;
-        }
-        if (restore) {
-            restore(ctx);
-        }
-        inst.delegate = &ctx;
-        setInstanceProps(inst, kWidth, kHeight, kVideoRange.max, kOfxImageEffectContextReader);
-        if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
-            std::printf("  FAIL: createInstance\n");
+        if (!createInstance(plugin_, filename, kOfxImageEffectContextReader, kWidth, kHeight, kVideoRange.max, [&](Effect& c) {
+                if (fileAtTime) {
+                    c.params[kOfxImageEffectFileParamName].stringAtTime = fileAtTime;
+                }
+                if (restore) {
+                    restore(c);
+                }
+            })) {
+            std::printf("  FAIL: create the instance\n");
 
             return false;
         }
         void* data = nullptr;
         pGetPointer(PH(&inst.props), kOfxPropInstanceData, 0, &data);
         plugin = dynamic_cast<TestReaderPlugin*>(reinterpret_cast<ImageEffect*>(data));
-        out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
-        if (!plugin || !out) {
-            std::printf("  FAIL: no plugin instance or output clip\n");
+        if (!plugin) {
+            std::printf("  FAIL: no plugin instance\n");
 
             return false;
         }
@@ -613,8 +580,7 @@ struct Reader {
 
             return false;
         }
-        out->connected = true;
-        setupClipImage(out, kWidth, kHeight, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        connectOutput(kOfxImageComponentRGBA, kWidth, kHeight);
 
         return true;
     }
@@ -623,7 +589,7 @@ struct Reader {
     int frameVarying()
     {
         PropSet outArgs;
-        if (!ok(p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs)))) {
+        if (!ok(clipPreferences(&outArgs))) {
             return -1;
         }
         int v = -1;
@@ -636,7 +602,7 @@ struct Reader {
     double outputPAR()
     {
         PropSet outArgs;
-        if (!ok(p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&outArgs)))) {
+        if (!ok(clipPreferences(&outArgs))) {
             return -1.;
         }
         double v = -1.;
@@ -659,21 +625,13 @@ struct Reader {
         return range;
     }
 
+    // getRegionOfDefinition, then a render at time t of the whole kWidth x kHeight output image
     OfxStatus render(double t)
     {
-        PropSet a;
-        pSetDouble(PH(&a), kOfxPropTime, 0, t);
-        double rs[2] = { 1., 1. };
-        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
-        pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, 0);
-        PropSet o;
-        OfxStatus st = p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(inst), PH(&a), PH(&o));
-        if (!ok(st)) {
-            return st;
-        }
-        PropSet r = makeRenderInArgs(t, kWidth, kHeight);
+        OfxRectD rod;
+        const OfxStatus st = regionOfDefinition(t, OfxPointD { 1., 1. }, &rod);
 
-        return p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&r), nullptr);
+        return ok(st) ? renderWindow(t, OfxRectI { 0, 0, kWidth, kHeight }, OfxPointD { 1., 1. }) : st;
     }
 
     // R of the first output pixel
@@ -684,35 +642,26 @@ struct Reader {
     // tiles), filled with `fill` beforehand. The RoD returned by getRegionOfDefinition is stored in rod.
     // plane: kFnOfxImagePlaneColour, or a Natron custom plane (then also the output image's components)
     // image: if not null, the bounds of the output image instead (for a RoD too large to allocate)
-    OfxStatus renderAtScale(double t, unsigned int level, const OfxRectI& renderWindow, float fill, OfxRectD* rod, OfxRectI* bounds,
+    OfxStatus renderAtScale(double t, unsigned int level, const OfxRectI& window, float fill, OfxRectD* rod, OfxRectI* bounds,
                             const char* plane = kFnOfxImagePlaneColour, const OfxRectI* image = nullptr)
     {
         const double s = 1. / (1 << level);
 
-        return renderAtScale(t, OfxPointD { s, s }, renderWindow, fill, rod, bounds, plane, image);
+        return renderAtScale(t, OfxPointD { s, s }, window, fill, rod, bounds, plane, image);
     }
 
     // the same, at any render scale
-    OfxStatus renderAtScale(double t, const OfxPointD& scale, const OfxRectI& renderWindow, float fill, OfxRectD* rod, OfxRectI* bounds,
+    OfxStatus renderAtScale(double t, const OfxPointD& scale, const OfxRectI& window, float fill, OfxRectD* rod, OfxRectI* bounds,
                             const char* plane = kFnOfxImagePlaneColour, const OfxRectI* image = nullptr)
     {
-        double rs[2] = { scale.x, scale.y };
-        PropSet a;
-        pSetDouble(PH(&a), kOfxPropTime, 0, t);
-        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
-        pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, 0);
-        PropSet o;
-        OfxStatus st = p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(inst), PH(&a), PH(&o));
+        // the RoD is in canonical coordinates (independent of the render scale)
+        const OfxStatus st = regionOfDefinition(t, scale, rod);
         if (!ok(st)) {
             return st;
         }
-        // the RoD is in canonical coordinates (independent of the render scale)
-        double r[4] = { 0., 0., 0., 0. };
-        pGetDoubleN(PH(&o), kOfxImageEffectPropRegionOfDefinition, 4, r);
-        *rod = { r[0], r[1], r[2], r[3] };
         // The output image: its bounds and RoD are in pixel coordinates, X = X' * SX / PAR (PAR = 1),
         // and cover the RoD (the smallest enclosing rectangle).
-        *bounds = image ? *image : OfxRectI { (int)std::floor(r[0] * scale.x), (int)std::floor(r[1] * scale.y), (int)std::ceil(r[2] * scale.x), (int)std::ceil(r[3] * scale.y) };
+        *bounds = image ? *image : OfxRectI { (int)std::floor(rod->x1 * scale.x), (int)std::floor(rod->y1 * scale.y), (int)std::ceil(rod->x2 * scale.x), (int)std::ceil(rod->y2 * scale.y) };
         const int w = bounds->x2 - bounds->x1;
         const int h = bounds->y2 - bounds->y1;
         const int rowBytes = w * 4 * (int)sizeof(float);
@@ -721,61 +670,35 @@ struct Reader {
         for (size_t k = 0; k < (size_t)w * h * 4; ++k) {
             data[k] = fill;
         }
-        OfxPropertySetHandle ip = PH(&out->image);
-        pSetPointer(ip, kOfxImagePropData, 0, data);
-        int b[4] = { bounds->x1, bounds->y1, bounds->x2, bounds->y2 };
-        pSetIntN(ip, kOfxImagePropBounds, 4, b);
-        pSetIntN(ip, kOfxImagePropRegionOfDefinition, 4, b);
-        pSetInt(ip, kOfxImagePropRowBytes, 0, rowBytes);
-        pSetDoubleN(ip, kOfxImageEffectPropRenderScale, 2, rs);
-        // the clip's RoD, in canonical coordinates
-        pSetDoubleN(PH(&out->props), kOfxImageEffectPropRegionOfDefinition, 4, r);
-
-        PropSet ra = makeRenderInArgs(t, 0, 0);
-        pSetDoubleN(PH(&ra), kOfxImageEffectPropRenderScale, 2, rs);
-        int win[4] = { renderWindow.x1, renderWindow.y1, renderWindow.x2, renderWindow.y2 };
-        pSetIntN(PH(&ra), kOfxImageEffectPropRenderWindow, 4, win);
-        pSetString(PH(&ra), kOfxImageEffectPropRenderPlanes, 0, plane);
+        // (the clip's RoD, in canonical coordinates)
+        setOutputImage(data, *bounds, *bounds, rowBytes, scale, *rod);
         const bool colour = !std::strcmp(plane, kFnOfxImagePlaneColour);
-        pSetString(ip, kOfxImageEffectPropComponents, 0, colour ? kOfxImageComponentRGBA : plane);
+        pSetString(PH(&out->image), kOfxImageEffectPropComponents, 0, colour ? kOfxImageComponentRGBA : plane);
 
-        return p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&ra), nullptr);
+        return renderWindow(t, window, scale, plane);
     }
 
     // a render at scale 1 of renderWindow into an output image of the given bounds, the output clip's RoD being
     // clipRoD (in canonical coordinates, PAR = 1), without getRegionOfDefinition (as a host that cached the RoD)
-    OfxStatus renderWithRoD(const OfxRectI& clipRoD, const OfxRectI& bounds, const OfxRectI& renderWindow)
+    OfxStatus renderWithRoD(const OfxRectI& clipRoD, const OfxRectI& bounds, const OfxRectI& window)
     {
         const OfxRectD r = { (double)clipRoD.x1, (double)clipRoD.y1, (double)clipRoD.x2, (double)clipRoD.y2 };
 
-        return renderWithRoD(r, 1., bounds, renderWindow);
+        return renderWithRoD(r, 1., bounds, window);
     }
 
     // the same, with a RoD in canonical coordinates and a PAR
-    OfxStatus renderWithRoD(const OfxRectD& clipRoD, double par, const OfxRectI& bounds, const OfxRectI& renderWindow)
+    OfxStatus renderWithRoD(const OfxRectD& clipRoD, double par, const OfxRectI& bounds, const OfxRectI& window)
     {
-        double rs[2] = { 1., 1. };
         const int w = bounds.x2 - bounds.x1;
         const int h = bounds.y2 - bounds.y1;
         const int rowBytes = w * 4 * (int)sizeof(float);
         out->buffer.assign((size_t)rowBytes * h, 0);
-        OfxPropertySetHandle ip = PH(&out->image);
-        pSetPointer(ip, kOfxImagePropData, 0, out->buffer.data());
-        int b[4] = { bounds.x1, bounds.y1, bounds.x2, bounds.y2 };
-        pSetIntN(ip, kOfxImagePropBounds, 4, b);
-        pSetIntN(ip, kOfxImagePropRegionOfDefinition, 4, b);
-        pSetInt(ip, kOfxImagePropRowBytes, 0, rowBytes);
-        pSetDoubleN(ip, kOfxImageEffectPropRenderScale, 2, rs);
-        double r[4] = { clipRoD.x1, clipRoD.y1, clipRoD.x2, clipRoD.y2 };
-        pSetDoubleN(PH(&out->props), kOfxImageEffectPropRegionOfDefinition, 4, r);
+        setOutputImage(out->buffer.data(), bounds, bounds, rowBytes, OfxPointD { 1., 1. }, clipRoD);
         pSetDouble(PH(&out->props), kOfxImagePropPixelAspectRatio, 0, par);
-        pSetDouble(ip, kOfxImagePropPixelAspectRatio, 0, par);
-        PropSet ra = makeRenderInArgs(1., 0, 0);
-        pSetDoubleN(PH(&ra), kOfxImageEffectPropRenderScale, 2, rs);
-        int win[4] = { renderWindow.x1, renderWindow.y1, renderWindow.x2, renderWindow.y2 };
-        pSetIntN(PH(&ra), kOfxImageEffectPropRenderWindow, 4, win);
+        pSetDouble(PH(&out->image), kOfxImagePropPixelAspectRatio, 0, par);
 
-        return p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&ra), nullptr);
+        return renderWindow(1., window, OfxPointD { 1., 1. });
     }
 
     // output pixel (x, y), channel c, after renderAtScale()
@@ -785,16 +708,6 @@ struct Reader {
 
         return data[((size_t)(y - bounds.y1) * (bounds.x2 - bounds.x1) + (x - bounds.x1)) * 4 + c];
     }
-
-    void destroy()
-    {
-        if (plugin) {
-            p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
-            plugin = nullptr;
-        }
-    }
-
-    ~Reader() { destroy(); }
 };
 
 // Creates the empty file path (the test readers only check that their files exist); false (a failed check) if it
@@ -826,7 +739,8 @@ sequenceFileAt(const std::string& prefix,
     };
 }
 
-// 1. getClipPreferences sets kOfxImageEffectFrameVarying
+// 1. getClipPreferences sets kOfxImageEffectFrameVarying when isOutputFrameVarying() returns true (#96), even for a
+// still image held before and after, which is not frame varying with the default implementation
 void
 testFrameVarying(OfxPlugin* pDefault, OfxPlugin* pFrameVarying, const std::string& still, const std::string& video)
 {
@@ -857,69 +771,70 @@ testFrameVarying(OfxPlugin* pDefault, OfxPlugin* pFrameVarying, const std::strin
     }
 }
 
-// 1b. getClipPreferences reads the PAR of the first file of an image sequence, looked up at the
-// first frame of the sequence, when the starting time is not the first frame (issue #147).
-// Before the fix, the file was looked up at the sequence time 101 (the host time of the first
-// frame), which does not exist, so the output PAR was not set.
+// 1b. getClipPreferences sets the output PAR from the PAR of the first file (GenericReader::getClipPreferences()):
+//  - an image sequence whose starting time is not its first frame (#147): the PAR is read from the first file of the
+//    sequence, looked up at the first frame of the sequence. Before the fix, the file was looked up at the sequence
+//    time 101 (the host time of the first frame), which does not exist, so the output PAR was not set.
+//  - a file with a PAR of 0 (invalid: the host divides by the PAR, 5f407bcb) gives an output PAR of 1, not 0.
 void
-testClipPreferencesSequence(OfxPlugin* pDefault, const std::string& prefix)
+testClipPreferencesPar(OfxPlugin* pDefault, const std::string& prefix)
 {
-    const int kFirst = 1, kLast = 5, kStartingTime = 101;
-    std::printf("==== getClipPreferences(), image sequence %d..%d with PAR 2 and starting time %d (#147) ====\n", kFirst, kLast, kStartingTime);
-    // prefix.par2seq.0001.tst ... prefix.par2seq.0005.tst
-    const auto fileAt = sequenceFileAt(prefix, "par2seq");
-    std::vector<std::string> files;
-    for (int f = kFirst; f <= kLast; ++f) {
-        files.push_back(fileAt(f));
-        if (!touch(files.back())) {
-            return;
-        }
-    }
-    {
-        Reader r;
-        // the host gives the name of the file of each frame at the sequence (file) time, as Natron does
-        if (r.create(pDefault, fileAt(kFirst), fileAt)) {
-            const int first = paramInt(&r.ctx.params["firstFrame"], 0);
-            const int last = paramInt(&r.ctx.params["lastFrame"], 0);
-            check(first == kFirst && last == kLast, "frame range of the sequence = %d..%d (expected %d..%d)", first, last, kFirst, kLast);
-            // the first frame of the sequence is at time 101
-            setParamInt(r.ctx, "startingTime", kStartingTime);
-            setParamInt(r.ctx, "timeOffset", kStartingTime - kFirst);
-            r.plugin->frameBoundsCalls.clear();
-            const double par = r.outputPAR();
-            check(par == 2., "output PAR = %g (expected 2, the PAR of the first file)", par);
-            const auto& calls = r.plugin->frameBoundsCalls;
-            check(calls.size() == 1 && calls[0].first == fileAt(kFirst) && calls[0].second == kFirst,
-                  "getFrameBounds() called once, for the first file at sequence time %d (%zu calls, first: \"%s\" at %g)",
-                  kFirst, calls.size(), calls.empty() ? "" : calls[0].first.c_str(), calls.empty() ? -1. : calls[0].second);
+    const struct {
+        const char* what;
+        const char* name; // the files are prefix.name.####.tst (frames first..last), or prefix.name.tst if last is 0
+        int first, last;
+        int startingTime; // set after the file (0: the default)
+        double par; // the expected output PAR
+    } cases[] = {
+        { "image sequence 1..5 with PAR 2, starting time 101 (#147)", "par2seq", 1, 5, 101, 2. },
+        { "file with a PAR of 0", "par0", 1, 0, 0, 1. },
+    };
+    for (const auto& c : cases) {
+        std::printf("==== getClipPreferences(), %s ====\n", c.what);
+        const auto fileAt = sequenceFileAt(prefix, c.name);
+        std::vector<std::string> files;
+        if (c.last == 0) {
+            files.push_back(prefix + "." + c.name + ".tst");
         } else {
-            ++gFailures;
+            for (int f = c.first; f <= c.last; ++f) {
+                files.push_back(fileAt(f));
+            }
+        }
+        std::vector<std::string> made;
+        for (const std::string& f : files) {
+            if (!touch(f)) {
+                break;
+            }
+            made.push_back(f);
+        }
+        if (made.size() == files.size()) {
+            Reader r;
+            // for a sequence, the host gives the name of the file of each frame at the sequence (file) time, as Natron does
+            if (r.create(pDefault, files[0], (c.last == 0) ? nullptr : fileAt)) {
+                if (c.last > 0) {
+                    const int first = paramInt(&r.ctx.params["firstFrame"], 0);
+                    const int last = paramInt(&r.ctx.params["lastFrame"], 0);
+                    check(first == c.first && last == c.last, "frame range of the sequence = %d..%d (expected %d..%d)", first, last, c.first, c.last);
+                }
+                if (c.startingTime) {
+                    setParamInt(r.ctx, "startingTime", c.startingTime);
+                    setParamInt(r.ctx, "timeOffset", c.startingTime - c.first);
+                }
+                r.plugin->frameBoundsCalls.clear();
+                const double par = r.outputPAR();
+                check(par == c.par, "output PAR = %g (expected %g)", par, c.par);
+                const auto& calls = r.plugin->frameBoundsCalls;
+                check(calls.size() == 1 && calls[0].first == files[0] && calls[0].second == c.first,
+                      "getFrameBounds() called once, for the first file at sequence time %d (%zu calls, first: \"%s\" at %g)",
+                      c.first, calls.size(), calls.empty() ? "" : calls[0].first.c_str(), calls.empty() ? -1. : calls[0].second);
+            } else {
+                ++gFailures;
+            }
+        }
+        for (const std::string& f : made) {
+            std::remove(f.c_str());
         }
     }
-    for (const std::string& f : files) {
-        std::remove(f.c_str());
-    }
-}
-
-// 1c. A PAR of 0 in the file (invalid: the host divides by the PAR) gives an output PAR of 1, not 0.
-void
-testClipPreferencesPar0(OfxPlugin* pDefault, const std::string& prefix)
-{
-    std::printf("==== getClipPreferences(), file with a PAR of 0 ====\n");
-    const std::string file = prefix + ".par0.tst";
-    if (!touch(file)) {
-        return;
-    }
-    {
-        Reader r;
-        if (r.create(pDefault, file)) {
-            const double par = r.outputPAR();
-            check(par == 1., "output PAR = %g (expected 1, the file's PAR of 0 is invalid)", par);
-        } else {
-            ++gFailures;
-        }
-    }
-    std::remove(file.c_str());
 }
 
 // 1d. IOUtility.h: getLevelFromScale() for an invalid scale (0 or less: std::log() gave -inf or NaN, converted to
@@ -955,12 +870,6 @@ testIOUtility()
     }
 }
 
-// 1e. startingTime and timeOffset stay in sync (issue #154), whoever changes startingTime. getTimeDomain and
-// getClipPreferences use startingTime, render (getSequenceTime), the RoD and isIdentity use timeOffset, so the
-// invariant is timeOffset == startingTime - firstFrame. Before the fix, when Natron set originalFrameRange for a new
-// file, the plug-in set startingTime (and firstFrame) to its first frame but kept the old timeOffset: the time domain
-// started at the first frame, but render held the first frame of the sequence.
-
 // the sequence frame that the reader decoded for a render at time t, or -1
 double
 decodedFrame(Reader& r, double t)
@@ -994,18 +903,30 @@ checkStartingTime(Reader& r, const char* what, int expectedFirst, int expectedLa
     }
 }
 
+// 1e. startingTime and timeOffset stay in sync (issue #154), whoever changes startingTime. getTimeDomain and
+// getClipPreferences use startingTime, render (getSequenceTime), the RoD and isIdentity use timeOffset, so the
+// invariant is timeOffset == startingTime - firstFrame (checkStartingTime() checks it after every step). Before the
+// fix, when Natron set originalFrameRange for a new file, the plug-in set startingTime (and firstFrame) to its first
+// frame but kept the old timeOffset: the time domain started at the first frame, but render held the first frame of
+// the sequence.
+// In Time Offset frame mode, the time offset that the user set is kept when the file changes (#260): the starting
+// time follows the first frame of the new file. In Natron, which sets originalFrameRange before
+// instanceChanged(filename), the first frame becomes the new sequence's. Other hosts don't set it (the plug-in sets it
+// from the first file), so the first frame goes back to the start of that range, after the user changed it. In
+// Starting Time mode, the starting time is kept there (#154). Before the fix, the starting time was kept (or set to
+// the first frame by originalFrameRange), and the offset changed.
 void
 testStartingTime(OfxPlugin* pDefault, const std::string& prefix)
 {
-    std::printf("==== startingTime and timeOffset stay in sync (#154) ====\n");
-    // two image sequences: prefix.stA.0001.tst ... prefix.stA.0010.tst and prefix.stB.0001.tst ... prefix.stB.0004.tst
-    const auto fileAtA = sequenceFileAt(prefix, "stA");
-    const auto fileAtB = sequenceFileAt(prefix, "stB");
+    // the image sequences prefix.NAME.####.tst
+    const struct {
+        const char* name;
+        int first, last;
+    } sequences[] = { { "stA", 1, 10 }, { "stB", 1, 4 }, { "stC", 1, 10 }, { "stD", 21, 23 }, { "stE", 21, 23 } };
     std::vector<std::string> files;
-    for (int f = 1; f <= 10; ++f) {
-        files.push_back(fileAtA(f));
-        if (f <= 4) {
-            files.push_back(fileAtB(f));
+    for (const auto& q : sequences) {
+        for (int f = q.first; f <= q.last; ++f) {
+            files.push_back(sequenceFileAt(prefix, q.name)(f));
         }
     }
     for (const std::string& f : files) {
@@ -1013,45 +934,73 @@ testStartingTime(OfxPlugin* pDefault, const std::string& prefix)
             return;
         }
     }
-    {
+    // One step: the user edits params (each one set, then instanceChanged with a user edit, in order), or picks another
+    // sequence (as hosts other than Natron do it, or as Natron does it: Natron sets originalFrameRange, with the
+    // reason NatronInternalEdited sent as kOfxChangeUserEdited, before instanceChanged(filename)); then the expected
+    // frame range and starting time
+    struct Step {
+        const char* what;
+        std::vector<std::pair<const char*, int>> edits;
+        const char* sequence; // if not null: the name of the sequence that the user picks
+        bool natron; // the host sets originalFrameRange before instanceChanged(filename)
+        int first, last, startingTime;
+    };
+    const struct {
+        const char* what;
+        std::vector<Step> steps; // on a new reader of the sequence stA
+    } scenarios[] = {
+        { "Starting Time mode (#154)",
+          {
+              { "new reader, sequence 1..10", {}, nullptr, false, 1, 10, 1 },
+              { "user set startingTime 101", { { "startingTime", 101 } }, nullptr, false, 1, 10, 101 },
+              { "user set timeOffset 50", { { "timeOffset", 50 } }, nullptr, false, 1, 10, 51 },
+              // the user sets the first frame: the time offset is kept, the starting time follows
+              { "user set firstFrame 3", { { "firstFrame", 3 } }, nullptr, false, 3, 10, 53 },
+              { "user set firstFrame 1 and startingTime 101", { { "firstFrame", 1 }, { "startingTime", 101 } }, nullptr, false, 1, 10, 101 },
+              // the plug-in sets startingTime to the first frame of the new sequence
+              { "new sequence 1..4 (Natron)", {}, "stB", true, 1, 4, 1 },
+          } },
+        { "Time Offset mode (#260)",
+          {
+              { "Time Offset mode, timeOffset 100, firstFrame 3", { { "frameMode", 1 }, { "timeOffset", 100 }, { "firstFrame", 3 } }, nullptr, false, 3, 10, 103 },
+              // the offset is kept: timeOffset 100 (= startingTime - firstFrame)
+              { "Time Offset mode, new file (no originalFrameRange)", {}, "stC", false, 1, 10, 101 },
+              { "Time Offset mode, new sequence 21..23 (Natron)", {}, "stD", true, 21, 23, 121 },
+              // Starting Time mode, no originalFrameRange: the starting time is kept, the offset follows (#154)
+              { "Starting Time mode, firstFrame 22", { { "frameMode", 0 }, { "firstFrame", 22 } }, nullptr, false, 22, 23, 122 },
+              { "Starting Time mode, new file (no originalFrameRange)", {}, "stE", false, 21, 23, 122 },
+          } },
+    };
+    const auto fileAtA = sequenceFileAt(prefix, "stA");
+    for (const auto& sc : scenarios) {
+        std::printf("==== startingTime and timeOffset stay in sync, %s ====\n", sc.what);
         Reader r;
-        if (r.create(pDefault, fileAtA(1), fileAtA)) {
-            checkStartingTime(r, "new reader, sequence 1..10", 1, 10, 1);
-
-            // the user sets the starting time
-            setParamInt(r.ctx, "startingTime", 101);
-            check(r.changed("startingTime", kOfxChangeUserEdited), "instanceChanged(startingTime, user edit)");
-            checkStartingTime(r, "user set startingTime 101", 1, 10, 101);
-
-            // the user sets the time offset
-            setParamInt(r.ctx, "timeOffset", 50);
-            check(r.changed("timeOffset", kOfxChangeUserEdited), "instanceChanged(timeOffset, user edit)");
-            checkStartingTime(r, "user set timeOffset 50", 1, 10, 51);
-
-            // the user sets the first frame: the time offset is kept, the starting time follows
-            setParamInt(r.ctx, "firstFrame", 3);
-            check(r.changed("firstFrame", kOfxChangeUserEdited), "instanceChanged(firstFrame, user edit)");
-            checkStartingTime(r, "user set firstFrame 3", 3, 10, 53);
-            setParamInt(r.ctx, "firstFrame", 1);
-            check(r.changed("firstFrame", kOfxChangeUserEdited), "instanceChanged(firstFrame, user edit)");
-            setParamInt(r.ctx, "startingTime", 101);
-            check(r.changed("startingTime", kOfxChangeUserEdited), "instanceChanged(startingTime, user edit)");
-            checkStartingTime(r, "user set firstFrame 1 and startingTime 101", 1, 10, 101);
-
-            // the user picks the sequence 1..4, as Natron does it: Natron sets originalFrameRange (reason
-            // NatronInternalEdited, sent as kOfxChangeUserEdited) before instanceChanged(filename), and the
-            // plug-in sets startingTime to the first frame of the new sequence
-            setOverrideString(&r.ctx, kOfxImageEffectFileParamName, fileAtB(1));
-            r.ctx.params[kOfxImageEffectFileParamName].stringAtTime = fileAtB;
-            r.ctx.params["originalFrameRange"].hasOv = true;
-            r.ctx.params["originalFrameRange"].ov.i = { 1, 4 };
-            check(r.changed("originalFrameRange", kOfxChangeUserEdited), "instanceChanged(originalFrameRange, user edit)");
-            check(r.changed(kOfxImageEffectFileParamName, kOfxChangeUserEdited), "instanceChanged(filename, user edit)");
-            checkStartingTime(r, "new sequence 1..4 (Natron)", 1, 4, 1);
-        } else {
+        if (!r.create(pDefault, fileAtA(1), fileAtA)) {
             ++gFailures;
+
+            continue;
+        }
+        for (const Step& step : sc.steps) {
+            for (const auto& e : step.edits) {
+                setParamInt(r.ctx, e.first, e.second);
+                check(r.changed(e.first, kOfxChangeUserEdited), "instanceChanged(%s, user edit)", e.first);
+            }
+            if (step.sequence) {
+                const auto q = std::find_if(std::begin(sequences), std::end(sequences), [&](const auto& x) { return !std::strcmp(x.name, step.sequence); });
+                const auto fileAt = sequenceFileAt(prefix, step.sequence);
+                setOverrideString(&r.ctx, kOfxImageEffectFileParamName, fileAt(q->first));
+                r.ctx.params[kOfxImageEffectFileParamName].stringAtTime = fileAt;
+                if (step.natron) {
+                    r.ctx.params["originalFrameRange"].hasOv = true;
+                    r.ctx.params["originalFrameRange"].ov.i = { q->first, q->last };
+                    check(r.changed("originalFrameRange", kOfxChangeUserEdited), "instanceChanged(originalFrameRange, user edit)");
+                }
+                check(r.changed(kOfxImageEffectFileParamName, kOfxChangeUserEdited), "instanceChanged(filename, user edit)");
+            }
+            checkStartingTime(r, step.what, step.first, step.last, step.startingTime);
         }
     }
+    std::printf("==== startingTime and timeOffset on a project load (#154) ====\n");
     for (const bool savedColorspaces : { true, false }) {
         // Project load: the host restores the saved values before createInstance, then may send
         // instanceChanged(filename) with kOfxChangePluginEdited (Natron). The plug-in must not set any param
@@ -1096,85 +1045,6 @@ testStartingTime(OfxPlugin* pDefault, const std::string& prefix)
                 check(v == "scene_linear", "%s: %s is scene_linear (got \"%s\")", what, name, v.c_str());
             }
             checkStartingTime(r, (std::string(what) + ", startingTime 101").c_str(), 1, 10, 101);
-        } else {
-            ++gFailures;
-        }
-    }
-    for (const std::string& f : files) {
-        std::remove(f.c_str());
-    }
-}
-
-// 1f. In Time Offset frame mode, the time offset that the user set is kept when the file changes (#260): the starting
-// time follows the first frame of the new file. In Natron, which sets originalFrameRange before instanceChanged(filename),
-// the first frame becomes the new sequence's. Other hosts don't set it (the plug-in sets it from the first file), so the
-// first frame goes back to the start of that range, after the user changed it. In Starting Time mode, the starting time
-// is kept there (#154). Before the fix, the starting time was kept (or set to the first frame by originalFrameRange),
-// and the offset changed.
-void
-testTimeOffsetMode(OfxPlugin* pDefault, const std::string& prefix)
-{
-    std::printf("==== Time Offset frame mode: the time offset is kept when the file changes (#260) ====\n");
-    // prefix.toA.0001.tst ... 0010, prefix.toB.0001.tst ... 0010, prefix.toC.0021.tst ... 0023, prefix.toD.0021.tst ... 0023
-    const std::function<std::string(double)> fileAtA = sequenceFileAt(prefix, "toA"), fileAtB = sequenceFileAt(prefix, "toB"),
-                                             fileAtC = sequenceFileAt(prefix, "toC"), fileAtD = sequenceFileAt(prefix, "toD");
-    std::vector<std::string> files;
-    for (int f = 1; f <= 10; ++f) {
-        files.push_back(fileAtA(f));
-        files.push_back(fileAtB(f));
-    }
-    for (int f = 21; f <= 23; ++f) {
-        files.push_back(fileAtC(f));
-        files.push_back(fileAtD(f));
-    }
-    for (const std::string& f : files) {
-        if (!touch(f)) {
-            return;
-        }
-    }
-    auto checkOffset = [](Reader& r, const char* what, int expected) {
-        const int timeOffset = paramInt(&r.ctx.params["timeOffset"], 0);
-        check(timeOffset == expected, "%s: timeOffset %d (expected %d)", what, timeOffset, expected);
-    };
-    // the user picks another file, without originalFrameRange (hosts other than Natron)
-    auto pick = [](Reader& r, const std::function<std::string(double)>& fileAt, int first) {
-        setOverrideString(&r.ctx, kOfxImageEffectFileParamName, fileAt(first));
-        r.ctx.params[kOfxImageEffectFileParamName].stringAtTime = fileAt;
-        check(r.changed(kOfxImageEffectFileParamName, kOfxChangeUserEdited), "instanceChanged(filename, user edit)");
-    };
-    {
-        Reader r;
-        if (r.create(pDefault, fileAtA(1), fileAtA)) {
-            setParamInt(r.ctx, "frameMode", 1); // Time Offset
-            check(r.changed("frameMode", kOfxChangeUserEdited), "instanceChanged(frameMode, user edit)");
-            setParamInt(r.ctx, "timeOffset", 100);
-            check(r.changed("timeOffset", kOfxChangeUserEdited), "instanceChanged(timeOffset, user edit)");
-            setParamInt(r.ctx, "firstFrame", 3);
-            check(r.changed("firstFrame", kOfxChangeUserEdited), "instanceChanged(firstFrame, user edit)");
-            checkStartingTime(r, "Time Offset mode, timeOffset 100, firstFrame 3", 3, 10, 103);
-
-            pick(r, fileAtB, 1);
-            checkStartingTime(r, "Time Offset mode, new file (no originalFrameRange)", 1, 10, 101);
-            checkOffset(r, "Time Offset mode, new file (no originalFrameRange)", 100);
-
-            // Natron: originalFrameRange, then instanceChanged(filename), both kOfxChangeUserEdited
-            setOverrideString(&r.ctx, kOfxImageEffectFileParamName, fileAtC(21));
-            r.ctx.params[kOfxImageEffectFileParamName].stringAtTime = fileAtC;
-            r.ctx.params["originalFrameRange"].hasOv = true;
-            r.ctx.params["originalFrameRange"].ov.i = { 21, 23 };
-            check(r.changed("originalFrameRange", kOfxChangeUserEdited), "instanceChanged(originalFrameRange, user edit)");
-            check(r.changed(kOfxImageEffectFileParamName, kOfxChangeUserEdited), "instanceChanged(filename, user edit)");
-            checkStartingTime(r, "Time Offset mode, new sequence 21..23 (Natron)", 21, 23, 121);
-            checkOffset(r, "Time Offset mode, new sequence 21..23 (Natron)", 100);
-
-            // Starting Time mode, no originalFrameRange: the starting time is kept, the offset follows (#154)
-            setParamInt(r.ctx, "frameMode", 0); // Starting Time
-            check(r.changed("frameMode", kOfxChangeUserEdited), "instanceChanged(frameMode, user edit)");
-            setParamInt(r.ctx, "firstFrame", 22);
-            check(r.changed("firstFrame", kOfxChangeUserEdited), "instanceChanged(firstFrame, user edit)");
-            checkStartingTime(r, "Starting Time mode, firstFrame 22", 22, 23, 122);
-            pick(r, fileAtD, 21);
-            checkStartingTime(r, "Starting Time mode, new file (no originalFrameRange)", 21, 23, 122);
         } else {
             ++gFailures;
         }
@@ -1286,24 +1156,39 @@ testUserEditClearsError(OfxPlugin* pDefault, const std::string& prefix)
     }
 }
 
-// 2. getRenderTime() in decode() is the render time; it is restored after render()
+// 2. getRenderTime() in decode() is the render time (#96): GenericReader sets it for the render action being processed,
+// per thread, and restores it after render() returns or throws, also after a nested render. The output depends on it
+// (the test reader writes pixelValue(getRenderTime())), as for a reader with an animated param. The same through
+// decodePlane(), for multi-planar readers (#96 review, 597b5f91): p is then the multi-planar test reader, and every
+// call must be to decodePlane().
 void
-testRenderTime(OfxPlugin* pFrameVarying, const std::string& still, const std::string& video)
+testRenderTime(OfxPlugin* p, bool multiPlanar, const std::string& still, const std::string& video)
 {
-    std::printf("==== getRenderTime() in decode(), still image held before/after ====\n");
+    const char* const fn = multiPlanar ? "decodePlane() (multi-planar reader)" : "decode()";
+    // every decode() call recorded by r was to decodePlane() if multiPlanar, decode() otherwise
+    const auto entryPoint = [multiPlanar, fn](const Reader& r, double t) {
+        size_t wrong = 0;
+        for (const DecodeRecord& rec : r.plugin->records) {
+            wrong += (rec.plane != multiPlanar) ? 1 : 0;
+        }
+        check(wrong == 0, "render(%g): %s was called (%zu calls to the other)", t, fn, wrong);
+    };
+    std::printf("==== getRenderTime() in %s, still image held before/after ====\n", fn);
     {
         Reader r;
-        if (!r.create(pFrameVarying, still)) {
+        if (!r.create(p, still)) {
             ++gFailures;
 
             return;
         }
+        check(r.frameVarying() == 1, "isOutputFrameVarying() = true, held still image: frame varying = 1");
         const double times[] = { 1., 3.5, -2.25, 10.75, 1. };
         for (double t : times) {
             r.plugin->records.clear();
             OfxStatus st = r.render(t);
             check(ok(st), "render(%g) = %d", t, st);
-            check(r.plugin->records.size() == 1, "render(%g): decode() called once (%zu)", t, r.plugin->records.size());
+            check(r.plugin->records.size() == 1, "render(%g): %s called once (%zu)", t, fn, r.plugin->records.size());
+            entryPoint(r, t);
             if (!r.plugin->records.empty()) {
                 const DecodeRecord& rec = r.plugin->records[0];
                 check(rec.renderTime == t, "render(%g): getRenderTime() = %g, decode time = %g (held)", t, rec.renderTime, rec.time);
@@ -1314,10 +1199,10 @@ testRenderTime(OfxPlugin* pFrameVarying, const std::string& still, const std::st
         }
     }
 
-    std::printf("==== getRenderTime() in decode(), video with time offset and frame range ====\n");
+    std::printf("==== getRenderTime() in %s, video with time offset and frame range ====\n", fn);
     {
         Reader r;
-        if (!r.create(pFrameVarying, video)) {
+        if (!r.create(p, video)) {
             ++gFailures;
 
             return;
@@ -1334,9 +1219,10 @@ testRenderTime(OfxPlugin* pFrameVarying, const std::string& still, const std::st
             OfxStatus st = r.render(c.t);
             check(ok(st), "render(%g) = %d", c.t, st);
             if (r.plugin->records.size() != 1) {
-                check(false, "render(%g): decode() called once (%zu)", c.t, r.plugin->records.size());
+                check(false, "render(%g): %s called once (%zu)", c.t, fn, r.plugin->records.size());
                 continue;
             }
+            entryPoint(r, c.t);
             const DecodeRecord& rec = r.plugin->records[0];
             check(rec.renderTime == c.t, "render(%g): getRenderTime() = %g", c.t, rec.renderTime);
             check(rec.time == c.sequenceTime, "render(%g): decode time = %g (expected sequence time %g)", c.t, rec.time, c.sequenceTime);
@@ -1345,27 +1231,28 @@ testRenderTime(OfxPlugin* pFrameVarying, const std::string& still, const std::st
         check(TestReaderPlugin::renderTime() == 0., "after the renders: getRenderTime() = %g (restored to 0)", TestReaderPlugin::renderTime());
     }
 
-    std::printf("==== getRenderTime() restored after render() throws ====\n");
+    std::printf("==== getRenderTime() restored after %s throws ====\n", fn);
     {
         Reader r;
-        if (!r.create(pFrameVarying, still)) {
+        if (!r.create(p, still)) {
             ++gFailures;
 
             return;
         }
         r.plugin->throwInDecode = true;
         OfxStatus st = r.render(4.5);
-        check(st == kOfxStatFailed, "render(4.5) with decode() throwing = %d (kOfxStatFailed)", st);
-        check(r.plugin->records.size() == 1 && r.plugin->records[0].renderTime == 4.5, "decode() saw getRenderTime() = 4.5 before throwing");
+        check(st == kOfxStatFailed, "render(4.5) with %s throwing = %d (kOfxStatFailed)", fn, st);
+        check(r.plugin->records.size() == 1 && r.plugin->records[0].renderTime == 4.5, "%s saw getRenderTime() = 4.5 before throwing", fn);
+        entryPoint(r, 4.5);
         check(TestReaderPlugin::renderTime() == 0., "after render(4.5) threw: getRenderTime() = %g (restored to 0)", TestReaderPlugin::renderTime());
     }
 
-    std::printf("==== getRenderTime() restored after a nested render() returns or throws ====\n");
+    std::printf("==== getRenderTime() in %s restored after a nested render() returns or throws ====\n", fn);
     {
         // a render action processed by the same thread during another one (e.g. the host renders
         // an upstream node from the same thread): the outer render time must be restored
         Reader outer, inner;
-        if (!outer.create(pFrameVarying, still) || !inner.create(pFrameVarying, still)) {
+        if (!outer.create(p, still) || !inner.create(p, still)) {
             ++gFailures;
 
             return;
@@ -1385,65 +1272,12 @@ testRenderTime(OfxPlugin* pFrameVarying, const std::string& still, const std::st
         check(ok(st), "outer render(3) = %d", st);
         check(ok(innerSt) && innerThrowSt == kOfxStatFailed, "nested render(8) = %d, nested throwing render(9) = %d", innerSt, innerThrowSt);
         check(inner.plugin->records.size() == 2 && inner.plugin->records[0].renderTime == 8. && inner.plugin->records[1].renderTime == 9.,
-              "nested decode() saw getRenderTime() = 8, then 9");
-        check(seen.size() == 3 && seen[0] == 3., "outer decode(): getRenderTime() = %g before the nested render", seen.empty() ? -1. : seen[0]);
-        check(seen.size() == 3 && seen[1] == 3., "outer decode(): getRenderTime() = %g after the nested render returned (restored)", seen.size() < 2 ? -1. : seen[1]);
-        check(seen.size() == 3 && seen[2] == 3., "outer decode(): getRenderTime() = %g after the nested render threw (restored)", seen.size() < 3 ? -1. : seen[2]);
+              "nested %s saw getRenderTime() = 8, then 9", fn);
+        check(seen.size() == 3 && seen[0] == 3., "outer %s: getRenderTime() = %g before the nested render", fn, seen.empty() ? -1. : seen[0]);
+        check(seen.size() == 3 && seen[1] == 3., "outer %s: getRenderTime() = %g after the nested render returned (restored)", fn, seen.size() < 2 ? -1. : seen[1]);
+        check(seen.size() == 3 && seen[2] == 3., "outer %s: getRenderTime() = %g after the nested render threw (restored)", fn, seen.size() < 3 ? -1. : seen[2]);
         check(std::fabs(outer.outputValue() - pixelValue(3.)) < 1e-6f, "outer output %g = value at 3 (%g)", outer.outputValue(), pixelValue(3.));
         check(TestReaderPlugin::renderTime() == 0., "after the outer render: getRenderTime() = %g (restored to 0)", TestReaderPlugin::renderTime());
-    }
-}
-
-// 2d. the same through decodePlane(), for multi-planar readers
-void
-testDecodePlane(OfxPlugin* pMultiPlanar, const std::string& still, const std::string& video)
-{
-    std::printf("==== getRenderTime() in decodePlane() (multi-planar reader) ====\n");
-    {
-        Reader r;
-        if (!r.create(pMultiPlanar, still)) {
-            ++gFailures;
-
-            return;
-        }
-        check(r.frameVarying() == 1, "multi-planar reader, isOutputFrameVarying() = true, held still image: frame varying = 1");
-        const double times[] = { 2.5, -1.25, 6. };
-        for (double t : times) {
-            r.plugin->records.clear();
-            OfxStatus st = r.render(t);
-            check(ok(st), "render(%g) = %d", t, st);
-            if (r.plugin->records.size() != 1) {
-                check(false, "render(%g): decodePlane() called once (%zu)", t, r.plugin->records.size());
-                continue;
-            }
-            const DecodeRecord& rec = r.plugin->records[0];
-            check(rec.plane, "render(%g): decodePlane() was called, not decode()", t);
-            check(rec.renderTime == t, "render(%g): getRenderTime() = %g, decodePlane time = %g (held)", t, rec.renderTime, rec.time);
-            check(rec.time == 1., "render(%g): decodePlane time is the held frame 1", t);
-            check(std::fabs(r.outputValue() - pixelValue(t)) < 1e-6f, "render(%g): output %g = value at the render time %g", t, r.outputValue(), pixelValue(t));
-            check(TestReaderPlugin::renderTime() == 0., "after render(%g) returned: getRenderTime() = %g (restored to 0)", t, TestReaderPlugin::renderTime());
-        }
-        r.plugin->records.clear();
-        r.plugin->throwInDecode = true;
-        OfxStatus st = r.render(4.5);
-        check(st == kOfxStatFailed, "render(4.5) with decodePlane() throwing = %d (kOfxStatFailed)", st);
-        check(r.plugin->records.size() == 1 && r.plugin->records[0].renderTime == 4.5, "decodePlane() saw getRenderTime() = 4.5 before throwing");
-        check(TestReaderPlugin::renderTime() == 0., "after render(4.5) threw: getRenderTime() = %g (restored to 0)", TestReaderPlugin::renderTime());
-    }
-    {
-        Reader r;
-        if (!r.create(pMultiPlanar, video)) {
-            ++gFailures;
-
-            return;
-        }
-        setParamInt(r.ctx, "timeOffset", 5);
-        r.plugin->records.clear();
-        OfxStatus st = r.render(9.5);
-        check(ok(st), "video, time offset 5: render(9.5) = %d", st);
-        check(r.plugin->records.size() == 1 && r.plugin->records[0].plane && r.plugin->records[0].renderTime == 9.5 && r.plugin->records[0].time == 4.5,
-              "video, time offset 5: decodePlane() saw getRenderTime() = %g, time = %g (expected 9.5, 4.5)",
-              r.plugin->records.empty() ? -1. : r.plugin->records[0].renderTime, r.plugin->records.empty() ? -1. : r.plugin->records[0].time);
     }
 }
 
@@ -1509,7 +1343,8 @@ private:
     int _arrived = 0;
 };
 
-// 2c. two threads rendering different times concurrently each see their own render time
+// 2c. two threads rendering different times concurrently each see their own render time (#96: getRenderTime() is per
+// thread)
 void
 testThreads(OfxPlugin* pFrameVarying, const std::string& still)
 {
@@ -1640,224 +1475,227 @@ testFileSwitch(OfxPlugin* pDefault, const std::string& still, const std::string&
     check(totalStill > 0 && totalBig > 0, "both files were rendered (%d and %d renders)", totalStill, totalBig);
 }
 
-// 2e. a proxy file (#373): the big file (16x8) with the still file (8x4) as its proxy. Setting the proxy param sets
-// proxyThreshold to the proxy's scale (1/2); a render at scale 1/2 then reads the proxy, and a render at scale 1 the
-// full-resolution file.
+// 2e. A proxy file: setting the proxy param sets proxyThreshold and originalProxyScale to the proxy's scale, and a
+// render reads the proxy at that render scale, the full-resolution file at the others (GenericReader::render() reads
+// the file param once):
+//  - #373: the big file (16x8) with the still file (8x4) as its proxy (scale 1/2): scale 1/2 reads the proxy, scale 1
+//    the full-resolution file;
+//  - #194: a proxy scale that is not a power of two: the big3 file (24x12) with the still file (8x4) as its proxy
+//    (scale 1/3). A render at scale 1/3 reads the proxy and writes its pixels as they are; at 0.75 (not the proxy's
+//    scale) GenericReader resamples the full-resolution file; at 1, it reads the full-resolution file;
+//  - #439: a proxy whose aspect ratio is not the original's: the big file (16x8) with the wide file (10x5) as its
+//    proxy (scale 0.625, mipmap level 1). The RoD is the big file's, 8x4 at render scale 1/2. A render at scale 1/2 of
+//    a window larger than the RoD (10x5, the proxy's size, into an image of that size) reads the proxy: its pixels in
+//    the RoD are written, and the rest of the window is transparent black, as out of the RoD at scale 1. Before the
+//    fix, the proxy's pixels out of the RoD were written too.
+// Then a user edit to a proxy file that can't be read: detectProxyScale()'s error stays (the refresh of the persistent
+// message on a user edit comes before it).
 void
-testProxyFile(OfxPlugin* pDefault, const std::string& still, const std::string& big)
+testProxyFile(OfxPlugin* pDefault, const std::string& still, const std::string& big, const std::string& big3, const std::string& wide)
 {
-    std::printf("==== proxy file, render scale 1/2 and 1 ====\n");
-    Reader r;
-    if (!r.create(pDefault, big)) {
-        ++gFailures;
-
-        return;
-    }
-    setOverrideString(&r.ctx, kOfxImageEffectProxyParamName, still);
-    check(r.changed(kOfxImageEffectProxyParamName, kOfxChangeUserEdited), "instanceChanged(proxy)");
-    ParamRec& threshold = r.ctx.params["proxyThreshold"];
-    check(paramDouble(&threshold, 0) == 0.5 && paramDouble(&threshold, 1) == 0.5, "proxyThreshold = %g %g (0.5 0.5)",
-          paramDouble(&threshold, 0), paramDouble(&threshold, 1));
-    const float vStill = pixelValue(1.), vBig = vStill + 1.f;
-    for (unsigned int level = 0; level <= 1; ++level) {
-        const bool proxy = (level == 1);
-        const OfxRectI window = { 0, 0, kBigWidth >> level, kBigHeight >> level }; // the whole image at that scale
-        OfxRectD rod;
-        OfxRectI bounds;
-        const OfxStatus st = r.renderAtScale(1., level, window, -1.f, &rod, &bounds);
-        int wrong = 0;
-        for (int y = window.y1; y < window.y2; ++y) {
-            for (int x = window.x1; x < window.x2; ++x) {
-                for (int c = 0; c < 4; ++c) {
-                    const float expected = (c == 3) ? 1.f : (proxy ? vStill : vBig);
-                    wrong += (r.outputPixel(bounds, x, y, c) != expected);
-                }
-            }
-        }
-        check(ok(st) && wrong == 0 && r.plugin->frameBoundsCalls.back().first == (proxy ? still : big),
-              "scale 1/%d: render = %d, %d wrong values, read %s (the %s file)", 1 << level, st, wrong,
-              r.plugin->frameBoundsCalls.back().first.c_str(), proxy ? "proxy" : "full-resolution");
-    }
-
-    // a user edit to a proxy file that can't be read: detectProxyScale()'s error stays (the refresh of the persistent
-    // message on a user edit comes before it)
-    const std::string bad = still + ".bad.tst";
-    if (touch(bad)) {
-        setOverrideString(&r.ctx, kOfxImageEffectProxyParamName, bad);
-        check(r.changed(kOfxImageEffectProxyParamName, kOfxChangeUserEdited), "instanceChanged(proxy, unreadable)");
-        const std::string error = persistentError();
-        check(error == "Cannot read the proxy file.", "a user edit to an unreadable proxy file: error \"%s\"", error.c_str());
-        std::remove(bad.c_str());
-    }
-}
-
-// 2f. a proxy file at a scale that is not a power of two (#194): the big3 file (24x12) with the still file (8x4) as
-// its proxy, whose scale is 1/3. A render at scale 1/3 reads the proxy and writes its pixels as they are; at 0.75 (not
-// the proxy's scale) GenericReader resamples the full-resolution file; at 1, it reads the full-resolution file.
-void
-testProxyFileThird(OfxPlugin* pDefault, const std::string& still, const std::string& big3)
-{
-    std::printf("==== proxy file at scale 1/3, render scale 1/3, 0.75 and 1 ====\n");
-    Reader r;
-    if (!r.create(pDefault, big3)) {
-        ++gFailures;
-
-        return;
-    }
-    setOverrideString(&r.ctx, kOfxImageEffectProxyParamName, still);
-    check(r.changed(kOfxImageEffectProxyParamName, kOfxChangeUserEdited), "instanceChanged(proxy)");
-    ParamRec& original = r.ctx.params["originalProxyScale"];
-    check(paramDouble(&original, 0) == 1. / 3 && paramDouble(&original, 1) == 1. / 3, "originalProxyScale = %g %g (1/3 1/3)",
-          paramDouble(&original, 0), paramDouble(&original, 1));
-    const float vStill = pixelValue(1.), vBig3 = vStill + 2.f;
-    struct Case {
+    // the value that decode() writes to R, G and B for a file (see TestReaderPlugin)
+    const auto fileValue = [](const std::string& file) {
+        return pixelValue(1.) + (TestReaderPlugin::isBig(file) ? 1.f : (TestReaderPlugin::isBig3(file) ? 2.f : (TestReaderPlugin::isWide(file) ? 3.f : 0.f)));
+    };
+    struct Render {
         OfxPointD scale;
         const char* name;
-        bool proxy;
+        bool proxy; // the proxy is read (else the full-resolution file)
+        OfxRectI window; // the render window, and the bounds of the output image (empty: the whole image at that scale)
     };
-    const Case cases[] = { { { 1. / 3, 1. / 3 }, "1/3", true }, { { 0.75, 0.75 }, "0.75", false }, { { 1., 1. }, "1", false } };
-    for (const Case& k : cases) {
-        // the whole image at that scale
-        const OfxRectI window = { 0, 0, (int)std::ceil(kBig3Width * k.scale.x), (int)std::ceil(kBig3Height * k.scale.y) };
-        OfxRectD rod;
-        OfxRectI bounds;
-        const OfxStatus st = r.renderAtScale(1., k.scale, window, -1.f, &rod, &bounds);
-        int wrong = 0;
-        for (int y = window.y1; y < window.y2; ++y) {
-            for (int x = window.x1; x < window.x2; ++x) {
-                for (int c = 0; c < 4; ++c) {
-                    const float expected = (c == 3) ? 1.f : (k.proxy ? vStill : vBig3);
-                    wrong += (r.outputPixel(bounds, x, y, c) != expected);
-                }
-            }
-        }
-        check(ok(st) && wrong == 0 && r.plugin->frameBoundsCalls.back().first == (k.proxy ? still : big3),
-              "scale %s: render = %d, %d wrong values, read %s (the %s file)", k.name, st, wrong,
-              r.plugin->frameBoundsCalls.back().first.c_str(), k.proxy ? "proxy" : "full-resolution");
-    }
-}
-
-// 2g. a proxy file whose aspect ratio is not the original's (#439): the big file (16x8) with the wide file (10x5) as its
-// proxy (scale 0.625, mipmap level 1). The RoD is the big file's, 8x4 at render scale 1/2. A render at scale 1/2 of a
-// window larger than the RoD (10x5, the proxy's size, into an image of that size) reads the proxy: its pixels in the
-// RoD are written, and the rest of the window is transparent black, as out of the RoD at scale 1. Before the fix, the
-// proxy's pixels out of the RoD were written too.
-void
-testProxyFileAspect(OfxPlugin* pDefault, const std::string& big, const std::string& wide)
-{
-    std::printf("==== proxy file whose aspect ratio is not the original's, render scale 1/2 (#439) ====\n");
-    Reader r;
-    if (!r.create(pDefault, big)) {
-        ++gFailures;
-
-        return;
-    }
-    setOverrideString(&r.ctx, kOfxImageEffectProxyParamName, wide);
-    check(r.changed(kOfxImageEffectProxyParamName, kOfxChangeUserEdited), "instanceChanged(proxy)");
-    ParamRec& original = r.ctx.params["originalProxyScale"];
-    check(paramDouble(&original, 0) == 0.625 && paramDouble(&original, 1) == 0.625, "originalProxyScale = %g %g (0.625 0.625)",
-          paramDouble(&original, 0), paramDouble(&original, 1));
-    const float vWide = pixelValue(1.) + 3.f;
-    const OfxRectI window = { 0, 0, kWideWidth, kWideHeight }; // the proxy's size, larger than the RoD at scale 1/2
-    const OfxRectI rodAtScale = { 0, 0, kBigWidth / 2, kBigHeight / 2 };
-    OfxRectD rod;
-    OfxRectI bounds;
-    const OfxStatus st = r.renderAtScale(1., 1, window, -1.f, &rod, &bounds, kFnOfxImagePlaneColour, &window);
-    int wrongIn = 0, wrongOut = 0;
-    for (int y = window.y1; y < window.y2; ++y) {
-        for (int x = window.x1; x < window.x2; ++x) {
-            const bool inRoD = (x < rodAtScale.x2) && (y < rodAtScale.y2);
-            for (int c = 0; c < 4; ++c) {
-                const float expected = inRoD ? ((c == 3) ? 1.f : vWide) : 0.f;
-                if (r.outputPixel(bounds, x, y, c) != expected) {
-                    ++(inRoD ? wrongIn : wrongOut);
-                }
-            }
-        }
-    }
-    check(ok(st) && r.plugin->frameBoundsCalls.back().first == wide, "render = %d, read %s (the proxy file)", st,
-          r.plugin->frameBoundsCalls.back().first.c_str());
-    check(wrongIn == 0, "the proxy's pixels in the RoD (8x4 at scale 1/2): %d wrong values", wrongIn);
-    check(wrongOut == 0, "transparent black out of the RoD: %d wrong values", wrongOut);
-}
-
-// 4. refreshFrameBounds() (#163): only when the part of the render window in the host's RoD is out of the frame
-// bounds (the reader's cached frame bounds may be older than the file), not for a render window larger than an
-// up-to-date RoD (e.g. the display window of a cropped image), which would read the file again for each render
-void
-testRefreshFrameBounds(OfxPlugin* pTiles, const std::string& still)
-{
-    std::printf("==== refreshFrameBounds(): only for a render window in the host's RoD and out of the frame bounds (#163) ====\n");
-    const OfxRectI frame = { 3, 1, 32, 18 }; // the frame bounds (a cropped image)
-    const OfxRectI display = { 0, 0, 40, 24 }; // a larger window (its display window)
-    gMipmapContent.bounds = frame;
-    gMipmapContent.value = [](int x, int y, int c) -> float { return (float)(x + 2 * y + c); };
-    Reader r;
-    if (!r.create(pTiles, still)) {
-        ++gFailures;
-
-        return;
-    }
-    r.plugin->refreshCalls = 0;
-    for (int k = 0; k < 3; ++k) {
-        // the host's RoD is the frame bounds, the render window the display window (or the frame bounds)
-        OfxStatus st = r.renderWithRoD(frame, display, (k == 2) ? frame : display);
-        check(ok(st), "render %d with the host's RoD = the frame bounds = %d", k + 1, st);
-    }
-    check(r.plugin->refreshCalls == 0, "render windows larger than the host's RoD: refreshFrameBounds() not called (%d calls)", r.plugin->refreshCalls);
-    // the host's RoD is larger than the frame bounds (the file changed since the host got it)
-    OfxStatus st = r.renderWithRoD(display, display, display);
-    check(ok(st), "render with the host's RoD larger than the frame bounds = %d", st);
-    check(r.plugin->refreshCalls == 1, "the host's RoD is larger than the frame bounds: refreshFrameBounds() called once (%d calls)", r.plugin->refreshCalls);
-    // a render window in the host's RoD and in the frame bounds
-    r.plugin->refreshCalls = 0;
-    st = r.renderWithRoD(display, display, { 4, 2, 30, 17 });
-    check(ok(st) && r.plugin->refreshCalls == 0, "render window in the frame bounds: refreshFrameBounds() not called (%d calls)", r.plugin->refreshCalls);
-}
-
-// #532: the same near INT_MAX and INT_MIN. GenericReader shrinks the host's RoD by much less than a pixel before
-// converting it to pixels (see testRefreshFrameBoundsPar()). That shrink was 1e-6 relative, so more than a pixel above
-// about 1e6 (2147 pixels here): a RoD one pixel larger than the frame bounds (the file changed since the host got it)
-// was taken as up to date, and refreshFrameBounds() was not called. It is now at most 1e-2. And at a usual size (1920
-// pixels), where the shrink is still 1e-6 relative.
-void
-testRefreshFrameBoundsIntLimits(OfxPlugin* pTiles, const std::string& still)
-{
-    std::printf("==== refreshFrameBounds(): a RoD one pixel larger than the frame bounds, at 1920 pixels and near INT_MAX and INT_MIN (#532) ====\n");
-    struct Case {
-        const char* label;
-        OfxRectI frame; // the frame bounds
-        OfxRectI stale; // the host's RoD, one pixel larger on one side
-        OfxRectI window; // a render window in the stale RoD, across its larger side
-        OfxRectI inFrame; // a render window in the frame bounds
+    const struct {
+        const char* what;
+        const std::string& file;
+        int width, height; // the file's size
+        const std::string& proxy;
+        double proxyScale;
+        std::vector<Render> renders;
+    } cases[] = {
+        { "16x8 file, 8x4 proxy (#373)", big, kBigWidth, kBigHeight, still, 0.5,
+          { { { 0.5, 0.5 }, "1/2", true, {} }, { { 1., 1. }, "1", false, {} } } },
+        { "24x12 file, 8x4 proxy: proxy scale 1/3 (#194)", big3, kBig3Width, kBig3Height, still, 1. / 3,
+          { { { 1. / 3, 1. / 3 }, "1/3", true, {} }, { { 0.75, 0.75 }, "0.75", false, {} }, { { 1., 1. }, "1", false, {} } } },
+        { "16x8 file, 10x5 proxy: not the file's aspect ratio (#439)", big, kBigWidth, kBigHeight, wide, 0.625,
+          { { { 0.5, 0.5 }, "1/2, a window of the proxy's size", true, { 0, 0, kWideWidth, kWideHeight } } } },
     };
-    const Case cases[] = {
-        { "1920x1080, x2", { 0, 0, 1920, 1080 }, { 0, 0, 1921, 1080 }, { 1900, 1070, 1921, 1080 }, { 1900, 1070, 1920, 1080 } },
-        { "near INT_MAX, x2", { 2147483000, 2147483000, 2147483600, 2147483600 }, { 2147483000, 2147483000, 2147483601, 2147483600 },
-          { 2147483590, 2147483590, 2147483601, 2147483600 }, { 2147483590, 2147483590, 2147483600, 2147483600 } },
-        { "near INT_MAX, y2", { 2147483000, 2147483000, 2147483600, 2147483600 }, { 2147483000, 2147483000, 2147483600, 2147483601 },
-          { 2147483590, 2147483590, 2147483600, 2147483601 }, { 2147483590, 2147483590, 2147483600, 2147483600 } },
-        { "near INT_MIN, x1", { -2147483600, -2147483600, -2147483000, -2147483000 }, { -2147483601, -2147483600, -2147483000, -2147483000 },
-          { -2147483601, -2147483600, -2147483590, -2147483590 }, { -2147483600, -2147483600, -2147483590, -2147483590 } },
-        { "near INT_MIN, y1", { -2147483600, -2147483600, -2147483000, -2147483000 }, { -2147483600, -2147483601, -2147483000, -2147483000 },
-          { -2147483600, -2147483601, -2147483590, -2147483590 }, { -2147483600, -2147483600, -2147483590, -2147483590 } },
-    };
-    for (const Case& c : cases) {
-        gMipmapContent.bounds = c.frame;
-        gMipmapContent.value = [](int /*x*/, int /*y*/, int ch) -> float { return (float)ch; };
+    for (const auto& k : cases) {
+        std::printf("==== proxy file: %s ====\n", k.what);
         Reader r;
-        if (!r.create(pTiles, still)) {
+        if (!r.create(pDefault, k.file)) {
             ++gFailures;
 
             continue;
         }
-        r.plugin->refreshCalls = 0;
-        OfxStatus st = r.renderWithRoD(c.frame, c.inFrame, c.inFrame);
-        check(ok(st) && r.plugin->refreshCalls == 0, "%s: an up-to-date RoD: render = %d, refreshFrameBounds() not called (%d calls)",
-              c.label, st, r.plugin->refreshCalls);
-        st = r.renderWithRoD(c.stale, c.window, c.window);
-        check(ok(st) && r.plugin->refreshCalls == 1, "%s: the host's RoD is one pixel larger: render = %d, refreshFrameBounds() called once (%d calls)",
-              c.label, st, r.plugin->refreshCalls);
+        setOverrideString(&r.ctx, kOfxImageEffectProxyParamName, k.proxy);
+        check(r.changed(kOfxImageEffectProxyParamName, kOfxChangeUserEdited), "instanceChanged(proxy)");
+        for (const char* name : { "proxyThreshold", "originalProxyScale" }) {
+            ParamRec& v = r.ctx.params[name];
+            check(paramDouble(&v, 0) == k.proxyScale && paramDouble(&v, 1) == k.proxyScale, "%s = %g %g (%g %g)", name,
+                  paramDouble(&v, 0), paramDouble(&v, 1), k.proxyScale, k.proxyScale);
+        }
+        for (const Render& c : k.renders) {
+            // the RoD at that scale: the full-resolution file's
+            const OfxRectI rodAtScale = { 0, 0, (int)std::ceil(k.width * c.scale.x), (int)std::ceil(k.height * c.scale.y) };
+            const bool whole = (c.window.x2 <= c.window.x1);
+            const OfxRectI window = whole ? rodAtScale : c.window;
+            OfxRectD rod;
+            OfxRectI bounds;
+            const OfxStatus st = r.renderAtScale(1., c.scale, window, -1.f, &rod, &bounds, kFnOfxImagePlaneColour, whole ? nullptr : &window);
+            const float v = fileValue(c.proxy ? k.proxy : k.file);
+            int wrongIn = 0, wrongOut = 0;
+            for (int y = window.y1; y < window.y2; ++y) {
+                for (int x = window.x1; x < window.x2; ++x) {
+                    const bool inRoD = (x < rodAtScale.x2) && (y < rodAtScale.y2);
+                    for (int ch = 0; ch < 4; ++ch) {
+                        const float expected = inRoD ? ((ch == 3) ? 1.f : v) : 0.f;
+                        if (r.outputPixel(bounds, x, y, ch) != expected) {
+                            ++(inRoD ? wrongIn : wrongOut);
+                        }
+                    }
+                }
+            }
+            const std::string& read = r.plugin->frameBoundsCalls.back().first;
+            check(ok(st) && read == (c.proxy ? k.proxy : k.file), "scale %s: render = %d, read %s (the %s file)", c.name, st, read.c_str(),
+                  c.proxy ? "proxy" : "full-resolution");
+            check(wrongIn == 0, "scale %s: the file's pixels in the RoD (%dx%d): %d wrong values", c.name, rodAtScale.x2, rodAtScale.y2, wrongIn);
+            if (!whole) {
+                check(wrongOut == 0, "scale %s: transparent black out of the RoD: %d wrong values", c.name, wrongOut);
+            }
+        }
+    }
+
+    std::printf("==== proxy file that can't be read ====\n");
+    Reader r;
+    const std::string bad = still + ".bad.tst";
+    if (!r.create(pDefault, big) || !touch(bad)) {
+        ++gFailures;
+
+        return;
+    }
+    setOverrideString(&r.ctx, kOfxImageEffectProxyParamName, still);
+    check(r.changed(kOfxImageEffectProxyParamName, kOfxChangeUserEdited), "instanceChanged(proxy)");
+    setOverrideString(&r.ctx, kOfxImageEffectProxyParamName, bad);
+    check(r.changed(kOfxImageEffectProxyParamName, kOfxChangeUserEdited), "instanceChanged(proxy, unreadable)");
+    const std::string error = persistentError();
+    check(error == "Cannot read the proxy file.", "a user edit to an unreadable proxy file: error \"%s\"", error.c_str());
+    std::remove(bad.c_str());
+}
+
+// 4. refreshFrameBounds() (#163): only when the part of the render window in the host's RoD is out of the frame
+// bounds (the reader's cached frame bounds may be older than the file), not for a render window larger than an
+// up-to-date RoD (e.g. the display window of a cropped image), which would read the file again for each render. Each
+// render below gives the host's RoD (canonical coordinates, as a host that cached it), the output image and the render
+// window, without getRegionOfDefinition, and the number of refreshFrameBounds() calls that it must make:
+//  - #163: a cropped image (frame bounds 3,1-32,18) rendered in its display window (0,0-40,24);
+//  - bde21ce6 (#225 review): a PAR of 40/33 and a width of 1920: the RoD that getRegionOfDefinition() returns, x * PAR,
+//    converted back to pixels (x' / PAR) is not exactly 1920 (1920.0000000000002, so 1921 pixels). The host converts
+//    it to pixels for the output image and the render window (a reader that supports tiles: the image may be larger
+//    than the frame bounds): x2 = ceil(2327.2727272727275 / (40 / 33)) is 1921 with IEEE division, and 1920 for a host
+//    that computes it otherwise (e.g. built with fast-math, which may multiply by 33 / 40 instead): both are pixel RoDs
+//    of an up-to-date RoD, which must not call refreshFrameBounds() (it read the file again for each render). They are
+//    given here, not computed, so that the test doesn't depend on how it is compiled (#465: at -Ofast, the computed x2
+//    was 1920, and the 1921 case was not tested);
+//  - #532: a RoD one pixel larger than the frame bounds (the file changed since the host got it), at 1920 pixels and
+//    near INT_MAX and INT_MIN. GenericReader shrinks the host's RoD by much less than a pixel before converting it to
+//    pixels (as for the PAR of 40/33). That shrink was 1e-6 relative, so more than a pixel above about 1e6 (2147
+//    pixels here): the RoD was taken as up to date, and refreshFrameBounds() was not called. It is now at most 1e-2,
+//    and still 1e-6 relative at a usual size (1920 pixels).
+void
+testRefreshFrameBounds(OfxPlugin* pTiles, const std::string& still, const std::string& prefix)
+{
+    struct Render {
+        OfxRectD hostRoD;
+        OfxRectI bounds; // the output image
+        OfxRectI window;
+        int refreshCalls; // expected
+    };
+    const auto d = [](const OfxRectI& r) { return OfxRectD { (double)r.x1, (double)r.y1, (double)r.x2, (double)r.y2 }; };
+    const OfxRectI frame = { 3, 1, 32, 18 }; // the frame bounds of a cropped image
+    const OfxRectI display = { 0, 0, 40, 24 }; // its display window
+    const OfxRectD parRoD = { 0., 0., 1920. * (40. / 33.), 1080. }; // the RoD of 1920x1080 pixels at a PAR of 40/33
+    // #532: the frame bounds, the host's RoD one pixel larger on one side, a render window in the stale RoD across
+    // its larger side, and a render window in the frame bounds
+    const auto stale = [&](const OfxRectI& f, const OfxRectI& s, const OfxRectI& w, const OfxRectI& in) {
+        return std::vector<Render> { { d(f), in, in, 0 }, { d(s), w, w, 1 } };
+    };
+    const struct {
+        const char* what;
+        const char* file; // the file's suffix (prefix + file), or nullptr for the still file
+        OfxRectI frame; // its frame bounds
+        double par;
+        std::vector<Render> renders;
+    } cases[] = {
+        { "a render window in the host's RoD and out of the frame bounds (#163)", nullptr, frame, 1.,
+          {
+              // the host's RoD is the frame bounds, the render window the display window (or the frame bounds)
+              { d(frame), display, display, 0 },
+              { d(frame), display, display, 0 },
+              { d(frame), display, frame, 0 },
+              // the host's RoD is larger than the frame bounds (the file changed since the host got it)
+              { d(display), display, display, 1 },
+              // a render window in the host's RoD and in the frame bounds
+              { d(display), display, { 4, 2, 30, 17 }, 0 },
+          } },
+        { "an up-to-date RoD at a PAR of 40/33", ".par40_33.tst", { 0, 0, 1920, 1080 }, 40. / 33.,
+          {
+              { parRoD, { 0, 0, 1921, 1080 }, { 0, 0, 1921, 1080 }, 0 },
+              { parRoD, { 0, 0, 1921, 1080 }, { 1900, 0, 1921, 1080 }, 0 },
+              { parRoD, { 0, 0, 1921, 1080 }, { 0, 1070, 1921, 1080 }, 0 },
+              { parRoD, { 0, 0, 1920, 1080 }, { 0, 0, 1920, 1080 }, 0 },
+              { parRoD, { 0, 0, 1920, 1080 }, { 1900, 0, 1920, 1080 }, 0 },
+              { parRoD, { 0, 0, 1920, 1080 }, { 0, 1070, 1920, 1080 }, 0 },
+          } },
+        { "a RoD one pixel larger, 1920x1080, x2 (#532)", nullptr, { 0, 0, 1920, 1080 }, 1.,
+          stale({ 0, 0, 1920, 1080 }, { 0, 0, 1921, 1080 }, { 1900, 1070, 1921, 1080 }, { 1900, 1070, 1920, 1080 }) },
+        { "a RoD one pixel larger, near INT_MAX, x2 (#532)", nullptr, { 2147483000, 2147483000, 2147483600, 2147483600 }, 1.,
+          stale({ 2147483000, 2147483000, 2147483600, 2147483600 }, { 2147483000, 2147483000, 2147483601, 2147483600 },
+                { 2147483590, 2147483590, 2147483601, 2147483600 }, { 2147483590, 2147483590, 2147483600, 2147483600 }) },
+        { "a RoD one pixel larger, near INT_MAX, y2 (#532)", nullptr, { 2147483000, 2147483000, 2147483600, 2147483600 }, 1.,
+          stale({ 2147483000, 2147483000, 2147483600, 2147483600 }, { 2147483000, 2147483000, 2147483600, 2147483601 },
+                { 2147483590, 2147483590, 2147483600, 2147483601 }, { 2147483590, 2147483590, 2147483600, 2147483600 }) },
+        { "a RoD one pixel larger, near INT_MIN, x1 (#532)", nullptr, { -2147483600, -2147483600, -2147483000, -2147483000 }, 1.,
+          stale({ -2147483600, -2147483600, -2147483000, -2147483000 }, { -2147483601, -2147483600, -2147483000, -2147483000 },
+                { -2147483601, -2147483600, -2147483590, -2147483590 }, { -2147483600, -2147483600, -2147483590, -2147483590 }) },
+        { "a RoD one pixel larger, near INT_MIN, y1 (#532)", nullptr, { -2147483600, -2147483600, -2147483000, -2147483000 }, 1.,
+          stale({ -2147483600, -2147483600, -2147483000, -2147483000 }, { -2147483600, -2147483601, -2147483000, -2147483000 },
+                { -2147483600, -2147483601, -2147483590, -2147483590 }, { -2147483600, -2147483600, -2147483590, -2147483590 }) },
+    };
+    for (const auto& c : cases) {
+        std::printf("==== refreshFrameBounds(): %s ====\n", c.what);
+        const std::string file = c.file ? prefix + c.file : still;
+        if (c.file && !touch(file)) {
+            continue; // touch() has printed and counted the failure
+        }
+        gMipmapContent.bounds = c.frame;
+        gMipmapContent.value = [](int /*x*/, int /*y*/, int ch) -> float { return (float)ch; };
+        {
+            Reader r;
+            if (r.create(pTiles, file)) {
+                if (c.par != 1.) {
+                    // the RoD, as the host gets it (with the PAR of the output clip, that getClipPreferences() set)
+                    pSetDouble(PH(&r.out->props), kOfxImagePropPixelAspectRatio, 0, c.par);
+                    OfxRectD rod;
+                    const OfxStatus st = r.regionOfDefinition(1., OfxPointD { 1., 1. }, &rod);
+                    const OfxRectD& expected = c.renders[0].hostRoD;
+                    check(ok(st) && rod.x1 == expected.x1 && rod.y1 == expected.y1 && rod.x2 == expected.x2 && rod.y2 == expected.y2,
+                          "getRegionOfDefinition = %d, %.17g,%.17g,%.17g,%.17g (expected %.17g,%.17g,%.17g,%.17g)", st, rod.x1, rod.y1, rod.x2, rod.y2,
+                          expected.x1, expected.y1, expected.x2, expected.y2);
+                }
+                for (const Render& k : c.renders) {
+                    r.plugin->refreshCalls = 0;
+                    const OfxStatus st = r.renderWithRoD(k.hostRoD, c.par, k.bounds, k.window);
+                    check(ok(st) && r.plugin->refreshCalls == k.refreshCalls,
+                          "host RoD %.17g,%.17g,%.17g,%.17g, render window %d,%d,%d,%d: render = %d, %d refreshFrameBounds() calls (expected %d)",
+                          k.hostRoD.x1, k.hostRoD.y1, k.hostRoD.x2, k.hostRoD.y2, k.window.x1, k.window.y1, k.window.x2, k.window.y2, st,
+                          r.plugin->refreshCalls, k.refreshCalls);
+                }
+            } else {
+                ++gFailures;
+            }
+        }
+        if (c.file) {
+            std::remove(file.c_str());
+        }
     }
 }
 
@@ -2004,57 +1842,6 @@ testSequenceTimeIntLimits(OfxPlugin* pDefault, const std::string& video)
     setParamInt(r.ctx, "after", 1);
     const double f = decodedFrame(r, 1e12);
     check((-2e9 <= f) && (f <= 2e9), "after = Loop, render at time 1e12 decodes sequence frame %.17g (in the frame range)", f);
-}
-
-// The same, with a PAR of 40/33 and a width of 1920: the RoD that getRegionOfDefinition() returns, x * PAR, converted
-// back to pixels (x' / PAR) is not exactly 1920 (1920.0000000000002, so 1921 pixels): an up-to-date RoD, rendered
-// whole by the host, must not call refreshFrameBounds() (it read the file again for each render)
-void
-testRefreshFrameBoundsPar(OfxPlugin* pTiles, const std::string& prefix)
-{
-    std::printf("==== refreshFrameBounds(): not for an up-to-date RoD at a PAR of 40/33 ====\n");
-    const std::string file = prefix + ".par40_33.tst";
-    (void)touch(file);
-    gMipmapContent.bounds = { 0, 0, 1920, 1080 };
-    gMipmapContent.value = [](int x, int y, int c) -> float { return (float)(x + 2 * y + c); };
-    {
-        Reader r;
-        if (!r.create(pTiles, file)) {
-            ++gFailures;
-            std::remove(file.c_str());
-
-            return;
-        }
-        // the RoD, as the host gets it (with the PAR of the output clip, that getClipPreferences() set)
-        pSetDouble(PH(&r.out->props), kOfxImagePropPixelAspectRatio, 0, 40. / 33.);
-        double rs[2] = { 1., 1. };
-        PropSet a;
-        pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
-        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
-        pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, 0);
-        PropSet o;
-        OfxStatus st = r.p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(r.inst), PH(&a), PH(&o));
-        double rd[4] = { 0., 0., 0., 0. };
-        pGetDoubleN(PH(&o), kOfxImageEffectPropRegionOfDefinition, 4, rd);
-        check(ok(st) && rd[2] == 1920. * (40. / 33.), "getRegionOfDefinition = %d, x2 = %.17g", st, rd[2]);
-        const OfxRectD rod = { rd[0], rd[1], rd[2], rd[3] };
-        // The host converts it to pixels for the output image and the render window (a reader that supports tiles:
-        // the image may be larger than the frame bounds). x2 = ceil(2327.2727272727275 / (40 / 33)) is 1921 with
-        // IEEE division (1920.0000000000002), and 1920 for a host that computes it otherwise (e.g. built with
-        // fast-math, which may multiply by 33 / 40 instead): both are pixel RoDs of an up-to-date RoD. They are
-        // given here, not computed, so that the test doesn't depend on how it is compiled (#465: at -Ofast, the
-        // computed x2 was 1920, and the 1921 case was not tested).
-        r.plugin->refreshCalls = 0;
-        for (const int x2 : { 1921, 1920 }) {
-            const OfxRectI bounds = { 0, 0, x2, 1080 };
-            for (const OfxRectI& w : { bounds, OfxRectI{ 1900, 0, x2, 1080 }, OfxRectI{ 0, 1070, x2, 1080 } }) {
-                st = r.renderWithRoD(rod, 40. / 33., bounds, w);
-                check(ok(st), "host RoD x2 = %d, render window %d,%d,%d,%d = %d", x2, w.x1, w.y1, w.x2, w.y2, st);
-            }
-        }
-        check(r.plugin->refreshCalls == 0, "up-to-date RoD at a PAR of 40/33: refreshFrameBounds() not called (%d calls)", r.plugin->refreshCalls);
-    }
-    std::remove(file.c_str());
 }
 
 // 5. clipToFile() (#232): the part of the window out of the file is cleared, only once per pixel, whatever the depth
@@ -2516,11 +2303,16 @@ testMipmap(OfxPlugin* pMipmap, const std::string& still)
             }
         }
     }
+}
 
-    // frame bounds on the infinite flags (kOfxFlagInfiniteMin/Max, ofxCore.h), at scales 1/2 and 1/4 (#371):
-    // GenericReader clamps them one pixel inside the flags, which Coords::downscalePowerOfTwoSmallestEnclosing keeps
-    // (without the clamp, the mipmap windows were infinite, and an assertion in buildMipMapLevelGeneric failed). The
-    // output image is the render window: the whole image at that scale.
+// 3b. Frame bounds on the infinite flags (kOfxFlagInfiniteMin/Max, ofxCore.h), at scales 1/2 and 1/4 (#371):
+// GenericReader clamps them one pixel inside the flags, which Coords::downscalePowerOfTwoSmallestEnclosing keeps
+// (without the clamp, the mipmap windows were infinite, and an assertion in buildMipMapLevelGeneric failed). The
+// output image is the render window: the whole image at that scale.
+void
+testMipmapInfiniteFlags(OfxPlugin* pMipmap, const std::string& still)
+{
+    const float kFill = -7.f;
     std::printf("==== render scale 1/2 and 1/4, frame bounds on kOfxFlagInfiniteMin or kOfxFlagInfiniteMax (#371) ====\n");
     const OfxRectI flagFrames[] = { { kOfxFlagInfiniteMax - 13, kOfxFlagInfiniteMax - 7, kOfxFlagInfiniteMax, kOfxFlagInfiniteMax },
                                     { kOfxFlagInfiniteMin, kOfxFlagInfiniteMin, kOfxFlagInfiniteMin + 13, kOfxFlagInfiniteMin + 7 } };
@@ -2786,26 +2578,21 @@ main(int argc, char** argv)
     }
 
     testFrameVarying(pDefault, pFrameVarying, still, video);
-    testClipPreferencesSequence(pDefault, prefix);
-    testClipPreferencesPar0(pDefault, prefix);
+    testClipPreferencesPar(pDefault, prefix);
     testIOUtility();
     testStartingTime(pDefault, prefix);
-    testTimeOffsetMode(pDefault, prefix);
     testUnreadableFrame(pDefault, prefix);
     testUserEditClearsError(pDefault, prefix);
-    testRenderTime(pFrameVarying, still, video);
+    testRenderTime(pFrameVarying, false, still, video);
+    testRenderTime(pMultiPlanar, true, still, video);
     testThreads(pFrameVarying, still);
     testFileSwitch(pDefault, still, big);
-    testProxyFile(pDefault, still, big);
-    testProxyFileThird(pDefault, still, big3);
-    testProxyFileAspect(pDefault, big, wide);
-    testDecodePlane(pMultiPlanar, still, video);
+    testProxyFile(pDefault, still, big, big3, wide);
     testOpaquePlanes(pMultiPlanar, still);
     testMipmap(pMipmap, still);
+    testMipmapInfiniteFlags(pMipmap, still);
     testMipmapLevels(pMipmap, still, big);
-    testRefreshFrameBounds(pTiles, still);
-    testRefreshFrameBoundsPar(pTiles, prefix);
-    testRefreshFrameBoundsIntLimits(pTiles, still);
+    testRefreshFrameBounds(pTiles, still, prefix);
     testTilesGrid(pTiles, still);
     testTilesNearIntLimits(pTiles, still);
     testSequenceTimeIntLimits(pDefault, video);

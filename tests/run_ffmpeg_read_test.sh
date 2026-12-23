@@ -2060,12 +2060,13 @@ CHECK_DAMAGED_ARGS="--fresh 14,15,28,29" check_damaged ramp_damaged_cfhd.mov "MO
 # flags every packet as a keyframe. With the first keyframe damaged, the decoder restarted at the next packet decodes
 # a P-frame from a gray frame, without an error: frames 1-12 must fail, and the frames from the next keyframe on must
 # be those of the clean file, in every order. A seek in such a file lands on a P-frame, also without damage: every
-# frame of the undamaged file must be that of the clean file, in every order (issue #366), also with 2 B-frames, and
-# in MPEG-2 with 2 B-frames (its decoder skips the P-frames until it has a reference). The reader stops decoding at
-# the first predicted frame after the requested one, rather than at the next intra frame: in a 48-frame GOP, decoding
-# every frame in reverse order reads about 29 times the file with that stop, and 49 times without it (1 decoder
-# thread; with frame threads, each request also reads ahead by the decoder delay).
-echo "== MOV (MPEG-4 Part 2 and MPEG-2, no sync-sample table: undamaged, and with a damaged first keyframe) =="
+# frame of the undamaged file must be that of the clean file, in every order (issue #366), here with 2 B-frames; the
+# MOVs below (#440, 160x120 and 480 frames instead of 320x240 and 48) check it with the same codec options without
+# B-frames, and in MPEG-2 with 2 B-frames (its decoder skips the P-frames until it has a reference). The reader stops
+# decoding at the first predicted frame after the requested one, rather than at the next intra frame: in a 48-frame
+# GOP, decoding every frame in reverse order reads about 29 times the file with that stop, and 49 times without it
+# (1 decoder thread; with frame threads, each request also reads ahead by the decoder delay).
+echo "== MOV (MPEG-4 Part 2, no sync-sample table: with a damaged first keyframe, and undamaged with B-frames) =="
 if ! have_encoder mpeg4 || ! command -v perl >/dev/null 2>&1; then
     skip "no mpeg4 encoder in the ffmpeg CLI, or no perl"
 elif ! ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=320x240:r=24 -frames:v 48 -c:v mpeg4 -threads 1 -g 12 -bf 0 -q:v 3 \
@@ -2082,17 +2083,6 @@ elif ! ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=320x240:r=24 -frames:v 4
     echo "FAIL: could not generate damaged_mpeg4_nostss.mov, mpeg4_bf_nostss.mov or mpeg4_g48_nostss.mov"
     rc=1
 else
-    nostss_names="mpeg4 mpeg4_bf"
-    if ! have_encoder mpeg2video; then
-        skip "MPEG-2: no mpeg2video encoder in the ffmpeg CLI"
-    elif ! ffmpeg -y -loglevel error -f lavfi -i testsrc2=s=320x240:r=24 -frames:v 48 -c:v mpeg2video -threads 1 -g 12 \
-        -bf 2 -q:v 3 -movflags faststart "$tmp/clean_mpeg2.mov" ||
-        ! perl -0777 -pe 's/stss/free/' "$tmp/clean_mpeg2.mov" > "$tmp/mpeg2_nostss.mov"; then
-        echo "FAIL: could not generate mpeg2_nostss.mov"
-        rc=1
-    else
-        nostss_names="$nostss_names mpeg2"
-    fi
     size=$(wc -c < "$tmp/mpeg4_g48_nostss.mov")
     # shellcheck disable=SC2086
     if ! FFMPEG_READ_TEST_THREADS=1 "$bin" "$tmp/mpeg4_g48_nostss.mov" --max-reverse-bytes $((38 * size)) \
@@ -2110,15 +2100,13 @@ else
             echo "(damaged_mpeg4_nostss.mov, with $threads decoder threads)"
             rc=1
         fi
-        for name in $nostss_names; do
-            # shellcheck disable=SC2086
-            if ! FFMPEG_READ_TEST_THREADS=$threads "$bin" "$tmp/${name}_nostss.mov" --reference "$tmp/clean_$name.mov" \
-                --reference-frames "$(seq -s, 1 48)" ${FFMPEG_READ_TEST_ARGS:-} 2>"$tmp/${name}_nostss.err"; then
-                grep '^FAIL' "$tmp/${name}_nostss.err" || echo "FAIL"
-                echo "(${name}_nostss.mov, with $threads decoder threads)"
-                rc=1
-            fi
-        done
+        # shellcheck disable=SC2086
+        if ! FFMPEG_READ_TEST_THREADS=$threads "$bin" "$tmp/mpeg4_bf_nostss.mov" --reference "$tmp/clean_mpeg4_bf.mov" \
+            --reference-frames "$(seq -s, 1 48)" ${FFMPEG_READ_TEST_ARGS:-} 2>"$tmp/mpeg4_bf_nostss.err"; then
+            grep '^FAIL' "$tmp/mpeg4_bf_nostss.err" || echo "FAIL"
+            echo "(mpeg4_bf_nostss.mov, with $threads decoder threads)"
+            rc=1
+        fi
     done
 fi
 # FFV1 (level 3, slice CRCs, every frame a keyframe) with two damaged frames, whose damaged slices the decoder conceals:
