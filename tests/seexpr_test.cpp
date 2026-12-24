@@ -62,7 +62,8 @@
  *    than the fit's lookup gives a warning and sets nothing; a channel without grain keeps its Size; a channel whose
  *    sample is black gets Intensity 0, and one with a single level Black 0, with their messages; a single level
  *    below 0 gets Intensity 0 and Black its amplitude, not "no grain"; without grain in green, Correlation and the
- *    other channels are fitted under the green field of the Size it keeps; a red plate reports green and blue
+ *    other channels are fitted under the green field of the Size it keeps, a negative one (out of its range) as the
+ *    render's 0.001, not its absolute value; a red plate reports green and blue
  *    without grain; a cancel sets nothing, says nothing and stops the fetches; the progress is updated before each
  *    plane of the model and after each frame; the params are set in one edit block; a grain of about constant
  *    amplitude gets Intensity 0 and Black its mean amplitude; on a Sample of pixel aspect ratio 2, the widths come
@@ -2117,6 +2118,19 @@ testSeGrainAnalyze()
                   greenSize, greenSize);
             checkOthers("no green grain, Size > All 1");
         }
+        // a negative Size, out of its range (an expression, or a host that doesn't clamp), is no mirror: the render
+        // takes it as kSizeMin, 0.001, a field much finer than a pixel, and so does the fit, not |Size| (8 x 8)
+        const GrainParams noGreenNegative = [&](Effect& ctx) {
+            noGreen(ctx);
+            ctx.params[names[1][0]].ov.d = { -greenSize, -greenSize };
+        };
+        setD(names[1][0], { -greenSize, -greenSize });
+        if (analyzeRender(noGreenNegative, flat, 1., "no green grain, a negative Size")) {
+            check((value(names[1][0], 0) == -greenSize) && (value(names[1][0], 1) == -greenSize), "a negative Size: %s = %g %g is kept (%g %g)",
+                  names[1][0], value(names[1][0], 0), value(names[1][0], 1), -greenSize, -greenSize);
+            checkOthers("no green grain, a negative Size");
+        }
+        setD(names[1][0], { greenSize, greenSize });
     }
 
     {

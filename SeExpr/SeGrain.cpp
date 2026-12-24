@@ -1314,14 +1314,16 @@ SeGrainPlugin::analyzeSample(const InstanceChangedArgs& args)
     fitOptions.nonNegativeIntensity = true; // Intensity's range
     const double sizeAll = _sizeAll->getValueAtTime(time);
     {
-        // a channel without grain keeps its Size (below), which its field has under the mix: |Size| times Size > All
-        // (a NaN or infinite one renders no grain, as 0: no field)
+        // a channel without grain keeps its Size (below), which its field has under the mix: Size times Size > All,
+        // as the render takes it (setValues()): 0 or NaN is no field, and a size below kSizeMin (a negative one
+        // included, out of the param's range: it is no mirror, and -infinity too) is kSizeMin; +infinity, which the
+        // fit can't model, is taken as 0
         for (int c = 0; c < 3; ++c) {
             double size[2];
             _size2D[c]->getValueAtTime(time, size[0], size[1]);
             for (double& v : size) {
-                v = std::fabs(v * sizeAll);
-                v = std::isfinite(v) ? v : 0.;
+                v *= sizeAll;
+                v = ((v == 0.) || OFX::IsNaN(v) || (v == std::numeric_limits<double>::infinity())) ? 0. : (std::max)(v, kSizeMin);
             }
             fitOptions.noGrainSize[c] = std::array<double, 2>{ size[0], size[1] };
         }
