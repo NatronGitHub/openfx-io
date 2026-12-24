@@ -160,7 +160,9 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //              of 0 gives no grain in that channel (it was clamped to 0.001, a grain smaller than a pixel).
 //              Also before any release: the Sample and Sample Clean inputs, the sample rectangle and Analyze Sample,
 //              which set the sizes, intensities, Black and Correlation from a sample of grain (SupportExt's grain fit).
-//              They don't change the render's output: old projects render the same.
+//              They don't change the render's output: old projects render the same. Also before any release: version
+//              2 supports multiple clip depths and pixel aspect ratios, so that the Output keeps the Source's format
+//              whatever the Sample inputs are (getClipPreferences()).
 // versions 1.0 and 2.0, since Natron 2.5.0 (#781, #779): no grain where a noise coordinate of either octave would
 //              overflow SeExpr's integer lattice index (SeExprNoiseRange.h), i.e. a coordinate p, of the plane of a
 //              seed or a frame near 1.07e9, below -(2^30 + 616.5) or from 2^30 - 618 on; 2.5.0 called the noise
@@ -175,8 +177,10 @@ static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first ma
 #define kSupportsTiles 1
 #define kSupportsMultiResolution 1
 #define kSupportsRenderScale 1
-#define kSupportsMultipleClipPARs false
-#define kSupportsMultipleClipDepths false
+// version 2: the Output follows the Source, whatever Sample and Sample Clean are, and these keep their own depth and
+// PAR (getClipPreferences()); version 1, which has no Sample, keeps the host's single depth and PAR
+#define kSupportsMultipleClipPARsFromMajor 2
+#define kSupportsMultipleClipDepthsFromMajor 2
 #define kRenderThreadSafety eRenderFullySafe
 
 #define kParamSeed "grainSeed"
@@ -835,16 +839,8 @@ private:
     const GrainFit::Model* model(double time,
                                  const std::function<bool()>& progress);
 
-    /* Override the clip preferences, we need to say we are setting the frame varying flag */
-    virtual void getClipPreferences(ClipPreferencesSetter& clipPreferences) OVERRIDE FINAL
-    {
-        bool staticSeed = _staticSeed->getValue();
-
-        if (!staticSeed) {
-            clipPreferences.setOutputFrameVarying(true);
-        }
-        clipPreferences.setOutputHasContinuousSamples(true);
-    }
+    // the frame varying flag, and in version 2 the format of the Output (see the definition)
+    virtual void getClipPreferences(ClipPreferencesSetter& clipPreferences) OVERRIDE FINAL;
 
 private:
     // do not need to delete these, the ImageEffect is managing them for us
@@ -919,6 +915,11 @@ SeGrainPlugin::setupAndProcess(SeGrainProcessorBase& processor,
     std::unique_ptr<const Image> mask(doMasking ? _maskClip->fetchImage(time) : nullptr);
     if (mask.get()) {
         checkBadRenderScaleOrField(mask, args);
+        // the mask is read with the Output's pixel type (ofxsMaskMixPix()): getClipPreferences() maps it to the
+        // Output's depth, but a host may keep another
+        if (mask->getPixelDepth() != dstBitDepth) {
+            OFX::IO::persistentErrorAndThrow(*this, "SeGrain: the mask and output images have different bit depths.");
+        }
     }
     if (doMasking) {
         bool maskInvert;
@@ -976,8 +977,8 @@ SeGrainPlugin::render(const RenderArguments& args)
     //  instantiate the render code based on the pixel depth of the dst clip
     PixelComponentEnum dstComponents = _dstClip->getPixelComponents();
 
-    assert(kSupportsMultipleClipPARs || !_srcClip || !_srcClip->isConnected() || _srcClip->getPixelAspectRatio() == _dstClip->getPixelAspectRatio());
-    assert(kSupportsMultipleClipDepths || !_srcClip || !_srcClip->isConnected() || _srcClip->getPixelDepth() == _dstClip->getPixelDepth());
+    // (the Source's depth and components are checked against the Output's in setupAndProcess(): a host may keep others
+    // than getClipPreferences() asks for)
     assert(dstComponents == ePixelComponentRGBA || dstComponents == ePixelComponentRGB || dstComponents == ePixelComponentXY || dstComponents == ePixelComponentAlpha);
     // do the rendering
     switch (dstComponents) {
@@ -1149,6 +1150,87 @@ SeGrainPlugin::changedClip(const InstanceChangedArgs& args,
             const double side = (std::min)(kParamSampleSizeDefault, (std::min)(rod.x2 - rod.x1, rod.y2 - rod.y1));
             _sampleBtmLeft->setValue(std::floor((rod.x1 + rod.x2 - side) / 2.), std::floor((rod.y1 + rod.y2 - side) / 2.));
             _sampleSize->setValue(side, side);
+        }
+    }
+}
+
+// The depth of a clip as SeGrain reads it: its own, or float for one that it doesn't read (half)
+static BitDepthEnum
+segrainReadDepth(const Clip& clip)
+{
+    const BitDepthEnum depth = clip.getUnmappedPixelDepth();
+
+    return ((depth == eBitDepthUByte) || (depth == eBitDepthUShort)) ? depth : eBitDepthFloat;
+}
+
+// The grain moves along z with the frame (unless Static Seed), continuously.
+// Version 2, on a host that supports multiple clip depths and pixel aspect ratios: the Output has the Source's
+// components, depth, pixel aspect ratio and premultiplication, so that connecting Sample or Sample Clean, which only
+// Analyze Sample reads, never changes the render; these two keep their own depth (float for half, which the analysis
+// doesn't read) and pixel aspect ratio, so that the host doesn't resample or requantize what the analysis measures
+// (GrainFit::analyzeSample() reads 8-bit, 16-bit and float, RGB and RGBA, at the Sample's own pixel aspect ratio), and
+// the Mask, which the render reads with the Output's pixel type on the Output's pixels, gets the Output's depth and
+// pixel aspect ratio. On another host (an OFX 1.4 host that doesn't support them), the spec's single depth and pixel
+// aspect ratio mapping applies, and a Sample may change them, but the components and the premultiplication are still
+// set. Version 1, which has no Sample, declares a single depth and pixel aspect ratio (describe()) and sets neither.
+// https://openfx.readthedocs.io/en/main/Reference/ofxClipPreferences.html: with
+// kOfxImageEffectPropSupportsMultipleClipDepths 0, "the host will transparently map all of an effect's input and
+// output clips to a single depth", "the deepest depth of any input clip", and likewise for the pixel aspect ratios
+// ("the smallest on all the inputs"); "If *both* the plugin and host set this to 1, then the plugin can [...] specify
+// how the host is to map each clip, including the output clip". In the general context, "The output clip has its
+// default components set to be: RGBA if any of the inputs is RGBA", but "all input clips may be remapped, as can the
+// output clip"; in the filter context, "a plugin cannot change the component type of the *Output* clip, it will always
+// be the same as the *Source* clip". The plug-in sets the premultiplication of the Output, since the host's default
+// comes from all the inputs. In the paint context
+// (https://openfx.readthedocs.io/en/main/Reference/ofxImageEffectContexts.html), "a plugin cannot change any of the
+// pixel preferences of any of the clips": nothing is set there.
+void
+SeGrainPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
+{
+    if (!_staticSeed->getValue()) {
+        clipPreferences.setOutputFrameVarying(true);
+    }
+    clipPreferences.setOutputHasContinuousSamples(true);
+    if (_legacy || (getContext() == eContextPaint)) {
+        return;
+    }
+    const ImageEffectHostDescription& host = *getImageEffectHostDescription();
+    if (host.supportsMultipleClipDepths) {
+        for (Clip* clip : { _sampleClip, _sampleCleanClip }) {
+            if (clip->isConnected()) {
+                clipPreferences.setClipBitDepth(*clip, segrainReadDepth(*clip));
+            }
+        }
+    }
+    if (!_srcClip->isConnected()) {
+        return;
+    }
+    // the Source's own components, or RGBA, to which the host maps the others (the Source takes RGB, RGBA and XY):
+    // the Output's, set in the general context (in the filter context, the Output has the Source's components already)
+    PixelComponentEnum comps = _srcClip->getUnmappedPixelComponents();
+    if ((comps != ePixelComponentRGB) && (comps != ePixelComponentXY)) {
+        comps = ePixelComponentRGBA;
+    }
+    if (getContext() == eContextGeneral) {
+        clipPreferences.setClipComponents(*_srcClip, comps);
+        clipPreferences.setClipComponents(*_dstClip, comps);
+    }
+    // the Source's premultiplication: an output without alpha is opaque
+    clipPreferences.setOutputPremultiplication((comps == ePixelComponentRGBA) ? _srcClip->getPreMultiplication() : eImageOpaque);
+    const bool masked = _maskClip && _maskClip->isConnected();
+    if (host.supportsMultipleClipDepths) {
+        const BitDepthEnum depth = segrainReadDepth(*_srcClip);
+        clipPreferences.setClipBitDepth(*_srcClip, depth);
+        clipPreferences.setClipBitDepth(*_dstClip, depth);
+        if (masked) {
+            clipPreferences.setClipBitDepth(*_maskClip, depth);
+        }
+    }
+    if (host.supportsMultipleClipPARs) {
+        const double par = _srcClip->getPixelAspectRatio();
+        clipPreferences.setPixelAspectRatio(*_dstClip, par);
+        if (masked) {
+            clipPreferences.setPixelAspectRatio(*_maskClip, par);
         }
     }
 }
@@ -1497,8 +1579,8 @@ SeGrainPluginFactory<majorVersion>::describe(ImageEffectDescriptor& desc)
     // ofxImageClip.rst); the render reads the current frame only
     desc.setTemporalClipAccess((majorVersion >= 2) && getImageEffectHostDescription()->temporalClipAccess);
     desc.setRenderTwiceAlways(false);
-    desc.setSupportsMultipleClipPARs(kSupportsMultipleClipPARs);
-    desc.setSupportsMultipleClipDepths(kSupportsMultipleClipDepths);
+    desc.setSupportsMultipleClipPARs(majorVersion >= kSupportsMultipleClipPARsFromMajor);
+    desc.setSupportsMultipleClipDepths(majorVersion >= kSupportsMultipleClipDepthsFromMajor);
     desc.setRenderThreadSafety(kRenderThreadSafety);
     // version 2: the overlay of the sample rectangle (version 1 has no overlay: it has no rectangle, and SeNoise's
     // transform and ramp interacts would fail to fetch their params)
