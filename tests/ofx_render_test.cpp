@@ -410,6 +410,9 @@
  *   premultiplied one; a test writer unpremultiplies, premultiplies, and unpremultiplies, converts and
  *   premultiplies; the round trips give back the image at every alpha > 0; WritePNG (16 bits, with libpng) writes
  *   the straight colours of a premultiplied image (NaN as 0).
+ *   GenericWriter, a format without alpha (option --writer-no-alpha-premult, only this test): a writer that expects
+ *   premultiplied colours gets the input's RGB as it is, converted, with and without a colour conversion, from a
+ *   premultiplied or an unpremultiplied input (it used to premultiply an unpremultiplied input at the identity only).
  *
  * Exit status: 0 = all checks passed.
  */
@@ -7968,12 +7971,14 @@ int testWriterRemovePartialFile(const std::string& outFile)
 // ---- SupportExt#414: GenericReader and GenericWriter (un)premultiply by the Reference rule (option --premult-rule) ----
 
 // A test writer of image files (".premult") that keeps the pixels that GenericWriter gives encode(), and expects
-// premultiplied or unpremultiplied input as gPremultExpectsPremultiplied says.
+// premultiplied or unpremultiplied input as gPremultExpectsPremultiplied says, for a format with or without alpha as
+// gPremultSupportsAlpha says.
 } // namespace
 
 namespace TestWriterPremult {
 using namespace OFX;
 std::atomic<bool> gPremultExpectsPremultiplied { false };
+std::atomic<bool> gPremultSupportsAlpha { true }; // the file format has alpha (supportsAlpha())
 std::vector<float> gPremultEncoded; // the RGBA pixels of the last encode(), bottom-up rows, from the bounds' origin
 int gPremultEncodedComps = 0;       // their number of components
 
@@ -7998,7 +8003,7 @@ private:
     bool isImageFile(const std::string&) const override { return true; }
     PreMultiplicationEnum getExpectedInputPremultiplication() const override { return gPremultExpectsPremultiplied ? eImagePreMultiplied : eImageUnPreMultiplied; }
     void onOutputFileChanged(const std::string&, bool) override {}
-    bool supportsAlpha(const std::string&) const override { return true; }
+    bool supportsAlpha(const std::string&) const override { return gPremultSupportsAlpha; }
 };
 
 mDeclareWriterPluginFactory(TestWriterPluginFactory, {}, false);
@@ -8155,11 +8160,13 @@ int premultReadOIIO(const std::string& file, const std::string& swapOCIO, int fi
 
 // Renders the image in (RGBA, bottom-up rows) with the test writer (Input Premult inputPremult, the input colorspace x1
 // of swap.ocio and the output colorspace outSpace), which expects premultiplied input if expectsPremultiplied, and
-// sets *encoded to the pixels that encode() got; 0 on success.
+// sets *encoded to the pixels that encode() got (*comps: their number of components, if not null; else they must be
+// RGBA); supportsAlpha: the format has alpha. 0 on success.
 int premultTestWrite(const std::string& outFile, const std::string& swapOCIO, const std::vector<float>& in, int inputPremult, const char* outSpace,
-                     bool expectsPremultiplied, std::vector<float>* encoded)
+                     bool expectsPremultiplied, std::vector<float>* encoded, bool supportsAlpha = true, int* comps = nullptr)
 {
     TestWriterPremult::gPremultExpectsPremultiplied = expectsPremultiplied;
+    TestWriterPremult::gPremultSupportsAlpha = supportsAlpha;
     TestWriterPremult::gPremultEncoded.clear();
     WriterParams wp;
     wp.strings = { { "ocioConfigFile", swapOCIO } };
@@ -8171,6 +8178,11 @@ int premultTestWrite(const std::string& outFile, const std::string& swapOCIO, co
     std::copy(in.begin(), in.end(), s.sourcePixels());
     if (s.renderAll(1)) return 1;
     std::remove(outFile.c_str());
+    if (comps) {
+        *comps = TestWriterPremult::gPremultEncodedComps;
+        *encoded = TestWriterPremult::gPremultEncoded;
+        return 0;
+    }
     if (TestWriterPremult::gPremultEncodedComps != 4) { std::printf("  FAIL: encode() got %d components, expected 4\n", TestWriterPremult::gPremultEncodedComps); return 1; }
     *encoded = TestWriterPremult::gPremultEncoded;
     return 0;
@@ -8316,6 +8328,52 @@ int testPremultRule(const std::string& outFile)
         failures += pngFailures + roundTripFailures;
         std::remove(png.c_str());
     }
+    std::printf(failures ? "  FAIL\n" : "  PASS\n");
+    return failures;
+}
+
+// A writer that expects premultiplied colours, for a format without alpha (as WriteOIIO for JPEG, HDR, PNM): the RGB
+// of the input is written as it is, converted, with and without a colour conversion, whether the input is
+// premultiplied or not (GenericWriter's table: "false | U | P | no | NO", "false | P | P | NO | NO"). An unpremultiplied
+// input used to be premultiplied (merged over black) when the conversion was the identity only. The test writer of
+// --premult-rule, the image of --premult-rule (its edge alphas, finite, infinite and NaN colours), x1 to x1 (the
+// identity) and x1 to x2 (the colours halved) of swap.ocio; the RGB is compared bit for bit.
+int testWriterNoAlphaPremult(const std::string& outFile)
+{
+    std::printf("==== GenericWriter: a format without alpha gets the input's RGB with and without a colour conversion ====\n");
+    const std::string ocio = std::getenv("OCIO") ? std::getenv("OCIO") : "";
+    const size_t slash = ocio.find_last_of("/\\");
+    const std::string swapOCIO = ((slash == std::string::npos) ? std::string() : ocio.substr(0, slash + 1)) + "swap.ocio";
+    const std::string file = outFile + ".noalpha.premult";
+    const std::vector<float> in = premultTestImage();
+    int failures = 0;
+    for (const int inputPremult : { 2, 1 }) {
+        for (const char* outSpace : { "x1", "x2" }) {
+            const float scale = std::strcmp(outSpace, "x2") ? 1.f : 0.5f;
+            std::printf("  Input Premult %s, x1 to %s%s:\n", (inputPremult == 2) ? "UnPreMultiplied" : "PreMultiplied", outSpace,
+                        (scale == 1.f) ? " (the identity)" : "");
+            std::vector<float> got;
+            int comps = 0;
+            if (premultTestWrite(file, swapOCIO, in, inputPremult, outSpace, true, &got, /*supportsAlpha=*/false, &comps)) { ++failures; continue; }
+            if ((comps < 3) || (got.size() != (size_t)kPremultW * kPremultH * comps)) { std::printf("  FAIL: encode() got %d components\n", comps); ++failures; continue; }
+            int bad = 0;
+            for (int y = 0; y < kPremultH; ++y) {
+                for (int x = 0; x < kPremultW; ++x) {
+                    for (int c = 0; c < 3; ++c) {
+                        const float e = in[((size_t)y * kPremultW + x) * 4 + c] * scale;
+                        const float g = got[((size_t)y * kPremultW + x) * comps + c];
+                        if (!premultSameFloat(g, e)) {
+                            if (bad < 10) std::printf("  FAIL: alpha %g, colour row %d, channel %d: %.9g, expected %.9g\n", (double)kPremultAlphas[x], y, c, (double)g, (double)e);
+                            ++bad;
+                        }
+                    }
+                }
+            }
+            std::printf("  %s (%d components)\n", bad ? "FAIL" : "PASS", comps);
+            failures += bad;
+        }
+    }
+    TestWriterPremult::gPremultSupportsAlpha = true;
     std::printf(failures ? "  FAIL\n" : "  PASS\n");
     return failures;
 }
@@ -15389,6 +15447,8 @@ main(int argc, char** argv)
             failures = testWriterRemovePartialFile(outFile);
         } else if (mode == "--premult-rule") {
             failures = testPremultRule(outFile);
+        } else if (mode == "--writer-no-alpha-premult") {
+            failures = testWriterNoAlphaPremult(outFile);
         } else if (mode == "--swscale-exact") {
             failures = testSwscaleExact(outFile);
         } else if (mode == "--param-change") {

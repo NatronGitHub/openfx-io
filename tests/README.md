@@ -134,6 +134,7 @@ test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO 
 test-writer-umask # with umask 000 (DaVinci Resolve), WriteOIIO, WritePFM, WritePNG and WriteFFmpeg write files of mode 0644, not writable by everyone, also over an existing 0666 file; with umask 002, 0664; a file that a render keeps (Overwrite unchecked) keeps its mode (#458; not on MS Windows)
 test-writer-remove-partial-file # a failed or aborted render of an image file leaves no partial file (#251; the WritePNG part: not on MS Windows, needs libpng)
 test-premult-rule # GenericReader (ReadOIIO) and GenericWriter (a test writer, WritePNG) (un)premultiply by the Reference rule at the edge alphas, around the conversions of swap.ocio; the round trips give back the image at every alpha > 0 (SupportExt#414; the WritePNG part needs libpng)
+test-writer-no-alpha-premult # GenericWriter: a writer that expects premultiplied colours, for a format without alpha (WriteOIIO's JPEG, HDR, PNM), gets the input's RGB as it is, with and without a color conversion, from a premultiplied or an unpremultiplied input
 test-swscale-exact # ReadFFmpeg/WriteFFmpeg Y'CbCr <-> RGB conversions give exact values (#207, #220, #316)
 test-writeffmpeg-param-change # WriteFFmpeg: param and clip changes, sync private data, during a render (#304)
 test-writeffmpeg-codec-params # WriteFFmpeg: the settings and pixel formats of each encoder, and its movies (#343)
@@ -846,6 +847,13 @@ image at every alpha > 0, within the rounding of the products (exact where the c
 multiplied). WritePNG (16 bits, only with libpng) writes the straight colours of a premultiplied image: the rule,
 clamped and quantized, within 1 LSB (a NaN sample as 0, as SupportExt's `floatToInt()` writes it), which at every
 alpha > 0 is the straight file's colour. The test fails with the Legacy rule.
+
+`test-writer-no-alpha-premult` runs `ofx_render_test OUT --writer-no-alpha-premult`: the test writer of
+`test-premult-rule`, for a format without alpha (`supportsAlpha()` false) that expects premultiplied colours, as
+WriteOIIO does for JPEG, Radiance HDR, PNM and Z files. With a premultiplied and with an unpremultiplied input, x1 to x1
+(the identity) and x1 to x2 of `swap.ocio`, `encode()` must get the input's RGB as it is (halved by x1 to x2), bit for
+bit, as GenericWriter's table says for a format without alpha. An unpremultiplied input used to be premultiplied
+(merged over black) when the conversion was the identity only.
 
 `test-swscale-exact` (issues #207, #220, #316) runs `ofx_render_test OUT --swscale-exact`. ReadFFmpeg reads rawvideo
 (8 bits) and FFV1 (10 and 12 bits) written with libavcodec, without swscale (4:2:0, 4:2:2 and 4:4:4, 8, 10 and 12 bits, video and full range, with alpha,

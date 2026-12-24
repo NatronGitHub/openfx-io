@@ -132,10 +132,11 @@ enum FormatTypeEnum {
 #define kParamInputPremultLabel "Input Premult"
 #define kParamInputPremultHint                                                                                 \
     "Input is considered to have this premultiplication state.\n"                                              \
-    "A premultiplied input is divided by its alpha before the colorspace conversion and, for a file format that " \
-    "stores premultiplied colors, multiplied again after it (a format without alpha that stores premultiplied " \
-    "colors gets them converted as they are); an unpremultiplied input is multiplied by its alpha for a file " \
-    "format with alpha that stores premultiplied colors.\n"                                                    \
+    "A premultiplied input is divided by its alpha before the colorspace conversion and, for a file format with " \
+    "alpha that stores premultiplied colors, multiplied again after it; an unpremultiplied input is multiplied by " \
+    "its alpha for a file format with alpha that stores premultiplied colors. A file format without alpha that "   \
+    "stores premultiplied colors gets the RGB of the input as it is, converted, whether the input is premultiplied " \
+    "or not.\n"                                                                                                  \
     "The color is divided and multiplied only where the alpha is between 0 and 1: where the alpha is 1 or more, "   \
     "infinite or NaN, the color is left as it is, and where it is 0 or less, the premultiplied color is black. The "   \
     "alpha is not changed.\n"                                                                                     \
@@ -713,7 +714,15 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                 } else {
                     assert(userPremult == eImageUnPreMultiplied);
                     assert(pluginExpectedPremult == eImagePreMultiplied);
-                    premultPixelData(renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
+                    if (alphaOK) {
+                        premultPixelData(renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
+                    } else {
+                        // a format without alpha gets the RGB as it is, as with a colour conversion (the table below:
+                        // "false | U | P | no | NO"): premultiplying would merge it over black only without a conversion
+                        copyPixels(*this, renderWindowClipped, renderScale,
+                                   srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes,
+                                   tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
+                    }
                 }
             } else {
                 assert(!isOCIOIdentity);

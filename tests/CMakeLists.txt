@@ -518,6 +518,9 @@ if(TARGET io_tests_ofx)
   # WritePNG with libpng) (un)premultiply by the Reference rule at the edge alphas (subnormal, FLT_EPSILON, 1.5,
   # +-inf, NaN...), around the conversions of swap.ocio, and the round trips give back the image at every alpha > 0
   io_render_test(test-premult-rule --premult-rule OUT "${B}/.render_out")
+  # test-writer-no-alpha-premult: a writer that expects premultiplied colours, for a format without alpha (WriteOIIO's
+  # JPEG, HDR, PNM), gets the input's RGB as it is, with and without a colour conversion, premultiplied or not
+  io_render_test(test-writer-no-alpha-premult --writer-no-alpha-premult OUT "${B}/.render_out")
   # test-swscale-exact (#207, #220, #316): the conversions between Y'CbCr and RGB of ReadFFmpeg and WriteFFmpeg give
   # exact values (rawvideo written and decoded without swscale)
   io_render_test(test-swscale-exact --swscale-exact)
