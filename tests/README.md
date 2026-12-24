@@ -133,6 +133,8 @@ test-writeoiio-views-hidden # WriteOIIO: Views, hidden by the host for a %V view
 test-icc-profile # WriteOIIO and WritePNG: the ICC profiles generated from OCIO colour spaces (tests/icc.ocio, and an OCIO 1 config through the fallback) match OCIO through lcms2; they and From File profiles are embedded, generated once per sequence; None writes the same files (#82); the fallback's warning only after a sequence that embedded the profile, never instead of a frame's error (#527); in a build without the generator (no lcms2), From OCIO Colour Space fails the render with its message
 test-writer-umask # with umask 000 (DaVinci Resolve), WriteOIIO, WritePFM, WritePNG and WriteFFmpeg write files of mode 0644, not writable by everyone, also over an existing 0666 file; with umask 002, 0664; a file that a render keeps (Overwrite unchecked) keeps its mode (#458; not on MS Windows)
 test-writer-remove-partial-file # a failed or aborted render of an image file leaves no partial file (#251; the WritePNG part: not on MS Windows, needs libpng)
+test-premult-rule # GenericReader (ReadOIIO) and GenericWriter (a test writer, WritePNG) (un)premultiply by the Reference rule at the edge alphas, around the conversions of swap.ocio; the round trips give back the image at every alpha > 0 (SupportExt#414; the WritePNG part needs libpng)
+test-writer-no-alpha-premult # GenericWriter: a writer that expects premultiplied colours, for a format without alpha (WriteOIIO's JPEG, HDR, PNM), gets the input's RGB as it is, with and without a color conversion, from a premultiplied or an unpremultiplied input
 test-swscale-exact # ReadFFmpeg/WriteFFmpeg Y'CbCr <-> RGB conversions give exact values (#207, #220, #316)
 test-writeffmpeg-param-change # WriteFFmpeg: param and clip changes, sync private data, during a render (#304)
 test-writeffmpeg-codec-params # WriteFFmpeg: the settings and pixel formats of each encoder, and its movies (#343)
@@ -828,6 +830,30 @@ previous file and over a whole one: the render must fail and leave no file. A re
 written (no R/G/B/A checkbox checked) must leave the previous file unchanged. After each failure, a render with
 "Overwrite" unchecked must write the whole file. The WritePNG part is skipped, with a `SKIP:` line, on MS Windows (no
 `RLIMIT_FSIZE`) and without libpng (WritePNG is linked into `ofx_render_test` only with libpng).
+
+`test-premult-rule` ([SupportExt#414](https://github.com/NatronGitHub/openfx-supportext/issues/414)) runs
+`ofx_render_test OUT --premult-rule`. GenericReader and GenericWriter (un)premultiply by SupportExt's Reference rule
+(`PremultRuleEnum::ePremultRuleReference`), as the reference host's Read and Write do: with a the alpha, the colour is
+divided by every 0 < a < 1 (subnormals and alphas below `FLT_EPSILON` included) and multiplied back by a, left as it
+is where a is 1 or more, +inf or NaN, and black after the premult where a is 0 or less (-inf included); the alpha is
+kept bit for bit. The images have the alphas -0.5, -0, 0, 1e-40, 1e-9, `FLT_EPSILON`, 1e-6, 0.5, 1, 1.5, +inf, -inf
+and NaN, and the colours (0.25, 1, 0), (0.6, -0.25, 3) and (+inf, NaN, -inf); the conversions are those of
+`swap.ocio` (next to `$OCIO`). ReadOIIO premultiplies a straight float TIFF, and unpremultiplies, converts (x2 to x1)
+and premultiplies a premultiplied one; a test writer unpremultiplies (for a straight format), premultiplies (a straight
+input for a premultiplied format), and unpremultiplies, converts (x1 to x2) and premultiplies. Each output is compared
+bit for bit with the rule, computed by the test from its statement. The round trips (a straight file read
+premultiplied and written straight; a premultiplied image unpremultiplied, converted and premultiplied) give back the
+image at every alpha > 0, within the rounding of the products (exact where the colour is neither divided nor
+multiplied). WritePNG (16 bits, only with libpng) writes the straight colours of a premultiplied image: the rule,
+clamped and quantized, within 1 LSB (a NaN sample as 0, as SupportExt's `floatToInt()` writes it), which at every
+alpha > 0 is the straight file's colour. The test fails with the Legacy rule.
+
+`test-writer-no-alpha-premult` runs `ofx_render_test OUT --writer-no-alpha-premult`: the test writer of
+`test-premult-rule`, for a format without alpha (`supportsAlpha()` false) that expects premultiplied colours, as
+WriteOIIO does for JPEG, Radiance HDR, PNM and Z files. With a premultiplied and with an unpremultiplied input, x1 to x1
+(the identity) and x1 to x2 of `swap.ocio`, `encode()` must get the input's RGB as it is (halved by x1 to x2), bit for
+bit, as GenericWriter's table says for a format without alpha. An unpremultiplied input used to be premultiplied
+(merged over black) when the conversion was the identity only.
 
 `test-swscale-exact` (issues #207, #220, #316) runs `ofx_render_test OUT --swscale-exact`. ReadFFmpeg reads rawvideo
 (8 bits) and FFV1 (10 and 12 bits) written with libavcodec, without swscale (4:2:0, 4:2:2 and 4:4:4, 8, 10 and 12 bits, video and full range, with alpha,

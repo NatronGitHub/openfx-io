@@ -403,6 +403,17 @@
  *     - a movie with a yuv420p and a yuv420p10le VP9 stream: the second stream is not a view, view 1 renders the first
  *       stream, which is not uniform (the output pixel formats did not have to match: a heap overflow)
  *
+ *   GenericReader and GenericWriter, the (un)premult rule (SupportExt#414), with the option --premult-rule (only this
+ *   test; the conversions of swap.ocio, next to $OCIO): the Reference rule, the reference host's, at the edge alphas
+ *   -0.5, -0, 0, 1e-40, 1e-9, FLT_EPSILON, 1e-6, 0.5, 1, 1.5, +inf, -inf and NaN, with finite, infinite and NaN
+ *   colours: ReadOIIO premultiplies a straight float TIFF, and unpremultiplies, converts and premultiplies a
+ *   premultiplied one; a test writer unpremultiplies, premultiplies, and unpremultiplies, converts and
+ *   premultiplies; the round trips give back the image at every alpha > 0; WritePNG (16 bits, with libpng) writes
+ *   the straight colours of a premultiplied image (NaN as 0).
+ *   GenericWriter, a format without alpha (option --writer-no-alpha-premult, only this test): a writer that expects
+ *   premultiplied colours gets the input's RGB as it is, converted, with and without a colour conversion, from a
+ *   premultiplied or an unpremultiplied input (it used to premultiply an unpremultiplied input at the identity only).
+ *
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
@@ -445,6 +456,7 @@ extern "C" {
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <cfloat> // FLT_EPSILON
 #include <cinttypes> // PRId64
 #include <cmath>
 #include <cstdint>
@@ -7956,6 +7968,416 @@ int testWriterRemovePartialFile(const std::string& outFile)
     return failures;
 }
 
+// ---- SupportExt#414: GenericReader and GenericWriter (un)premultiply by the Reference rule (option --premult-rule) ----
+
+// A test writer of image files (".premult") that keeps the pixels that GenericWriter gives encode(), and expects
+// premultiplied or unpremultiplied input as gPremultExpectsPremultiplied says, for a format with or without alpha as
+// gPremultSupportsAlpha says.
+} // namespace
+
+namespace TestWriterPremult {
+using namespace OFX;
+std::atomic<bool> gPremultExpectsPremultiplied { false };
+std::atomic<bool> gPremultSupportsAlpha { true }; // the file format has alpha (supportsAlpha())
+std::vector<float> gPremultEncoded; // the RGBA pixels of the last encode(), bottom-up rows, from the bounds' origin
+int gPremultEncodedComps = 0;       // their number of components
+
+class TestWriterPlugin : public IO::GenericWriterPlugin {
+public:
+    TestWriterPlugin(OfxImageEffectHandle handle, const std::vector<std::string>& extensions)
+        : IO::GenericWriterPlugin(handle, extensions, true, true, false, true) {}
+
+private:
+    void encode(const std::string& filename, OfxTime, const std::string&, const float* pixelData, const OfxRectI& bounds, float, int pixelDataNComps, int, int, int rowBytes) override
+    {
+        const int w = bounds.x2 - bounds.x1, h = bounds.y2 - bounds.y1;
+        gPremultEncodedComps = pixelDataNComps;
+        gPremultEncoded.assign((size_t)w * h * pixelDataNComps, 0.f);
+        for (int y = 0; y < h; ++y) {
+            const float* row = reinterpret_cast<const float*>(reinterpret_cast<const char*>(pixelData) + (ptrdiff_t)y * rowBytes);
+            std::memcpy(&gPremultEncoded[(size_t)y * w * pixelDataNComps], row, (size_t)w * pixelDataNComps * sizeof(float));
+        }
+        std::FILE* f = fopen_utf8(filename.c_str(), "wb");
+        if (!f || (std::fclose(f) != 0)) { setPersistentMessage(Message::eMessageError, "", "cannot write " + filename); throwSuiteStatusException(kOfxStatFailed); }
+    }
+    bool isImageFile(const std::string&) const override { return true; }
+    PreMultiplicationEnum getExpectedInputPremultiplication() const override { return gPremultExpectsPremultiplied ? eImagePreMultiplied : eImageUnPreMultiplied; }
+    void onOutputFileChanged(const std::string&, bool) override {}
+    bool supportsAlpha(const std::string&) const override { return gPremultSupportsAlpha; }
+};
+
+mDeclareWriterPluginFactory(TestWriterPluginFactory, {}, false);
+void TestWriterPluginFactory::load() { _extensions = { "premult" }; }
+void TestWriterPluginFactory::describe(ImageEffectDescriptor& desc)
+{
+    IO::GenericWriterDescribe(desc, eRenderFullySafe, _extensions, -1, false, false);
+    desc.setLabel("TestWriterPremult");
+}
+void TestWriterPluginFactory::describeInContext(ImageEffectDescriptor& desc, ContextEnum context)
+{
+    PageParamDescriptor* page = IO::GenericWriterDescribeInContextBegin(desc, context, true, true, false, true, "scene_linear", "scene_linear", false);
+    IO::GenericWriterDescribeInContextEnd(desc, context, page);
+}
+ImageEffect* TestWriterPluginFactory::createInstance(OfxImageEffectHandle handle, ContextEnum)
+{
+    TestWriterPlugin* ret = new TestWriterPlugin(handle, _extensions);
+    ret->restoreStateFromParams();
+    return ret;
+}
+TestWriterPluginFactory gTestWriterFactory("fr.inria.openfx.tests.TestWriterPremult", 1, 0);
+mRegisterPluginFactoryInstance(gTestWriterFactory)
+} // namespace TestWriterPremult
+
+namespace {
+
+// The edge alphas of SupportExt#414 (one column each) and the colours (one row each) of the --premult-rule images
+const float kPremultAlphas[] = { -0.5f, -0.f, 0.f, 1e-40f, 1e-9f, FLT_EPSILON, 1e-6f, 0.5f, 1.f, 1.5f,
+                                 std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                                 std::numeric_limits<float>::quiet_NaN() };
+const float kPremultColours[][3] = { { 0.25f, 1.f, 0.f }, { 0.6f, -0.25f, 3.f },
+                                     { std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity() } };
+constexpr int kPremultW = (int)std::size(kPremultAlphas);
+constexpr int kPremultH = (int)std::size(kPremultColours);
+
+// The test image, RGBA, bottom-up rows: row y has colour y, column x alpha x
+std::vector<float> premultTestImage()
+{
+    std::vector<float> img((size_t)kPremultW * kPremultH * 4);
+    for (int y = 0; y < kPremultH; ++y) {
+        for (int x = 0; x < kPremultW; ++x) {
+            float* p = &img[((size_t)y * kPremultW + x) * 4];
+            p[0] = kPremultColours[y][0];
+            p[1] = kPremultColours[y][1];
+            p[2] = kPremultColours[y][2];
+            p[3] = kPremultAlphas[x];
+        }
+    }
+    return img;
+}
+
+// The Reference rule (SupportExt#414, from its statement, not from SupportExt's code): the factor b is 0 for an alpha
+// a <= 0 (-inf included), a for 0 < a < 1, and 1 otherwise (a >= 1, +inf, NaN). Unpremult: the colour divided by b
+// where 0 < b < 1, else as it is. Premult: black (+0) where b is 0, the colour times b where b < 1, else as it is. The
+// alpha is kept bit for bit. op: the colour transform between the two (the identity if null).
+float premultRefFactor(float a) { return (a <= 0.f) ? 0.f : ((a < 1.f) ? a : 1.f); }
+float premultRefUnpremult(float c, float a)
+{
+    const float b = premultRefFactor(a);
+    return ((b > 0.f) && (b < 1.f)) ? c / b : c;
+}
+float premultRefPremult(float c, float a)
+{
+    const float b = premultRefFactor(a);
+    return (b > 0.f) ? ((b < 1.f) ? c * b : c) : 0.f;
+}
+
+// x and y are the same float, bit for bit, or both NaN
+bool premultSameFloat(float x, float y) { return (std::isnan(x) && std::isnan(y)) || (std::memcmp(&x, &y, sizeof(float)) == 0); }
+
+// Compares got with expected (RGBA, kPremultW x kPremultH, bottom-up): exactly, or, where tolerance(c, a, x, y) gives
+// a bound (not NaN), within it. Prints the differences; returns the number of failing samples.
+int premultCompare(const char* what, const std::vector<float>& got, const std::vector<float>& expected,
+                   const std::function<float(int c, int x, int y)>& tolerance = nullptr)
+{
+    if (got.size() != expected.size()) { std::printf("  FAIL: %s: %d samples, expected %d\n", what, (int)got.size(), (int)expected.size()); return 1; }
+    int failures = 0;
+    for (int y = 0; y < kPremultH; ++y) {
+        for (int x = 0; x < kPremultW; ++x) {
+            for (int c = 0; c < 4; ++c) {
+                const size_t i = ((size_t)y * kPremultW + x) * 4 + c;
+                const float tol = tolerance ? tolerance(c, x, y) : std::numeric_limits<float>::quiet_NaN();
+                const bool same = std::isnan(tol) ? premultSameFloat(got[i], expected[i])
+                                                  : (premultSameFloat(got[i], expected[i]) || (std::fabs(got[i] - expected[i]) <= tol));
+                if (!same) {
+                    if (failures < 20) {
+                        std::printf("  FAIL: %s: alpha %g, colour row %d, channel %d: %.9g, expected %.9g\n", what, (double)kPremultAlphas[x], y, c,
+                                    (double)got[i], (double)expected[i]);
+                    }
+                    ++failures;
+                }
+            }
+        }
+    }
+    std::printf("  %s: %s (%d samples)\n", what, failures ? "FAIL" : "PASS", (int)expected.size());
+    return failures;
+}
+
+// Writes a float RGBA TIFF of the --premult-rule size from img (bottom-up rows), tagged unassociated (straight) or
+// associated (premultiplied) alpha.
+bool premultWriteTIFF(const std::string& file, const std::vector<float>& img, bool straight)
+{
+    auto out = OIIO::ImageOutput::create(file);
+    if (!out) { std::printf("  FAIL: no TIFF writer: %s\n", OIIO::geterror().c_str()); return false; }
+    OIIO::ImageSpec spec(kPremultW, kPremultH, 4, OIIO::TypeDesc::FLOAT);
+    spec.attribute("oiio:UnassociatedAlpha", straight ? 1 : 0);
+    if (!out->open(file, spec)) { std::printf("  FAIL: cannot write %s: %s\n", file.c_str(), out->geterror().c_str()); return false; }
+    for (int r = 0; r < kPremultH; ++r) {
+        if (!out->write_scanline(r, 0, OIIO::TypeDesc::FLOAT, &img[(size_t)(kPremultH - 1 - r) * kPremultW * 4])) {
+            std::printf("  FAIL: cannot write %s: %s\n", file.c_str(), out->geterror().c_str());
+            return false;
+        }
+    }
+    return out->close();
+}
+
+// Renders the file with ReadOIIO (RGBA, File Premult filePremult, Output Premult PreMultiplied, the File Colorspace
+// fileSpace of swap.ocio, Output Colorspace x1) into *pixels; 0 on success.
+int premultReadOIIO(const std::string& file, const std::string& swapOCIO, int filePremult, const char* fileSpace, std::vector<float>* pixels)
+{
+    OfxPlugin* p = findPlugin("fr.inria.openfx.ReadOIIO");
+    if (!p) { std::printf("  FAIL: ReadOIIO not found\n"); return 1; }
+    Effect ctx;
+    if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextReader) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+    Effect inst;
+    LoadedPlugin loaded(p); // (destroyed before inst)
+    setOverrideString(&ctx, kOfxImageEffectFileParamName, file);
+    setOverrideString(&ctx, "ocioConfigFile", swapOCIO); // (loaded when the instance is created)
+    inst.delegate = &ctx;
+    setInstanceProps(inst, kPremultW, kPremultH, 1, kOfxImageEffectContextReader);
+    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); return 1; }
+    loaded.created(&inst);
+    instanceChanged(p, inst, kOfxImageEffectFileParamName);
+    // (after the instance guessed them from the file)
+    const int optRGBA = choiceIndex(ctx, "outputComponents", "RGBA");
+    if (optRGBA < 0) { std::printf("  FAIL: no RGBA option in outputComponents\n"); return 1; }
+    setOverrideInt(&ctx, "outputComponents", optRGBA);
+    setOverrideInt(&ctx, "filePremult", filePremult);
+    setOverrideInt(&ctx, "outputPremult", 1); // premultiplied
+    setOverrideString(&ctx, "ocioInputSpace", fileSpace);
+    setOverrideString(&ctx, "ocioOutputSpace", "x1");
+    Clip* out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
+    if (!out) { std::printf("  FAIL: no Output clip\n"); return 1; }
+    out->connected = true;
+    setupClipImage(out, kPremultW, kPremultH, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+    { PropSet o; const OfxStatus st = p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&o)); if (!ok(st)) { std::printf("  FAIL: getClipPreferences = %d\n", st); return 1; } }
+    PropSet a = makeRenderInArgs(1., kPremultW, kPremultH);
+    const OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+    if (!ok(st)) { std::printf("  FAIL: render = %d (error: \"%s\")\n", st, persistentError().c_str()); return 1; }
+    const float* fp = reinterpret_cast<const float*>(out->buffer.data());
+    pixels->assign(fp, fp + (size_t)kPremultW * kPremultH * 4);
+    return 0;
+}
+
+// Renders the image in (RGBA, bottom-up rows) with the test writer (Input Premult inputPremult, the input colorspace x1
+// of swap.ocio and the output colorspace outSpace), which expects premultiplied input if expectsPremultiplied, and
+// sets *encoded to the pixels that encode() got (*comps: their number of components, if not null; else they must be
+// RGBA); supportsAlpha: the format has alpha. 0 on success.
+int premultTestWrite(const std::string& outFile, const std::string& swapOCIO, const std::vector<float>& in, int inputPremult, const char* outSpace,
+                     bool expectsPremultiplied, std::vector<float>* encoded, bool supportsAlpha = true, int* comps = nullptr)
+{
+    TestWriterPremult::gPremultExpectsPremultiplied = expectsPremultiplied;
+    TestWriterPremult::gPremultSupportsAlpha = supportsAlpha;
+    TestWriterPremult::gPremultEncoded.clear();
+    WriterParams wp;
+    wp.strings = { { "ocioConfigFile", swapOCIO } };
+    wp.ints = { { "inputPremult", inputPremult } };
+    WriterSession s;
+    if (s.create(outFile, kPremultW, kPremultH, 1, wp, "fr.inria.openfx.tests.TestWriterPremult")) return 1;
+    s.setString("ocioInputSpace", "x1");
+    s.setString("ocioOutputSpace", outSpace);
+    std::copy(in.begin(), in.end(), s.sourcePixels());
+    if (s.renderAll(1)) return 1;
+    std::remove(outFile.c_str());
+    if (comps) {
+        *comps = TestWriterPremult::gPremultEncodedComps;
+        *encoded = TestWriterPremult::gPremultEncoded;
+        return 0;
+    }
+    if (TestWriterPremult::gPremultEncodedComps != 4) { std::printf("  FAIL: encode() got %d components, expected 4\n", TestWriterPremult::gPremultEncodedComps); return 1; }
+    *encoded = TestWriterPremult::gPremultEncoded;
+    return 0;
+}
+
+// SupportExt#414: GenericReader and GenericWriter (un)premultiply by the Reference rule, the reference host's: every
+// alpha 0 < a < 1 divides (subnormals included), a >= 1, +inf and NaN leave the colour as it is, a <= 0 gives black
+// after the premult, and the alpha is kept bit for bit. The images have the edge alphas of the issue, and finite,
+// infinite and NaN colours; the conversions are those of swap.ocio (next to $OCIO), xN being N times x1:
+// - ReadOIIO, a straight float TIFF read premultiplied (premult only), and the same premultiplied file read with
+//   File Premult PreMultiplied from x2 to x1 (unpremult, colours times 2, premult);
+// - the test writer: unpremult only (a premultiplied input to a straight format), premult only (a straight input to a
+//   premultiplied format), and unpremult, x1 to x2 (colours halved), premult;
+// - the round trips: straight file -> read premultiplied -> written straight gives back the file, and a premultiplied
+//   image -> unpremult, x1 to x2, premult gives back half of it, at every alpha a > 0, within the rounding of the
+//   products (exact where the colour is not divided);
+// - WritePNG, 16 bits (with libpng), the premultiplied image of the straight file: the file holds the straight
+//   colours, clamped and quantized, at every alpha a > 0 (a NaN sample is written as 0: floatToInt(), ofxsLut.h).
+int testPremultRule(const std::string& outFile)
+{
+    std::printf("==== GenericReader and GenericWriter: (un)premult by the Reference rule (SupportExt#414) ====\n");
+    const std::string ocio = std::getenv("OCIO") ? std::getenv("OCIO") : "";
+    const size_t slash = ocio.find_last_of("/\\");
+    const std::string swapOCIO = ((slash == std::string::npos) ? std::string() : ocio.substr(0, slash + 1)) + "swap.ocio";
+    int failures = 0;
+    const std::vector<float> straight = premultTestImage();
+    // the image with each sample transformed by f(channel, value, alpha), the alpha kept
+    auto map = [](const std::vector<float>& img, const std::function<float(float c, float a)>& f) {
+        std::vector<float> r = img;
+        for (size_t i = 0; i < r.size(); i += 4) {
+            for (int c = 0; c < 3; ++c) r[i + c] = f(img[i + c], img[i + 3]);
+        }
+        return r;
+    };
+    const std::vector<float> premultiplied = map(straight, premultRefPremult);
+    // the bound of a round trip c -> c * b -> (c * b) / b, or of c -> c / b -> (c / b) * b: 2 FLT_EPSILON |v| (2 to 4
+    // ulp of the colour, the rounding of both operations) plus denorm_min / b (twice the error of a subnormal product,
+    // divided by b); NaN (exact) where the colour is not divided or multiplied (b = 0 or 1, the alpha)
+    auto roundTripTolerance = [](const std::vector<float>& ref) {
+        return [ref](int c, int x, int y) -> float {
+            const float b = premultRefFactor(kPremultAlphas[x]);
+            const float v = ref[((size_t)y * kPremultW + x) * 4 + c];
+            if ((c == 3) || !(b > 0.f) || !(b < 1.f) || !std::isfinite(v)) return std::numeric_limits<float>::quiet_NaN();
+            return 2.f * std::fabs(v) * FLT_EPSILON + std::numeric_limits<float>::denorm_min() / b;
+        };
+    };
+
+    // ReadOIIO
+    std::vector<float> readStraight;
+    {
+        const std::string file = outFile + ".premult-straight.tif";
+        if (!premultWriteTIFF(file, straight, true)) return failures + 1;
+        std::printf("  ReadOIIO, a straight float TIFF, File Premult UnPreMultiplied, Output Premult PreMultiplied (premult):\n");
+        if (premultReadOIIO(file, swapOCIO, 2, "x1", &readStraight)) ++failures;
+        else failures += premultCompare("ReadOIIO, premult of a straight file", readStraight, premultiplied);
+        std::remove(file.c_str());
+    }
+    {
+        const std::string file = outFile + ".premult-premultiplied.tif";
+        if (!premultWriteTIFF(file, premultiplied, false)) return failures + 1;
+        std::printf("  ReadOIIO, a premultiplied float TIFF, File Premult PreMultiplied, x2 to x1 (unpremult, times 2, premult):\n");
+        std::vector<float> got;
+        if (premultReadOIIO(file, swapOCIO, 1, "x2", &got)) ++failures;
+        else {
+            failures += premultCompare("ReadOIIO, unpremult, x2 to x1, premult", got,
+                                       map(premultiplied, [](float c, float a) { return premultRefPremult(premultRefUnpremult(c, a) * 2.f, a); }));
+            failures += premultCompare("ReadOIIO round trip, premultiplied file, x2 to x1", got, map(premultiplied, [](float c, float a) { return (a <= 0.f) ? 0.f : 2.f * c; }),
+                                       roundTripTolerance(map(premultiplied, [](float c, float) { return 2.f * c; })));
+        }
+        std::remove(file.c_str());
+    }
+
+    // the test writer
+    const std::string file = outFile + ".premult";
+    std::vector<float> got;
+    std::printf("  test writer, Input Premult PreMultiplied, a straight format, no conversion (unpremult):\n");
+    if (premultTestWrite(file, swapOCIO, straight, 1, "x1", false, &got)) ++failures;
+    else failures += premultCompare("writer, unpremult", got, map(straight, premultRefUnpremult));
+    std::printf("  test writer, Input Premult UnPreMultiplied, a premultiplied format, no conversion (premult):\n");
+    if (premultTestWrite(file, swapOCIO, straight, 2, "x1", true, &got)) ++failures;
+    else failures += premultCompare("writer, premult", got, premultiplied);
+    std::printf("  test writer, Input Premult PreMultiplied, a premultiplied format, x1 to x2 (unpremult, halved, premult):\n");
+    if (premultTestWrite(file, swapOCIO, straight, 1, "x2", true, &got)) ++failures;
+    else failures += premultCompare("writer, unpremult, x1 to x2, premult", got,
+                                    map(straight, [](float c, float a) { return premultRefPremult(premultRefUnpremult(c, a) * 0.5f, a); }));
+    std::printf("  round trip: the premultiplied straight file, written to a straight format, gives back the file at every alpha > 0:\n");
+    if (readStraight.empty() || premultTestWrite(file, swapOCIO, readStraight, 1, "x1", false, &got)) ++failures;
+    else failures += premultCompare("round trip, straight file -> premult -> unpremult", got, map(straight, [](float c, float a) { return (a <= 0.f) ? 0.f : c; }),
+                                    roundTripTolerance(straight));
+    std::printf("  round trip: a premultiplied image, unpremult, x1 to x2, premult, is half the image at every alpha > 0:\n");
+    if (premultTestWrite(file, swapOCIO, premultiplied, 1, "x2", true, &got)) ++failures;
+    else failures += premultCompare("round trip, premultiplied -> unpremult, x1 to x2, premult", got, map(premultiplied, [](float c, float a) { return (a <= 0.f) ? 0.f : 0.5f * c; }),
+                                    roundTripTolerance(map(premultiplied, [](float c, float) { return 0.5f * c; })));
+
+    // WritePNG, 16 bits
+    if (!findPlugin("fr.inria.openfx.WritePNG")) {
+        std::printf("  SKIP: WritePNG: no WritePNG (libpng)\n");
+    } else if (!readStraight.empty()) {
+        std::printf("  WritePNG, 16 bits, Input Premult PreMultiplied, the premultiplied straight file (unpremult):\n");
+        const std::string png = outFile + ".premult.png";
+        std::remove(png.c_str());
+        WriterParams wp;
+        wp.strings = { { "ocioConfigFile", swapOCIO } };
+        wp.ints = { { "inputPremult", 1 }, { "bitDepth", 1 } }; // 16-bit
+        WriterSession s;
+        if (s.create(png, kPremultW, kPremultH, 1, wp, "fr.inria.openfx.WritePNG")) return failures + 1;
+        s.setString("ocioInputSpace", "x1");
+        s.setString("ocioOutputSpace", "x1");
+        std::copy(readStraight.begin(), readStraight.end(), s.sourcePixels());
+        if (s.renderAll(1)) return failures + 1;
+        OIIO::ImageSpec config;
+        config.attribute("oiio:UnassociatedAlpha", 1);
+        auto in = OIIO::ImageInput::open(png, &config);
+        if (!in) { std::printf("  FAIL: cannot read back %s: %s\n", png.c_str(), OIIO::geterror().c_str()); return failures + 1; }
+        std::vector<uint16_t> q((size_t)kPremultW * kPremultH * 4);
+        const bool read = (in->spec().nchannels == 4) && in->read_image(0, 0, 0, 4, OIIO::TypeDesc::UINT16, q.data());
+        in->close();
+        if (!read) { std::printf("  FAIL: %s is not a 4-channel image\n", png.c_str()); return failures + 1; }
+        int pngFailures = 0, roundTripFailures = 0;
+        // (NaN is 0, as floatToInt() writes it)
+        auto quantize = [](float v) { return std::isnan(v) ? 0 : (int)std::lround((double)std::min(1.f, std::max(0.f, v)) * 65535.); };
+        for (int y = 0; y < kPremultH; ++y) {
+            for (int x = 0; x < kPremultW; ++x) {
+                const float a = kPremultAlphas[x];
+                const float* p = &readStraight[((size_t)y * kPremultW + x) * 4];
+                const uint16_t* f = &q[((size_t)(kPremultH - 1 - y) * kPremultW + x) * 4]; // (top-down rows)
+                for (int c = 0; c < 4; ++c) {
+                    const float expected = (c == 3) ? a : premultRefUnpremult(p[c], a);
+                    if (std::abs((int)f[c] - quantize(expected)) > 1) {
+                        if (pngFailures < 20) std::printf("  FAIL: WritePNG: alpha %g, colour row %d, channel %d: %d, expected %d\n", (double)a, y, c, (int)f[c], quantize(expected));
+                        ++pngFailures;
+                    }
+                    const float file = (c == 3) ? a : kPremultColours[y][c];
+                    if ((a > 0.f) && (std::abs((int)f[c] - quantize(file)) > 1)) {
+                        if (roundTripFailures < 20) std::printf("  FAIL: WritePNG round trip: alpha %g, colour row %d, channel %d: %d, the file's %d\n", (double)a, y, c, (int)f[c], quantize(file));
+                        ++roundTripFailures;
+                    }
+                }
+            }
+        }
+        std::printf("  WritePNG, unpremult: %s\n", pngFailures ? "FAIL" : "PASS");
+        std::printf("  WritePNG round trip, straight file -> premult -> 16-bit straight PNG: %s\n", roundTripFailures ? "FAIL" : "PASS");
+        failures += pngFailures + roundTripFailures;
+        std::remove(png.c_str());
+    }
+    std::printf(failures ? "  FAIL\n" : "  PASS\n");
+    return failures;
+}
+
+// A writer that expects premultiplied colours, for a format without alpha (as WriteOIIO for JPEG, HDR, PNM): the RGB
+// of the input is written as it is, converted, with and without a colour conversion, whether the input is
+// premultiplied or not (GenericWriter's table: "false | U | P | no | NO", "false | P | P | NO | NO"). An unpremultiplied
+// input used to be premultiplied (merged over black) when the conversion was the identity only. The test writer of
+// --premult-rule, the image of --premult-rule (its edge alphas, finite, infinite and NaN colours), x1 to x1 (the
+// identity) and x1 to x2 (the colours halved) of swap.ocio; the RGB is compared bit for bit.
+int testWriterNoAlphaPremult(const std::string& outFile)
+{
+    std::printf("==== GenericWriter: a format without alpha gets the input's RGB with and without a colour conversion ====\n");
+    const std::string ocio = std::getenv("OCIO") ? std::getenv("OCIO") : "";
+    const size_t slash = ocio.find_last_of("/\\");
+    const std::string swapOCIO = ((slash == std::string::npos) ? std::string() : ocio.substr(0, slash + 1)) + "swap.ocio";
+    const std::string file = outFile + ".noalpha.premult";
+    const std::vector<float> in = premultTestImage();
+    int failures = 0;
+    for (const int inputPremult : { 2, 1 }) {
+        for (const char* outSpace : { "x1", "x2" }) {
+            const float scale = std::strcmp(outSpace, "x2") ? 1.f : 0.5f;
+            std::printf("  Input Premult %s, x1 to %s%s:\n", (inputPremult == 2) ? "UnPreMultiplied" : "PreMultiplied", outSpace,
+                        (scale == 1.f) ? " (the identity)" : "");
+            std::vector<float> got;
+            int comps = 0;
+            if (premultTestWrite(file, swapOCIO, in, inputPremult, outSpace, true, &got, /*supportsAlpha=*/false, &comps)) { ++failures; continue; }
+            if ((comps < 3) || (got.size() != (size_t)kPremultW * kPremultH * comps)) { std::printf("  FAIL: encode() got %d components\n", comps); ++failures; continue; }
+            int bad = 0;
+            for (int y = 0; y < kPremultH; ++y) {
+                for (int x = 0; x < kPremultW; ++x) {
+                    for (int c = 0; c < 3; ++c) {
+                        const float e = in[((size_t)y * kPremultW + x) * 4 + c] * scale;
+                        const float g = got[((size_t)y * kPremultW + x) * comps + c];
+                        if (!premultSameFloat(g, e)) {
+                            if (bad < 10) std::printf("  FAIL: alpha %g, colour row %d, channel %d: %.9g, expected %.9g\n", (double)kPremultAlphas[x], y, c, (double)g, (double)e);
+                            ++bad;
+                        }
+                    }
+                }
+            }
+            std::printf("  %s (%d components)\n", bad ? "FAIL" : "PASS", comps);
+            failures += bad;
+        }
+    }
+    TestWriterPremult::gPremultSupportsAlpha = true;
+    std::printf(failures ? "  FAIL\n" : "  PASS\n");
+    return failures;
+}
+
 // ---- #207, #220, #316: exact values of the conversions between Y'CbCr and RGB (option --swscale-exact) ----
 
 // The BT.601 matrix (ITU-T H.273 §8.3, MatrixCoefficients 6), which ReadFFmpeg (Auto, untagged or SMPTE 170M) and
@@ -15023,6 +15445,10 @@ main(int argc, char** argv)
             failures = testICCProfile(outFile);
         } else if (mode == "--writer-remove-partial-file") {
             failures = testWriterRemovePartialFile(outFile);
+        } else if (mode == "--premult-rule") {
+            failures = testPremultRule(outFile);
+        } else if (mode == "--writer-no-alpha-premult") {
+            failures = testWriterNoAlphaPremult(outFile);
         } else if (mode == "--swscale-exact") {
             failures = testSwscaleExact(outFile);
         } else if (mode == "--param-change") {

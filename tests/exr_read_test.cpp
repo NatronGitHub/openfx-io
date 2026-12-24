@@ -688,8 +688,10 @@ testRewriteCachedRoD(OfxPlugin* p, const std::string& dir, bool unpremult)
                 const float alpha = inData ? pixelValue(ex, ey, 3) : 0.f;
                 for (int c = 0; c < 4; ++c) {
                     float expected = inData ? pixelValue(ex, ey, c) : 0.f;
-                    if (unpremult && c < 3) {
-                        expected *= alpha;
+                    // premultiplied by the Reference rule (SupportExt#414): an alpha of 1 or more (pixelValue() goes
+                    // up to 6.0625) leaves the colour as it is, as on the reference host
+                    if (unpremult && (c < 3) && (alpha < 1.f)) {
+                        expected *= (alpha > 0.f) ? alpha : 0.f;
                     }
                     if (!(std::fabs(px[c] - expected) <= 1e-6f * (1.f + std::fabs(expected)))) {
                         if (bad < 5) {

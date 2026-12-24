@@ -224,6 +224,9 @@ declaredPremultiplication(PixelComponentEnum comps,
     "before applying the colorspace conversion, and re-multiplied by alpha after colorspace conversion.\n"                                                  \
     "- UnPremultiplied, means that red, green and blue channels are not modified "                                                                          \
     "before applying the colorspace conversion, and are multiplied by alpha after colorspace conversion.\n"                                                 \
+    "The color is divided and multiplied only where the alpha is between 0 and 1: where the alpha is 1 or more, "   \
+    "infinite or NaN, the color is left as it is, and where it is 0 or less, the premultiplied color is black. The "   \
+    "alpha is not changed.\n"                                                                                     \
     "This is set automatically from the image file and the plugin, but can be adjusted if this information is wrong in the file metadata.\n"                \
     "RGB images can only be Opaque, and Alpha images can only be Premultiplied (the value of this parameter doesn't matter)."
 #define kParamFilePremultOptionOpaqueHint \
@@ -1383,7 +1386,16 @@ setupAndProcess(PixelProcessorFilterBase& processor,
     // set the render window
     processor.setRenderWindow(renderWindow, renderScale);
 
-    processor.setPremultMaskMix(true, premultChannel, 1.);
+    // The Reference rule (ofxsMaskMix.h, PremultRuleEnum), as the reference host's Read and Write do around their
+    // colour conversion (black box, SupportExt#414): the colour is divided by every alpha 0 < a < 1 (no FLT_EPSILON
+    // threshold), left as it is where a >= 1, +inf or NaN, and black after the premult where a <= 0; the alpha is
+    // kept bit for bit. The premult multiplies by the alpha of its source: after an unpremult and the colour
+    // conversion, which leaves alpha as it is, the alpha that the unpremult divided by, so that the colour comes back
+    // within rounding. The reference host converts no straight file to premultiplied or back: for the premult alone
+    // (a straight file or input) and the unpremult alone (a straight format), the rule is the inverse of the measured
+    // unpremult, so that a straight image round-trips at every a > 0, and the premult is openfx-misc's Premult with
+    // Clamp Alpha, its default (no multiply at a >= 1).
+    processor.setPremultMaskMix(true, premultChannel, 1., /*premultInvert=*/false, PremultRuleEnum::ePremultRuleReference);
 
     // Call the base class process member, this will call the derived templated process code
     processor.process();
