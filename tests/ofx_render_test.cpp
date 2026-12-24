@@ -136,12 +136,12 @@
  *     - DNxHR 444 on binary noise with qmax=1000: FFmpeg's encoder must not abort, and a warning says qmax is reduced
  *     - DNxHR HQX (10 bits) with mbd=rd: the image is intact, and a warning says mbd=rd is ignored; DNxHR HQ (8 bits):
  *       mbd=rd is applied, without a warning
- *     - a Start Timecode at 12.5 fps in QuickTime, with the libavformat version of FFmpeg 9.1
- *       (OFX_IO_TEST_AVFORMAT_VERSION): a warning says the timecode track is written at 13 fps; none at 25 or 23.976
- *       fps, nor with FFmpeg 9.0; at 119.88 fps (video timescale 120000), with that of FFmpeg 8.0.4, 8.1.4 and 9.0.3:
- *       a warning says it is written at 120 fps; none with FFmpeg 9.1 or the earlier releases, nor at 12.5 and
- *       95.904 fps (video timescales up to 100000), nor with MPEG-4 part 2 (timescale 40999); with 9.0.3, 12.5 fps
- *       with video_track_timescale=200000 gets one; with this FFmpeg, the tmcd track of 119.88 fps is read back
+ *     - a Start Timecode in QuickTime at 12.5, 25, 23.976, 95.904, 119.88 and 25.025 fps (also with
+ *       video_track_timescale=200000, MPEG-4 part 2, and MP4): the tmcd track of the movie is read back, and a warning
+ *       says at which rate it is written exactly when that is neither the frame rate nor the encoder's (FFmpeg 9.1's
+ *       mov muxer writes 12.5 fps at 13 fps, 8.0.4, 8.1.4 and 9.0.3 write 119.88 fps at 120 fps, Natron's patched one
+ *       writes 1000999/40000 at 25); a movie longer than the tmcd track's single sample can be (INT_MAX ticks) gets
+ *       no timecode track, with a warning, instead of an abort of the muxer
  *
  *   WriteFFmpeg, beginSequenceRender fails after a render (issue #289), with the option --begin-failure (only this test):
  *     - render a movie, then on the same instance with an interlaced input, DNxHD 36 in 720p (1080p only), or Codec
@@ -507,21 +507,6 @@ avcodec_find_encoder_by_name(const char* name)
     return nullptr;
 }
 
-// #255: the libavformat version that the plug-ins see is $OFX_IO_TEST_AVFORMAT_VERSION (major.minor.micro), if set, to
-// check WriteFFmpeg with the mov muxer of another FFmpeg version (see avcodec_find_encoder_by_name() above). Without
-// the variable, it is the version of the libavformat headers that this program was built with (LIBAVFORMAT_VERSION_INT,
-// which is what libavformat's own one returns if it is the same library, n9.0.2 libavformat/utils.c:43-47). As the
-// overrides above, it needs shared FFmpeg libraries: with a static libavformat, ofx_render_test fails to link.
-extern "C" unsigned
-avformat_version(void)
-{
-    unsigned major, minor, micro;
-    if (const char* v = std::getenv("OFX_IO_TEST_AVFORMAT_VERSION")) {
-        if (std::sscanf(v, "%u.%u.%u", &major, &minor, &micro) == 3) return AV_VERSION_INT(major, minor, micro);
-    }
-    return LIBAVFORMAT_VERSION_INT;
-}
-
 // #209: the decoders named in $OFX_IO_TEST_HIDE_DECODERS (comma-separated) are missing from this FFmpeg build for
 // avcodec_find_decoder(), which FFmpegFile uses to find the decoder of a stream (see avcodec_find_encoder_by_name()
 // above). It is process-wide: on ELF systems it also replaces the calls of libavformat (e.g. in
@@ -681,10 +666,15 @@ struct WriterParams {
     // the render must leave no output file: WriteFFmpeg keeps a movie only if it is complete (e.g. not if nothing was
     // rendered, or every frame was aborted)
     bool expectNoMovie = false;
+    // if > nFrames: the last frame of the frame range of beginSequenceRender (the render stops at nFrames, so that the
+    // movie is incomplete and not kept, with expectNoMovie), e.g. to check what beginEncode() decides for a long movie
+    double beginLastFrame = 0.;
 };
 
 // The persistent warning of WriteFFmpeg after endSequenceRender (see testWriteFFmpeg()).
 std::string gWarningAfterRender;
+// The persistent warning of WriteFFmpeg after beginSequenceRender (see testWriteFFmpeg()).
+std::string gWarningAfterBegin;
 
 // The color pattern of frame t (issue #170), at column x and row r of the image buffer: smooth ramps (so that 4:2:2
 // chroma subsampling only adds a small error), black and white included. Unpremultiplied (alpha < 1 if alpha).
@@ -906,7 +896,7 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
 
     {
         PropSet a; OfxPropertySetHandle ap = PH(&a);
-        double fr[2] = { 1., (double)nFrames }; pSetDoubleN(ap, kOfxImageEffectPropFrameRange, 2, fr);
+        double fr[2] = { 1., (wp.beginLastFrame > nFrames) ? wp.beginLastFrame : (double)nFrames }; pSetDoubleN(ap, kOfxImageEffectPropFrameRange, 2, fr);
         pSetDouble(ap, kOfxImageEffectPropFrameStep, 0, 1.);
         pSetInt(ap, kOfxPropIsInteractive, 0, 0);
         double rs[2] = { 1., 1. }; pSetDoubleN(ap, kOfxImageEffectPropRenderScale, 2, rs);
@@ -931,6 +921,8 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
             return 0;
         }
         if (!began) { std::printf("  FAIL: beginSequenceRender\n"); return 1; }
+        std::lock_guard<std::mutex> lock(gMessagesMutex);
+        gWarningAfterBegin = gPersistentWarning;
     }
     if (wp.interactiveBeginView >= 0) {
         // a host may call beginSequenceRender for an interactive render, even of a single frame
@@ -1018,7 +1010,7 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
 
     {
         PropSet a; OfxPropertySetHandle ap = PH(&a);
-        double fr[2] = { 1., (double)nFrames }; pSetDoubleN(ap, kOfxImageEffectPropFrameRange, 2, fr);
+        double fr[2] = { 1., (wp.beginLastFrame > nFrames) ? wp.beginLastFrame : (double)nFrames }; pSetDoubleN(ap, kOfxImageEffectPropFrameRange, 2, fr);
         pSetDouble(ap, kOfxImageEffectPropFrameStep, 0, 1.);
         pSetInt(ap, kOfxPropIsInteractive, 0, 0);
         double rs[2] = { 1., 1. }; pSetDoubleN(ap, kOfxImageEffectPropRenderScale, 2, rs);
@@ -14035,7 +14027,9 @@ int testWriteFFmpegQuickTime(const std::string& outFile)
 // With alpha, prores_ks multiplies the rate of the profile by 20 (proresenc_kostya_common.c:250-252), so that its
 // rate control stops at its lowest quantizer, and 4444 XQ is as large as 4444, as with the ffmpeg CLI. The alpha case
 // measures it and prints a NOTE (not a failure, since CI installs a rolling FFmpeg); if the note says that 4444 XQ is
-// now larger, FFmpeg changed, and the comments of WriteFFmpeg.cpp and tests/README.md must say so.
+// now larger (by 5 % or more: with a fixed alpha budget, as in Natron's patched SDK FFmpeg, the noisy alpha leaves it
+// about 1.12 times larger, not the 1.25 of the profiles without alpha), FFmpeg changed, and the comments of
+// WriteFFmpeg.cpp and tests/README.md must say so.
 int testWriteFFmpegProResRates(const std::string& outFile)
 {
     int failures = 0;
@@ -14086,10 +14080,10 @@ int testWriteFFmpegProResRates(const std::string& outFile)
         }
         if (alphaBytes[0] > 0 && alphaBytes[1] > 0) {
             // a note, not a failure: a change in FFmpeg must not fail an unrelated PR's CI (the weekly review reads it)
-            if (alphaBytes[1] < alphaBytes[0] * 5 / 4) {
-                std::printf("  NOTE: with alpha, ProRes 4444 XQ is not 1.25 times larger than 4444 (prores_ks multiplies the rates by 20)\n");
+            if (alphaBytes[1] < alphaBytes[0] * 21 / 20) {
+                std::printf("  NOTE: with alpha, ProRes 4444 XQ is not 5 %% larger than 4444 (prores_ks multiplies the rates by 20)\n");
             } else {
-                std::printf("  NOTE: with alpha, ProRes 4444 XQ is now at least 1.25 times larger than 4444: FFmpeg changed its alpha rate; "
+                std::printf("  NOTE: with alpha, ProRes 4444 XQ is now at least 5 %% larger than 4444: FFmpeg changed its alpha rate; "
                             "update the comments of WriteFFmpeg.cpp, tests/README.md and this test\n");
             }
         }
@@ -14381,72 +14375,122 @@ int testEncoderCorrections(const std::string& outFile)
     }
 #endif
 
-    // #255: FFmpeg 9.1's mov muxer writes the timecode track of a non-integer rate that is not x/1001 at the rounded
-    // rate (12.5 fps: 13), and FFmpeg 8.0.4, 8.1.4 and 9.0.3 write it at the rounded rate if the video track timescale
-    // is above 100000 (119.88 fps, 120000/1001, whose video timescale is 120000: 120). With these libavformat versions
-    // (set by OFX_IO_TEST_AVFORMAT_VERSION, see avformat_version() above), WriteFFmpeg warns about it, not at the other
-    // rates (25 and 23.976 fps, 12.5 fps whose video timescale is 12800, and 95.904 fps whose video timescale is 96000),
-    // nor with the other versions. The version is faked, but the video timescale is the real muxer's: 12.5 fps with
-    // video_track_timescale=200000 in the Format Options gets the warning with 9.0.3, and MPEG-4 part 2 at 119.88 fps
-    // (whose time base is reduced to 342/40999) does not. With this FFmpeg (the timecode track is written by the real
-    // muxer), it warns only if this FFmpeg has one of these muxers, and the timecode track of 119.88 fps is read back:
-    // at 120000/1001 without a warning, at 120/1 with one.
+    // the timescale of the tmcd track of 119.88 fps in MJPEG, read back below (for the test of a long movie)
+    int tmcdTimescale11988 = 0;
+    // #255: the mov muxer of some FFmpeg releases writes the timecode track of a non-integer rate at the rounded rate
+    // (FFmpeg 9.1: the rates that are not x/1001, e.g. 12.5 fps at 13; 8.0.4, 8.1.4 and 9.0.3: the same above a video
+    // track timescale of 100000, e.g. 119.88 fps, 120000/1001, whose video timescale is 120000, at 120; Natron's patched
+    // SDK FFmpeg: the rates whose numerator is above 100000 and denominator not 1001, e.g. 1000999/40000 at 25). The
+    // releases before 9.1 copy the video track timescale, so that MPEG-4 part 2 at 119.88 fps (whose time base is
+    // reduced to 342/40999) gets a tmcd track at the encoder's rate, 40999/342, which is right too (no drift).
+    // WriteFFmpeg probes the muxer in use: the tmcd track of each movie is read back, and WriteFFmpeg must warn, naming
+    // the rate of that track, exactly when it is neither the frame rate nor the encoder's rate. The cases cover these
+    // rules: 25 and 23.976 fps, 12.5 fps with a video timescale of 12800 or 200000 (video_track_timescale in the Format
+    // Options), 95.904 fps (96000), 119.88 fps (120000), 119.88 fps in MPEG-4 part 2, 12.5 fps in MP4, and 1000999/40000.
     {
         struct TimecodeCase {
             double fps;
-            const char* avformatVersion; // OFX_IO_TEST_AVFORMAT_VERSION, or nullptr
-            const char* tmcdRate; // the rate of the timecode track in the warning, or nullptr: no warning
+            AVRational rate; // the frame rate of the video stream (frameRateFromFps())
             const char* codec = "mjpeg";
             const char* formatOptions = "";
+            const char* ext = "mov";
+            AVRational encoderRate = { 0, 1 }; // the encoder's rate (clipFrameRate()), if it is not rate
         };
-        const bool thisFFmpeg91 = LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(63, 7, 100);
-        // (the releases with the 100000 rule: 8.0.4, 8.1.4 and 9.0.3, and their later micro versions)
-        const bool thisFFmpegBackport = !thisFFmpeg91 && (((LIBAVFORMAT_VERSION_MAJOR == 62) && (LIBAVFORMAT_VERSION_MINOR == 3) && (LIBAVFORMAT_VERSION_MICRO >= 104))
-                                                          || ((LIBAVFORMAT_VERSION_MAJOR == 62) && (LIBAVFORMAT_VERSION_MINOR == 12) && (LIBAVFORMAT_VERSION_MICRO >= 104))
-                                                          || ((LIBAVFORMAT_VERSION_MAJOR == 63) && (LIBAVFORMAT_VERSION_MINOR == 1) && (LIBAVFORMAT_VERSION_MICRO >= 103)));
         const char* vts = "video_track_timescale=200000";
         const TimecodeCase cases[] = {
-            { 12.5, "63.16.100", "13" }, { 25., "63.16.100", nullptr }, { 23.976, "63.16.100", nullptr },
-            { 119.88, "63.16.100", nullptr }, { 12.5, "63.1.102", nullptr }, { 12.5, nullptr, thisFFmpeg91 ? "13" : nullptr },
-            { 119.88, "63.1.103", "120" }, { 119.88, "62.3.104", "120" }, { 119.88, "62.12.104", "120" },
-            { 119.88, "63.1.102", nullptr }, { 119.88, "62.3.103", nullptr }, { 119.88, "62.12.103", nullptr },
-            { 12.5, "63.1.103", nullptr }, { 95.904, "63.1.103", nullptr },
-            { 12.5, "63.1.103", "13", "mjpeg", vts }, { 12.5, "63.1.102", nullptr, "mjpeg", vts },
-            { 119.88, "63.1.103", nullptr, "mpeg4" },
-            { 119.88, nullptr, thisFFmpegBackport ? "120" : nullptr },
+            { 12.5, { 25, 2 } }, { 25., { 25, 1 } }, { 23.976, { 24000, 1001 } }, { 95.904, { 96000, 1001 } },
+            { 119.88, { 120000, 1001 } }, { 12.5, { 25, 2 }, "mjpeg", vts }, { 119.88, { 120000, 1001 }, "mpeg4", "", "mov", { 40999, 342 } },
+            { 12.5, { 25, 2 }, "mpeg4", "", "mp4" }, { 25.024975, { 1000999, 40000 } },
         };
+        // a rate as the warning gives it: %g, or num/den where %g does not tell it from the other one
+        auto rateString = [](AVRational r, AVRational other) {
+            char str[64], otherStr[64];
+            std::snprintf(str, sizeof(str), "%g", av_q2d(r));
+            std::snprintf(otherStr, sizeof(otherStr), "%g", av_q2d(other));
+            if (!std::strcmp(str, otherStr)) std::snprintf(str, sizeof(str), "%d/%d", r.num, r.den);
+            return std::string(str);
+        };
+        int wrongTracks = 0;
+        tmcdTimescale11988 = 0;
         for (const TimecodeCase& c : cases) {
-            std::printf("==== WriteFFmpeg Start Timecode at %g fps, %s%s%s, libavformat %s: %s (issue #255) ====\n", c.fps, c.codec,
-                        *c.formatOptions ? ", " : "", c.formatOptions, c.avformatVersion ? c.avformatVersion : "of this FFmpeg",
-                        c.tmcdRate ? "a warning" : "no warning");
-            const std::string file = outFile + ".timecode.mov";
+            std::printf("==== WriteFFmpeg Start Timecode at %g fps, %s in %s%s%s: a warning exactly if the tmcd track is not at %d/%d (issue #255) ====\n", c.fps,
+                        c.codec, c.ext, *c.formatOptions ? ", " : "", c.formatOptions, c.rate.num, c.rate.den);
+            const std::string file = outFile + ".timecode." + c.ext;
             WriterParams wp;
             wp.strings = { { "codecShortName", c.codec }, { "startTimecode", "01:00:00:00" }, { "formatOptions", c.formatOptions } };
             wp.doubles = { { "fps", c.fps } };
-            setTestEnv("OFX_IO_TEST_AVFORMAT_VERSION", c.avformatVersion);
             gWarningAfterRender.clear();
             int f = testWriteFFmpeg(file, 64, 48, 3, wp);
-            setTestEnv("OFX_IO_TEST_AVFORMAT_VERSION", nullptr);
             std::printf("  warning \"%s\"\n", gWarningAfterRender.c_str());
-            char expected[128];
-            std::snprintf(expected, sizeof(expected), "writes the timecode track at %s fps instead of %g fps", c.tmcdRate ? c.tmcdRate : "", c.fps);
-            if (!f && (c.tmcdRate ? !warned(expected) : warned("writes the timecode track at"))) {
-                std::printf("  FAIL: %s warning about the timecode track\n", c.tmcdRate ? "no" : "a");
-                ++f;
-            }
             // (libavutil writes the frame number with 3 digits above 100 fps, n9.0.2 libavutil/timecode.c:124)
             if (!f) f += checkTimecode(file, (c.fps > 100.5) ? "01:00:00:000" : "01:00:00:00");
-            // the real muxer at 119.88 fps (MJPEG): the tmcd track at 120000/1001, or at 120/1 where it warns
-            if (!f && !c.avformatVersion && (c.fps > 100.)) {
+            if (!f) {
                 const AVRational tmcd = tmcdTrackRate(file);
-                const AVRational want = c.tmcdRate ? AVRational{ 120, 1 } : AVRational{ 120000, 1001 };
-                std::printf("  tmcd track at %d/%d (expected %d/%d)\n", tmcd.num, tmcd.den, want.num, want.den);
-                if (av_cmp_q(tmcd, want) != 0) { std::printf("  FAIL (tmcd rate)\n"); ++f; }
+                const bool wrong = (av_cmp_q(tmcd, c.rate) != 0) && !(c.encoderRate.num && (av_cmp_q(tmcd, c.encoderRate) == 0));
+                std::printf("  tmcd track at %d/%d: %s\n", tmcd.num, tmcd.den, wrong ? "wrong" : "right");
+                if (tmcd.num <= 0) { std::printf("  FAIL: no tmcd track\n"); ++f; }
+                wrongTracks += wrong;
+                if ((c.fps == 119.88) && !std::strcmp(c.codec, "mjpeg")) tmcdTimescale11988 = tmcd.num;
+                const std::string expected = "writes the timecode track at " + rateString(tmcd, c.rate) + " fps instead of " + rateString(c.rate, tmcd) + " fps";
+                if (!f && (wrong ? !warned(expected.c_str()) : warned("writes the timecode track at"))) {
+                    std::printf("  FAIL: %s\n", wrong ? "no warning (or another rate in it)" : "a warning about the timecode track");
+                    ++f;
+                }
             }
             std::printf(f ? "  FAIL\n" : "  PASS\n");
             failures += f;
             std::remove(file.c_str());
         }
+        std::printf("  (this FFmpeg's muxer wrote %d of the %d tmcd tracks at a wrong rate)\n", wrongTracks, (int)std::size(cases));
+    }
+
+    // #255: the tmcd track is a single sample that lasts the whole movie, and the mov muxer aborts the process if it
+    // lasts more than INT_MAX ticks of its timescale (n9.1 libavformat/movenc.c:1343): at 119.88 fps (a timescale of
+    // 120000 and 1001 ticks per frame, in every release), past 2145218 frames (4.97 hours), with one second of margin.
+    // timecodeTrackFits() decides it, at the boundary; then a render whose frame range (2200000 frames, of
+    // which only 3 are rendered, so that the movie is not kept) is above it gets a warning that the timecode track is
+    // left out (if this FFmpeg's tmcd timescale at 119.88 fps, read back above, makes it too long), and no abort.
+    {
+        std::printf("==== WriteFFmpeg Start Timecode, a movie longer than the tmcd track can be: no tmcd track (issue #255) ====\n");
+        int f = 0;
+        const AVRational ntsc120 = { 1001, 120000 };
+        struct FitsCase {
+            int64_t frames;
+            AVRational frameDuration;
+            int timescale;
+            bool fits;
+        };
+        const FitsCase fitsCases[] = {
+            { 2145218, ntsc120, 120000, true }, { 2145219, ntsc120, 120000, false }, { 1, ntsc120, 120000, true },
+            { (int64_t)INT_MAX * 10, { 1, 25 }, 25, false }, { 1000000000, { 1, 25 }, 25, true },
+            // (a copied MPEG-4 part 2 video timescale: 40999 ticks per second, 342 per frame)
+            { 6279072, { 342, 40999 }, 40999, true }, { 6279073, { 342, 40999 }, 40999, false },
+        };
+        for (const FitsCase& c : fitsCases) {
+            const bool fits = timecodeTrackFits(c.frames, c.frameDuration, c.timescale);
+            std::printf("  %lld frames of %d/%d s at %d ticks/s (%lld ticks): %s\n", (long long)c.frames, c.frameDuration.num, c.frameDuration.den, c.timescale,
+                        (long long)timecodeTrackTicks(c.frames, c.frameDuration, c.timescale), fits ? "fits" : "too long");
+            if (fits != c.fits) { std::printf("  FAIL: expected %s\n", c.fits ? "fits" : "too long"); ++f; }
+        }
+        const std::string file = outFile + ".timecode-long.mov";
+        WriterParams wp;
+        wp.strings = { { "codecShortName", "mjpeg" }, { "startTimecode", "01:00:00:00" } };
+        wp.doubles = { { "fps", 119.88 } };
+        wp.beginLastFrame = 2200000.;
+        wp.expectNoMovie = true;
+        gWarningAfterBegin.clear();
+        f += testWriteFFmpeg(file, 64, 48, 3, wp);
+        std::printf("  warning after beginSequenceRender \"%s\"\n", gWarningAfterBegin.c_str());
+        // (FFmpeg 8.0.4, 8.1.4 and 9.0.3 write 119.88 fps at a timescale of 120, which fits: no warning there)
+        const bool leftOut = (tmcdTimescale11988 > 0) && !timecodeTrackFits(2200000, ntsc120, tmcdTimescale11988);
+        std::printf("  tmcd timescale of 119.88 fps: %d, so the tmcd track %s\n", tmcdTimescale11988, leftOut ? "is left out" : "fits");
+        if ((gWarningAfterBegin.find("No timecode track is written") == std::string::npos) == leftOut) {
+            std::printf("  FAIL: %s warning that the timecode track is left out\n", leftOut ? "no" : "a");
+            ++f;
+        }
+        std::printf(f ? "  FAIL\n" : "  PASS\n");
+        failures += f;
+        std::remove(file.c_str());
     }
 
     return failures;
