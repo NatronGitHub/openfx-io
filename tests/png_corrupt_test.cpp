@@ -56,6 +56,7 @@
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
+#include "ofx_test_reader.h"
 
 #include <png.h>
 #include <zlib.h>
@@ -399,12 +400,7 @@ makeCorruptFiles(const Bytes& one, // one IDAT chunk
 
 // ------------------------------------------------------------------ a ReadPNG instance
 
-struct Reader {
-    OfxPlugin* p = nullptr;
-    Effect ctx; // context descriptor: clips and params
-    Effect inst;
-    bool created = false;
-    Clip* out = nullptr;
+struct Reader : ReaderInstance {
     OfxRectI rod = { 0, 0, 0, 0 };
     std::vector<float> data;
 
@@ -414,36 +410,16 @@ struct Reader {
                 const std::string& filename,
                 const std::string& ocioConfig = std::string())
     {
-        p = plugin;
-        PropSet inArgs;
-        pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextReader);
-        if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
-            std::printf("  describeInContext failed\n");
-
+        if (!createInstance(plugin, filename, kOfxImageEffectContextReader, 100, 100, 1, [&](Effect& c) {
+                if (!ocioConfig.empty()) {
+                    setOverrideString(&c, "ocioConfigFile", ocioConfig);
+                }
+            })) {
             return false;
         }
-        setOverrideString(&ctx, kOfxImageEffectFileParamName, filename);
-        if (!ocioConfig.empty()) {
-            setOverrideString(&ctx, "ocioConfigFile", ocioConfig);
-        }
-        inst.delegate = &ctx;
-        setInstanceProps(inst, 100, 100, 1, kOfxImageEffectContextReader);
-        if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
-            std::printf("  createInstance failed\n");
-
-            return false;
-        }
-        created = true;
-        out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
-        if (!out) {
-            std::printf("  no output clip\n");
-
-            return false;
-        }
-        out->connected = true;
-        setupClipImage(out, 1, 1, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        connectOutput();
         // the user set the filename: guessParamsFromFilename, frame range...
-        if (!ok(changed(kOfxImageEffectFileParamName))) {
+        if (!changed(kOfxImageEffectFileParamName)) {
             std::printf("  instanceChanged(filename) failed\n");
 
             return false;
@@ -453,7 +429,7 @@ struct Reader {
         setOverrideInt(&ctx, "outputPremult", 1);
         setOverrideInt(&ctx, "outputComponents", 0); // RGBA
         PropSet o;
-        if (!ok(p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&o)))) {
+        if (!ok(clipPreferences(&o))) {
             std::printf("  getClipPreferences failed\n");
 
             return false;
@@ -462,28 +438,15 @@ struct Reader {
         return true;
     }
 
-    OfxStatus changed(const char* param)
-    {
-        return instanceChanged(p, inst, param);
-    }
-
     OfxStatus getRoD()
     {
-        PropSet a;
-        pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
-        double rs[2] = { 1., 1. };
-        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
-        pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, 0);
-        PropSet o;
-        OfxStatus st = p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(inst), PH(&a), PH(&o));
-        if (!ok(st)) {
-            return st;
+        OfxRectD r;
+        const OfxStatus st = regionOfDefinition(1., OfxPointD { 1., 1. }, &r);
+        if (ok(st)) {
+            rod = { (int)r.x1, (int)r.y1, (int)r.x2, (int)r.y2 };
         }
-        double r[4] = { 0., 0., 0., 0. };
-        pGetDoubleN(PH(&o), kOfxImageEffectPropRegionOfDefinition, 4, r);
-        rod = { (int)r[0], (int)r[1], (int)r[2], (int)r[3] };
 
-        return kOfxStatOK;
+        return st;
     }
 
     // render the window (an image of the window's size, RGBA float)
@@ -491,27 +454,11 @@ struct Reader {
     {
         const int w = window.x2 - window.x1;
         const int h = window.y2 - window.y1;
-        const int rowBytes = w * 4 * (int)sizeof(float);
         data.assign((size_t)w * h * 4, 0.f);
-        OfxPropertySetHandle ip = PH(&out->image);
-        pSetPointer(ip, kOfxImagePropData, 0, data.data());
-        int b[4] = { window.x1, window.y1, window.x2, window.y2 };
-        pSetIntN(ip, kOfxImagePropBounds, 4, b);
-        pSetIntN(ip, kOfxImagePropRegionOfDefinition, 4, b);
-        pSetInt(ip, kOfxImagePropRowBytes, 0, rowBytes);
-        double rd[4] = { (double)window.x1, (double)window.y1, (double)window.x2, (double)window.y2 };
-        pSetDoubleN(PH(&out->props), kOfxImageEffectPropRegionOfDefinition, 4, rd);
-        PropSet ra = makeRenderInArgs(1., 0, 0);
-        pSetIntN(PH(&ra), kOfxImageEffectPropRenderWindow, 4, b);
+        setOutputImage(data.data(), window, window, w * 4 * (int)sizeof(float), OfxPointD { 1., 1. },
+                       OfxRectD { (double)window.x1, (double)window.y1, (double)window.x2, (double)window.y2 });
 
-        return p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&ra), nullptr);
-    }
-
-    ~Reader()
-    {
-        if (created) {
-            p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
-        }
+        return renderWindow(1., window, OfxPointD { 1., 1. });
     }
 };
 
@@ -532,7 +479,8 @@ messages()
     return gMessages;
 }
 
-// Read a valid file: the RoD is the image, and the render of the RoD succeeds
+// Read a valid file: the RoD is the image, and the render of the RoD succeeds (the baseline of the corrupt files of
+// #235: only their corruption makes them fail)
 void
 testValid(OfxPlugin* p,
           const std::string& path,
@@ -555,7 +503,8 @@ testValid(OfxPlugin* p,
 }
 
 // Read a corrupt file: no crash, and getRegionOfDefinition (or, if the header is valid, the render) fails with a
-// persistent error message. verbose: print the results (the first time).
+// persistent error message (#235: libpng's error longjmp()ed into a dead stack frame). verbose: print the results (the
+// first time).
 void
 testCorrupt(OfxPlugin* p,
             const std::string& path,
@@ -622,7 +571,8 @@ testCorrupt(OfxPlugin* p,
 }
 
 // Render a w x h image with WritePNG (bitDepth: 0 = 8 bits, 1 = 16 bits). An image wider than libpng's limit
-// (png_set_IHDR fails): the render fails with libpng's error; else it succeeds.
+// (png_set_IHDR fails): the render fails with libpng's error (#235: WritePNG longjmp()ed into a dead stack frame); else
+// it succeeds.
 void
 testWrite(OfxPlugin* p,
           const std::string& outFile,

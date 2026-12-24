@@ -24,6 +24,7 @@
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
+#include "ofx_test_reader.h"
 
 #include "ExrThreads.h"
 #include "OIIOGlobal.h"
@@ -191,50 +192,24 @@ box(int x1, int y1, int x2, int y2)
 
 // An instance of ReadEXR in the Reader context, with its own clips and params (separate instances can render
 // concurrently), and an output image that covers the RoD.
-struct Reader {
-    OfxPlugin* p = nullptr;
-    Effect ctx; // context descriptor: clips and params
-    Effect inst;
-    bool created = false;
-    Clip* out = nullptr;
+struct Reader : ReaderInstance {
     OfxRectI rod = { 0, 0, 0, 0 };
     OfxRectI img = { 0, 0, 0, 0 }; // the bounds of the output image
 
     bool create(OfxPlugin* plugin, const std::string& filename)
     {
-        p = plugin;
-        PropSet inArgs;
-        pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextReader);
-        if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
-            std::printf("  describeInContext failed\n");
-
-            return false;
-        }
-        setOverrideString(&ctx, kOfxImageEffectFileParamName, filename);
-        inst.delegate = &ctx;
-        setInstanceProps(inst, 100, 100, 1, kOfxImageEffectContextReader);
-        if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
-            std::printf("  createInstance failed\n");
-
-            return false;
-        }
-        created = true;
-        out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
-        if (!out) {
-            std::printf("  no output clip\n");
-
+        if (!createInstance(plugin, filename)) {
             return false;
         }
         // the user set the filename: guessParamsFromFilename, frame range...
-        if (!ok(instanceChanged(p, inst, kOfxImageEffectFileParamName))) {
+        if (!changed(kOfxImageEffectFileParamName)) {
             std::printf("  instanceChanged(filename) failed\n");
 
             return false;
         }
-        out->connected = true;
-        setupClipImage(out, 1, 1, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        connectOutput();
         PropSet o;
-        if (!ok(p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&o)))) {
+        if (!ok(clipPreferences(&o))) {
             std::printf("  getClipPreferences failed\n");
 
             return false;
@@ -248,20 +223,13 @@ struct Reader {
     // are seen). rod is in canonical coordinates, img in pixels at that scale.
     OfxStatus prepare(double scale = 1.)
     {
-        PropSet a;
-        pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
-        double rs[2] = { scale, scale };
-        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
-        pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, 0);
-        PropSet o;
-        OfxStatus st = p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(inst), PH(&a), PH(&o));
+        OfxRectD r;
+        const OfxStatus st = regionOfDefinition(1., OfxPointD { scale, scale }, &r);
         if (!ok(st)) {
             return st;
         }
-        double r[4] = { 0., 0., 0., 0. };
-        pGetDoubleN(PH(&o), kOfxImageEffectPropRegionOfDefinition, 4, r);
-        rod = { (int)std::floor(r[0]), (int)std::floor(r[1]), (int)std::ceil(r[2]), (int)std::ceil(r[3]) };
-        setImage({ (int)std::floor(r[0] * scale), (int)std::floor(r[1] * scale), (int)std::ceil(r[2] * scale), (int)std::ceil(r[3] * scale) }, scale);
+        rod = { (int)std::floor(r.x1), (int)std::floor(r.y1), (int)std::ceil(r.x2), (int)std::ceil(r.y2) };
+        setImage({ (int)std::floor(r.x1 * scale), (int)std::floor(r.y1 * scale), (int)std::ceil(r.x2 * scale), (int)std::ceil(r.y2 * scale) }, scale);
 
         return kOfxStatOK;
     }
@@ -271,37 +239,20 @@ struct Reader {
     void setImage(const OfxRectI& bounds, double scale)
     {
         img = bounds;
-        double rs[2] = { scale, scale };
         const int w = img.x2 - img.x1;
         const int h = img.y2 - img.y1;
         const int rowBytes = w * 4 * (int)sizeof(float);
         out->buffer.assign((size_t)rowBytes * h, 0);
         fillUnwritten((float*)out->buffer.data(), (size_t)w * h * 4);
-        OfxPropertySetHandle ip = PH(&out->image);
-        pSetPointer(ip, kOfxImagePropData, 0, out->buffer.data());
-        int b[4] = { img.x1, img.y1, img.x2, img.y2 };
-        pSetIntN(ip, kOfxImagePropBounds, 4, b);
-        pSetIntN(ip, kOfxImagePropRegionOfDefinition, 4, b);
-        pSetInt(ip, kOfxImagePropRowBytes, 0, rowBytes);
-        pSetDoubleN(ip, kOfxImageEffectPropRenderScale, 2, rs);
-        double r[4] = { img.x1 / scale, img.y1 / scale, img.x2 / scale, img.y2 / scale };
-        pSetDoubleN(PH(&out->props), kOfxImageEffectPropRegionOfDefinition, 4, r);
+        setOutputImage(out->buffer.data(), img, img, rowBytes, OfxPointD { scale, scale },
+                       OfxRectD { img.x1 / scale, img.y1 / scale, img.x2 / scale, img.y2 / scale });
     }
 
     // render the whole image (prepare() first)
     OfxStatus render() { return render(img); }
 
     // render a window (in pixels at the render scale) of the image (prepare(scale) first)
-    OfxStatus render(const OfxRectI& window, double scale = 1.)
-    {
-        PropSet ra = makeRenderInArgs(1., 0, 0);
-        int win[4] = { window.x1, window.y1, window.x2, window.y2 };
-        pSetIntN(PH(&ra), kOfxImageEffectPropRenderWindow, 4, win);
-        double rs[2] = { scale, scale };
-        pSetDoubleN(PH(&ra), kOfxImageEffectPropRenderScale, 2, rs);
-
-        return p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&ra), nullptr);
-    }
+    OfxStatus render(const OfxRectI& window, double scale = 1.) { return renderWindow(1., window, OfxPointD { scale, scale }); }
 
     // the purge caches action
     OfxStatus purgeCaches() { return p->mainEntry(kOfxActionPurgeCaches, EH(inst), nullptr, nullptr); }
@@ -352,12 +303,7 @@ struct Reader {
         pSetPointer(ip, kOfxImagePropData, 0, out->buffer.data());
         pSetInt(ip, kOfxImagePropRowBytes, 0, rowBytes);
         pSetString(ip, kOfxImageEffectPropComponents, 0, comps.c_str());
-        PropSet ra = makeRenderInArgs(1., 0, 0);
-        int win[4] = { img.x1, img.y1, img.x2, img.y2 };
-        pSetIntN(PH(&ra), kOfxImageEffectPropRenderWindow, 4, win);
-        pSetString(PH(&ra), kOfxImageEffectPropRenderPlanes, 0, plane.c_str());
-        pSetInt(PH(&ra), kFnOfxImageEffectPropView, 0, view);
-        const OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&ra), nullptr);
+        const OfxStatus st = renderWindow(1., img, OfxPointD { 1., 1. }, plane.c_str(), view);
         pSetString(ip, kOfxImageEffectPropComponents, 0, kOfxImageComponentRGBA);
 
         return st;
@@ -380,13 +326,6 @@ struct Reader {
         const float* d = reinterpret_cast<const float*>(out->buffer.data());
 
         return std::vector<float>(d, d + out->buffer.size() / sizeof(float));
-    }
-
-    ~Reader()
-    {
-        if (created) {
-            p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
-        }
     }
 };
 
@@ -454,7 +393,7 @@ wrongPixels(const Reader& r, const ExrSpec& s, const OfxRectI& window)
     return bad;
 }
 
-// Reads a file written with spec s, and checks its RoD and every pixel.
+// Reads a file written with spec s, and checks its RoD and every pixel (ReadEXR, #123; the windows of #115).
 void
 testPixels(OfxPlugin* p, const std::string& dir, const char* name, const ExrSpec& s, const OfxRectI& expectedRoD)
 {
@@ -480,117 +419,172 @@ testPixels(OfxPlugin* p, const std::string& dir, const char* name, const ExrSpec
     check(bad == 0, "every pixel, channel and border is the expected value (%d wrong)", bad);
 }
 
-// The render window is narrower than the data window: decode() then reads the lines into a buffer, and copies the
-// part that is in the render window (the pixels out of it must not be written).
+// The files whose RoD and every pixel testPixels() checks: the windows of tests/hostdemo/run.sh (#115), compressions
+// and pixel types (#123), and channel names (each case is written from a default ExrSpec: ZIP, FLOAT, RGBA).
 void
-testWindow(OfxPlugin* p, const std::string& dir)
+testPixelsCases(OfxPlugin* p, const std::string& dir)
 {
-    std::printf("==== render window narrower than the data window ====\n");
-    const std::string path = dir + "/window.exr";
-    ExrSpec s;
-    s.display = box(5, 7, 104, 66);
-    s.data = box(0, 3, 109, 69);
-    if (!writeExr(path, s)) {
-        return;
+    const struct {
+        const char* name;
+        void (*set)(ExrSpec& s);
+        OfxRectI rod; // the expected RoD
+    } cases[] = {
+        { "default", [](ExrSpec& s) { s.display = s.data = box(0, 0, 99, 59); }, { 0, 0, 100, 60 } },
+        { "offset", [](ExrSpec& s) { s.display = s.data = box(5, 7, 104, 66); s.compression = Imf::PIZ_COMPRESSION; }, { 0, 0, 100, 60 } },
+        { "crop", [](ExrSpec& s) { s.display = box(0, 0, 719, 575); s.data = box(10, 20, 109, 69); s.compression = Imf::NO_COMPRESSION; },
+          { 9, 505, 111, 557 } },
+        { "overscan", [](ExrSpec& s) { s.display = box(0, 0, 99, 59); s.data = box(-10, -10, 109, 69); }, { -11, -11, 111, 71 } },
+        { "offsetcrop-half", [](ExrSpec& s) { s.display = box(5, 7, 104, 66); s.data = box(20, 17, 59, 46); s.type = Imf::HALF; }, { 14, 19, 56, 51 } },
+        // missing channels are 0
+        { "missing-channels", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.channels = "RA"; }, { 0, 0, 64, 32 } },
+        // UINT, normalized
+        { "uint", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.uintRed = true; }, { 0, 0, 64, 32 } },
+        // channel names that are empty once the digits and dots are removed, and non-ASCII bytes (#293): ignored
+        { "digit-dot-channels", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.extra = { "1", "2.3", ".", "..", "4.", ".5", "layer.6", "\xc3\xa9" }; },
+          { 0, 0, 64, 32 } },
+        // R, G, B and A in a layer, with a suffix, in a view, or after digits: read from the file's channels, not as
+        // zeros (#358)
+        { "layer-channels", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.prefix = "diffuse."; }, { 0, 0, 64, 32 } },
+        { "layer-uint", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.prefix = "diffuse."; s.uintRed = true; }, { 0, 0, 64, 32 } },
+        // a layer prefix, as in a multi-view file, but without the multiView attribute (#386)
+        { "right-layer-channels", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.prefix = "right."; }, { 0, 0, 64, 32 } },
+        { "digit-prefix-channels", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.prefix = "1"; }, { 0, 0, 64, 32 } },
+        { "suffix-channels", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.suffix = ".1"; }, { 0, 0, 64, 32 } },
+        // plain R, G, B and A win over the others, wherever these are in the (sorted) channel list: 1G and Beauty.R
+        // sort before the plain G and R, B.1, Beauty.A and diffuse.G after the plain A and B
+        { "plain-and-layer-channels", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.extra = { "1G", "Beauty.R", "Beauty.A", "B.1", "diffuse.G" }; },
+          { 0, 0, 64, 32 } },
+        // one group per image: a plain RGB image stays opaque (matte.A is not its alpha), and albedo.G (which sorts
+        // first) is not mixed with the diffuse layer, which has more channels
+        { "plain-rgb-layer-alpha", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.channels = "RGB"; s.extra = { "matte.A" }; }, { 0, 0, 64, 32 } },
+        { "two-layers", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.prefix = "diffuse."; s.extra = { "albedo.G" }; }, { 0, 0, 64, 32 } },
+        // a tie: the first layer wins
+        { "two-layers-tie", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.prefix = "diffuse."; s.extra = { "specular.R", "specular.G", "specular.B", "specular.A" }; },
+          { 0, 0, 64, 32 } },
+        { "layer-alpha-only", [](ExrSpec& s) { s.display = s.data = box(0, 0, 63, 31); s.prefix = "diffuse."; s.channels = "A"; }, { 0, 0, 64, 32 } },
+    };
+    for (const auto& c : cases) {
+        ExrSpec s;
+        c.set(s);
+        testPixels(p, dir, c.name, s, c.rod);
     }
-    Reader r;
-    if (!r.create(p, path) || !ok(r.prepare())) {
-        check(false, "getRegionOfDefinition");
-
-        return;
-    }
-    const OfxRectI window = { r.rod.x1 + 7, r.rod.y1 + 4, r.rod.x2 - 9, r.rod.y2 - 2 };
-    gPersistentError.clear();
-    OfxStatus st = r.render(window);
-    check(ok(st) && gPersistentError.empty(), "render of %d,%d,%d,%d in the RoD %d,%d,%d,%d = %d", window.x1, window.y1, window.x2,
-          window.y2, r.rod.x1, r.rod.y1, r.rod.x2, r.rod.y2, st);
-    const int bad = wrongPixels(r, s, window);
-    check(bad == 0, "the render window has the expected values, the rest is not written (%d wrong)", bad);
 }
 
-// Render scale 1/2: GenericReader passes the render scale to decode() with a full-resolution render window (which
-// a debug build of ReadEXR 1.0 asserted against), then halves the image.
+// The render window is narrower than the data window (#156): decode() then reads the lines into a buffer, and copies
+// the part that is in the render window (the pixels out of it must not be written). Also with a data window of more
+// lines than a block of decode()'s buffer (256 lines): the lines are read in blocks.
 void
-testScale(OfxPlugin* p, const std::string& dir)
+testWindows(OfxPlugin* p, const std::string& dir)
 {
-    std::printf("==== render scale 1/2 ====\n");
-    const std::string path = dir + "/scale.exr";
-    ExrSpec s;
-    s.display = box(0, 0, 99, 59);
-    s.data = box(10, 20, 69, 49);
-    if (!writeExr(path, s)) {
-        return;
-    }
-    Reader r;
-    if (!r.create(p, path) || !ok(r.prepare(0.5))) {
-        check(false, "getRegionOfDefinition");
-
-        return;
-    }
-    gPersistentError.clear();
-    OfxStatus st = r.render(r.img, 0.5);
-    check(ok(st) && gPersistentError.empty(), "render = %d%s%s", st, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
-    int nan = 0;
-    for (const float& v : r.image()) {
-        nan += isUnwritten(&v) ? 1 : 0;
-    }
-    check(nan == 0, "image %d,%d,%d,%d: no unwritten pixel (%d NaN)", r.img.x1, r.img.y1, r.img.x2, r.img.y2, nan);
-}
-
-// Render scales 0.75 (not a power of two) and 1/2 (#194): each pixel at render scale s covers [x / s, (x + 1) / s) x
-// [y / s, (y + 1) / s) at scale 1 (ofxCoordSystem.rst, "Mapping Between The Spatial Coordinate Systems"), and must be
-// the mean of the pixels of the render at scale 1 that it covers, weighted by the covered area (areaMean()). An RGB
-// file (Opaque, so that the mean is not premultiplied afterwards) whose data window is its display window: the frame
-// bounds are the RoD. GenericReader used to read the nearest power-of-two level (#428): at 0.75, a crop of the image. The tolerance,
-// 1e-6 relative, is a few float ulps (the reader sums in double and stores floats; the values are below 7).
-void
-testScales(OfxPlugin* p, const std::string& dir)
-{
-    const std::string path = dir + "/scales.exr";
-    ExrSpec s;
-    s.display = s.data = box(0, 0, 99, 59);
-    s.channels = "RGB";
-    Reader r1;
-    if (!writeExr(path, s) || !r1.create(p, path) || !ok(r1.prepareAndRender())) {
-        check(false, "render at scale 1");
-
-        return;
-    }
-    for (double scale : { 0.75, 0.5 }) {
-        std::printf("==== render scale %g: the image, scaled ====\n", scale);
+    const struct {
+        const char* what;
+        const char* name;
+        Imath::Box2i display, data;
+        Imf::Compression compression;
+        OfxRectI inset; // the render window is the RoD, inset by these (x1, y1 from the left and bottom, x2, y2 from the right and top)
+    } cases[] = {
+        { "render window narrower than the data window", "window", box(5, 7, 104, 66), box(0, 3, 109, 69), Imf::ZIP_COMPRESSION, { 7, 4, 9, 2 } },
+        { "render window narrower than a data window of 600 lines (blocks)", "window-blocks", box(0, 0, 39, 599), box(0, 3, 39, 590), Imf::PIZ_COMPRESSION,
+          { 5, 0, 3, 0 } },
+    };
+    for (const auto& c : cases) {
+        std::printf("==== %s ====\n", c.what);
+        const std::string path = dir + "/" + c.name + ".exr";
+        ExrSpec s;
+        s.display = c.display;
+        s.data = c.data;
+        s.compression = c.compression;
+        if (!writeExr(path, s)) {
+            continue;
+        }
         Reader r;
-        if (!r.create(p, path) || !ok(r.prepare(scale))) {
+        if (!r.create(p, path) || !ok(r.prepare())) {
             check(false, "getRegionOfDefinition");
 
             continue;
         }
+        const OfxRectI window = { r.rod.x1 + c.inset.x1, r.rod.y1 + c.inset.y1, r.rod.x2 - c.inset.x2, r.rod.y2 - c.inset.y2 };
         gPersistentError.clear();
-        const OfxStatus st = r.render(r.img, scale);
-        check(ok(st) && gPersistentError.empty(), "render = %d%s%s", st, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
-        int bad = 0;
-        const OfxPointD renderScale = { scale, scale };
-        for (int y = r.img.y1; y < r.img.y2; ++y) {
-            for (int x = r.img.x1; x < r.img.x2; ++x) {
-                for (int c = 0; c < 4; ++c) {
-                    const double expected = areaMean(r1.img, renderScale, x, y, [&](int i, int j) { return (double)r1.pixel(i, j)[c]; });
-                    const float got = r.pixel(x, y)[c];
-                    if (!(std::fabs(got - expected) <= 1e-6 * (1. + std::fabs(expected)))) { // (NaN: unwritten)
-                        if (bad < 5) {
-                            std::printf("  pixel (%d,%d) channel %d: %.9g, expected %.9g\n", x, y, c, got, expected);
+        OfxStatus st = r.render(window);
+        check(ok(st) && gPersistentError.empty(), "render of %d,%d,%d,%d in the RoD %d,%d,%d,%d = %d%s%s", window.x1, window.y1, window.x2,
+              window.y2, r.rod.x1, r.rod.y1, r.rod.x2, r.rod.y2, st, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+        const int bad = wrongPixels(r, s, window);
+        check(bad == 0, "the render window has the expected values, the rest is not written (%d wrong)", bad);
+    }
+}
+
+// Render scales 0.75 (not a power of two) and 1/2 (#194): each pixel at render scale s covers [x / s, (x + 1) / s) x
+// [y / s, (y + 1) / s) at scale 1 (ofxCoordSystem.rst, "Mapping Between The Spatial Coordinate Systems"), and must be
+// the mean of the pixels of the render at scale 1 that it covers, weighted by the covered area (areaMean()); an
+// unwritten pixel (NaN) is wrong. GenericReader used to read the nearest power-of-two level (#428): at 0.75, a crop of
+// the image. Two files:
+//  - an RGB file (Opaque, so that the mean is not premultiplied afterwards) whose data window is its display window:
+//    the frame bounds are the RoD;
+//  - an RGBA file whose data window is smaller than its display window (#160): GenericReader passes the render scale
+//    to decode() with a full-resolution render window (which a debug build of ReadEXR 1.0 asserted against), then
+//    halves the image; the pixels out of the data window are transparent black (and PreMultiplied, so the mean is not
+//    premultiplied afterwards either).
+// The tolerance, 1e-6 relative, is a few float ulps (the reader sums in double and stores floats; the values are
+// below 7).
+void
+testScales(OfxPlugin* p, const std::string& dir)
+{
+    const struct {
+        const char* name;
+        Imath::Box2i display, data;
+        const char* channels;
+    } files[] = {
+        { "scales", box(0, 0, 99, 59), box(0, 0, 99, 59), "RGB" },
+        { "scales-data-window", box(0, 0, 99, 59), box(10, 20, 69, 49), "RGBA" },
+    };
+    for (const auto& file : files) {
+        const std::string path = dir + "/" + file.name + ".exr";
+        ExrSpec s;
+        s.display = file.display;
+        s.data = file.data;
+        s.channels = file.channels;
+        Reader r1;
+        if (!writeExr(path, s) || !r1.create(p, path) || !ok(r1.prepareAndRender())) {
+            check(false, "%s: render at scale 1", file.name);
+
+            continue;
+        }
+        for (double scale : { 0.75, 0.5 }) {
+            std::printf("==== %s, render scale %g: the image, scaled ====\n", file.name, scale);
+            Reader r;
+            if (!r.create(p, path) || !ok(r.prepare(scale))) {
+                check(false, "getRegionOfDefinition");
+
+                continue;
+            }
+            gPersistentError.clear();
+            const OfxStatus st = r.render(r.img, scale);
+            check(ok(st) && gPersistentError.empty(), "render = %d%s%s", st, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+            int bad = 0;
+            const OfxPointD renderScale = { scale, scale };
+            for (int y = r.img.y1; y < r.img.y2; ++y) {
+                for (int x = r.img.x1; x < r.img.x2; ++x) {
+                    for (int c = 0; c < 4; ++c) {
+                        const double expected = areaMean(r1.img, renderScale, x, y, [&](int i, int j) { return (double)r1.pixel(i, j)[c]; });
+                        const float got = r.pixel(x, y)[c];
+                        if (!(std::fabs(got - expected) <= 1e-6 * (1. + std::fabs(expected)))) { // (NaN: unwritten)
+                            if (bad < 5) {
+                                std::printf("  pixel (%d,%d) channel %d: %.9g, expected %.9g\n", x, y, c, got, expected);
+                            }
+                            ++bad;
                         }
-                        ++bad;
                     }
                 }
             }
+            check(bad == 0, "image %d,%d,%d,%d: every pixel is the area-weighted mean of the pixels at scale 1 (%d wrong)", r.img.x1, r.img.y1, r.img.x2,
+                  r.img.y2, bad);
         }
-        check(bad == 0, "image %d,%d,%d,%d: every pixel is the area-weighted mean of the pixels at scale 1 (%d wrong)", r.img.x1, r.img.y1, r.img.x2,
-              r.img.y2, bad);
     }
 }
 
 // The file is rewritten with other windows while an instance reads it: no render may fail (or assert), and the RoD
 // and the image are those of the new file after the next render (which updates the header cache), or after the
-// purge caches action.
+// purge caches action (#156).
 void
 testRewrite(OfxPlugin* p, const std::string& dir)
 {
@@ -772,34 +766,6 @@ testRevert(OfxPlugin* p, const std::string& dir)
         const int bad = wrongPixels(r, a, rod);
         check(bad == 0, "render %d: the first file's pixels (%d wrong)", k + 1, bad);
     }
-}
-
-// A render window narrower than a data window of more lines than a block of decode()'s buffer (256 lines): the
-// lines are read in blocks.
-void
-testWindowBlocks(OfxPlugin* p, const std::string& dir)
-{
-    std::printf("==== render window narrower than a data window of 600 lines (blocks) ====\n");
-    const std::string path = dir + "/window-blocks.exr";
-    ExrSpec s;
-    s.display = box(0, 0, 39, 599);
-    s.data = box(0, 3, 39, 590);
-    s.compression = Imf::PIZ_COMPRESSION;
-    if (!writeExr(path, s)) {
-        return;
-    }
-    Reader r;
-    if (!r.create(p, path) || !ok(r.prepare())) {
-        check(false, "getRegionOfDefinition");
-
-        return;
-    }
-    const OfxRectI window = { r.rod.x1 + 5, r.rod.y1, r.rod.x2 - 3, r.rod.y2 };
-    OfxStatus st = r.render(window);
-    check(ok(st), "render of %d,%d,%d,%d in the RoD %d,%d,%d,%d = %d", window.x1, window.y1, window.x2, window.y2,
-          r.rod.x1, r.rod.y1, r.rod.x2, r.rod.y2, st);
-    const int bad = wrongPixels(r, s, window);
-    check(bad == 0, "the render window has the expected values, the rest is not written (%d wrong)", bad);
 }
 
 // the second run (--multiplanar): a Natron-like host, with planes
@@ -1585,7 +1551,7 @@ testPlanesWhileFileChanges(OfxPlugin* p, const std::string& dir)
 }
 
 // A host that is not multi-planar: the color plane only, of the view of the render (the default view of the host's
-// view 0, as ReadEXR 1)
+// view 0, as ReadEXR 1), for the multi-view files of #386
 void
 testViewsColorOnly(OfxPlugin* p, const std::string& dir)
 {
@@ -1611,7 +1577,7 @@ testViewsColorOnly(OfxPlugin* p, const std::string& dir)
 }
 
 // A truncated file: getRegionOfDefinition may succeed (the header is complete), but the render must fail with an
-// error message.
+// error message (#123: it used to succeed with rows left unwritten).
 void
 testTruncated(OfxPlugin* p, const std::string& dir)
 {
@@ -1662,7 +1628,7 @@ testTruncated(OfxPlugin* p, const std::string& dir)
 }
 
 // Several instances render two files (the same file in more than one instance) from several threads at once:
-// each render must give the same image as a single-threaded one.
+// each render must give the same image as a single-threaded one (#123: ReadEXR is kOfxImageEffectRenderFullySafe).
 void
 testThreads(OfxPlugin* p, const std::string& dir)
 {
@@ -2583,73 +2549,7 @@ main(int argc, char** argv)
         return gFailures ? 1 : 0;
     }
 
-    // the windows of tests/hostdemo/run.sh (#115), and more channel types
-    ExrSpec s;
-    s.display = s.data = box(0, 0, 99, 59);
-    testPixels(p, dir, "default", s, { 0, 0, 100, 60 });
-    s.display = s.data = box(5, 7, 104, 66);
-    s.compression = Imf::PIZ_COMPRESSION;
-    testPixels(p, dir, "offset", s, { 0, 0, 100, 60 });
-    s.display = box(0, 0, 719, 575);
-    s.data = box(10, 20, 109, 69);
-    s.compression = Imf::NO_COMPRESSION;
-    testPixels(p, dir, "crop", s, { 9, 505, 111, 557 });
-    s.display = box(0, 0, 99, 59);
-    s.data = box(-10, -10, 109, 69);
-    s.compression = Imf::ZIP_COMPRESSION;
-    testPixels(p, dir, "overscan", s, { -11, -11, 111, 71 });
-    s.display = box(5, 7, 104, 66);
-    s.data = box(20, 17, 59, 46);
-    s.type = Imf::HALF;
-    testPixels(p, dir, "offsetcrop-half", s, { 14, 19, 56, 51 });
-    // missing channels are 0
-    s = ExrSpec();
-    s.display = s.data = box(0, 0, 63, 31);
-    s.channels = "RA";
-    testPixels(p, dir, "missing-channels", s, { 0, 0, 64, 32 });
-    // UINT, normalized
-    s.channels = "RGBA";
-    s.uintRed = true;
-    testPixels(p, dir, "uint", s, { 0, 0, 64, 32 });
-    // channel names that are empty once the digits and dots are removed, and non-ASCII bytes (#293): ignored
-    s.uintRed = false;
-    s.extra = { "1", "2.3", ".", "..", "4.", ".5", "layer.6", "\xc3\xa9" };
-    testPixels(p, dir, "digit-dot-channels", s, { 0, 0, 64, 32 });
-    // R, G, B and A in a layer, with a suffix, in a view, or after digits: read from the file's channels, not as
-    // zeros (#358)
-    s.extra.clear();
-    s.prefix = "diffuse.";
-    testPixels(p, dir, "layer-channels", s, { 0, 0, 64, 32 });
-    s.uintRed = true;
-    testPixels(p, dir, "layer-uint", s, { 0, 0, 64, 32 });
-    s.uintRed = false;
-    s.prefix = "right."; // a layer prefix, as in a multi-view file, but without the multiView attribute (#386)
-    testPixels(p, dir, "right-layer-channels", s, { 0, 0, 64, 32 });
-    s.prefix = "1";
-    testPixels(p, dir, "digit-prefix-channels", s, { 0, 0, 64, 32 });
-    s.prefix.clear();
-    s.suffix = ".1";
-    testPixels(p, dir, "suffix-channels", s, { 0, 0, 64, 32 });
-    // plain R, G, B and A win over the others, wherever these are in the (sorted) channel list: 1G and Beauty.R
-    // sort before the plain G and R, B.1, Beauty.A and diffuse.G after the plain A and B
-    s.suffix.clear();
-    s.extra = { "1G", "Beauty.R", "Beauty.A", "B.1", "diffuse.G" };
-    testPixels(p, dir, "plain-and-layer-channels", s, { 0, 0, 64, 32 });
-    // one group per image: a plain RGB image stays opaque (matte.A is not its alpha), and albedo.G (which sorts
-    // first) is not mixed with the diffuse layer, which has more channels
-    s.channels = "RGB";
-    s.extra = { "matte.A" };
-    testPixels(p, dir, "plain-rgb-layer-alpha", s, { 0, 0, 64, 32 });
-    s.channels = "RGBA";
-    s.prefix = "diffuse.";
-    s.extra = { "albedo.G" };
-    testPixels(p, dir, "two-layers", s, { 0, 0, 64, 32 });
-    s.extra = { "specular.R", "specular.G", "specular.B", "specular.A" }; // a tie: the first layer wins
-    testPixels(p, dir, "two-layers-tie", s, { 0, 0, 64, 32 });
-    s.channels = "A";
-    s.extra.clear();
-    testPixels(p, dir, "layer-alpha-only", s, { 0, 0, 64, 32 });
-
+    testPixelsCases(p, dir);
     testViewsColorOnly(p, dir);
     testLumaChroma(p, dir, "");
     testLumaChroma(p, dir, "diffuse."); // (#358)
@@ -2657,14 +2557,12 @@ main(int argc, char** argv)
     testLuminance(p, dir, "");
     testLuminance(p, dir, "diffuse.");
     testLuminance(p, dir, "", true);
-    testWindow(p, dir);
-    testScale(p, dir);
+    testWindows(p, dir);
     testScales(p, dir);
     testRewrite(p, dir);
     testRewriteCachedRoD(p, dir, false);
     testRewriteCachedRoD(p, dir, true);
     testRevert(p, dir);
-    testWindowBlocks(p, dir);
     testTruncated(p, dir);
     testThreads(p, dir);
     testPoolRefcount(p, dir);

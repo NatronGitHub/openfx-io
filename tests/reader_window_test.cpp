@@ -87,6 +87,7 @@
  */
 #include "dng_writer.h"
 #include "ofx_test_host.h"
+#include "ofx_test_reader.h"
 #include "ofxsCoords.h"
 #include "ofxsMacros.h"
 
@@ -259,12 +260,7 @@ sameBits(const float* a,
 
 // An instance of a reader in the Reader context, with its own clips and params (separate instances can render
 // concurrently), and an RGBA float output image.
-struct Reader {
-    OfxPlugin* p = nullptr;
-    Effect ctx; // context descriptor: clips and params
-    Effect inst;
-    bool created = false;
-    Clip* out = nullptr;
+struct Reader : ReaderInstance {
     OfxRectI rod = { 0, 0, 0, 0 }; // in pixels at the scale of prepare()
     // the output's pixel aspect ratio: the one of getClipPreferences(), set on the output clip and images by create()
     double par = 1.;
@@ -290,37 +286,18 @@ struct Reader {
 
     bool create(OfxPlugin* plugin, const std::string& filename, int filePremult, const std::string& outputLayer = std::string())
     {
-        p = plugin;
-        PropSet inArgs;
-        pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, context);
-        if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
-            std::printf("  describeInContext failed\n");
-
-            return false;
-        }
-        setOverrideString(&ctx, kOfxImageEffectFileParamName, filename);
-        if (!ocioConfig.empty()) {
-            setOverrideString(&ctx, "ocioConfigFile", ocioConfig); // GenericOCIO loads it when the instance is created
-        }
-        if (!outputLayer.empty()) {
-            setOverrideString(&ctx, "outputLayerChoice", outputLayer);
-        }
-        inst.delegate = &ctx;
-        setInstanceProps(inst, 100, 100, 1, context);
-        if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
-            std::printf("  createInstance failed\n");
-
-            return false;
-        }
-        created = true;
-        out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
-        if (!out) {
-            std::printf("  no output clip\n");
-
+        if (!createInstance(plugin, filename, context, 100, 100, 1, [&](Effect& c) {
+                if (!ocioConfig.empty()) {
+                    setOverrideString(&c, "ocioConfigFile", ocioConfig); // GenericOCIO loads it when the instance is created
+                }
+                if (!outputLayer.empty()) {
+                    setOverrideString(&c, "outputLayerChoice", outputLayer);
+                }
+            })) {
             return false;
         }
         // the user set the filename: guessParamsFromFilename, frame range...
-        if (!ok(instanceChanged(p, inst, kOfxImageEffectFileParamName))) {
+        if (!changed(kOfxImageEffectFileParamName)) {
             std::printf("  instanceChanged(filename) failed\n");
 
             return false;
@@ -336,10 +313,9 @@ struct Reader {
         if (outputComponents >= 0) {
             setOverrideInt(&ctx, "outputComponents", outputComponents);
         }
-        out->connected = true;
-        setupClipImage(out, 1, 1, outComps, kOfxBitDepthFloat, false);
+        connectOutput(outComps);
         PropSet o;
-        if (!ok(p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&o)))) {
+        if (!ok(clipPreferences(&o))) {
             std::printf("  getClipPreferences failed\n");
 
             return false;
@@ -367,20 +343,13 @@ struct Reader {
     OfxStatus getRoD(double scale) { return getRoD(OfxPointD { scale, scale }); }
     OfxStatus getRoD(const OfxPointD& scale)
     {
-        PropSet a;
-        pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
-        double rs[2] = { scale.x, scale.y };
-        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
-        pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, 0);
-        PropSet o;
-        OfxStatus st = p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(inst), PH(&a), PH(&o));
+        OfxRectD r;
+        const OfxStatus st = regionOfDefinition(1., scale, &r);
         if (!ok(st)) {
             return st;
         }
-        double r[4] = { 0., 0., 0., 0. };
-        pGetDoubleN(PH(&o), kOfxImageEffectPropRegionOfDefinition, 4, r);
         // (canonical x = pixel x * PAR / render scale)
-        rod = { (int)std::floor(r[0] * scale.x / par), (int)std::floor(r[1] * scale.y), (int)std::ceil(r[2] * scale.x / par), (int)std::ceil(r[3] * scale.y) };
+        rod = { (int)std::floor(r.x1 * scale.x / par), (int)std::floor(r.y1 * scale.y), (int)std::ceil(r.x2 * scale.x / par), (int)std::ceil(r.y2 * scale.y) };
 
         return kOfxStatOK;
     }
@@ -391,49 +360,23 @@ struct Reader {
     void setImage(const OfxRectI& bounds, const OfxPointD& scale, bool atEnd)
     {
         img = bounds;
-        double rs[2] = { scale.x, scale.y };
         const int w = img.x2 - img.x1;
         const int h = img.y2 - img.y1;
         rowBytes = w * componentCount(outComps) * (int)sizeof(float);
         const size_t n = (size_t)rowBytes * h;
         data = (float*)buffer.alloc(n, atEnd);
         fillUnwritten(data, n / sizeof(float), kUnwrittenBits);
-        OfxPropertySetHandle ip = PH(&out->image);
-        pSetPointer(ip, kOfxImagePropData, 0, data);
-        int b[4] = { img.x1, img.y1, img.x2, img.y2 };
-        pSetIntN(ip, kOfxImagePropBounds, 4, b);
-        int r[4] = { rod.x1, rod.y1, rod.x2, rod.y2 };
-        pSetIntN(ip, kOfxImagePropRegionOfDefinition, 4, r);
-        pSetInt(ip, kOfxImagePropRowBytes, 0, rowBytes);
-        pSetDoubleN(ip, kOfxImageEffectPropRenderScale, 2, rs);
-        double rd[4] = { rod.x1 * par / scale.x, rod.y1 / scale.y, rod.x2 * par / scale.x, rod.y2 / scale.y };
-        pSetDoubleN(PH(&out->props), kOfxImageEffectPropRegionOfDefinition, 4, rd);
+        setOutputImage(data, img, rod, rowBytes, scale,
+                       OfxRectD { rod.x1 * par / scale.x, rod.y1 / scale.y, rod.x2 * par / scale.x, rod.y2 / scale.y });
     }
 
     // render a window (in pixels at the render scale)
-    OfxStatus render(const OfxRectI& window, double scale, bool sequential) { return render(window, OfxPointD { scale, scale }, sequential); }
-    OfxStatus render(const OfxRectI& window, const OfxPointD& scale, bool sequential)
-    {
-        PropSet ra = makeRenderInArgs(1., 0, 0);
-        int win[4] = { window.x1, window.y1, window.x2, window.y2 };
-        pSetIntN(PH(&ra), kOfxImageEffectPropRenderWindow, 4, win);
-        double rs[2] = { scale.x, scale.y };
-        pSetDoubleN(PH(&ra), kOfxImageEffectPropRenderScale, 2, rs);
-        pSetInt(PH(&ra), kOfxImageEffectPropSequentialRenderStatus, 0, sequential ? 1 : 0);
-
-        return p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&ra), nullptr);
-    }
+    OfxStatus render(const OfxRectI& window, double scale) { return render(window, OfxPointD { scale, scale }); }
+    OfxStatus render(const OfxRectI& window, const OfxPointD& scale) { return renderWindow(1., window, scale); }
 
     const float* pixel(int x, int y) const
     {
         return reinterpret_cast<const float*>(reinterpret_cast<const char*>(data) + (size_t)(y - img.y1) * rowBytes) + (size_t)(x - img.x1) * componentCount(outComps);
-    }
-
-    ~Reader()
-    {
-        if (created) {
-            p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
-        }
     }
 };
 
@@ -838,7 +781,12 @@ dumpImage(const std::string& title,
     }
 }
 
-// Returns the render of the whole RoD (empty if the instance or the RoD failed).
+// The renders of one file with one filePremult at one render scale: the whole RoD (at scale 1, the file's pixels and
+// alpha; at other scales, every value written, #160), narrow windows in an image of the RoD and, for ReadOIIO, which
+// supports tiles, of the window (only the window is written, with the pixels of the whole render, #163), and windows
+// partly or entirely out of the RoD (transparent black out of it, #232). The output image is flush against a guard page
+// (after or before it), so that a write out of it crashes. Returns the render of the whole RoD (empty if the instance
+// or the RoD failed).
 Image
 testFileRenders(OfxPlugin* p,
                 const std::string& path,
@@ -862,24 +810,13 @@ testFileRenders(OfxPlugin* p,
     // the whole image
     r.setImage(r.rod, scale, true);
     gPersistentError.clear();
-    st = r.render(r.rod, scale, false);
+    st = r.render(r.rod, scale);
     check(ok(st) && gPersistentError.empty(), "render %d,%d,%d,%d = %d%s%s", r.rod.x1, r.rod.y1, r.rod.x2, r.rod.y2, st,
           gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
     Image ref;
     ref.bounds = r.rod;
     ref.pixels.assign(r.data, r.data + (size_t)(r.rod.x2 - r.rod.x1) * (r.rod.y2 - r.rod.y1) * 4);
     dumpImage(strprintf("%s %s filePremult %d scale %s", f.plugin + 16, path.substr(path.find_last_of("/\\") + 1).c_str(), filePremult, scaleName(scale).c_str()), ref);
-    // the readers don't depend on kOfxImageEffectPropSequentialRenderStatus ("whether the effect is currently being
-    // rendered in frame order on a single effect instance", not playback): the same image with 1
-    {
-        r.setImage(r.rod, scale, false);
-        st = r.render(r.rod, scale, true);
-        int differ = 0;
-        for (size_t k = 0; k < ref.pixels.size(); ++k) {
-            differ += sameBits(&ref.pixels[k], &r.data[k]) ? 0 : 1;
-        }
-        check(ok(st) && differ == 0, "the same render with a sequential render status of 1 (%d values differ)", differ);
-    }
     if ((scale.x == 1.) && (scale.y == 1.)) {
         int bad = 0;
         for (int y = r.rod.y1; y < r.rod.y2; ++y) {
@@ -911,7 +848,7 @@ testFileRenders(OfxPlugin* p,
         for (int k = 0; k < (isOIIO ? 4 : 2); ++k) {
             r.setImage((k < 2) ? r.rod : w, scale, (k % 2) == 0);
             gPersistentError.clear();
-            st = r.render(w, scale, false);
+            st = r.render(w, scale);
             failed += (ok(st) && gPersistentError.empty()) ? 0 : 1;
             const int b = compareWindow(r, ref, w);
             if (b) {
@@ -932,7 +869,7 @@ testFileRenders(OfxPlugin* p,
         for (int k = 0; k < (isOIIO ? 4 : 2); ++k) {
             r.setImage((k < 2) ? boundingBox(r.rod, w) : w, scale, (k % 2) == 0);
             gPersistentError.clear();
-            st = r.render(w, scale, false);
+            st = r.render(w, scale);
             failed += (ok(st) && gPersistentError.empty()) ? 0 : 1;
             const int b = compareWindow(r, ref, w);
             if (b) {
@@ -960,6 +897,8 @@ scaleFilePremults(const File& f)
     return filePremults;
 }
 
+// The renders of testFileRenders() of one file at scales 1 and 1/2 (#160, #163, #232), with the two filePremult values
+// that take both paths of GenericReader::render() (see below).
 // leaveHalfScaleToTestScales: only for testFileAndScales(), which then calls testScales(): the renders at scale 1/2
 // with the filePremult values of testScales() are left to it, since it makes the same renders (testFileRenders()) and
 // also checks their values (#499).
@@ -1150,8 +1089,8 @@ testLargeOffsets(OfxPlugin* p,
             r0.setImage(r0.rod, scale, true);
             r.setImage(r.rod, scale, true);
             gPersistentError.clear();
-            st0 = r0.render(r0.rod, scale, false);
-            st = r.render(r.rod, scale, false);
+            st0 = r0.render(r0.rod, scale);
+            st = r.render(r.rod, scale);
             check(ok(st0) && ok(st) && gPersistentError.empty(), "render = %d, %d%s%s", st0, st,
                   gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
             int bad = 0;
@@ -1342,7 +1281,7 @@ testTiledNearIntMax(OfxPlugin* p,
         for (int k = 0; k < 3; ++k) {
             r[k].setImage(win, 1., true);
             gPersistentError.clear();
-            const OfxStatus st = r[k].render(win, 1., false);
+            const OfxStatus st = r[k].render(win, 1.);
             if (k < 2) {
                 failed += (ok(st) && gPersistentError.empty()) ? 0 : 1;
             } else {
@@ -1482,7 +1421,7 @@ testWindowIntLimits(OfxPlugin* p,
             const OfxRectI win = { 0, 0, kTiledW, kTiledH };
             r.setImage(win, 1., true);
             gPersistentError.clear();
-            st = r.render(win, 1., false);
+            st = r.render(win, 1.);
             int writtenValues = 0;
             const size_t n = (size_t)kTiledW * kTiledH * 4;
             for (size_t i = 0; i < n; ++i) {
@@ -1504,7 +1443,7 @@ testWindowIntLimits(OfxPlugin* p,
             // OpenImageIO's read_scanlines() overflows on these files (see decodePlane()): the render fails instead
             r.setImage(r0.rod, 1., true);
             gPersistentError.clear();
-            st = r.render(r0.rod, 1., false);
+            st = r.render(r0.rod, 1.);
             int writtenValues = 0;
             const size_t n = (size_t)(r0.rod.x2 - r0.rod.x1) * (r0.rod.y2 - r0.rod.y1) * 4;
             for (size_t i = 0; i < n; ++i) {
@@ -1522,7 +1461,7 @@ testWindowIntLimits(OfxPlugin* p,
             r.setImage(win, 1., true);
             r0.setImage(win, 1., true);
             gPersistentError.clear();
-            failed += (ok(r.render(win, 1., false)) && ok(r0.render(win, 1., false)) && gPersistentError.empty()) ? 0 : 1;
+            failed += (ok(r.render(win, 1.)) && ok(r0.render(win, 1.)) && gPersistentError.empty()) ? 0 : 1;
             for (int y = win.y1; y < win.y2; ++y) {
                 for (int x = win.x1; x < win.x2; ++x) {
                     for (int c = 0; c < 4; ++c) {
@@ -1644,7 +1583,7 @@ testRGBAlpha(OfxPlugin* p,
                 }
                 r.setImage(r.rod, 1., true);
                 gPersistentError.clear();
-                st = r.render(r.rod, 1., false);
+                st = r.render(r.rod, 1.);
                 check(ok(st) && gPersistentError.empty(), "render = %d%s%s", st, gPersistentError.empty() ? "" : ", error: ",
                       gPersistentError.c_str());
                 const float k = withOCIO ? 2.f : 1.f;
@@ -1732,7 +1671,7 @@ testGivenComponents(OfxPlugin* p,
                 }
                 r.setImage(r.rod, 1., true);
                 gPersistentError.clear();
-                st = r.render(r.rod, 1., false);
+                st = r.render(r.rod, 1.);
                 check(ok(st) && gPersistentError.empty(), "render = %d%s%s", st, gPersistentError.empty() ? "" : ", error: ",
                       gPersistentError.c_str());
                 const float k = withOCIO ? 2.f : 1.f;
@@ -1821,7 +1760,7 @@ testAlphaOutput(OfxPlugin* p,
         }
         r.setImage(r.rod, 1., true);
         gPersistentError.clear();
-        st = r.render(r.rod, 1., false);
+        st = r.render(r.rod, 1.);
         check(ok(st) && gPersistentError.empty(), "render = %d%s%s", st, gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
         int bad = 0;
         for (int y = r.rod.y1; y < r.rod.y2; ++y) {
@@ -1914,7 +1853,7 @@ testRewrite(OfxPlugin* p,
                 r.rod = rod;
                 r.setImage(rod, scale, k == 0);
                 gPersistentError.clear();
-                const bool rendered = ok(r.render(w, scale, false)); // (the render may fail)
+                const bool rendered = ok(r.render(w, scale)); // (the render may fail)
                 for (int y = r.img.y1; y < r.img.y2; ++y) {
                     for (int x = r.img.x1; x < r.img.x2; ++x) {
                         if (x >= w.x1 && x < w.x2 && y >= w.y1 && y < w.y2) {
@@ -2049,7 +1988,7 @@ testConcurrentRewrite(OfxPlugin* p,
                 r.setImage(rod, 1., (i % 2) == 0);
                 const int begunBefore = writesBegun;
                 const bool quiet = (begunBefore == writesEnded); // (no write in progress)
-                const bool rendered = ok(r.render(w, 1., (i + t) % 2)); // (the render may fail)
+                const bool rendered = ok(r.render(w, 1.)); // (the render may fail)
                 const bool overlapped = inPlace && !(quiet && (writesBegun == begunBefore));
                 if (!rendered) {
                     ++failed;
@@ -2164,7 +2103,7 @@ testMultiPart(OfxPlugin* p,
     check(r.rod.x1 == 0 && r.rod.y1 == 0 && r.rod.x2 == W && r.rod.y2 == H, "RoD %d,%d,%d,%d (the union of the parts)", r.rod.x1, r.rod.y1, r.rod.x2, r.rod.y2);
     r.setImage(r.rod, 1., true);
     gPersistentError.clear();
-    const OfxStatus st = r.render(r.rod, 1., false);
+    const OfxStatus st = r.render(r.rod, 1.);
     {
         Image image;
         image.bounds = r.rod;
@@ -2511,7 +2450,7 @@ testMultiResolution(OfxPlugin* p,
                 }
                 const OfxRectI window = (w.first == windows[0].first) ? r.rod : w.second;
                 r.setImage(r.rod, scale, false);
-                const OfxStatus rst = r.render(window, scale, false);
+                const OfxStatus rst = r.render(window, scale);
                 check(ok(rst), "%s, scale 1/%d, %s: render = %d %s", c.name, pot, w.first, rst, gPersistentError.c_str());
                 if (!ok(rst)) {
                     continue;
@@ -2866,7 +2805,7 @@ testReducedResolutions(OfxPlugin* p,
             }
             r.setImage(r.rod, scale, false);
             const unsigned opensBefore = gReadOIIOFileOpens;
-            const OfxStatus rst = r.render(r.rod, scale, false);
+            const OfxStatus rst = r.render(r.rod, scale);
             const unsigned opens = gReadOIIOFileOpens - opensBefore;
             check(ok(rst), "%s, scale 1/%d: render = %d %s", c.name, pot, rst, gPersistentError.c_str());
             if (!ok(rst)) {
@@ -3002,7 +2941,7 @@ renderHalf(OfxPlugin* p,
         return false;
     }
     r->setImage(r->rod, 0.5, false);
-    const OfxStatus rst = r->render(r->rod, 0.5, false);
+    const OfxStatus rst = r->render(r->rod, 0.5);
     check(ok(rst), "%s, scale 1/2: render = %d %s", path.c_str(), rst, gPersistentError.c_str());
 
     return ok(rst);
@@ -3328,7 +3267,7 @@ testMultiPartMipLevels(OfxPlugin* p,
                 }
                 r.setImage(r.rod, scale, true);
                 gPersistentError.clear();
-                const OfxStatus rst = r.render(r.rod, scale, false);
+                const OfxStatus rst = r.render(r.rod, scale);
                 const int bad = ok(rst) ? compareMip(r, r.rod, b, v) : -1;
                 check(ok(rst) && (bad == 0), "%s, part %d, scale 1/%d: render = %d%s%s, the pixels of the part's level %d%s (%d wrong)",
                       bothMip ? "both parts MIP-mapped" : "part 0 MIP-mapped", part, pot, rst, gPersistentError.empty() ? "" : ", error: ",

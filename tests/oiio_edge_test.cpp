@@ -82,6 +82,9 @@ struct Resize {
     }
 };
 
+// An empty source image (0x0) resized to 32x32 with the default filter: a black output, and a render window that is
+// the bottom half of the image leaves the rest untouched (OpenImageIO 2.4 segfaulted in ImageBufAlgo::resize(),
+// e0d3b3da; 2.4 is still built against, on Ubuntu 24.04)
 void
 testEmptySource(OfxPlugin* p)
 {
@@ -131,12 +134,6 @@ testEmptySource(OfxPlugin* p)
         }
     }
     check(ok(st) && wrong == 0, "render window 0,0,%d,%d: render = %d, black in the window, untouched out of it (%d wrong)", w, h / 2, st, wrong);
-
-    // an empty output image: nothing is rendered
-    setupClipImage(dst, 0, 0, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
-    PropSet a3 = makeRenderInArgs(1., 0, 0);
-    st = p->mainEntry(kOfxImageEffectActionRender, EH(r.inst), PH(&a3), nullptr);
-    check(ok(st), "empty output image: render = %d", st);
 }
 
 // The filtered resize (ImageBufAlgo::resize() with the Filter2D that OIIOResize builds, also through the KWArgs
@@ -197,17 +194,19 @@ testFilteredOutput(OfxPlugin* p)
     }
 }
 
-// a non-empty source and an empty output image (and render window): nothing is rendered (master crashed: a stack
-// overflow in ImageBufAlgo::resize(), with roi.xbegin = INT_MIN)
+// An empty output image (and render window), from a non-empty or an empty source: nothing is rendered, and the render
+// succeeds (with a 16x16 source, a stack overflow in ImageBufAlgo::resize(), with roi.xbegin = INT_MIN, 820a7c2d; with
+// an empty source, the case of testEmptySource(), e0d3b3da)
 void
 testEmptyOutput(OfxPlugin* p)
 {
     const struct {
+        int size; // of the source (square)
         int filter; // -1: the default
         const char* label;
-    } cases[] = { { -1, "default filter" }, { 0, "filter 0 (impulse)" } };
+    } cases[] = { { 16, -1, "a 16x16 source, default filter" }, { 16, 0, "a 16x16 source, filter 0 (impulse)" }, { 0, -1, "an empty source, default filter" } };
     for (const auto& c : cases) {
-        std::printf("==== render a 16x16 source into an empty output image, %s ====\n", c.label);
+        std::printf("==== render %s into an empty output image ====\n", c.label);
         Resize r(p);
         if (!r.created) {
             check(false, "CreateInstance");
@@ -218,9 +217,9 @@ testEmptyOutput(OfxPlugin* p)
         Clip* dst = r.dst();
         src->connected = true;
         dst->connected = true;
-        setupClipImage(src, 16, 16, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        setupClipImage(src, c.size, c.size, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
         float* s = reinterpret_cast<float*>(src->buffer.data());
-        for (int i = 0; i < 16 * 16 * 4; ++i) {
+        for (int i = 0; i < c.size * c.size * 4; ++i) {
             s[i] = 0.5f;
         }
         setupClipImage(dst, 0, 0, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
@@ -276,6 +275,9 @@ testResizeBadImages(OfxPlugin* p)
     }
 }
 
+// Type Size with Preserve PAR, for a source RoD of +-DBL_MAX or +-inf (#183, 56a88295): the source coordinates are
+// clamped to +-5e289, so that the sizes and ratios are finite (inf / inf gave NaN, converted to int: undefined
+// behaviour, which a UBSan build reports), and the RoD is the expected one
 void
 testPreserveParHugeRoD(OfxPlugin* p)
 {
@@ -322,6 +324,8 @@ testPreserveParHugeRoD(OfxPlugin* p)
     }
 }
 
+// changedClip with an infinite source RoD (kOfxFlagInfinite*, #183): the Size param is set to the size of the RoD
+// clamped to the range of int (the subtraction overflowed int)
 void
 testChangedClipInfiniteRoD(OfxPlugin* p)
 {
@@ -495,8 +499,9 @@ renderText(OfxPlugin* p,
     return { st, notSource };
 }
 
-// OIIOText, text at +-DBL_MAX: the render succeeds (the text is out of the image); a font that doesn't exist: the
-// render fails, with an error message (it succeeded, and passed the source through without the text, #295)
+// OIIOText, text at +-DBL_MAX or 1e12: the render succeeds (the text is out of the image; the position is clamped before
+// its conversion to int, #183); a font that doesn't exist: the render fails, with an error message (it succeeded, and
+// passed the source through without the text, #295)
 void
 testText()
 {

@@ -235,6 +235,8 @@ int
 main()
 {
     std::printf("==== ReadOIIO EXR layer/view mapping ====\n");
+    // getLayers() must read both multi-view layouts (66f93fff): OpenEXR's layer.view.channel, with the default view's
+    // channels unprefixed, and Nuke's view.layer.channel (#75), which ReadOIIO read as a layer of the default view.
     // openexr-images MultiView/Balls.exr layout
     check("OpenEXR default view unprefixed, view.channel",
           { "R", "G", "B", "right.R", "right.G", "right.B" }, { "left", "right" },
@@ -253,7 +255,9 @@ main()
             "right.R", "right.G", "right.B", "right.diffuse.direct.R", "right.diffuse.direct.G", "right.diffuse.direct.B" },
           { "left", "right" },
           "left/Color:0,1,2 left/diffuse.direct:3,4,5 right/Color:6,7,8 right/diffuse.direct:9,10,11 ");
-    // view names are matched case-insensitively, and reported as declared in multiView
+    // view names are matched case-insensitively, and reported as declared in multiView (6257f271: the name as
+    // written in the channel was kept, and getLayers(), which compares view names exactly, put depth.Right.Z in the
+    // default view)
     check("OpenEXR layer.view.channel, view name case differs",
           { "R", "G", "B", "depth.Z", "Right.R", "Right.G", "Right.B", "depth.Right.Z" }, { "left", "right" },
           "left/Color:0,1,2 left/depth:3 right/Color:4,5,6 right/depth:7 ");
