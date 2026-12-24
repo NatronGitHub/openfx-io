@@ -545,9 +545,10 @@ if(TARGET io_tests_ofx)
   io_render_test(test-writeffmpeg-pixfmt-choice --pixfmt-choice OUT "${B}/.render_out.i218")
   # test-pfm-read-errors (#296): ReadPFM's getRegionOfDefinition fails on a header with an empty, negative or huge size
   io_render_test(test-pfm-read-errors --pfm-read-errors)
-  # test-writer-render-scale (#438): a writer (WritePFM) at a render scale other than 1: beginSequenceRender and render
-  # fail with an error message, getRegionOfDefinition fails without one; endSequenceRender succeeds, and ends a
-  # WriteFFmpeg movie
+  # test-writer-render-scale (Natron#2413): the writers (WritePFM, WriteOIIO EXR and PNG, WritePNG, WriteFFmpeg) in the
+  # Writer context at render scales 0.5 and 0.75 write the output RoD at that scale (EXR: also with two views, and the
+  # display window); an interactive render at that scale that would write a file fails with an error message; a movie
+  # frame at another scale than its begin's fails; the General context and a non-uniform scale fail (#438)
   io_render_test(test-writer-render-scale --writer-render-scale)
   if(NOT WIN32)
     # test-writer-umask (#458): with umask 000 (DaVinci Resolve), the files that WriteOIIO, WritePFM, WritePNG and

@@ -418,6 +418,18 @@ private:
     virtual void clearAnyCache() { }
 
     /**
+     * @brief The proxy scale that the file filename holds (kIOProxyScaleAttribute, IOUtility.h), which a writer wrote
+     * at its Proxy Scale (Natron#2413), in (0, 1], the same in x and y: detectProxyScale() then uses it, rather than
+     * the ratio of the sizes of the files. The default reads none.
+     **/
+    virtual bool getFileProxyScale(const std::string& /*filename*/,
+                                   OfxTime /*time*/,
+                                   OfxPointD* /*scale*/)
+    {
+        return false;
+    }
+
+    /**
      * @brief Overload this function to extract the bound of the pixel data
      * in pixel coordinates and the pixel aspect ratio out of the header
      * of the image targeted by the filename.

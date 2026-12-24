@@ -45,6 +45,7 @@
 #include <climits> // INT_MIN, INT_MAX
 #include <cmath>
 #include <cstdint>
+#include <filesystem> // canonicalPathUtf8()
 #include <functional>
 #include <locale>
 #include <optional>
@@ -374,8 +375,8 @@ checkChoiceValue(OFX::ImageEffect& effect,
 
 /**
  * @brief Fails a render action at a render scale other than 1 with an error message that says why (#438), e.g.
- * renderScaleError(*this, "Writers render", args.renderScale): "Writers render at full resolution only (render scale
- * 1), but the host asked for a render scale of 0.5 x 0.5."
+ * renderScaleError(*this, "RunScript renders", args.renderScale): "RunScript renders at full resolution only (render
+ * scale 1), but the host asked for a render scale of 0.5 x 0.5."
  **/
 [[noreturn]] inline void
 renderScaleError(OFX::ImageEffect& effect,
@@ -491,6 +492,90 @@ removeWritePermissionOfAllFromNewFile(int fd)
     }
 }
 #endif
+
+// The proxy scale (a float, the same in x and y) of a proxy file, which a writer wrote at its Proxy Scale (GenericWriter),
+// an attribute that WriteOIIO writes, and that ReadOIIO reads to detect the scale of a proxy file (GenericReader's
+// detectProxyScale()). It is named after the reference host's proxy scale (its Root knob proxy_scale), but is our own:
+// the reference host writes no proxy scale in its proxy files (in a black-box run, its EXR proxy differs from the
+// full-size file only in its data and display windows and its node hash), so it is not written or read for
+// compatibility with it, and ReadOIIO falls back to the ratio of the sizes for the proxy files of other software. Not an
+// "oiio:" name: those are hints to OpenImageIO, which its writers do not store (OpenImageIO's Metadata conventions).
+// The formats that can hold an arbitrary attribute store it (OpenEXR: a float), the others drop it (e.g. TIFF, PNG).
+// (a macro, so that hints can name it)
+#define kIOProxyScaleAttribute "proxyScale"
+
+// The relative tolerance of the comparisons of a render scale with a proxy scale (GenericWriter's Proxy Scale, the
+// scale of a proxy file that GenericReader reads): a host computes the render scale in double precision from its own
+// proxy setting (e.g. a ratio of format sizes, or a scale typed in its project), which may differ from the value of the
+// param in the last bits, and a file holds its proxy scale as a float (kIOProxyScaleAttribute, a relative error of
+// 6e-8). 1e-6 is above both, and below any scale that differs by a pixel in an image less than a million pixels wide.
+#define kIOProxyScaleRelativeTolerance 1e-6
+
+// The canonical form of a path given in UTF-8 (as are OFX strings), for WriteFFmpeg's movie paths and for
+// GenericWriter's comparison of Proxy File with File: absolute, with the symbolic links, "." and ".." resolved, even if
+// the file (or its directory) does not exist yet.
+inline std::filesystem::path
+canonicalPathUtf8(const std::string& utf8)
+{
+    namespace fs = std::filesystem;
+#ifdef _WIN32
+    const fs::path p(utf8_to_utf16(utf8));
+#else
+    const fs::path p(utf8);
+#endif
+    std::error_code ec;
+    // A symbolic link whose target does not exist yet (weakly_canonical() does not resolve it, since its status
+    // fails) is followed, so that its target is written, and the link kept, as when the movie was written in place.
+    fs::path q = p;
+    for (int depth = 0; (depth < 40) && fs::is_symlink(fs::symlink_status(q, ec)) && !fs::exists(q, ec); ++depth) {
+        const fs::path target = fs::read_symlink(q, ec);
+        if (ec) {
+            break;
+        }
+        q = target.is_absolute() ? target : (q.parent_path() / target);
+    }
+    fs::path c = fs::weakly_canonical(q, ec);
+    if (!ec) {
+        return c;
+    }
+    // e.g. a directory that can not be read: at least an absolute, lexically normal path
+    c = fs::absolute(p, ec);
+
+    return (ec ? p : c).lexically_normal();
+}
+
+// Whether the UTF-8 paths a and b name the same file, or will once it is created (GenericWriter: Proxy File must not be
+// File, Natron#2413):
+// - two existing files are the same if std::filesystem::equivalent() says so: the same device and inode on POSIX (hard
+//   links, and case variants on a case-insensitive volume), the same volume serial number and file index on MS Windows
+//   (libstdc++, the C++ library of MSYS2 UCRT64, GCC 14.2 src/c++17/fs_ops.cc:826-890: GetFileInformationByHandle()
+//   after the same st_dev, so a mapped drive and its UNC path are not found to be the same);
+// - otherwise, the same canonical path (canonicalPathUtf8()), compared case-insensitively on MS Windows and macOS,
+//   whose file systems usually ignore the case (NTFS, APFS by default), so that a proxy file that does not exist yet
+//   is not a case variant of File. On a case-sensitive volume of macOS, this only refuses a name that differs in case
+//   alone, while a miss would write over File. The case folding is that of ASCII letters only.
+inline bool
+sameFileUtf8(const std::string& a,
+             const std::string& b)
+{
+    namespace fs = std::filesystem;
+    const fs::path ca = canonicalPathUtf8(a);
+    const fs::path cb = canonicalPathUtf8(b);
+    std::error_code ec;
+    if (fs::equivalent(ca, cb, ec) && !ec) {
+        return true;
+    }
+#if defined(_WIN32) || defined(__APPLE__)
+    const fs::path::string_type& na = ca.native();
+    const fs::path::string_type& nb = cb.native();
+    const auto fold = [](fs::path::value_type c) { return ((c >= 'A') && (c <= 'Z')) ? (fs::path::value_type)(c - 'A' + 'a') : c; };
+
+    return (na.size() == nb.size()) && std::equal(na.begin(), na.end(), nb.begin(), [&fold](fs::path::value_type x, fs::path::value_type y) { return fold(x) == fold(y); });
+#else
+
+    return ca == cb;
+#endif
+}
 
 // What GenericWriter's render() compares to know whether a render changed a file, and OCIOCDLTransform to know
 // whether its CDL file changed since a failed read (#755): whether it exists, and its device, inode, size,

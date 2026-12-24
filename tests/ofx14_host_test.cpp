@@ -1213,7 +1213,9 @@ testPlugin(OfxPlugin* p,
     }
     {
         // honour the plug-in's kOfxImageEffectPropSupportsMultiResolution (default 1), unless OFX14_FORCESCALE; the
-        // writers render at scale 1 only (#438, test-writer-render-scale), unless OFX14_FORCESCALE
+        // writers render at scale 1, unless OFX14_FORCESCALE, with which they fail by design: this host creates them in
+        // the General context (below), where they render at scale 1 only (#438; test-writer-render-scale tests them in
+        // the Writer context at other scales)
         int mr = 1;
         auto it = desc.props.props.find(kOfxImageEffectPropSupportsMultiResolution);
         if (it != desc.props.props.end() && !it->second.i.empty()) mr = it->second.i[0];

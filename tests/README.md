@@ -153,7 +153,7 @@ test-readffmpeg-info # ReadFFmpeg: the File Info and Frame Info buttons (#520)
 test-readffmpeg-film-grain-h274 # ReadFFmpeg: H.274 film grain in H.264 (also with B-frames) and HEVC: File Info and Probe Film Grain say whether it is applied (#706), and every frame that Apply Film Grain changes; H.264 with B-frames and model 1 (also from a later picture on) unchanged, decoded with one thread from its first frame with grain on the FFmpeg versions whose frame threads break it, and H.264 without grain kept on frame threads (#748)
 test-readffmpeg-destroy-closes-file # ReadFFmpeg: DestroyInstance closes the movie, before Unload (#290)
 test-pfm-read-errors # ReadPFM's RoD fails on a header with an invalid size (#296)
-test-writer-render-scale # a writer at render scales 0.5 and 0.75 fails with an error message (#438, #194); its end succeeds
+test-writer-render-scale # the writers (Writer context) at a render scale equal to Proxy Scale (0.5, 0.75) write the output RoD at that scale to Proxy File and keep File; another scale, an empty Proxy File, or Proxy File equal to File fails; an interactive render at that scale that would write a file fails; the General context and non-uniform scales fail; WriteOIIO's EXR proxy holds its proxy scale, which ReadOIIO reads back (Natron#2413)
 test-writer-no-overwrite # WriteFFmpeg, Overwrite unchecked: a new movie is written; an existing one fails the render and is kept (#470)
 test-writer-overlapping-begin-end # WriteFFmpeg: the end of a rejected begin (or none) doesn't end the active movie render (#507)
 test-display-time-offset # ReadFFmpeg and WriteFFmpeg: the frames in their messages include the display time offset (#237)
@@ -1075,18 +1075,40 @@ part is skipped when running as root). It is not run on MS Windows, which has no
 negative or huge size (more than 65535, as in `decode()`): `getRegionOfDefinition` must fail with an error that names
 the file, instead of giving the host that RoD; a valid 3x2 header gives the RoD `[0 0 3 2]`.
 
-`test-writer-render-scale` (issues #438, #194) runs `ofx_render_test OUT --writer-render-scale`: WritePFM
-(GenericWriter) at render scales 0.5 and 0.75. `beginSequenceRender` and `render` must fail with an error message
-that says why, and write no file; `isIdentity` must say "not an identity", without a message (it used to fail with no
-message, #194); `endSequenceRender` must succeed, without a message (it fetches no image either), and end WriteFFmpeg's
-movie (no begin was rejected, #507), which must have all its frames before the instance is destroyed (the end used to fail with no message, and
-leave the movie open); `getRegionOfDefinition` must fail without a message, since Natron calls it at scale 0.5 to find
-out whether a plug-in supports render scales. At scale 1, the same instance writes the file. `test-runscript` checks
-the same message for RunScript's render (`runscript_render_test`, POSIX only), which also checks that a short write of
-the script file (RLIMIT_FSIZE of 64 bytes) fails the render with an error message instead of running the truncated
-script, that a script file that can't be created (mkostemp() fails with EMFILE, RLIMIT_NOFILE at the lowest free file
-descriptor) fails the render with an error message (it had none), and that InstanceChanged ("Number of Parameters", "Validate") and getRegionsOfInterest at render scales 0.75 and 0.5
-succeed, and update RunScript's params (they used to fail with no message, #194: they fetch no image).
+`test-writer-render-scale` (Natron#2413, issue #194) runs `ofx_render_test OUT --writer-render-scale`: the writers in
+the Writer context at render scales 0.5 and 0.75 (they refused any scale other than 1, #438), as a host renders to disk
+at a proxy scale. WritePFM, WriteOIIO (EXR and PNG) and WritePNG: `getRegionOfDefinition` must succeed with the RoD of
+scale 1 (canonical coordinates: a host that probes render-scale support calls it at another scale, as Natron's
+render-scale branch for Natron#2413 does for writers; Natron 2.5 and RB-2.6 never probe a writer and render it at scale
+1 only), `isIdentity` must say "not an identity", and the begin, render and end, with Proxy Scale set to that scale,
+must succeed and write the output RoD at that scale (8x4 at 0.5: 4x2) to Proxy File, with the source's pixels in PFM and
+EXR, and leave File (an existing file) byte for byte as it was. The renders at that scale below write Proxy File too.
+WriteOIIO's EXR with Clip To RoD must have the format at that scale as its display window, and a 2-view EXR with Split
+Views (scan-line and tiled) a part per view with its view's RoD at that scale, both with the format at that scale as
+display window. An interactive render (`kOfxImageEffectPropInteractiveRenderStatus` 1) at that scale that would write a
+file (WritePFM, WriteOIIO EXR) must fail with an error message, write no file and keep an existing one; one that writes
+no file ("Overwrite" unchecked and the file exists, or a view that is passed through) must succeed; an interactive
+render at scale 1 still writes the file. WriteFFmpeg: a movie at that scale has the scaled size; an interactive begin at
+that scale fails and creates no file, and its end does not end a movie render, at scale 1 or, in an interactive session,
+at the same scale (#507); a frame at another render scale than its begin's fails with an error message, in both
+directions. In the General context, the writers keep #438's refusal (getRegionOfDefinition fails without a message, the
+begin and render with one), and a non-uniform scale (0.5 x 1) fails the begin and render with an error message. Proxy
+File and Proxy Scale (WritePFM, at scale 0.5): a Proxy Scale of 0.25, an empty Proxy File, Proxy File equal to File (the
+same name, and through `/./`) and a Proxy File with another extension than File's each fail the render with their
+message, and change neither file; at scale 1, File is written and Proxy File is not used. WriteFFmpeg at scale 0.5: a
+Proxy Scale of 0.25 and an empty Proxy File fail the begin, which creates no file. WriteOIIO's EXR at a Proxy Scale of
+0.33, rendered at 0.33 (1 + 1e-9) (a render scale that a host computes may differ in its last bits; it is within the
+tolerance): the 3x2 proxy holds the float attribute `proxyScale` 0.33, and the full-size file none; ReadOIIO, with File
+and Proxy File set to them, sets its proxy threshold and original proxy scale to exactly 0.33 (not the ratio of the
+sizes, 3/8 x 1/2), and its render at that render scale reads the proxy.
+
+`test-runscript` checks that RunScript's render at a render scale other than 1 fails with an error message
+(`runscript_render_test`, POSIX only), which also checks that a short write of the script file (RLIMIT_FSIZE of 64
+bytes) fails the render with an error message instead of running the truncated script, that a script file that can't be
+created (mkostemp() fails with EMFILE, RLIMIT_NOFILE at the lowest free file descriptor) fails the render with an error
+message (it had none), and that InstanceChanged ("Number of Parameters", "Validate") and getRegionsOfInterest at render
+scales 0.75 and 0.5 succeed, and update RunScript's params (they used to fail with no message, #194: they fetch no
+image).
 
 `test-writer-no-overwrite` (issue #470) runs `ofx_render_test OUT --writer-no-overwrite`: WriteFFmpeg with
 "Overwrite" unchecked renders 3 frames to a new movie, which must have 3 frames (on master, `beginEncode()` created
@@ -1877,7 +1899,8 @@ overlays (and, on macOS and Linux, twice with an OpenGL context), and twice more
   `kOfxParamPropStringFilePathExists` ("Default - 1", `ofxParam.h`), and `kOfxParamPropDigits` is 2; with 0, OIIOText's
   overlay saw its Position param disabled, and drew nothing (the double properties still read 0);
 * render scales 0.75 (not a power of two) and 0.5 (`OFX14_SCALE`: the render scale of the plug-ins that support
-  multiple resolutions, except the writers, which render at scale 1 only, `test-writer-render-scale`): the readers
+  multiple resolutions, except the writers, which render at scale 1 here, so that the readers read full-size files;
+  `test-writer-render-scale` tests the writers at other scales): the readers
   read the writers' files at that scale, and every plug-in that supports multiple resolutions writes its whole render
   window (#194).
 
@@ -1886,8 +1909,9 @@ Local debugging knobs, which no ctest test or CI job sets (see `ofx_test_host.h`
 `OFX14_NOMULTIRES`, `OFX14_NOOVERLAYS`, `OFX14_FORCESCALE` (`OFX14_SCALE` for every plug-in, including the writers and
 the plug-ins without multiple resolutions), `OFX14_SKIPPARAMS`, `OFX14_NOCTX` (no
 instance in every context), `OFX14_KEEPMSG2` (the Message suite V2 even with `OFX14_LEVEL` below 12), and
-`--only <plug-in identifier>`. With `OFX14_FORCESCALE` and an `OFX14_SCALE` other than 1, the writers fail by design,
-as they do at any render scale other than 1 (`test-writer-render-scale`). It sets `OCIO=test.ocio`; a build configured
+`--only <plug-in identifier>`. With `OFX14_FORCESCALE` and an `OFX14_SCALE` other than 1, the writers fail by design:
+this host creates them in the General context, where they render at scale 1 only (#438; `test-writer-render-scale`
+tests them in the Writer context at other scales). It sets `OCIO=test.ocio`; a build configured
 with `-DSEEXPR_HOME=/opt/local` (the
 [`seexpr211`](https://github.com/NatronGitHub/Natron/tree/RB-2.6/tools/MacPorts/graphics/seexpr211) port of Natron's
 MacPorts tree) includes the SeExpr plug-ins.

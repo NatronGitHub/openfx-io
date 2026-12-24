@@ -172,6 +172,8 @@ namespace IO {
          * @param viewName The name of the view to render
          * @param pixelData Pointer to the start of the input image
          * @param bounds The bounds of the pixelData buffer
+         * @param renderScale The render scale of the image: bounds are pixel coordinates at that scale (the written
+         * image is the output RoD at the render scale, Coords::toPixelEnclosing())
          * @param pixelAspectRatio The PAR of the source image
          * @param pixelDataNComps The number of components per pixel in pixelData
          * @param dstNCompsStartIndex The start index where the first component of dstNComps is to be read (in the range of pixelDataNComps)
@@ -189,6 +191,7 @@ namespace IO {
                             const std::string& viewName,
                             const float* pixelData,
                             const OfxRectI& bounds,
+                            const OfxPointD& renderScale,
                             const float pixelAspectRatio,
                             const int pixelDataNComps,
                             const int dstNCompsStartIndex,
@@ -211,10 +214,12 @@ namespace IO {
          * @brief When writing multiple planes, should allocate data that are shared amongst all planes
          * viewsBounds holds the data window of each view of viewsToRender (pixel coordinates): a part of a view covers
          * the window of its view, and with eLayerViewsSinglePart, every view has the union of the windows (#593).
+         * The windows are at renderScale, the render scale of the images (as in encode()).
          **/
         virtual void beginEncodeParts(void* user_data,
                                       const std::string& filename,
                                       OfxTime time,
+                                      const OfxPointD& renderScale,
                                       float pixelAspectRatio,
                                       LayerViewsPartsEnum partsSplitting,
                                       const std::map<int, std::string>& viewsToRender,
@@ -309,6 +314,8 @@ namespace IO {
         OFX::Clip* _inputClip; //< Mantated input clip
         OFX::Clip* _outputClip; //< Mandated output clip
         OFX::StringParam* _fileParam; //< The output file
+        OFX::StringParam* _proxyFileParam; //< The output file at a render scale other than 1 (Natron#2413)
+        OFX::DoubleParam* _proxyScaleParam; //< The only render scale other than 1, at which _proxyFileParam is written
         OFX::BooleanParam* _overwrite; //< Do we overwrite existing files?
         OFX::ChoiceParam* _frameRange; //<The frame range type
         OFX::IntParam* _firstFrame; //< the first frame if the frame range type is "Manual"
@@ -356,16 +363,18 @@ namespace IO {
         struct SequenceArgs {
             double renderScaleX;
             double renderScaleY;
-            bool isInteractive;
+            bool isInteractive;           // kOfxPropIsInteractive
+            bool interactiveRenderStatus; // kOfxImageEffectPropInteractiveRenderStatus
             OfxRangeD frameRange; // (0 to 0 in an end without it)
             double frameStep;     // 0 in an end without the frame range and step (OFX::EndSequenceRenderArguments)
-            // Whether this end may be the end of the begin b: the same render scale and interactive flag, and the
+            // Whether this end may be the end of the begin b: the same render scale and interactive flags, and the
             // same frame range and step, unless the host left them out of the end (frameStep 0, not a valid step:
             // the Support library reads them since NatronGitHub/openfx#443, and a host may omit them). (The values
             // are copied from the host's properties, never computed: == is exact.)
             bool mayEnd(const SequenceArgs& b) const
             {
                 return (renderScaleX == b.renderScaleX) && (renderScaleY == b.renderScaleY) && (isInteractive == b.isInteractive) &&
+                       (interactiveRenderStatus == b.interactiveRenderStatus) &&
                        ((frameStep == 0.) ||
                         ((frameRange.min == b.frameRange.min) && (frameRange.max == b.frameRange.max) && (frameStep == b.frameStep)));
             }
@@ -380,7 +389,9 @@ namespace IO {
         // does nothing; an end that may be neither's is the active render's end (e.g. a host that ends at another
         // render scale). _rejected holds the arguments of the rejected begins, at most kMaxRejected (the oldest
         // dropped, for a host that never ends them), not reset when a begin claims: a stale entry may take a later
-        // end whose arguments differ from its begin's (as Natron 2.5.0's).
+        // end whose arguments differ from its begin's (as Natron 2.5.0's: its render to disk begins with
+        // kOfxImageEffectPropInteractiveRenderStatus 1 and ends with 0 in NatronRenderer, an end that is not mayEnd()
+        // of its begin, and that ends the active render as an end that may be neither's).
         // _sequenceArgsMutex guards _activeArgs and _rejected; it is never held across a call to the host or to
         // beginEncode()/endEncode(), and no other lock is taken while it is held.
         static constexpr std::size_t kMaxRejected = 16;
@@ -405,6 +416,18 @@ namespace IO {
         // statements, and the next frame that succeeds clears that error anyway, as the persistent message always
         // did.
         std::atomic<bool> _errorPending { false };
+
+        // Fails the render action if the writer does not render at renderScale: a scale other than 1 in another
+        // context than the Writer context, or a non-uniform scale (GenericWriter.cpp)
+        void checkRenderScale(const OfxPointD& renderScale);
+
+        // The file that a render at renderScale writes at time, if File is filename (its value at time): filename at a
+        // render scale of 1, else the value of Proxy File (Natron#2413), if renderScale is Proxy Scale; Proxy File
+        // must not be empty, must have the extension of File, and must not be File. Returns an empty string, or the error message if there is no such
+        // file (*file is then not set).
+        std::string outputFile(const std::string& filename, double time, const OfxPointD& renderScale, std::string* file) const;
+        // outputFile(), or fails with its error message (a persistent message)
+        std::string outputFileOrFail(const std::string& filename, double time, const OfxPointD& renderScale);
 
         // Whether "Overwrite" is unchecked and filename exists
         bool existsWithoutOverwrite(const std::string& filename) const;
