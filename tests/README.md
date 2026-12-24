@@ -579,7 +579,8 @@ picture, is at least 1.25 times larger than the one before: the profiles keep th
 bits per macroblock, which made 4444 and 4444 XQ the same size). With alpha, prores_ks multiplies the rate of the
 profile by 20, so that 4444 and 4444 XQ with a noisy alpha are still the same size, as with the `ffmpeg` command: the
 test measures that too and prints a NOTE line (not a failure, since CI installs a rolling FFmpeg), which says when
-FFmpeg changes it.
+FFmpeg changes it, that is when 4444 XQ with alpha is at least 5 % larger than 4444 (an FFmpeg whose alpha has its own
+budget, as Natron's patched SDK FFmpeg, makes it about 1.12 times larger on that noisy alpha).
 
 `test-writeffmpeg-rawvideo-riff` (issue [#344](https://github.com/NatronGitHub/openfx-io/issues/344), row 18 of
 [#335](https://github.com/NatronGitHub/openfx-io/issues/335)) runs `ofx_render_test OUT --rawvideo-riff`. WriteFFmpeg

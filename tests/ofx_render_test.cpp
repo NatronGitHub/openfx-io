@@ -14027,7 +14027,9 @@ int testWriteFFmpegQuickTime(const std::string& outFile)
 // With alpha, prores_ks multiplies the rate of the profile by 20 (proresenc_kostya_common.c:250-252), so that its
 // rate control stops at its lowest quantizer, and 4444 XQ is as large as 4444, as with the ffmpeg CLI. The alpha case
 // measures it and prints a NOTE (not a failure, since CI installs a rolling FFmpeg); if the note says that 4444 XQ is
-// now larger, FFmpeg changed, and the comments of WriteFFmpeg.cpp and tests/README.md must say so.
+// now larger (by 5 % or more: with a fixed alpha budget, as in Natron's patched SDK FFmpeg, the noisy alpha leaves it
+// about 1.12 times larger, not the 1.25 of the profiles without alpha), FFmpeg changed, and the comments of
+// WriteFFmpeg.cpp and tests/README.md must say so.
 int testWriteFFmpegProResRates(const std::string& outFile)
 {
     int failures = 0;
@@ -14078,10 +14080,10 @@ int testWriteFFmpegProResRates(const std::string& outFile)
         }
         if (alphaBytes[0] > 0 && alphaBytes[1] > 0) {
             // a note, not a failure: a change in FFmpeg must not fail an unrelated PR's CI (the weekly review reads it)
-            if (alphaBytes[1] < alphaBytes[0] * 5 / 4) {
-                std::printf("  NOTE: with alpha, ProRes 4444 XQ is not 1.25 times larger than 4444 (prores_ks multiplies the rates by 20)\n");
+            if (alphaBytes[1] < alphaBytes[0] * 21 / 20) {
+                std::printf("  NOTE: with alpha, ProRes 4444 XQ is not 5 %% larger than 4444 (prores_ks multiplies the rates by 20)\n");
             } else {
-                std::printf("  NOTE: with alpha, ProRes 4444 XQ is now at least 1.25 times larger than 4444: FFmpeg changed its alpha rate; "
+                std::printf("  NOTE: with alpha, ProRes 4444 XQ is now at least 5 %% larger than 4444: FFmpeg changed its alpha rate; "
                             "update the comments of WriteFFmpeg.cpp, tests/README.md and this test\n");
             }
         }
