@@ -62,12 +62,18 @@
  *    than the fit's lookup gives a warning and sets nothing; a channel without grain keeps its Size; a channel whose
  *    sample is black gets Intensity 0, and one with a single level Black 0, with their messages; a single level
  *    below 0 gets Intensity 0 and Black its amplitude, not "no grain"; without grain in green, Correlation and the
- *    other channels are fitted under the green field of the Size it keeps; a red plate reports green and blue
+ *    other channels are fitted under the green field of the Size it keeps, a negative one (out of its range) as the
+ *    render's 0.001, not its absolute value; a red plate reports green and blue
  *    without grain; a cancel sets nothing, says nothing and stops the fetches; the progress is updated before each
  *    plane of the model and after each frame; the params are set in one edit block; a grain of about constant
  *    amplitude gets Intensity 0 and Black its mean amplitude; on a Sample of pixel aspect ratio 2, the widths come
  *    back in square pixels; connecting the Sample sets Frame Range to its frame range and centres the sample
  *    rectangle; a render needs no region of the Sample inputs.
+ *  - SeGrain's clip preferences: version 2 supports multiple clip depths and PARs, and the Output has the Source's
+ *    components (general context), depth, PAR and premultiplication whatever the Sample inputs are, which keep their
+ *    own depth (float for half) and PAR, the Mask getting the Output's; on a host without multiple depths and PARs
+ *    (OFX 1.4), only the components and the premultiplication (a premultiplied RGBA Source's); nothing of these in
+ *    the paint context and in version 1, which supports a single depth and PAR.
  *  - render: in the filter and generator contexts, where the host chooses the Output components, SeExpr and SeExprSimple
  *    render into the components the host gives, the channels that Output Components does not select being the
  *    Source's, alpha 1 for Output Components RGB without a Source (#692: the render failed when they were not those
@@ -2112,6 +2118,19 @@ testSeGrainAnalyze()
                   greenSize, greenSize);
             checkOthers("no green grain, Size > All 1");
         }
+        // a negative Size, out of its range (an expression, or a host that doesn't clamp), is no mirror: the render
+        // takes it as kSizeMin, 0.001, a field much finer than a pixel, and so does the fit, not |Size| (8 x 8)
+        const GrainParams noGreenNegative = [&](Effect& ctx) {
+            noGreen(ctx);
+            ctx.params[names[1][0]].ov.d = { -greenSize, -greenSize };
+        };
+        setD(names[1][0], { -greenSize, -greenSize });
+        if (analyzeRender(noGreenNegative, flat, 1., "no green grain, a negative Size")) {
+            check((value(names[1][0], 0) == -greenSize) && (value(names[1][0], 1) == -greenSize), "a negative Size: %s = %g %g is kept (%g %g)",
+                  names[1][0], value(names[1][0], 0), value(names[1][0], 1), -greenSize, -greenSize);
+            checkOthers("no green grain, a negative Size");
+        }
+        setD(names[1][0], { greenSize, greenSize });
     }
 
     {
@@ -2602,6 +2621,149 @@ testClipPreferencesPremult()
         p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
     }
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+}
+
+// SeGrain's clip preferences: in version 2, on a host that supports multiple clip depths (and, in the second pass,
+// pixel aspect ratios; in the third, neither, as an OFX 1.4 host may, where only the components and the
+// premultiplication are set, here of a premultiplied RGBA Source), the Output has the Source's components, depth, PAR and premultiplication, whatever the Sample
+// and Sample Clean are (an 8-bit RGB Source at PAR 2, a float RGBA Sample and a half RGBA Sample Clean at PAR 1, a
+// float Mask): the Sample inputs keep their own depth (float for half) and PAR, the Mask gets the Output's depth and
+// PAR. In the filter context, the Output's components are the host's (not set), its premultiplication the Source's.
+// In the paint context, and in version 1 (which declares a single depth and PAR), no clip depth, components or PAR
+// is set.
+void
+testSeGrainClipPreferences()
+{
+    // srcComps: the Source's components, RGB (an opaque Output, whatever the Source's premultiplication) or RGBA
+    // (the Source's premultiplication passes through)
+    int savedDepths = 1, savedPARs = 0; // the test host's, restored after each pass
+    pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipDepths, 0, &savedDepths);
+    pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, &savedPARs);
+    const auto run = [&](bool hostDepths, bool hostPARs, const char* srcComps) {
+        const bool srcRGBA = !std::strcmp(srcComps, kOfxImageComponentRGBA);
+        std::printf("==== SeGrain: getClipPreferences, on a host %s multiple clip depths, %s multiple clip PARs, a premultiplied %s Source ====\n",
+                    hostDepths ? "with" : "without", hostPARs ? "with" : "without", srcComps);
+        // (read at the load action)
+        pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipDepths, 0, hostDepths ? 1 : 0);
+        pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, hostPARs ? 1 : 0);
+        for (int major : { 1, 2 }) {
+            OfxPlugin* p = findPlugin(kPluginIdentifierSeGrain, major);
+            if (!p) {
+                check(false, "SeGrain %d not found", major);
+                continue;
+            }
+            Effect describeEffect;
+            p->setHost(&gOfxHost);
+            if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(describeEffect), nullptr, nullptr))) {
+                check(false, "SeGrain %d: load/describe", major);
+                continue;
+            }
+            int depths = -1, pars = -1;
+            pGetInt(PH(&describeEffect.props), kOfxImageEffectPropSupportsMultipleClipDepths, 0, &depths);
+            pGetInt(PH(&describeEffect.props), kOfxImageEffectPropSupportsMultipleClipPARs, 0, &pars);
+            check((depths == (major >= 2)) && (pars == (major >= 2)), "SeGrain %d supports multiple clip depths %d and PARs %d (%d)", major, depths,
+                  pars, major >= 2);
+            for (const char* context : { kOfxImageEffectContextGeneral, kOfxImageEffectContextFilter, kOfxImageEffectContextPaint }) {
+                const bool paint = !std::strcmp(context, kOfxImageEffectContextPaint);
+                const bool general = !std::strcmp(context, kOfxImageEffectContextGeneral);
+                const std::string mask = paint ? "Brush" : "Mask";
+                Effect ctx;
+                PropSet inArgs;
+                pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, context);
+                if (!ok(p->mainEntry(kOfxImageEffectActionDescribeInContext, EH(ctx), PH(&inArgs), nullptr))) {
+                    check(false, "SeGrain %d, %s context: describeInContext", major, context);
+                    continue;
+                }
+                struct Setup {
+                    std::string name;
+                    const char* comps;
+                    const char* depth; // the unmapped depth
+                    double par;
+                };
+                // (the Sample inputs exist in version 2 only)
+                const Setup setups[] = {
+                    { kOfxImageEffectSimpleSourceClipName, srcComps, kOfxBitDepthByte, 2. },
+                    { kOfxImageEffectOutputClipName, kOfxImageComponentRGBA, kOfxBitDepthFloat, 1. },
+                    { mask, kOfxImageComponentAlpha, kOfxBitDepthFloat, 1. },
+                    { "Sample", kOfxImageComponentRGBA, kOfxBitDepthFloat, 1. },
+                    { "SampleClean", kOfxImageComponentRGBA, kOfxBitDepthHalf, 1. },
+                };
+                bool missing = false;
+                for (const Setup& s : setups) {
+                    Clip* c = ctx.clips.count(s.name) ? ctx.clips[s.name] : nullptr;
+                    if (!c) {
+                        missing = missing || (major >= 2) || (s.name.compare(0, 6, "Sample") != 0);
+                        continue;
+                    }
+                    c->connected = true;
+                    setupClipImage(c, kMaskW, kMaskH, s.comps, std::strcmp(s.depth, kOfxBitDepthHalf) ? s.depth : kOfxBitDepthFloat, false);
+                    pSetString(PH(&c->props), kOfxImageClipPropUnmappedPixelDepth, 0, s.depth);
+                    pSetDouble(PH(&c->props), kOfxImagePropPixelAspectRatio, 0, s.par);
+                }
+                if (missing) {
+                    check(false, "SeGrain %d, %s context: a clip is missing", major, context);
+                    continue;
+                }
+                // a premultiplied Source: the Output is opaque if it is RGB, else premultiplied
+                pSetString(PH(&ctx.clips[kOfxImageEffectSimpleSourceClipName]->props), kOfxImageEffectPropPreMultiplication, 0,
+                           kOfxImagePreMultiplied);
+                Effect inst;
+                inst.delegate = &ctx;
+                setInstanceProps(inst, kMaskW, kMaskH, 100, context);
+                if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+                    check(false, "SeGrain %d, %s context: createInstance", major, context);
+                    continue;
+                }
+                PropSet o;
+                const OfxStatus st = p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&o));
+                check(ok(st), "SeGrain %d, %s context: getClipPreferences = %d", major, context, st);
+                const auto str = [&](const std::string& prop) -> std::string {
+                    const char* v = nullptr;
+                    return ((pGetString(PH(&o), prop.c_str(), 0, &v) == kOfxStatOK) && v) ? v : "not set";
+                };
+                const auto par = [&](const std::string& clip) {
+                    double v = 0.;
+                    return (pGetDouble(PH(&o), ("OfxImageClipPropPAR_" + clip).c_str(), 0, &v) == kOfxStatOK) ? v : 0.;
+                };
+                const bool sets = (major >= 2) && !paint;
+                // the Source's depth for the Source, the Output and the Mask; the Samples' own, float for half
+                const std::pair<std::string, const char*> depthsExpected[] = {
+                    { kOfxImageEffectSimpleSourceClipName, kOfxBitDepthByte },
+                    { kOfxImageEffectOutputClipName, kOfxBitDepthByte },
+                    { mask, kOfxBitDepthByte },
+                    { "Sample", kOfxBitDepthFloat },
+                    { "SampleClean", kOfxBitDepthFloat },
+                };
+                for (const auto& d : depthsExpected) {
+                    const std::string v = str("OfxImageClipPropDepth_" + d.first);
+                    const std::string expected = (sets && hostDepths) ? d.second : "not set";
+                    check(v == expected, "SeGrain %d, %s context: the depth of %s is %s (%s)", major, context, d.first.c_str(), v.c_str(),
+                          expected.c_str());
+                }
+                const std::string outComps = str("OfxImageClipPropComponents_Output");
+                const std::string outCompsExpected = (sets && general) ? srcComps : "not set";
+                check(outComps == outCompsExpected, "SeGrain %d, %s context: the components of the Output are %s (%s)", major, context,
+                      outComps.c_str(), outCompsExpected.c_str());
+                const std::string premult = str(kOfxImageEffectPropPreMultiplication);
+                const std::string premultExpected = !sets ? "not set" : srcRGBA ? kOfxImagePreMultiplied
+                                                                                : kOfxImageOpaque;
+                check(premult == premultExpected, "SeGrain %d, %s context: the premultiplication is %s (%s)", major, context, premult.c_str(),
+                      premultExpected.c_str());
+                const double parExpected = (sets && hostPARs) ? 2. : 0.; // (0: not set)
+                check((par(kOfxImageEffectOutputClipName) == parExpected) && (par(mask) == parExpected) && (par("Sample") == 0.) && (par("SampleClean") == 0.),
+                      "SeGrain %d, %s context: the PARs of the Output (%g) and the %s (%g) are %g (0: not set), the Samples' are not set (%g %g)",
+                      major, context, par(kOfxImageEffectOutputClipName), mask.c_str(), par(mask), parExpected, par("Sample"), par("SampleClean"));
+                p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+            }
+            p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        }
+        pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipDepths, 0, savedDepths);
+        pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, savedPARs);
+    };
+    run(true, false, kOfxImageComponentRGB);
+    run(true, true, kOfxImageComponentRGB);
+    // an OFX 1.4 host that supports neither: the components and the premultiplication are still set
+    run(false, false, kOfxImageComponentRGBA);
 }
 
 // The alpha that SeExpr writes without an alpha expression where it must be 1 (#692):
@@ -3377,6 +3539,7 @@ main(int /*argc*/,
     testMaskClamp();
     testSeGrain();
     testSeGrainAnalyze();
+    testSeGrainClipPreferences();
     testMixIdentity();
     testHostComponents();
     testClipPreferencesPremult();

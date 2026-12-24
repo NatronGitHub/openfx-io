@@ -957,10 +957,12 @@ void setupClipImage(Clip* c, int w, int h, const char* comps, const char* depth,
     pSetString(ip, kOfxImagePropUniqueIdentifier, 0, "img");
     double rs[2] = { gRS, gRS }; pSetDoubleN(ip, kOfxImageEffectPropRenderScale, 2, rs);
     pSetDouble(ip, kOfxImagePropPixelAspectRatio, 0, 1.);
-    // Clip props mirror the image format.
+    // Clip props mirror the image format (also the unmapped one: the host maps nothing).
     OfxPropertySetHandle cp = PH(&c->props);
     pSetString(cp, kOfxImageEffectPropComponents, 0, comps);
     pSetString(cp, kOfxImageEffectPropPixelDepth, 0, depth);
+    pSetString(cp, kOfxImageClipPropUnmappedComponents, 0, comps);
+    pSetString(cp, kOfxImageClipPropUnmappedPixelDepth, 0, depth);
     pSetString(cp, kOfxImageEffectPropPreMultiplication, 0, premultOpaque ? kOfxImageOpaque : kOfxImagePreMultiplied);
     pSetInt(cp, kOfxImageClipPropConnected, 0, c->connected ? 1 : 0);
     pSetDouble(cp, kOfxImagePropPixelAspectRatio, 0, 1.);
