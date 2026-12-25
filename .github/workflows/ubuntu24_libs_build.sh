@@ -35,6 +35,9 @@
 # Each library is installed into its own prefix, <root>/FFmpeg, <root>/OpenColorIO, <root>/libjxl and
 # <root>/OpenImageIO, with CMAKE_INSTALL_LIBDIR lib, and with its licence files (and those of the sources built into
 # it) in the only directory of <prefix>/share/licenses, where Natron's collect_bundled_licenses.sh finds them.
+# <root>/upstream-sources.txt lists every archive downloaded ("<name><TAB><SHA-256><TAB><url>", the -f file of
+# Natron's tools/license/source-archive.sh collect), under the names that Natron's Linux SDK gives them (the patches
+# are those of Natron's tree at NATRON_CI_COMMIT, which the bundle's SOURCES.txt lists too).
 # OpenColorIO's pystring and minizip-ng, libjxl's highway (static, see above), and OpenImageIO's fmt and robin-map,
 # are built from checked archives into private prefixes instead of being downloaded by their CMake. The CI cache key contains
 # this script's hash, NATRON_CI_COMMIT and the versions of the UBUNTU24_LIBS_DEPS packages: anything else that changes
@@ -59,13 +62,19 @@ done
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# the corresponding source of what is built here, the -f file of Natron's source-archive.sh collect (fetch): each
+# archive, under its name in Natron's Linux SDK, which has the same ones (and the patches, which are Natron's tree)
+echo "# the upstream archives of ubuntu24_libs_build.sh, for Natron's tools/license/source-archive.sh collect -f" \
+    > "$root/upstream-sources.txt"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-$(getconf _NPROCESSORS_ONLN)}
 
-# fetch <name> <url> <SHA-256>: download the archive url, check it, and unpack it into $work/<name>, which src is set to
+# fetch <name> <file> <url> <SHA-256>: download the archive url, check it, and unpack it into $work/<name>, which src
+# is set to; and record it in <root>/upstream-sources.txt, under <file>, the name of that archive in Natron's Linux SDK
 fetch() {
     local archive="$work/$1.archive"
-    curl -fsSL --retry 3 --retry-all-errors -o "$archive" "$2"
-    echo "$3  $archive" | sha256sum -c -
+    curl -fsSL --retry 3 --retry-all-errors -o "$archive" "$3"
+    echo "$4  $archive" | sha256sum -c -
+    printf '%s\t%s\t%s\n' "$2" "$4" "$3" >> "$root/upstream-sources.txt"
     src="$work/$1"
     mkdir "$src"
     tar -xf "$archive" -C "$src" --strip-components=1
@@ -90,14 +99,14 @@ cmake_build() {
 # ffmpeg-gpl2, with the SDK's nv-codec-headers 13.0.19.1 and AMF headers 1.5.3 (header-only: NVENC and AMF load the
 # driver at run time) in a private prefix
 ext="$work/ffmpeg-ext"
-fetch nvcodec https://github.com/FFmpeg/nv-codec-headers/archive/n13.0.19.1.tar.gz c293161bd92dac53f2f8fab08abcd4f96773c3644a57b23c2260b4be2311ab2f
+fetch nvcodec nv-codec-headers-13.0.19.1.tar.gz https://github.com/FFmpeg/nv-codec-headers/archive/n13.0.19.1.tar.gz c293161bd92dac53f2f8fab08abcd4f96773c3644a57b23c2260b4be2311ab2f
 make -C "$src" PREFIX="$ext" LIBDIR=lib install
 nvcodec=$src
-fetch amf https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/v1.5.3/AMF-headers-v1.5.3.tar.gz 0f521ad98041f8001147cded4a660127f18b1c27a801a5cd691bda1fa48381be
+fetch amf AMF-headers-v1.5.3.tar.gz https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/v1.5.3/AMF-headers-v1.5.3.tar.gz 0f521ad98041f8001147cded4a660127f18b1c27a801a5cd691bda1fa48381be
 mkdir -p "$ext/include"
 cp -R "$src/AMF" "$ext/include/"
 amf=$src
-fetch ffmpeg https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+fetch ffmpeg ffmpeg-9.1.tar.xz https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 (
     cd "$src"
     patch -p0 -i "$patches/FFmpeg/patch-libavcodec-simple_idct10-saturate.diff"
@@ -142,11 +151,11 @@ awk '/^\/\//{ print; next } { exit }' "$amf/AMF/core/Version.h" > "$root/FFmpeg/
 
 # OpenColorIO 2.6.0 (Ubuntu's expat, yaml-cpp, Imath and zlib), with pystring 1.1.4 and minizip-ng 4.2.2 built into it
 ext="$work/ocio-ext"
-fetch pystring https://github.com/imageworks/pystring/archive/v1.1.4.tar.gz 49da0fe2a049340d3c45cce530df63a2278af936003642330287b68cefd788fb
+fetch pystring pystring-1.1.4.tar.gz https://github.com/imageworks/pystring/archive/v1.1.4.tar.gz 49da0fe2a049340d3c45cce530df63a2278af936003642330287b68cefd788fb
 pystring=$src
-fetch minizip https://github.com/zlib-ng/minizip-ng/archive/4.2.2.tar.gz 71af7b9799856d8b03619df3949e9c1be9703f8de0795af71399ba283cb27aac
+fetch minizip minizip-ng-4.2.2.tar.gz https://github.com/zlib-ng/minizip-ng/archive/4.2.2.tar.gz 71af7b9799856d8b03619df3949e9c1be9703f8de0795af71399ba283cb27aac
 minizip=$src
-fetch opencolorio https://github.com/AcademySoftwareFoundation/OpenColorIO/archive/v2.6.0.tar.gz 784ac37bde5b9c6e5dc15f23d1235bd1452d376cdc03627d6d6dd310f375a735
+fetch opencolorio OpenColorIO-2.6.0.tar.gz https://github.com/AcademySoftwareFoundation/OpenColorIO/archive/v2.6.0.tar.gz 784ac37bde5b9c6e5dc15f23d1235bd1452d376cdc03627d6d6dd310f375a735
 # (OpenColorIO's own CMakeLists.txt for pystring, as its Installpystring.cmake)
 cp "$src/share/cmake/projects/Buildpystring.cmake" "$pystring/CMakeLists.txt"
 cmake_build "$pystring" -DCMAKE_CXX_STANDARD=17 -DCMAKE_INSTALL_PREFIX="$ext" -DCMAKE_INSTALL_LIBDIR=lib
@@ -169,11 +178,11 @@ cp "$minizip/LICENSE" "$root/OpenColorIO/share/licenses/OpenColorIO/LICENSE.mini
 # with --exclude-libs=ALL, so it exports none of its symbols), and none of its tools, plug-ins, tests, benchmarks or
 # docs. The rpath: its own prefix (libjxl needs libjxl_cms; the bundle gets $ORIGIN).
 ext="$work/jxl-ext"
-fetch highway https://github.com/google/highway/releases/download/1.4.0/highway-1.4.0.tar.gz 36f672ab48ddb3c8555e9e89e16fe400cd7d16c6eb455a1a3d0c146a63ababdc
+fetch highway highway-1.4.0.tar.gz https://github.com/google/highway/releases/download/1.4.0/highway-1.4.0.tar.gz 36f672ab48ddb3c8555e9e89e16fe400cd7d16c6eb455a1a3d0c146a63ababdc
 highway=$src
 cmake_build "$highway" -DCMAKE_INSTALL_PREFIX="$ext" -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF \
     -DBUILD_TESTING=OFF -DHWY_ENABLE_TESTS=OFF -DHWY_ENABLE_EXAMPLES=OFF -DHWY_ENABLE_CONTRIB=OFF
-fetch libjxl https://github.com/libjxl/libjxl/archive/v0.13.0.tar.gz 24d18c9af2d1f5a17730b3f8d3f70a5c16e5ac303f5d9d5fe9dc00cf7ca82af2
+fetch libjxl libjxl-0.13.0.tar.gz https://github.com/libjxl/libjxl/archive/v0.13.0.tar.gz 24d18c9af2d1f5a17730b3f8d3f70a5c16e5ac303f5d9d5fe9dc00cf7ca82af2
 cmake_build "$src" -DCMAKE_INSTALL_PREFIX="$root/libjxl" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_PREFIX_PATH="$ext" \
     -DCMAKE_INSTALL_RPATH="$root/libjxl/lib" -DBUILD_SHARED_LIBS=ON -DBUILD_TESTING=OFF \
     -DJPEGXL_FORCE_SYSTEM_BROTLI=ON -DJPEGXL_FORCE_SYSTEM_HWY=ON -DJPEGXL_FORCE_SYSTEM_LCMS2=ON -DJPEGXL_ENABLE_SKCMS=OFF \
@@ -193,11 +202,11 @@ cp "$highway/LICENSE" "$root/libjxl/share/licenses/libjxl/LICENSE.highway"
 # OpenImageIO_REQUIRED_DEPS: the formats it must have. The rpath: its own, OpenColorIO's and libjxl's prefixes (for
 # oiiotool; the bundle gets $ORIGIN).
 ext="$work/oiio-ext"
-fetch fmt https://github.com/fmtlib/fmt/archive/12.1.0.tar.gz ea7de4299689e12b6dddd392f9896f08fb0777ac7168897a244a6d6085043fea
+fetch fmt fmt-12.1.0.tar.gz https://github.com/fmtlib/fmt/archive/12.1.0.tar.gz ea7de4299689e12b6dddd392f9896f08fb0777ac7168897a244a6d6085043fea
 fmt=$src
-fetch robinmap https://github.com/Tessil/robin-map/archive/v1.4.1.tar.gz 0e3f53a377fdcdc5f9fed7a4c0d4f99e82bbb64175233bd13427fef9a771f4a1
+fetch robinmap robin-map-1.4.1.tar.gz https://github.com/Tessil/robin-map/archive/v1.4.1.tar.gz 0e3f53a377fdcdc5f9fed7a4c0d4f99e82bbb64175233bd13427fef9a771f4a1
 robinmap=$src
-fetch openimageio https://github.com/AcademySoftwareFoundation/OpenImageIO/archive/v3.2.3.0.tar.gz c6d1211d3869852032eaaffe9a22f964ff2fe0feeee6b93b115dfb57c50a816e
+fetch openimageio OpenImageIO-3.2.3.0.tar.gz https://github.com/AcademySoftwareFoundation/OpenImageIO/archive/v3.2.3.0.tar.gz c6d1211d3869852032eaaffe9a22f964ff2fe0feeee6b93b115dfb57c50a816e
 # (in name order, as the SDK: oiio-3.2.3-jpeg-ioproxy-reopen.patch must come before
 # oiio-3.2.3-jpeg-reducedresolutions.patch)
 while IFS= read -r p; do

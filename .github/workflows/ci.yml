@@ -33,6 +33,20 @@ name: Continuous Integration
 # current Rocky Linux packages that dnf no longer has at the SDK's versions), so the weekly run builds and publishes
 # even when the key is unchanged. Pull requests, pushes, tags and manual runs on other branches publish nothing
 # (manual runs still upload the pkg-* artifacts).
+# Corresponding source (https://github.com/NatronGitHub/Natron/issues/3092): the four bundles carry SOURCES.txt and
+# sources/ at their root (Natron's tools/license/source-archive.sh collect -i openfx-io-<commit>), and SOURCES.txt is
+# also published next to each zip, as <build>.SOURCES.txt. Before the publication, the sources job uploads the folder
+# openfx-io-<commit> (openfx-io's own source and the manifests; source-archive.sh publish) to this repository's
+# natron-sources release, with this run's GITHUB_TOKEN; after the publication, sources-prune deletes the folders of the
+# commits that no published bundle has any more (prune -G, after 30 days). The upstream files are not copied here:
+# SOURCES.txt points to Natron's mirrors (SourceForge's Third_Party/Sources and NatronGitHub/Natron's
+# natron-sources-upstream-<N> releases), except the Debian source packages, which keep their official archive.ubuntu.com
+# and Launchpad URLs and their SHA-256. publish checks that folder, and that every upstream file of the manifests is on
+# one of Natron's mirrors (not the git sources and the Debian files, which are at their URLs). It does so one platform
+# at a time: a file missing there holds back that platform's bundle only (it keeps last week's assets; the other
+# platforms are published), and sources-held makes the run red. The ubuntu_24 bundle lists its sources itself
+# (collect -N -f): the archives of what CI builds, and the Debian source packages of its Ubuntu libraries
+# (debian_sources.sh).
 #
 # Weekly run (Saturdays): every job's upstream moves (linux: Ubuntu 26.04's updates and runner image; windows: MSYS2
 # UCRT64, a rolling distribution; macos: MacPorts, updated by "port selfupdate"; the natron_testing jobs: the
@@ -79,7 +93,8 @@ on:
   push:
     branches: [master, 'RB-*']
     # not natron_testing: the rolling release tag of the testing bundles, created or moved when they are published
-    tags: ['*', '!natron_testing']
+    # (nor natron-sources, the corresponding source's, which a maintainer may create)
+    tags: ['*', '!natron_testing', '!natron-sources']
     # Files that no job reads. Pull requests and merge groups have no paths-ignore: a workflow that a path filter skips
     # reports no check at all, and a required check that is never reported blocks the merge (and the merge queue) for
     # good; their changes job finds the same files (IGNORED there, which must stay in sync with this list) and skips the
@@ -152,7 +167,12 @@ env:
   # earlier build of that round), and the licence rule of opencore-amr, whose DLLs the windows job bundles
   # (https://github.com/NatronGitHub/Natron/pull/3311). The SDKs, the package repository and the licence lists all
   # move together, when this pin is bumped.
-  NATRON_CI_COMMIT: 21e42613afa0c841322efcfbaa22ef45496d4bf9
+  # It also has tools/license/source-archive.sh with collect -i, publish -R (whose check finds the upstream files on
+  # Natron's mirrors), published and prune -G (https://github.com/NatronGitHub/Natron/issues/3092): the bundles'
+  # SOURCES.txt and sources/, and their copy on this repository's natron-sources releases (the sources job); and
+  # collect -i accepts the -f files of the Linux SDK's sources, which the ubuntu_24 bundle lists
+  # (https://github.com/NatronGitHub/Natron/pull/3318).
+  NATRON_CI_COMMIT: d35bb90254d511b40b3966c96026266c6d76419e
 
   # SeExpr 2.11 is built (by seexpr211_build.sh) with the patches of Natron's SDKs, at this Natron commit, in this
   # order: those of the MacPorts seexpr211 port (tools/MacPorts/graphics/seexpr211/Portfile) on macOS, and the same ones
@@ -1353,8 +1373,8 @@ jobs:
           # git: actions/checkout (submodules, sparse checkout), and a dependency of gh's rpm, which comes from GitHub's
           # rpm repository alone (--repo); gh: sdk_release.sh
           # (https://github.com/cli/cli/blob/trunk/docs/install_linux.md); zstd: the SDK archive; gawk, findutils:
-          # natron-sdk-setup.sh (awk, xargs)
-          dnf -y install git tar zstd gawk findutils 'dnf-command(config-manager)'
+          # natron-sdk-setup.sh (awk, xargs); xz: the SDK's list of sources
+          dnf -y install git tar zstd xz gawk findutils 'dnf-command(config-manager)'
           dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo
           dnf -y install gh --repo gh-cli
       - name: Checkout branch
@@ -1381,7 +1401,10 @@ jobs:
           ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-ci
           persist-credentials: false
-          sparse-checkout: .github/workflows/sdk_release.sh
+          sparse-checkout: |
+            .github/workflows/sdk_release.sh
+            tools/license/check-static-lgpl.sh
+            tools/license/source-archive.sh
           sparse-checkout-cone-mode: false
       - name: Download and unpack Natron's Linux SDK
         env:
@@ -1393,6 +1416,12 @@ jobs:
           # natron-sdk.txt, natron-sdk-rpms.txt and natron-sdk-setup.sh at its root
           tar -C / --zstd -xf "$RUNNER_TEMP/sdk/$SDK.tar.zst"
           rm -rf "$RUNNER_TEMP/sdk"
+          # the list of the SDK's sources (its "collect -S" output), for the bundle's SOURCES.txt (collect -K)
+          natron-ci/.github/workflows/sdk_release.sh -R NatronGitHub/Natron download linux-sdk "$SDK.sources.tar.xz" \
+            "$RUNNER_TEMP/sdk-sources-dl"
+          mkdir "$RUNNER_TEMP/sdk-sources"
+          tar -xJf "$RUNNER_TEMP/sdk-sources-dl/$SDK.sources.tar.xz" -C "$RUNNER_TEMP/sdk-sources"
+          rm -rf "$RUNNER_TEMP/sdk-sources-dl"
           df -h / "$RUNNER_TEMP"
           cat "$SDK_HOME/natron-sdk.txt"
           # The archive is the pinned SDK: its natron-sdk.txt has the lines "id <the pin's SDK id>" and
@@ -1564,6 +1593,7 @@ jobs:
             "openfx-io is licensed under the GPL 2.0 or later. This bundle also carries libraries under licences" \
             "compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO: Apache 2.0; libheif: LGPL 3.0;" \
             "a LibRaw with the AMaZE demosaic pack: GPL 3.0), so it is distributed under the GPL 3.0 as a whole." \
+            "SOURCES.txt says where the source code of everything in the bundle is." \
             > TestingBundle/README.txt
           BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64
           # Its libraries and their licences, checked (see the script). ldd resolves them with the SDK's
@@ -1577,6 +1607,24 @@ jobs:
             ls ${BINARY_PATH}/lib${l}.so* > /dev/null || { echo "lib${l} is not in the bundle"; exit 1; }
           done
           ls ${BINARY_PATH}
+          # No LGPL library linked statically (Natron's check-static-lgpl.sh, as Natron's installers run it; the bundle
+          # is not stripped, so it sees every symbol table): the shared libraries' source is then all they need
+          bash natron-ci/tools/license/check-static-lgpl.sh ${BINARY_PATH}
+          # SOURCES.txt and sources/ (see "Corresponding source" above): the SDK's own list of sources (-K), which has
+          # every library that the bundle takes from the SDK, and pocketfft (-f build/upstream-sources.txt)
+          bash natron-ci/tools/license/source-archive.sh collect -p linux -a x86_64 -n natron-ci \
+            -c "$NATRON_CI_COMMIT" -i "openfx-io-$GITHUB_SHA" -K "$RUNNER_TEMP/sdk-sources" \
+            -f build/upstream-sources.txt \
+            -o TestingBundle/sources -s TestingBundle/SOURCES.txt
+          # Linux collect maps no library to its package: -K lists the SDK's sources only. So every bundled library
+          # must be the SDK's (natron-sdk in LIBRARIES.txt, collect_bundled_licenses.sh's "<library> <package>
+          # <version>" lines); one from Rocky Linux (the /usr/lib64 fallback above) would have no source in SOURCES.txt
+          others=$(awk '$2 != "natron-sdk"' TestingBundle/IO.ofx.bundle/Contents/Resources/Licenses/LIBRARIES.txt)
+          if [ -n "$others" ]; then
+            echo "$others"
+            echo "::error::libraries from outside Natron's SDK, whose source SOURCES.txt (collect -K) doesn't list"
+            exit 1
+          fi
       - name: Check the testing bundle (verify_plugin_loads, hostDemo)
         run: |
           # (the output, also in the weekly package's -tests.txt)
@@ -1683,6 +1731,7 @@ jobs:
           base=pkg/openfx-io-master-rocky9-$(date -u +%Y%m%d)-${GITHUB_SHA::7}
           mkdir pkg
           (cd TestingBundle && zip -qr "../$base.zip" .)
+          cp TestingBundle/SOURCES.txt "$base.SOURCES.txt"
           # its test results: the output of its checks
           { echo "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), rocky9 testing bundle: the output of its checks. The other jobs' results:"
             echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; echo; cat verify/bundle-tests.txt; } > "$base-tests.txt"
@@ -1761,25 +1810,55 @@ jobs:
             tools/license/bundled-libraries.txt
             tools/license/components
           sparse-checkout-cone-mode: false
-      - name: Checkout Natron's FFmpeg and OpenImageIO patches
+      - name: Checkout Natron's FFmpeg, OpenImageIO and SeExpr patches, and its licence tools
         uses: actions/checkout@v7.0.1
         with:
           repository: NatronGitHub/Natron
           ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-ci
           persist-credentials: false
+          # the SeExpr patches and seexpr211.sh: for the bundle's SOURCES.txt (see "Generate testing bundle"); the
+          # Linux SDK's scripts (sdk-common.sh, include/scripts/: build-Linux-sdk.sh and pkg/): collect -i accepts the
+          # -f files that have the path and SHA-256 of the SDK's sources, which it lists with them (SOURCES_LIST)
           sparse-checkout: |
             tools/jenkins/include/patches/FFmpeg
             tools/jenkins/include/patches/OpenImageIO/3.2
+            tools/jenkins/include/patches/SeExpr
+            tools/jenkins/include/scripts/
+            tools/jenkins/sdk-common.sh
+            tools/license/check-static-lgpl.sh
+            tools/license/source-archive.sh
           sparse-checkout-cone-mode: false
       - name: Install Ubuntu system packages
         run: |
+          # deb-src too: the source packages of the bundled Ubuntu libraries (debian_sources.sh, apt-cache showsrc),
+          # from the same signed indexes as the installed packages (ubuntu.sources: the deb822 format of Ubuntu 24.04)
+          # (every stanza: a library of a pocket without deb-src would have no source record)
+          srcs=/etc/apt/sources.list.d/ubuntu.sources
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' "$srcs"
+          if ! grep -q '^Types: deb deb-src$' "$srcs" || grep -qE '^Types:[[:space:]]*deb[[:space:]]*$' "$srcs"; then
+            echo "::error::deb-src not enabled in every stanza of $srcs"; exit 1
+          fi
           sudo apt-get update
           # UBUNTU24_LIBS_DEPS, and for openfx-io: bison, flex (SeExpr), libgl-dev, libegl-dev; fonts-freefont-ttf for
           # OIIOText; libcairo2, libfontconfig1, libglib2.0-0t64, libpng16-16t64: HOST_PRELOAD
           # shellcheck disable=SC2086 # one package per word
-          sudo apt-get install -y cmake ninja-build pkg-config bison flex $UBUNTU24_LIBS_DEPS libgl-dev libegl-dev patchelf \
-            fonts-freefont-ttf libcairo2 libfontconfig1 libglib2.0-0t64 libpng16-16t64 zip
+          # (phased updates included: the indexes carry only each pocket's newest version, see below)
+          sudo apt-get install -y -o APT::Get::Always-Include-Phased-Updates=true cmake ninja-build pkg-config bison \
+            flex $UBUNTU24_LIBS_DEPS libgl-dev libegl-dev patchelf fonts-freefont-ttf libcairo2 libfontconfig1 \
+            libglib2.0-0t64 libpng16-16t64 zip
+          # The installed libraries (Section libs, zlib1g included) at their candidate versions, which the Sources
+          # indexes always carry: a library of the runner image whose version -updates or -security has superseded
+          # since the image was built has no source record any more (debian_sources.sh would fail). Only the libraries,
+          # not "apt-get upgrade", which would also upgrade the image's tools (browsers, docker...) for nothing.
+          libs=$(dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package} ${Section}\n' |
+            awk '$1 == "ii" && $3 ~ /(^|\/)libs$/ { print $2 }')
+          # libc6 and the runner's other libs packages too: harmless, stable and security updates keep the ABI and add
+          # no symbol versions. Phased updates included, nothing removed, the image's conffiles kept without asking.
+          # shellcheck disable=SC2086 # one package per word
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade --no-remove \
+            -o APT::Get::Always-Include-Phased-Updates=true -o Dpkg::Options::=--force-confdef \
+            -o Dpkg::Options::=--force-confold $libs
       - name: The cache key of the libraries
         id: libs-key
         # the versions of the packages they are built against: every run (push, weekly or manual) rebuilds them when
@@ -1851,6 +1930,7 @@ jobs:
             "openfx-io is licensed under the GPL 2.0 or later. This bundle also carries libraries under licences" \
             "compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO: Apache 2.0; libheif: LGPL 3.0;" \
             "a LibRaw with the AMaZE demosaic pack: GPL 3.0), so it is distributed under the GPL 3.0 as a whole." \
+            "SOURCES.txt says where the source code of everything in the bundle is." \
             > TestingBundle/README.txt
           BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Linux-x86-64
           # Its libraries (from the prefixes of ubuntu24_libs_build.sh, SeExprBuild and Ubuntu) and their licences,
@@ -1862,6 +1942,42 @@ jobs:
             ls ${BINARY_PATH}/lib${l}.so* > /dev/null || { echo "lib${l} is not in the bundle"; exit 1; }
           done
           ls ${BINARY_PATH}
+          # No LGPL library linked statically (Natron's check-static-lgpl.sh, as Natron's installers run it; the bundle
+          # is not stripped, so it sees every symbol table): the shared libraries' source is then all they need
+          bash natron-ci/tools/license/check-static-lgpl.sh ${BINARY_PATH}
+          # SOURCES.txt and sources/ (see "Corresponding source" above), with -N (no Natron SDK) and no bundled
+          # directory, since collect maps no Linux library to its package; the -f files list every source instead:
+          # - pocketfft (build/upstream-sources.txt) and the archives of ubuntu24_libs_build.sh
+          #   ($UBUNTU24_LIBS/upstream-sources.txt), whose patches are those of Natron's tree at NATRON_CI_COMMIT, which
+          #   collect lists;
+          # - SeExpr 2.11: seexpr211_build.sh clones its tag v2.11, which is the archive of Natron's Linux SDK
+          #   (seexpr211.sh's version and SHA-256), and applies NATRON_SEEXPR_PATCHES at NATRON_SEEXPR_COMMIT, which
+          #   must be those of NATRON_CI_COMMIT's tree;
+          # - the Debian source packages of the Ubuntu libraries (debian_sources.sh, which fails if a bundled library is
+          #   neither a Debian package's nor one of the packages above: LIBRARIES.txt's FFmpeg, OpenColorIO,
+          #   OpenImageIO, libjxl and SeExpr).
+          pkg=natron-ci/tools/jenkins/include/scripts/pkg/seexpr211.sh
+          ver=$(sed -n 's/^SEEXPR211_VERSION=//p' "$pkg") sha=$(sed -n 's/^SEEXPR211_SHA256=//p' "$pkg")
+          grep -q -- "-b v$ver " .github/workflows/seexpr211_build.sh ||
+            { echo "::error::seexpr211_build.sh doesn't build SeExpr v$ver, the version of Natron's $pkg"; exit 1; }
+          printf 'SeExpr-%s.tar.gz\t%s\thttps://github.com/wdas/SeExpr/archive/v%s.tar.gz\n' "$ver" "$sha" "$ver" \
+            > "$RUNNER_TEMP/seexpr-sources.txt"
+          raw=https://raw.githubusercontent.com/NatronGitHub/Natron/$NATRON_SEEXPR_COMMIT/tools/jenkins/include/patches
+          for p in $NATRON_SEEXPR_PATCHES; do
+            curl -fsSL --retry 3 --retry-all-errors "$raw/SeExpr/$p" |
+              cmp - "natron-ci/tools/jenkins/include/patches/SeExpr/$p" ||
+              { echo "::error::$p differs between NATRON_SEEXPR_COMMIT and NATRON_CI_COMMIT"; exit 1; }
+          done
+          libs=TestingBundle/IO.ofx.bundle/Contents/Resources/Licenses/LIBRARIES.txt
+          bash .github/workflows/debian_sources.sh "$libs" FFmpeg OpenColorIO OpenImageIO libjxl SeExpr \
+            > "$RUNNER_TEMP/debian-sources.txt"
+          echo "Debian source packages: $(awk -F'\t' '$1 ~ /[.]dsc$/' "$RUNNER_TEMP/debian-sources.txt" | wc -l)"
+          # (-a x86_64-ubuntu24: the platform names the folder's files, SOURCES-MANIFEST-<platform>.txt and
+          # <id>-sources-<platform>.tar.xz, so it must differ from the rocky9 bundle's linux-x86_64 of the same commit)
+          bash natron-ci/tools/license/source-archive.sh collect -N -p linux -a x86_64-ubuntu24 -n natron-ci \
+            -c "$NATRON_CI_COMMIT" -i "openfx-io-$GITHUB_SHA" -f build/upstream-sources.txt \
+            -f "$UBUNTU24_LIBS/upstream-sources.txt" -f "$RUNNER_TEMP/seexpr-sources.txt" \
+            -f "$RUNNER_TEMP/debian-sources.txt" -o TestingBundle/sources -s TestingBundle/SOURCES.txt
       - name: Check the testing bundle (host libraries, verify_plugin_loads, hostDemo)
         env:
           OCIO: ${{ github.workspace }}/tests/test.ocio
@@ -1935,6 +2051,7 @@ jobs:
           base=pkg/openfx-io-master-ubuntu_24-$(date -u +%Y%m%d)-${GITHUB_SHA::7}
           mkdir pkg
           (cd TestingBundle && zip -qr "../$base.zip" .)
+          cp TestingBundle/SOURCES.txt "$base.SOURCES.txt"
           # its test results: the output of its checks
           { echo "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), ubuntu_24 testing bundle: the output of its checks. The other jobs' results:"
             echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; echo; cat bundle-tests.txt; } > "$base-tests.txt"
@@ -1987,10 +2104,12 @@ jobs:
           ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-ci
           persist-credentials: false
+          # tools/MINGW-packages/: also the PKGBUILDs of Natron's packages, which source-archive.sh collect reads
           sparse-checkout: |
             .github/workflows/install_natron_pacman_repo.sh
-            tools/MINGW-packages/natron_repo_common.sh
-            tools/MINGW-packages/windows_pacman_repo_version.txt
+            tools/MINGW-packages/
+            tools/license/check-static-lgpl.sh
+            tools/license/source-archive.sh
           sparse-checkout-cone-mode: false
       - name: Install MSYS2 UCRT64 packages
         uses: msys2/setup-msys2@v2.34.0
@@ -2092,6 +2211,7 @@ jobs:
             "openfx-io is licensed under the GPL 2.0 or later. This bundle also carries libraries under licences" \
             "compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO: Apache 2.0; libheif: LGPL 3.0;" \
             "a LibRaw with the AMaZE demosaic pack: GPL 3.0), so it is distributed under the GPL 3.0 as a whole." \
+            "SOURCES.txt says where the source code of everything in the bundle is." \
             > TestingBundle/README.txt
           BINARY_PATH=TestingBundle/IO.ofx.bundle/Contents/Win64
           python3 .github/workflows/find_and_copy_deps.py --manifest=IO.manifest --sources=bundle-sources.txt \
@@ -2119,6 +2239,16 @@ jobs:
           # Every bundled DLL comes with its licence (#272)
           bash .github/workflows/check_bundled_licenses.sh ${BINARY_PATH} \
             TestingBundle/IO.ofx.bundle/Contents/Resources/Licenses
+          # No LGPL library linked statically (Natron's check-static-lgpl.sh, as Natron's installers run it; the bundle
+          # is not stripped, so it sees every symbol table): the shared libraries' source is then all they need
+          bash natron-ci/tools/license/check-static-lgpl.sh ${BINARY_PATH}
+          # SOURCES.txt and sources/ (see "Corresponding source" above): the MSYS2 packages, Natron's among them, that
+          # own the bundled DLLs (STRICT: a DLL that no package owns fails), and pocketfft
+          # (-f build/upstream-sources.txt)
+          SOURCE_ARCHIVE_STRICT=1 bash natron-ci/tools/license/source-archive.sh collect -p windows \
+            -a "$MSYSTEM_CARCH" -n natron-ci -c "$NATRON_CI_COMMIT" -i "openfx-io-$GITHUB_SHA" \
+            -f build/upstream-sources.txt \
+            -o TestingBundle/sources -s TestingBundle/SOURCES.txt TestingBundle/IO.ofx.bundle
           } 2>&1 | tee -a bundle-tests.txt
       - name: Upload testing artifacts
         if: env.UPLOAD_BUNDLES == 'true'
@@ -2136,6 +2266,7 @@ jobs:
           base=pkg/openfx-io-master-windows_ucrt64-$(date -u +%Y%m%d)-${GITHUB_SHA::7}
           mkdir pkg
           (cd TestingBundle && zip -qr "../$base.zip" .)
+          cp TestingBundle/SOURCES.txt "$base.SOURCES.txt"
           # its test results: the output of its checks
           { echo "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), windows_ucrt64 testing bundle: the output of its checks. The other jobs' results:"
             echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; echo; cat bundle-tests.txt; } > "$base-tests.txt"
@@ -2198,8 +2329,8 @@ jobs:
           path: natron-ci
           persist-credentials: false
           # macos_sdk.sh with its macos_sdk_definition.sh and sdk_release.sh; restore installs MacPorts (for its
-          # macports user) with tools/tart/provision.sh, which sources tools/jenkins/macos-release.sh; check-minos.sh is
-          # used below
+          # macports user) with tools/tart/provision.sh, which sources tools/jenkins/macos-release.sh; check-minos.sh,
+          # check-static-lgpl.sh and source-archive.sh are used below
           sparse-checkout: |
             .github/workflows/macos_sdk.sh
             .github/workflows/macos_sdk_definition.sh
@@ -2207,6 +2338,8 @@ jobs:
             tools/tart/provision.sh
             tools/tart/check-minos.sh
             tools/jenkins/macos-release.sh
+            tools/license/check-static-lgpl.sh
+            tools/license/source-archive.sh
           sparse-checkout-cone-mode: false
       - name: Download and unpack Natron's macOS SDK (macos_sdk.sh)
         env:
@@ -2288,6 +2421,7 @@ jobs:
             "openfx-io is licensed under the GPL 2.0 or later. This bundle also carries libraries under licences" \
             "compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO: Apache 2.0; libheif: LGPL 3.0;" \
             "a LibRaw with the AMaZE demosaic pack: GPL 3.0), so it is distributed under the GPL 3.0 as a whole." \
+            "SOURCES.txt says where the source code of everything in the bundle is." \
             > TestingBundle/README.txt
           # The paths that osxDeploy.sh copied the bundled libraries from: as its external_libs, the /opt/local
           # install names that the build-tree IO.ofx references, then theirs, until no new one. The SDK holds two
@@ -2321,6 +2455,15 @@ jobs:
           codesign -f -s - TestingBundle/IO.ofx.bundle
           codesign --verify --strict TestingBundle/IO.ofx.bundle
           build/io_verify_plugin_loads TestingBundle/IO.ofx.bundle/Contents/MacOS/IO.ofx
+          # No LGPL library linked statically (Natron's check-static-lgpl.sh, as Natron's installers run it; the bundle
+          # is not stripped, so it sees every symbol table): the shared libraries' source is then all they need
+          bash natron-ci/tools/license/check-static-lgpl.sh TestingBundle/IO.ofx.bundle/Contents
+          # SOURCES.txt and sources/ (see "Corresponding source" above), next to the bundle: the MacPorts ports that own
+          # the bundled libraries, with their Portfiles (STRICT: a library that no port owns fails), and pocketfft
+          # (-f build/upstream-sources.txt)
+          SOURCE_ARCHIVE_STRICT=1 bash natron-ci/tools/license/source-archive.sh collect -p macos -a "$(uname -m)" \
+            -n natron-ci -c "$NATRON_CI_COMMIT" -i "openfx-io-$GITHUB_SHA" -f build/upstream-sources.txt \
+            -o TestingBundle/sources -s TestingBundle/SOURCES.txt TestingBundle/IO.ofx.bundle/Contents
           } 2>&1 | tee bundle-tests.txt
       - name: Upload the hostDemo test outputs
         if: failure()
@@ -2346,6 +2489,7 @@ jobs:
           # the layout of the Linux and Windows packages (IO.ofx.bundle and README.txt); -y: the bundle's symbolic
           # links stay links
           (cd TestingBundle && zip -qry "../$base.zip" .)
+          cp TestingBundle/SOURCES.txt "$base.SOURCES.txt"
           # its test results: the output of its checks
           { echo "openfx-io ${GITHUB_REF_NAME} (${GITHUB_SHA}), macos_arm64 testing bundle: the output of its checks. The other jobs' results:"
             echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; echo; cat bundle-tests.txt; } > "$base-tests.txt"
@@ -2413,44 +2557,233 @@ jobs:
   weekly-key:
     name: Weekly build key
     needs: weekly-inputs
-    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@21e42613afa0c841322efcfbaa22ef45496d4bf9
+    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@d35bb90254d511b40b3966c96026266c6d76419e
     with:
-      script_ref: 21e42613afa0c841322efcfbaa22ef45496d4bf9
+      script_ref: d35bb90254d511b40b3966c96026266c6d76419e
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-inputs.outputs.inputs }}
 
-  # The publication, on master only, of the run's pkg-* artifacts (each uploaded by the last steps of its job, so
-  # only once that bundle's checks have passed: linux-ubuntu24, rocky9-clean after linux-natron, windows-natron, and
-  # the arm64 leg of macos-natron), once the run's tests have passed (linux, linux-sanitizers and windows; not
-  # macOS, which is informative, nor linux-tsan, which nothing waits for). A bundle whose job failed has no
-  # artifact: its assets stay as they are. The publication waits for both legs of macos-natron, x86_64 included,
-  # whose bundle isn't published (a job can't wait for one leg of a matrix): when macOS runners are short, all the
-  # bundles are published late, and a macOS job that never gets a runner fails, after which the other bundles are
-  # published without it. Then the retention (the defaults: dated assets older than 30 days deleted, the 2 newest of
-  # each platform kept; never a stable name). The only job that writes. A test job that got no runner (e.g. windows)
-  # holds back all the bundles: re-run it with "gh run rerun --failed", which re-runs this job too. Once a newer
-  # master run has published, don't re-run an older one: it would put its bundles back under the stable names;
-  # dispatch a new run instead.
+  # The corresponding source of the bundles (see "Corresponding source" above), before their publication: the sources/
+  # of each pkg-* zip (rocky9, ubuntu_24, windows_ucrt64, macos_arm64). On master, source-archive.sh publish uploads
+  # the folder openfx-io-<commit> (openfx-io's own source and the manifests that their SOURCES.txt points to), the
+  # files that the release lacks, to this repository's natron-sources (a pre-release, created if missing; it never
+  # replaces an asset, nor uploads to another repository), then checks it (publish's check -G): the folder's files on
+  # natron-sources, and every upstream file of the manifests on Natron's mirrors (NatronGitHub/Natron's
+  # natron-sources-upstream-<N> releases, or else SourceForge), where SOURCES.txt points for them; it uploads no upstream
+  # file, and doesn't check the git sources and the Debian source packages, which are at their URLs. It runs once per
+  # platform (pkg-* artifact): a failed upload, a file missing on Natron's mirrors, or a manifest line that collect
+  # could not map holds back that platform's bundle only. Its output "artifacts" (the pkg-* artifacts whose source is
+  # published) is what weekly-publish publishes; a held-back platform keeps last week's bundle (no stable name
+  # replaced, no dated asset added) and has no <build>.SOURCES.txt published, and sources-held makes the run red. (The
+  # files that publish uploaded to natron-sources before its check failed stay in the commit's folder, with the other
+  # platforms'.) On another branch (a manual run), it only stages the folder (stage -G, gh, read-only), as a check,
+  # which doesn't look for the upstream files. weekly-publish waits for it: a bundle is never published before its
+  # source. The clean-up is sources-prune's.
+  sources:
+    name: Corresponding source of the weekly packages
+    needs: [weekly-inputs, weekly-key, linux-ubuntu24, rocky9-clean, windows-natron, macos-natron]
+    if: ${{ !cancelled() && needs.weekly-inputs.result == 'success' && needs.weekly-key.result == 'success' }}
+    runs-on: ubuntu-latest
+    # The lock of Natron's weekly_release.yml (d35bb902, .github/workflows/weekly_release.yml:131-133, which asks the
+    # caller's own publish -R and prune -G jobs to take it): no other run's publish -R, upload or prune runs while this
+    # job does. The lock is per job, released before weekly-publish takes it: what keeps this run's folder until its
+    # bundles are published is that prune -G deletes only folders older than 30 days whose commit is no longer
+    # published. Only where weekly-publish runs (master, schedule or dispatch): a branch run only stages, and as a
+    # pending job in that group it would replace (cancel) a master run's pending job; elsewhere a group of this run
+    # alone.
+    concurrency:
+      group: >-
+        ${{ github.ref == 'refs/heads/master' &&
+        (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+        format('weekly-release-{0}', github.repository) || format('sources-{0}', github.run_id) }}
+      cancel-in-progress: false
+    # (the folder's files: about ten uploads, which publish paces 8 s apart; a request that GitHub refuses is retried
+    # after 1, 5, 15 and 60 minutes, so 90 minutes cover one request's full ladder)
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    outputs:
+      artifacts: ${{ steps.publish.outputs.artifacts }}
+      held: ${{ steps.publish.outputs.held }}
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Checkout Natron's source-archive.sh
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_CI_COMMIT }}
+          path: natron-ci
+          persist-credentials: false
+          sparse-checkout: tools/license/source-archive.sh
+          sparse-checkout-cone-mode: false
+      - name: Download the weekly packages
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: pkg-*
+          path: pkg
+      - name: Upload their sources to natron-sources
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # one platform at a time (each pkg-* artifact: one bundle, its sources/ folder, collect's manifest, as
+          # publish reads it), so that a failure (a source file missing on Natron's mirrors, a failed upload) holds
+          # back only that platform's bundle: weekly-publish downloads only the artifacts listed in the output
+          # "artifacts" (a download-artifact pattern), and the held-back ones are in "held", which sources-held fails on
+          sa=$GITHUB_WORKSPACE/natron-ci/tools/license/source-archive.sh
+          git=https://github.com/$GITHUB_REPOSITORY.git
+          ok=() held=()
+          shopt -s nullglob
+          # (download-artifact extracts a single artifact into pkg/ itself, not pkg/<artifact>/: put its files back
+          # under pkg/pkg-<platform>/, the platform from the zip's name, openfx-io-master-<platform>-<date>-<sha>.zip)
+          for z in pkg/*.zip; do
+            b=$(basename "$z" .zip)
+            [[ $b =~ ^openfx-io-master-([A-Za-z0-9_]+)-[0-9]{8}-[0-9a-f]{7,}$ ]] ||
+              { echo "::error::$z: not openfx-io-master-<platform>-<date>-<sha>.zip"; exit 1; }
+            mkdir -p "pkg/pkg-${BASH_REMATCH[1]}"
+            mv pkg/"$b"* "pkg/pkg-${BASH_REMATCH[1]}/"
+          done
+          for a in pkg/*/; do
+            a=$(basename "$a")
+            zips=(pkg/"$a"/*.zip)
+            d=$RUNNER_TEMP/bundles/$a
+            mkdir -p "$d"
+            # (one zip per artifact; publish -R uploads openfx-io's own source once, for the first platform)
+            if [ ${#zips[@]} != 1 ] || ! unzip -q "${zips[0]}" 'sources/*' -d "$d"; then
+              echo "::error::$a: not one zip with a sources/ folder; its bundle is held back"
+              held+=("$a"); continue
+            fi
+            echo "::group::$a"
+            if [ "$GITHUB_REF" = refs/heads/master ]; then
+              st=0; bash "$sa" publish -R "$GITHUB_REPOSITORY" -n "$git" "$d/sources" || st=$?
+            else
+              st=0; bash "$sa" stage -G -R "$GITHUB_REPOSITORY" -n "$git" -o "$RUNNER_TEMP/stage-$a" "$d/sources" ||
+                st=$?
+            fi
+            echo "::endgroup::"
+            if [ "$st" = 0 ]; then ok+=("$a")
+            else echo "::error::$a: source-archive.sh failed (above); its bundle is held back"; held+=("$a")
+            fi
+          done
+          [ ${#ok[@]} -gt 0 ] || [ ${#held[@]} -gt 0 ] ||
+            { echo "::error::no bundle to publish the sources of"; exit 1; }
+          # (minimatch expands {a,b}, not a single {a})
+          case ${#ok[@]} in
+            0) pattern='' ;;
+            1) pattern=${ok[0]} ;;
+            *) pattern="{$(IFS=,; echo "${ok[*]}")}" ;;
+          esac
+          echo "artifacts=$pattern" >> "$GITHUB_OUTPUT"
+          echo "held=${held[*]}" >> "$GITHUB_OUTPUT"
+          echo "published: ${ok[*]:-none}; held back: ${held[*]:-none}"
+
+  # The publication, on master only, of the run's pkg-* artifacts (each uploaded by the last steps of its job, so only
+  # once that bundle's checks have passed: linux-ubuntu24, rocky9-clean after linux-natron, windows-natron, and the
+  # arm64 leg of macos-natron), once the run's tests have passed (linux, linux-sanitizers and windows; not macOS, which
+  # is informative, nor linux-tsan, which nothing waits for). A bundle whose job failed has no artifact: its assets stay
+  # as they are. The publication waits for both legs of macos-natron, x86_64 included, whose bundle isn't published (a
+  # job can't wait for one leg of a matrix): when macOS runners are short, all the bundles are published late, and a
+  # macOS job that never gets a runner fails, after which the other bundles are published without it. Then the retention
+  # (the defaults: dated assets older than 30 days deleted, the 2 newest of each platform kept; never a stable name). It
+  # waits for the sources job, which uploads their corresponding source first (the two jobs that write), and publishes
+  # only the artifacts whose source it published. A test job that got no runner (e.g. windows) holds back all the
+  # bundles: re-run it with "gh run rerun --failed", which re-runs this job too. Once a newer master run has published,
+  # don't re-run an older one: it would put its bundles back under the stable names; dispatch a new run instead.
   weekly-publish:
     name: Publish the weekly packages
-    needs: [weekly-inputs, weekly-key, linux, linux-sanitizers, windows, linux-ubuntu24, rocky9-clean, windows-natron,
-      macos-natron]
+    needs: [weekly-inputs, weekly-key, sources, linux, linux-sanitizers, windows, linux-ubuntu24, rocky9-clean,
+      windows-natron, macos-natron]
     if: >-
       !cancelled() && github.ref == 'refs/heads/master' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       needs.weekly-inputs.result == 'success' && needs.weekly-key.result == 'success' &&
+      needs.sources.result == 'success' && needs.sources.outputs.artifacts != '' &&
       needs.linux.result == 'success' && needs.linux-sanitizers.result == 'success' && needs.windows.result == 'success' &&
       (needs.linux-ubuntu24.result == 'success' || needs.rocky9-clean.result == 'success' ||
        needs.windows-natron.result == 'success' || needs.macos-natron.result == 'success')
     permissions:
       contents: write
-    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@21e42613afa0c841322efcfbaa22ef45496d4bf9
+    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@d35bb90254d511b40b3966c96026266c6d76419e
     with:
-      script_ref: 21e42613afa0c841322efcfbaa22ef45496d4bf9
+      script_ref: d35bb90254d511b40b3966c96026266c6d76419e
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-key.outputs.inputs }}
-      # the packages only (not weekly-*, which would match weekly_key.yml's weekly-key artifact)
-      artifacts: pkg-*
+      # the packages whose sources the sources job published (pkg-* artifacts only, never weekly_key.yml's
+      # weekly-key artifact): a platform that it held back keeps last week's assets
+      artifacts: ${{ needs.sources.outputs.artifacts }}
       stable: ${{ needs.weekly-inputs.outputs.stable }}
+
+  # A bundle that the sources job held back (its source not published: a source file missing on Natron's mirrors, a
+  # failed upload) is not published this week, while the others are; this job makes the run red, so that the file is
+  # uploaded (or the failure fixed). The sources job itself is green, so "gh run rerun --failed" re-runs only this job
+  # and recovers nothing: once the file is uploaded, re-run the sources job, "gh run rerun <run> --job <its job id>",
+  # which also re-runs weekly-publish and the jobs after it (only while no newer master run has published: it would
+  # put the older bundles back under the stable names), or dispatch a new run, or wait for the next weekly.
+  sources-held:
+    name: Bundles held back for their source
+    needs: sources
+    if: ${{ !cancelled() && needs.sources.outputs.held != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          HELD: ${{ needs.sources.outputs.held }}
+        run: |
+          echo "::error::bundles held back, not published (see the sources job's log): $HELD"
+          exit 1
+
+  # The clean-up of natron-sources, once weekly-publish has published the bundles (master only, as weekly-publish; the
+  # bundles it just published count): prune -G deletes the natron-sources folders, older than 30 days as the dated
+  # natron_testing assets, of the commits that no published bundle has (published: the commits of every
+  # <build>.SOURCES.txt and dated asset of this repository's releases, and this run's). Its failures are red: a
+  # failed or empty published list fails the job without pruning (it must not delete the folders of bundles still
+  # published), and so does a failed prune. Neither holds the bundles back, which are already published.
+  # `published` warns about release assets that have no SOURCES.txt (bundles made before their source was collected);
+  # those warnings are expected.
+  sources-prune:
+    name: Prune the corresponding source of unpublished bundles
+    needs: [sources, weekly-publish]
+    if: ${{ !cancelled() && needs.weekly-publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # (weekly_release.yml's lock, as the sources job's; this job runs only after weekly-publish, on master)
+    concurrency:
+      group: weekly-release-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Checkout Natron's source-archive.sh
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: NatronGitHub/Natron
+          ref: ${{ env.NATRON_CI_COMMIT }}
+          path: natron-ci
+          persist-credentials: false
+          sparse-checkout: tools/license/source-archive.sh
+          sparse-checkout-cone-mode: false
+      - name: Prune natron-sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sa=$GITHUB_WORKSPACE/natron-ci/tools/license/source-archive.sh
+          # (each status checked, so that the error names the command that failed; a failed or empty list prunes
+          # nothing: it would make every folder unpublished)
+          if ! published=$(bash "$sa" published -R "$GITHUB_REPOSITORY"); then
+            echo "::error::source-archive.sh published failed: nothing pruned"; exit 1
+          fi
+          if [ -z "$published" ]; then
+            echo "::error::source-archive.sh published listed no commit: nothing pruned"; exit 1
+          fi
+          # shellcheck disable=SC2086 # one commit per line
+          bash "$sa" prune -G -R "$GITHUB_REPOSITORY" -d 30 $published "$GITHUB_SHA" ||
+            { echo "::error::source-archive.sh prune -G failed"; exit 1; }
