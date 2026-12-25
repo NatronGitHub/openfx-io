@@ -25,7 +25,6 @@
 #include <array>
 #include <cfloat> // DBL_MAX
 #include <cmath>
-#include <cstdio> // std::snprintf
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -81,8 +80,9 @@ typedef SeVec3d Vec3d;
 
 #include "IOUtility.h" // validRenderScale()
 #include "SeExprNoiseRange.h" // seexprFBMOctavesInRange()
+#include "ofxsAnalysisScope.h" // InAnalysisScope, ProgressScope (Analyze Sample)
 #include "ofxsCoords.h"
-#include "ofxsGrainAnalyze.h" // GrainFit::analyzeSample() (Analyze Sample)
+#include "ofxsGrainAnalyze.h" // GrainFit::analyzeSample(), describeFit() & co. (Analyze Sample)
 #include "ofxsGrainFit.h" // GrainFit::Model, GrainFit::planeStats()
 #include "ofxsMaskMix.h"
 #include "ofxsMatrix2D.h"
@@ -162,7 +162,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //              which set the sizes, intensities, Black and Correlation from a sample of grain (SupportExt's grain fit).
 //              They don't change the render's output: old projects render the same. Also before any release: version
 //              2 supports multiple clip depths and pixel aspect ratios, so that the Output keeps the Source's format
-//              whatever the Sample inputs are (getClipPreferences()).
+//              whatever the Sample inputs are (getClipPreferences()). Also before any release: version 2's
+//              intensities accept negative values (the render is linear in them), which Analyze Sample may fit.
 // versions 1.0 and 2.0, since Natron 2.5.0 (#781, #779): no grain where a noise coordinate of either octave would
 //              overflow SeExpr's integer lattice index (SeExprNoiseRange.h), i.e. a coordinate p, of the plane of a
 //              seed or a frame near 1.07e9, below -(2^30 + 616.5) or from 2^30 - 618 on; 2.5.0 called the noise
@@ -321,18 +322,22 @@ static const PresetStruct gPresets[NUMPRESETS] = {
 #define kParamGroupIntensity "grainIntensity"
 #define kParamGroupIntensityLabel "Intensity"
 #define kParamGroupIntensityHint "Amount of grain to add to a white pixel."
+#define kParamGroupIntensityHint2 "The grain's amplitude per unit of the pixel's value, per channel: a pixel of value v gets noise times (v Intensity + Black). A negative Intensity gives a grain that gets weaker with the brightness."
 
 #define kParamIntensityRed "grainIntensityRed"
 #define kParamIntensityRedLabel "Red"
 #define kParamIntensityRedHint "Amount of red grain to add to a white pixel."
+#define kParamIntensityRedHint2 "The red grain's amplitude per unit of the pixel's value: a pixel of value v gets noise times (v Intensity + Black). Negative for a grain that gets weaker with the brightness."
 
 #define kParamIntensityGreen "grainIntensityGreen"
 #define kParamIntensityGreenLabel "Green"
 #define kParamIntensityGreenHint "Amount of green grain to add to a white pixel."
+#define kParamIntensityGreenHint2 "The green grain's amplitude per unit of the pixel's value: a pixel of value v gets noise times (v Intensity + Black). Negative for a grain that gets weaker with the brightness."
 
 #define kParamIntensityBlue "grainIntensityBlue"
 #define kParamIntensityBlueLabel "Blue"
 #define kParamIntensityBlueHint "Amount of blue grain to add to a white pixel."
+#define kParamIntensityBlueHint2 "The blue grain's amplitude per unit of the pixel's value: a pixel of value v gets noise times (v Intensity + Black). Negative for a grain that gets weaker with the brightness."
 
 #define kParamColorCorr "colorCorr"
 #define kParamColorCorrLabel "Correlation"
@@ -370,15 +375,14 @@ static const PresetStruct gPresets[NUMPRESETS] = {
 
 #define kParamSampleBtmLeftHint "The bottom left corner of the sample rectangle, in the Sample's coordinates. Its overlay is shown when the Sample input is connected."
 #define kParamSampleSizeHint "The width and height of the sample rectangle: at least 16 pixels each, the larger the better (256 x 256 or more). It should hold no detail, no edge and no clipped pixel; several flat areas of different brightness let the fit tell Intensity from Black."
-#define kParamSampleSizeDefault 256.
 
 #define kParamSampleFrameRange "sampleFrameRange"
 #define kParamSampleFrameRangeLabel "Frame Range"
-#define kParamSampleFrameRangeHint "The first and last frames analyzed (both included, within the Sample's frame range). When the Sample input is connected while this is 1-1 (its default), it is set to the Sample's frame range. A host that can't fetch other frames than the current one gives only the current frame."
+#define kParamSampleFrameRangeHint "The first and last frames analyzed (both included, within the Sample's frame range). When the Sample input is connected while this is 1-1 (its default), it is set to frames of the Sample that include the current one (or the nearest frame of the Sample), at most as many as Analyze Sample can measure with the sample rectangle (256 frames of 256 x 256 pixels). A host that can't fetch other frames than the current one gives only the current frame."
 
 #define kParamAnalyzeSample "analyzeSample"
 #define kParamAnalyzeSampleLabel "Analyze Sample"
-#define kParamAnalyzeSampleHint "Measure the grain of the Sample in the sample rectangle over the frame range, and set the sizes (width and height), the intensities, Black and Correlation to the values that give the same grain with the current irregularities; Size > All is set to 1 and Presets to Other. Run it at full resolution (render scale 1) for the best fit. A message tells what was measured and what the sample could not tell (grain finer than the sample can resolve; Black with a single brightness level; a black sample, without signal; a grain that doesn't get stronger with the brightness, whose Intensity is then 0; a channel without grain, which keeps its Size). A grain that comes out coarser than any real grain (image detail in the rectangle, or a Sample Clean that doesn't match the Sample) sets nothing."
+#define kParamAnalyzeSampleHint "Measure the grain of the Sample in the sample rectangle over the frame range, and set the sizes (width and height), the intensities, Black and Correlation to the values that give the same grain with the current irregularities; Size > All is set to 1 and Presets to Other. Run it at full resolution (render scale 1) for the best fit. A message tells what was measured and what the sample could not tell (grain finer than the sample can resolve; Black with a single brightness level; a black sample, without signal; a grain whose amplitude (Intensity times the level, plus Black) would be negative at the darkest or the brightest level of the sample: Intensity and Black are then set to the closest fit that keeps it at 0 or above there; a channel without grain, which keeps its Size). Intensity may come out negative: for a grain that gets weaker with the brightness, or for a sample whose only level is below 0. A grain that comes out coarser than any real grain (image detail in the rectangle, or a Sample Clean that doesn't match the Sample) sets nothing."
 
 static bool gHostIsNatron = false;
 
@@ -718,16 +722,6 @@ segrainModel(const SeGrainModelKey& key,
     model.pixelsPerSize = 1.;
 
     return model;
-}
-
-// v with %g
-std::string
-formatG(double v)
-{
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%g", v);
-
-    return buf;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1125,32 +1119,9 @@ void
 SeGrainPlugin::changedClip(const InstanceChangedArgs& args,
                            const string& clipName)
 {
-    // the Sample connected by the user: the frame range and the rectangle, if they still have their defaults
-    if (_legacy || (clipName != kClipSample) || (args.reason != eChangeUserEdit) || !_sampleClip->isConnected()) {
-        return;
-    }
-    ParamSet::EditBlock eb(*this, "Sample connected"); // (one undo step with the connection)
-    int first, last;
-    _sampleFrameRange->getValue(first, last);
-    if ((first == 1) && (last == 1) && (_sampleFrameRange->getNumKeys() == 0)) {
-        const OfxRangeD range = _sampleClip->getFrameRange();
-        // (a range of ints: not an infinite or huge one, e.g. a generator's)
-        if ((range.min <= range.max) && (std::fabs(range.min) < 1e9) && (std::fabs(range.max) < 1e9)) {
-            _sampleFrameRange->setValue((int)std::ceil(range.min), (int)std::floor(range.max));
-        }
-    }
-    double x, y, w, h;
-    _sampleBtmLeft->getValue(x, y);
-    _sampleSize->getValue(w, h);
-    if ((x == 0.) && (y == 0.) && (w == kParamSampleSizeDefault) && (h == kParamSampleSizeDefault) && (_sampleBtmLeft->getNumKeys() == 0) &&
-        (_sampleSize->getNumKeys() == 0)) {
-        // a square of the default size (at most the RoD's) at the centre of the Sample's RoD
-        const OfxRectD rod = _sampleClip->getRegionOfDefinition(args.time);
-        if (!Coords::rectIsEmpty(rod) && !Coords::rectIsInfinite(rod)) {
-            const double side = (std::min)(kParamSampleSizeDefault, (std::min)(rod.x2 - rod.x1, rod.y2 - rod.y1));
-            _sampleBtmLeft->setValue(std::floor((rod.x1 + rod.x2 - side) / 2.), std::floor((rod.y1 + rod.y2 - side) / 2.));
-            _sampleSize->setValue(side, side);
-        }
+    // the Sample connected by the user: the rectangle and the frame range, if they still have their defaults
+    if (!_legacy && (clipName == kClipSample)) {
+        GrainFit::setSampleDefaults(*this, args, *_sampleClip, *_sampleBtmLeft, *_sampleSize, *_sampleFrameRange);
     }
 }
 
@@ -1272,20 +1243,6 @@ SeGrainPlugin::model(double time,
     return &*_model;
 }
 
-// Sets param to value, at time if it is animated
-template <class Param, class... Values>
-void
-setAnalyzedValue(Param* param,
-                 double time,
-                 Values... values)
-{
-    if (param->getNumKeys() > 0) {
-        param->setValueAtTime(time, values...);
-    } else {
-        param->setValue(values...);
-    }
-}
-
 void
 SeGrainPlugin::analyzeSample(const InstanceChangedArgs& args)
 {
@@ -1311,7 +1268,10 @@ SeGrainPlugin::analyzeSample(const InstanceChangedArgs& args)
     measureOptions.minimum = { minimum[0], minimum[1], minimum[2] }; // the pixels at the clamp are left out
     GrainFit::FitOptions fitOptions;
     fitOptions.identifyBlur = false; // SeGrain renders no blur
-    fitOptions.nonNegativeIntensity = true; // Intensity's range
+    // the render's amplitude, v Intensity + Black, may have either sign (its sign flips the grain), and so may
+    // Intensity: the line is fitted free, and bounded at 0 only where it would be negative at the darkest or the
+    // brightest level of the sample, which the sample (its magnitude) can't tell from a positive one
+    fitOptions.nonNegativeAmplitude = true;
     const double sizeAll = _sizeAll->getValueAtTime(time);
     {
         // a channel without grain keeps its Size (below), which its field has under the mix: Size times Size > All,
@@ -1354,14 +1314,10 @@ SeGrainPlugin::analyzeSample(const InstanceChangedArgs& args)
 
     GrainFit::SampleResult result;
     std::string modelError; // posted after the progress ends
-    progressStart("Analyzing the grain sample...", "segrain-analyze");
     {
-        // (progressEnd() however this scope is left)
-        struct EndProgress
-        {
-            ImageEffect& effect;
-            ~EndProgress() { effect.progressEnd(); }
-        } endProgress { *this };
+        // (the "in analysis" property and the progress bar end however this scope is left)
+        const InAnalysisScope inAnalysis(*this);
+        const ProgressScope progress(*this, "Analyzing the grain sample...");
         // the user's cancel: before each plane of the model (which can't be cancelled within a plane, about 0.5 s),
         // then after each frame fetched
         const auto proceed = [this](double fraction) { return progressUpdate(fraction) && !abort(); };
@@ -1394,27 +1350,10 @@ SeGrainPlugin::analyzeSample(const InstanceChangedArgs& args)
     }
 
     const GrainFit::Fit& fit = result.fit;
-    const char* const channels[3] = { "red", "green", "blue" };
-    // the channels of flags, as "red and blue"
-    const auto channelList = [&](const std::array<bool, 3>& flags) {
-        std::string list;
-        const int n = int(flags[0]) + int(flags[1]) + int(flags[2]);
-        int listed = 0;
-        for (int c = 0; c < 3; ++c) {
-            if (flags[c]) {
-                list += (listed == 0) ? "" : (listed == n - 1) ? " and " : ", ";
-                list += channels[c];
-                ++listed;
-            }
-        }
-
-        return list;
-    };
+    const GrainFit::DescribeOptions labels { kClipSampleCleanLabel, kParamColorCorrLabel }; // (the messages' labels)
     if (fit.aboveLimit[0] || fit.aboveLimit[1] || fit.aboveLimit[2]) {
-        // a size at the coarse end of the lookup comes from image detail or a Sample Clean that doesn't match the
-        // Sample, which corrupts the fit of the other channels too (ofxsGrainFit.h): nothing is set
-        sendMessage(Message::eMessageWarning, "", "Analyze Sample: the " + channelList(fit.aboveLimit) +
-                    " grain comes out coarser than any real grain, so nothing was set. The sample has image detail, or Sample Clean doesn't match it: draw the rectangle over a flat, grainy area of the plate, or connect its degrained version to Sample Clean.");
+        // a size at the coarse end of the lookup: nothing is set (describeCoarseFit())
+        sendMessage(Message::eMessageWarning, "", GrainFit::describeCoarseFit(fit, labels));
 
         return;
     }
@@ -1422,85 +1361,26 @@ SeGrainPlugin::analyzeSample(const InstanceChangedArgs& args)
     {
         ParamSet::EditBlock eb(*this, "Analyze Sample");
         // the fitted sizes are absolute: Size > All is 1, and Presets is Other
-        setAnalyzedValue(_presets, time, NUMPRESETS);
+        GrainFit::setAnalyzedValue(*_presets, time, NUMPRESETS);
         _sublabel->setValue("");
-        setAnalyzedValue(_sizeAll, time, 1.);
+        GrainFit::setAnalyzedValue(*_sizeAll, time, 1.);
         for (int c = 0; c < 3; ++c) {
             if (fit.noGrain[c]) {
                 if (sizeAll != 1.) {
                     double sx, sy;
                     _size2D[c]->getValueAtTime(time, sx, sy);
-                    setAnalyzedValue(_size2D[c], time, sx * sizeAll, sy * sizeAll);
+                    GrainFit::setAnalyzedValue(*_size2D[c], time, sx * sizeAll, sy * sizeAll);
                 }
             } else {
-                setAnalyzedValue(_size2D[c], time, fit.sizeX[c], fit.sizeY[c]);
+                GrainFit::setAnalyzedValue(*_size2D[c], time, fit.sizeX[c], fit.sizeY[c]);
             }
-            setAnalyzedValue(_intensity[c], time, fit.intensity[c]);
+            GrainFit::setAnalyzedValue(*_intensity[c], time, fit.intensity[c]);
         }
-        setAnalyzedValue(_intensityBlack, time, fit.black[0], fit.black[1], fit.black[2]);
-        setAnalyzedValue(_colorCorr, time, fit.mix);
+        GrainFit::setAnalyzedValue(*_intensityBlack, time, fit.black[0], fit.black[1], fit.black[2]);
+        GrainFit::setAnalyzedValue(*_colorCorr, time, fit.mix);
     }
-
-    // what was measured, and what the sample could not tell (nothing more about a channel without grain)
-    const std::size_t nFrames = result.frames.size();
-    const std::string frames = (nFrames == 1) ? "1 frame (frame " + formatG(result.frames.front()) + ")"
-                                              : std::to_string(nFrames) + " frames (frames " + formatG(result.frames.front()) + " to " +
-                                                    formatG(result.frames.back()) + ")";
-    std::string msg = "Analyze Sample measured " + std::to_string(result.pixelCount) + " pixels in " + frames + ", at " +
-                      std::to_string(result.stats.levels.size()) +
-                      (result.stats.levels.size() == 1 ? " brightness level" : " brightness levels") +
-                      ", and set the sizes, the intensities, Black and Correlation. The RMS misfit of the grain's autocorrelations is " +
-                      formatG(fit.residual) + ".";
-    // (a single level below 0 has no brightness range: the bound, not the sample, set its Intensity to 0)
-    std::array<bool, 3> belowLimit{}, intensityAtZero{}, singleLevel{}, singleNegativeLevel{}, noSignal{};
-    for (int c = 0; c < 3; ++c) {
-        double lowest = std::numeric_limits<double>::infinity(), highest = -lowest;
-        for (const GrainFit::LevelStats& l : result.stats.levels) {
-            lowest = (std::min)(lowest, l.level[c]);
-            highest = (std::max)(highest, l.level[c]);
-        }
-        // the fit's single-level rule (fitLine() in ofxsGrainFit.cpp: the pooled spread of the levels against the
-        // squared mean level), measured more strictly here, by the range of the levels: where the two disagree (levels
-        // that spread by a few 1e-6), the channel just gets the sloping sample's sentence below, which is still true
-        const bool oneLevel = (highest - lowest) <= 1e-6 * (std::max)(1., std::fabs(highest));
-        belowLimit[c] = fit.belowLimit[c] && !fit.noGrain[c];
-        intensityAtZero[c] = fit.intensityAtZero[c] && !oneLevel && !fit.noGrain[c];
-        singleNegativeLevel[c] = fit.intensityAtZero[c] && oneLevel && !fit.noGrain[c];
-        singleLevel[c] = fit.blackFixed[c] && !fit.noGrain[c];
-        noSignal[c] = fit.noSignal[c] && !fit.noGrain[c];
-    }
-    if (belowLimit[0] || belowLimit[1] || belowLimit[2]) {
-        msg += "\nThe " + channelList(belowLimit) + " grain is finer than the sample can resolve: its size is set to the finest that the sample can tell, and it may be smaller.";
-    }
-    if (intensityAtZero[0] || intensityAtZero[1] || intensityAtZero[2]) {
-        msg += "\nThe " + channelList(intensityAtZero) + " grain doesn't get stronger with the brightness in the sample: its Intensity is set to 0, and Black to its mean amplitude.";
-    }
-    if (singleLevel[0] || singleLevel[1] || singleLevel[2]) {
-        msg += "\nThe sample has a single brightness level in " + channelList(singleLevel) + ", which can't tell Intensity from Black: Black is set to 0 there. A sample with darker and brighter areas fits both.";
-    }
-    if (singleNegativeLevel[0] || singleNegativeLevel[1] || singleNegativeLevel[2]) {
-        msg += "\nThe sample has a single brightness level, below 0, in " + channelList(singleNegativeLevel) + ": its Intensity is set to 0, and Black to the grain's amplitude. A sample with darker and brighter areas fits both.";
-    }
-    if (noSignal[0] || noSignal[1] || noSignal[2]) {
-        msg += "\nThe sample is black (no signal) in " + channelList(noSignal) + ", which can't tell Intensity from Black: Intensity is set to 0 there, and Black to the grain's amplitude.";
-    }
-    if (fit.noGrain[0] || fit.noGrain[1] || fit.noGrain[2]) {
-        msg += "\nThe sample has no grain in " + channelList(fit.noGrain) + ": Intensity and Black are set to 0 there, and Size is kept.";
-    }
-    if (fit.mixFixed) {
-        msg += "\nThe sample can't tell Correlation: it is set to " + formatG(fit.mix) + ".";
-    }
-    if (!_sampleCleanClip->isConnected()) {
-        msg += "\nWithout Sample Clean, the levels are estimated by a local mean, which takes away part of the grain: the sizes and intensities are approximate (the sizes come out smaller), and edges in the rectangle are taken for grain.";
-    }
-    if ((args.renderScale.x != 1.) || (args.renderScale.y != 1.)) {
-        msg += "\nThe sample was measured at render scale " + formatG(args.renderScale.x) + " x " + formatG(args.renderScale.y) +
-               " (proxy or a reduced resolution), which filters the grain: analyze at full resolution for the best fit.";
-    }
-    if (result.onlyCurrentFrame) {
-        msg += "\nThe host can only give the current frame: only that frame was measured.";
-    }
-    sendMessage(Message::eMessageMessage, "", msg);
+    // what was measured, and what the sample could not tell
+    sendMessage(Message::eMessageMessage, "", GrainFit::describeFit(fit, result, labels));
 } // SeGrainPlugin::analyzeSample
 
 // The sample rectangle's overlay (version 2): shown, and active, when the Sample input is connected
@@ -1793,18 +1673,22 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
         GroupParamDescriptor* group = desc.defineGroupParam(kParamGroupIntensity);
         if (group) {
             group->setLabel(kParamGroupIntensityLabel);
-            group->setHint(kParamGroupIntensityHint);
+            group->setHint(legacy ? kParamGroupIntensityHint : kParamGroupIntensityHint2);
             group->setOpen(true);
         }
         const char* const names[3] = { kParamIntensityRed, kParamIntensityGreen, kParamIntensityBlue };
         const char* const labels[3] = { kParamIntensityRedLabel, kParamIntensityGreenLabel, kParamIntensityBlueLabel };
-        const char* const hints[3] = { kParamIntensityRedHint, kParamIntensityGreenHint, kParamIntensityBlueHint };
+        // (version 2: the sign, which its range accepts)
+        const char* const hints[3] = { legacy ? kParamIntensityRedHint : kParamIntensityRedHint2, legacy ? kParamIntensityGreenHint : kParamIntensityGreenHint2,
+                                       legacy ? kParamIntensityBlueHint : kParamIntensityBlueHint2 };
         for (int c = 0; c < 3; ++c) {
             DoubleParamDescriptor* param = desc.defineDoubleParam(names[c]);
             param->setLabel(labels[c]);
             param->setHint(hints[c]);
             param->setDefault(intensityDefaults[c]);
-            param->setRange(0., legacy ? 1. : DBL_MAX);
+            // version 2 renders the amplitude v Intensity + Black, linear in Intensity: a negative one is meaningful
+            // (Analyze Sample fits one where the grain gets weaker with the brightness)
+            param->setRange(legacy ? 0. : -DBL_MAX, legacy ? 1. : DBL_MAX);
             param->setDisplayRange(0., 1.);
             if (group) {
                 param->setParent(*group);
@@ -1914,7 +1798,7 @@ SeGrainPluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
             param->setHint(kParamSampleSizeHint);
             param->setDoubleType(eDoubleTypeXY);
             param->setDimensionLabels(kParamRectangleInteractSizeDim1, kParamRectangleInteractSizeDim2);
-            param->setDefault(kParamSampleSizeDefault, kParamSampleSizeDefault);
+            param->setDefault(GrainFit::kDefaultSampleSide, GrainFit::kDefaultSampleSide);
             param->setRange(0., 0., DBL_MAX, DBL_MAX);
             param->setDisplayRange(0., 0., 10000., 10000.);
             param->setIncrement(1.);

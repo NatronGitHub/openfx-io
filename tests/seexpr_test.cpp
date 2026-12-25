@@ -61,14 +61,15 @@
  *    can't analyze (an alpha below 1, or no grain, included) gives an error message and sets nothing; a grain coarser
  *    than the fit's lookup gives a warning and sets nothing; a channel without grain keeps its Size; a channel whose
  *    sample is black gets Intensity 0, and one with a single level Black 0, with their messages; a single level
- *    below 0 gets Intensity 0 and Black its amplitude, not "no grain"; without grain in green, Correlation and the
+ *    below 0 gets a negative Intensity and Black 0, not "no grain"; without grain in green, Correlation and the
  *    other channels are fitted under the green field of the Size it keeps, a negative one (out of its range) as the
  *    render's 0.001, not its absolute value; a red plate reports green and blue
  *    without grain; a cancel sets nothing, says nothing and stops the fetches; the progress is updated before each
- *    plane of the model and after each frame; the params are set in one edit block; a grain of about constant
- *    amplitude gets Intensity 0 and Black its mean amplitude; on a Sample of pixel aspect ratio 2, the widths come
- *    back in square pixels; connecting the Sample sets Frame Range to its frame range and centres the sample
- *    rectangle; a render needs no region of the Sample inputs.
+ *    plane of the model and after each frame; the params are set in one edit block; a grain that gets weaker with
+ *    the brightness gets its negative Intensity back (Intensity accepts either sign); on a Sample of pixel aspect
+ *    ratio 2, the widths come back in square pixels; connecting the Sample sets Frame Range to the Sample's frames
+ *    from the current one, at most as many as Analyze Sample measures with the rectangle (256 of 256 x 256 pixels),
+ *    and centres the sample rectangle; a render needs no region of the Sample inputs.
  *  - SeGrain's clip preferences: version 2 supports multiple clip depths and PARs, and the Output has the Source's
  *    components (general context), depth, PAR and premultiplication whatever the Sample inputs are, which keep their
  *    own depth (float for half) and PAR, the Mask getting the Output's; on a host without multiple depths and PARs
@@ -1854,13 +1855,20 @@ testSeGrainAnalyze()
 
     {
         std::printf("==== SeGrain 2: connecting the Sample sets the frame range and centres the sample rectangle ====\n");
+        // (GrainFit::setSampleDefaults(): the Sample's frames from the current one, as many as analyzeSample()
+        // accepts with the rectangle, 2^24 pixels times frames: 256 frames of 256 x 256 pixels)
         check(ok(instanceChanged(p, inst, "Sample", kOfxChangeUserEdited, kOfxTypeClip)), "instanceChanged(Sample)");
         const ParamRec& range = ctx.params["sampleFrameRange"];
-        check(range.hasOv && (range.ov.i == std::vector<int> { 1, 1000 }), "Frame Range is the Sample's, 1-1000 (%d-%d)",
+        check(range.hasOv && (range.ov.i == std::vector<int> { 1, 256 }), "Frame Range is the Sample's from frame 1, 256 frames: 1-256 (%d-%d)",
               paramInt(&ctx.params["sampleFrameRange"], 0), paramInt(&ctx.params["sampleFrameRange"], 1));
         check((value("bottomLeft", 0) == 128.) && (value("bottomLeft", 1) == 128.) && (value("size", 0) == 256.) && (value("size", 1) == 256.),
               "the rectangle is the 256 x 256 square at the centre of the Sample (%g %g, %g x %g)", value("bottomLeft", 0),
               value("bottomLeft", 1), value("size", 0), value("size", 1));
+        // connected at frame 900: from there to the end of the Sample's frame range
+        ctx.params["sampleFrameRange"].ov.i = { 1, 1 };
+        check(ok(instanceChanged(p, inst, "Sample", kOfxChangeUserEdited, kOfxTypeClip, 900.)), "instanceChanged(Sample) at frame 900");
+        check(range.ov.i == std::vector<int> { 900, 1000 }, "at frame 900, Frame Range is 900-1000 (%d-%d)", paramInt(&ctx.params["sampleFrameRange"], 0),
+              paramInt(&ctx.params["sampleFrameRange"], 1));
     }
 
     {
@@ -2039,25 +2047,26 @@ testSeGrainAnalyze()
     };
 
     {
-        std::printf("==== SeGrain 2: a grain that doesn't get stronger with the brightness gets Intensity 0 and Black its mean amplitude ====\n");
-        // the amplitude v * Intensity + Black falls a little with the level v: the unconstrained line's slope is
-        // negative, which Intensity's range (>= 0) would clamp away, leaving the intercept as Black
+        std::printf("==== SeGrain 2: a grain that gets weaker with the brightness gets a negative Intensity ====\n");
+        // the amplitude v * Intensity + Black falls a little with the level v, and stays above 0 at every level of
+        // the sample (0.15 to 0.81): Intensity, which accepts either sign in version 2, gets the free line's negative
+        // slope back, and Black its intercept, with no bound and no sentence about one (FitOptions::
+        // nonNegativeAmplitude). Before, Intensity was bounded at 0, which gave Intensity 0 and Black the mean amplitude
         const double kIntensity = -0.02, kBlack = 0.059;
-        const GrainParams flatAmplitude = [&](Effect& ctx) {
+        const GrainParams fallingAmplitude = [&](Effect& ctx) {
             rendered(ctx);
             for (int c = 0; c < 3; ++c) {
                 ctx.params[names[c][2]].ov.d = { kIntensity };
             }
             ctx.params["grainBlack"].ov.d = { kBlack, kBlack, kBlack };
         };
-        if (analyzeRender(flatAmplitude, flat, 1., "Intensity 0")) {
-            check(gMessages.find("grain doesn't get stronger with the brightness in the sample: its Intensity is set to 0") != std::string::npos,
-                  "the message says so: %s", gMessages.c_str());
+        if (analyzeRender(fallingAmplitude, flat, 1., "a negative Intensity")) {
+            for (const char* text : { "doesn't get stronger", "would be negative", "can't tell Intensity from Black" }) {
+                check(gMessages.find(text) == std::string::npos, "not \"%s\": %s", text, gMessages.c_str());
+            }
             for (int c = 0; c < 3; ++c) {
-                // the mean amplitude: Black plus Intensity times the mean level (0.45 + 0.02 c), about 0.05
-                const double mean = kBlack + kIntensity * (0.45 + 0.02 * c);
-                check(value(names[c][2], 0) == 0., "%s = %g (0)", names[c][2], value(names[c][2], 0));
-                check(std::fabs(value("grainBlack", c) - mean) <= 0.002, "grainBlack[%d] = %.5g (the mean amplitude %.5g)", c, value("grainBlack", c), mean);
+                check(std::fabs(value(names[c][2], 0) - kIntensity) <= 0.002, "%s = %.4g (%g)", names[c][2], value(names[c][2], 0), kIntensity);
+                check(std::fabs(value("grainBlack", c) - kBlack) <= 0.002, "grainBlack[%d] = %.5g (%g)", c, value("grainBlack", c), kBlack);
             }
         }
     }
@@ -2211,14 +2220,15 @@ testSeGrainAnalyze()
     }
 
     {
-        std::printf("==== SeGrain 2: a single brightness level below 0 gets Intensity 0 and Black its amplitude ====\n");
+        std::printf("==== SeGrain 2: a single brightness level below 0 gets a negative Intensity and Black 0 ====\n");
         // red at -0.5 in every band (a float plate), rendered with Intensity 0 and Black 0.23: its grain's
         // amplitude, -0.5 Intensity + Black, is 0.23. (The fixture's Intensity 0.5 and Black 0.02 give -0.23: a red
         // grain of the opposite sign, anti-correlated with green and blue under Correlation. SeGrain renders it, with
         // Intensity 0 and Black -0.23, but the fit measures the amplitude's magnitude and can't tell its sign: it
-        // returns it positive.) A single level fixes Black at 0, but only a negative Intensity would fit it there;
-        // under Intensity's bound, the fit gives Intensity 0 and fits Black instead: the amplitude. Intensity and
-        // Black aren't both 0 (the grain is there), its Size is fitted, and the message says that the level is single
+        // returns it positive.) A single level fixes Black at 0, and Intensity, which accepts either sign, takes the
+        // whole amplitude: -0.46, whose amplitude at the level, 0.23, is at 0 or above (no bound). Before, Intensity
+        // was bounded at 0, which gave Intensity 0 and Black the amplitude, and its own sentence. Intensity and Black
+        // aren't both 0 (the grain is there), its Size is fitted, and the message says that the level is single
         const GrainSource negativeRed = [&](int x, int y, int c) { return (c == 0) ? -0.5f : flat(x, y, c); };
         const double amplitude = 0.23;
         const GrainParams flatRed = [&](Effect& ctx) {
@@ -2229,14 +2239,15 @@ testSeGrainAnalyze()
         setD("grainSizeAll", { 1. });
         setD(names[0][0], { 7., 7. });
         if (analyzeRender(flatRed, negativeRed, 1., "a single red level below 0")) {
-            check(gMessages.find("\nThe sample has a single brightness level, below 0, in red: its Intensity is set to 0, and Black "
-                                 "to the grain's amplitude. A sample with darker and brighter areas fits both.") != std::string::npos,
+            check(gMessages.find("\nThe sample has a single brightness level in red, which can't tell Intensity from Black: Black is set to 0 there. "
+                                 "A sample with darker and brighter areas fits both.") != std::string::npos,
                   "the message says so: %s", gMessages.c_str());
-            for (const char* text : { "no grain in", "renders no grain", "doesn't get stronger", "can't tell Intensity from Black" }) {
+            for (const char* text : { "no grain in", "renders no grain", "doesn't get stronger", "below 0, in", "would be negative" }) {
                 check(gMessages.find(text) == std::string::npos, "not \"%s\": %s", text, gMessages.c_str());
             }
-            check(value(names[0][2], 0) == 0., "%s = %g (0)", names[0][2], value(names[0][2], 0));
-            check(std::fabs(value("grainBlack", 0) - amplitude) <= 0.005, "grainBlack[0] = %.4g (the amplitude %g)", value("grainBlack", 0), amplitude);
+            check(std::fabs(value(names[0][2], 0) + amplitude / 0.5) <= 0.01, "%s = %.4g (the amplitude over the level, %g)", names[0][2],
+                  value(names[0][2], 0), -amplitude / 0.5);
+            check(value("grainBlack", 0) == 0., "grainBlack[0] = %g (0)", value("grainBlack", 0));
             for (int d = 0; d < 2; ++d) {
                 const double v = value(names[0][0], d);
                 check(std::fabs(v / sizes[0][d] - 1.) <= 0.025, "%s[%d] = %.4g, fitted (rendered %g, kept 7)", names[0][0], d, v, sizes[0][d]);
