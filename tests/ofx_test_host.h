@@ -287,14 +287,28 @@ bool defaulted(OfxPropertySetHandle h, const char* n) { return gDefaultUnsetProp
 // default is not 0 (ofxParam.h: "Default - 1", e.g. kOfxParamPropEnabled, without which a plug-in sees every param
 // disabled, #201; kOfxParamPropDigits, "Default - 2"), else 0. (The double ones, e.g. kOfxParamPropIncrement, still
 // read 0.)
+// kOfxParamPropAnimates ("Default - 1", ofxParam.h) is 0 for the types that don't animate by default: OFX 1.5.1
+// ofxParameter.rst, "Animation": "The following cannot animate..." (Group, Page, PushButton), and "The following may
+// animate, depending on the host. Properties exist on the host to check this. If the host does support animation on
+// them, then they do **not** animate by default." (Custom, String, Boolean, Choice, StrChoice; HostSupport,
+// ofxhParam.cpp, also gives those 0, and gives Group, Page and PushButton params no kOfxParamPropAnimates).
 int defaultInt(OfxPropertySetHandle h, const char* n)
 {
     static const std::set<std::string> one = {
         kOfxParamPropEnabled, kOfxParamPropEvaluateOnChange, kOfxParamPropAnimates, kOfxParamPropCanUndo,
         kOfxParamPropPersistant, kOfxParamPropGroupOpen, kOfxParamPropStringFilePathExists
     };
-    if (reinterpret_cast<const PropSet*>(h)->kind != PropSet::eParam) return 0;
+    static const std::set<std::string> notAnimatedByDefault = {
+        kOfxParamTypeGroup, kOfxParamTypePage, kOfxParamTypePushButton, kOfxParamTypeCustom, kOfxParamTypeString,
+        kOfxParamTypeBoolean, kOfxParamTypeChoice, kOfxParamTypeStrChoice
+    };
+    const PropSet* ps = reinterpret_cast<const PropSet*>(h);
+    if (ps->kind != PropSet::eParam) return 0;
     if (!std::strcmp(n, kOfxParamPropDigits)) return 2;
+    if (!std::strcmp(n, kOfxParamPropAnimates)) {
+        auto it = ps->props.find(kOfxParamPropType);
+        return (it != ps->props.end() && !it->second.s.empty() && notAnimatedByDefault.count(it->second.s[0])) ? 0 : 1;
+    }
     return one.count(n) ? 1 : 0;
 }
 OfxStatus unknownProp(const char* n) { return (gOfx14Only && !isOfx14Name(n)) ? kOfxStatErrUnknown : kOfxStatOK; }
