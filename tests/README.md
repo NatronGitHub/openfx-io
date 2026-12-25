@@ -1894,10 +1894,13 @@ overlays (and, on macOS and Linux, twice with an OpenGL context), and twice more
   ([NatronGitHub/openfx-supportext#325](https://github.com/NatronGitHub/openfx-supportext/issues/325); before,
   `PointsInteract::drawPoints()`, OIIOText's overlay, crashed in `glGetDoublev()`).
   The host's unset int param properties have the spec's defaults (`gDefaultUnsetProps`): an unset
-  `kOfxParamPropEnabled` is 1, as are `kOfxParamPropEvaluateOnChange`, `kOfxParamPropAnimates`,
-  `kOfxParamPropCanUndo`, `kOfxParamPropPersistant`, `kOfxParamPropGroupOpen` and
-  `kOfxParamPropStringFilePathExists` ("Default - 1", `ofxParam.h`), and `kOfxParamPropDigits` is 2; with 0, OIIOText's
-  overlay saw its Position param disabled, and drew nothing (the double properties still read 0);
+  `kOfxParamPropEnabled` is 1, as are `kOfxParamPropEvaluateOnChange`, `kOfxParamPropCanUndo`,
+  `kOfxParamPropPersistant`, `kOfxParamPropGroupOpen` and `kOfxParamPropStringFilePathExists` ("Default - 1",
+  `ofxParam.h`), and `kOfxParamPropDigits` is 2; with 0, OIIOText's overlay saw its Position param disabled, and drew
+  nothing (the double properties still read 0). An unset `kOfxParamPropAnimates` is 1 for the types that animate by
+  default, and 0 for Group, Page and PushButton params, which cannot animate, and for Custom, String, Boolean, Choice
+  and StrChoice params, which "do **not** animate by default" in a host that supports their animation (OFX 1.5.1
+  `ofxParameter.rst`, "Animation"); the test checks these defaults before it loads the plug-ins;
 * render scales 0.75 (not a power of two) and 0.5 (`OFX14_SCALE`: the render scale of the plug-ins that support
   multiple resolutions, except the writers, which render at scale 1 here, so that the readers read full-size files;
   `test-writer-render-scale` tests the writers at other scales): the readers

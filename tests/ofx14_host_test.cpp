@@ -49,6 +49,7 @@
  * input's, also with the input format (formatType 0, without Natron's kOfxImageClipPropFormat).
  * Every context of every plug-in is also instantiated, with an InstanceChanged on each of its params.
  * Every plug-in of the binary must have a test below: a new plug-in without one fails.
+ * Before the plug-ins, the host checks its own default kOfxParamPropAnimates of each param type (checkHostParamDefaults()).
  * Environment variables select other hosts (see tests/README.md): OFX14_LEVEL=11 (OFX 1.1: no property of OFX 1.2 to
  * 1.4, no Message suite V2, no RGB), OFX14_GL=1 (the optional OpenGL render suite), OFX14_SEQSTATUS=0 (the sequential
  * render status), OFX14_SETVALUE_CHANGED=1 or 2 (instanceChanged from inside the plug-ins' setValue, 2: also during
@@ -1738,6 +1739,30 @@ testPlugin(OfxPlugin* p,
     std::printf("  %s\n", gFailures == failuresBefore ? "PASS" : "FAIL");
 }
 
+// The host's defaults (gDefaultUnsetProps) of a param that the plug-in doesn't set: kOfxParamPropAnimates is 1 for the
+// types that animate by default, and 0 for the others (OFX 1.5.1 ofxParameter.rst, "Animation"; ofx_test_host.h,
+// defaultInt()).
+void
+checkHostParamDefaults()
+{
+    std::printf("== host: the default kOfxParamPropAnimates of each param type ==\n");
+    const struct { const char* type; int animates; } cases[] = {
+        { kOfxParamTypeInteger, 1 }, { kOfxParamTypeDouble, 1 }, { kOfxParamTypeDouble2D, 1 }, { kOfxParamTypeRGBA, 1 },
+        { kOfxParamTypeString, 0 }, { kOfxParamTypeCustom, 0 }, { kOfxParamTypeBoolean, 0 }, { kOfxParamTypeChoice, 0 },
+        { kOfxParamTypeStrChoice, 0 }, { kOfxParamTypeGroup, 0 }, { kOfxParamTypePage, 0 }, { kOfxParamTypePushButton, 0 },
+    };
+    Effect desc;
+    for (const auto& c : cases) {
+        OfxPropertySetHandle ps = nullptr;
+        prmDefine(reinterpret_cast<OfxParamSetHandle>(&desc), c.type, (std::string("p_") + c.type).c_str(), &ps);
+        int a = -1;
+        const OfxStatus st = pGetInt(ps, kOfxParamPropAnimates, 0, &a);
+        if ((st != kOfxStatOK) || (a != c.animates)) {
+            fail("host: a %s param has kOfxParamPropAnimates %d (status %d), expected %d", c.type, a, st, c.animates);
+        }
+    }
+}
+
 // --scan: Load and Describe every plug-in of the binary, then Unload them all (see the top of this file)
 void
 scanPlugins(int n)
@@ -1830,6 +1855,7 @@ main(int argc,
     if (std::getenv("OFX14_GLCTX")) setenv("LIBGL_ALWAYS_SOFTWARE", "1", 0);
 #endif
     initHost();
+    checkHostParamDefaults();
     if (std::getenv("OFX14_GLCTX")) {
 #ifdef IO_TESTS_GL_CONTEXT
         gGLCtx = initGLContext();
