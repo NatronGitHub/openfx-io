@@ -2026,10 +2026,15 @@ int truncateMovie(const std::string& inFile, const std::string& outFile)
 
 // The pixels of the image file, all its channels, as T (e.g. float or unsigned char); empty, after a FAIL line, if it
 // can not be read. spec: the spec of the file, if it can be opened.
+// A PFM file (rows stored bottom-to-top) is read top-down, as the other formats, with every OpenImageIO version:
+// "pnm:pfmflip" 1, which the open() with a config defaults to, while the open() without one flips in OpenImageIO 3.x
+// but not in 2.5 (pnminput.cpp, v2.5.19.1 and v3.2.3.0).
 template <class T>
 std::vector<T> readPixelsOIIO(const std::string& file, OIIO::ImageSpec* spec = nullptr)
 {
-    auto in = OIIO::ImageInput::open(file);
+    OIIO::ImageSpec config;
+    config.attribute("pnm:pfmflip", 1);
+    auto in = OIIO::ImageInput::open(file, &config);
     if (!in) { std::printf("  FAIL: cannot read back %s: %s\n", file.c_str(), OIIO::geterror().c_str()); return {}; }
     const OIIO::ImageSpec& s = in->spec();
     if (spec) *spec = s;
@@ -3313,20 +3318,20 @@ public:
         }
     }
 
-    // The instance (Writer context) of the plug-in pluginId, with the params of wp (strings, ints and doubles only); 0
-    // if it was created.
+    // The instance (by default in the Writer context) of the plug-in pluginId, with the params of wp (strings, ints and
+    // doubles only); 0 if it was created.
     int create(const std::string& outFile, int W, int H, int nFrames, const WriterParams& wp,
-               const char* pluginId = "fr.inria.openfx.WriteFFmpeg")
+               const char* pluginId = "fr.inria.openfx.WriteFFmpeg", const char* context = kOfxImageEffectContextWriter)
     {
         _W = W;
         _H = H;
         OfxPlugin* p = findPlugin(pluginId);
         if (!p) { std::printf("  FAIL: %s not found\n", pluginId); return 1; }
-        if (loadAndDescribe(p, _ctx, _ctx, kOfxImageEffectContextWriter) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+        if (loadAndDescribe(p, _ctx, _ctx, context) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
         _p = p;
         if (applyParams(_ctx, outFile, wp)) return 1;
         _inst.delegate = &_ctx;
-        setInstanceProps(_inst, W, H, nFrames, kOfxImageEffectContextWriter);
+        setInstanceProps(_inst, W, H, nFrames, context);
         if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(_inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); return 1; }
         _created = true;
         setDefaultCheckboxesSecret(_ctx);
@@ -3365,6 +3370,14 @@ public:
     void setString(const char* name, const std::string& value) { setOverrideString(&_ctx, name, value); }
 
     void setFilename(const std::string& file) { setOverrideString(&_ctx, kOfxImageEffectFileParamName, file); }
+
+    // Proxy File, which the renders at the render scale Proxy Scale write (Natron#2413), and Proxy Scale
+    void setProxyFile(const std::string& file, double proxyScale)
+    {
+        setOverrideString(&_ctx, kOfxImageEffectProxyParamName, file);
+        _ctx.params["proxyScale"].hasOv = true;
+        _ctx.params["proxyScale"].ov.d = { proxyScale };
+    }
 
     // the params (and clips) of the instance
     Effect& context() { return _ctx; }
@@ -3405,6 +3418,13 @@ public:
     // kOfxPropIsInteractive in the next begin() and end() (default 0)
     void setInteractive(bool interactive) { _interactive = interactive; }
 
+    // kOfxImageEffectPropInteractiveRenderStatus in the next begin(), end() and render()s (default 0)
+    void setInteractiveRenderStatus(bool interactive) { _interactiveRenderStatus = interactive; }
+
+    // if not 0, the y of the render scale of the next begin(), end() and render(t, renderScale, win) (a non-uniform
+    // scale; default 0: the same as x)
+    void setRenderScaleY(double y) { _renderScaleY = y; }
+
     // the next end()s without kOfxImageEffectPropFrameRange and kOfxImageEffectPropFrameStep (default: with them)
     void setEndWithoutFrameRange(bool without) { _endWithoutFrameRange = without; }
 
@@ -3434,6 +3454,21 @@ public:
             double rs[2] = { renderScale, renderScale };
             pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
         }
+        pSetInt(PH(&a), kOfxImageEffectPropInteractiveRenderStatus, 0, _interactiveRenderStatus ? 1 : 0);
+        return _p->mainEntry(kOfxImageEffectActionRender, EH(_inst), PH(&a), nullptr);
+    }
+
+    // the render at time t, at the render scale renderScale, of the render window win (pixel coordinates at that
+    // scale), for the view, as a host renders at a proxy scale
+    OfxStatus render(double t, double renderScale, const OfxRectI& win, int view = 0)
+    {
+        PropSet a = makeRenderInArgs(t, _W, _H);
+        double rs[2] = { renderScale, (_renderScaleY != 0.) ? _renderScaleY : renderScale };
+        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
+        const int w[4] = { win.x1, win.y1, win.x2, win.y2 };
+        pSetIntN(PH(&a), kOfxImageEffectPropRenderWindow, 4, w);
+        pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, view);
+        pSetInt(PH(&a), kOfxImageEffectPropInteractiveRenderStatus, 0, _interactiveRenderStatus ? 1 : 0);
         return _p->mainEntry(kOfxImageEffectActionRender, EH(_inst), PH(&a), nullptr);
     }
 
@@ -3511,10 +3546,10 @@ private:
             pSetDouble(ap, kOfxImageEffectPropFrameStep, 0, step);
         }
         pSetInt(ap, kOfxPropIsInteractive, 0, _interactive ? 1 : 0);
-        double rs[2] = { renderScale, renderScale };
+        double rs[2] = { renderScale, (_renderScaleY != 0.) ? _renderScaleY : renderScale };
         pSetDoubleN(ap, kOfxImageEffectPropRenderScale, 2, rs);
         pSetInt(ap, kOfxImageEffectPropSequentialRenderStatus, 0, 1);
-        pSetInt(ap, kOfxImageEffectPropInteractiveRenderStatus, 0, 0);
+        pSetInt(ap, kOfxImageEffectPropInteractiveRenderStatus, 0, _interactiveRenderStatus ? 1 : 0);
         pSetInt(ap, kFnOfxImageEffectPropView, 0, 0);
         return _p->mainEntry(action, EH(_inst), ap, nullptr);
     }
@@ -3527,6 +3562,8 @@ private:
     int _H = 0;
     bool _created = false;
     bool _interactive = false;
+    bool _interactiveRenderStatus = false;
+    double _renderScaleY = 0.;
     bool _endWithoutFrameRange = false;
 };
 
@@ -7524,80 +7561,649 @@ int testWritePFMDiskFull(const std::string& outFile)
 #endif
 }
 
-// #438: a writer (GenericWriter, here WritePFM) at a render scale other than 1 (0.5, and 0.75, which is not a power of
-// two, #194). beginSequenceRender and render fail with an error message that says why (they used to fail with no
-// message), and write no file. isIdentity returns "not an identity" (it used to fail with no message, #194), and so
-// does endSequenceRender, which fetches no image either: it succeeds at any scale, and ends the sequence render (a
-// WriteFFmpeg movie is complete before the instance is destroyed; the end used to fail, and leave it open).
-// getRegionOfDefinition fails with no message: Natron calls it at scale 0.5 to find out whether the plug-in supports
-// render scales (Engine/OfxEffectInstance.cpp), then renders it at scale 1 only. At scale 1, the same instance writes
-// the file.
+// The source image of s at the render scale rs, as a host gives it at a proxy scale: the image of the source's RoD,
+// (0, 0, W, H) in canonical coordinates, at rs (Coords::toPixelEnclosing(): ceil(W rs) x ceil(H rs) pixels), whose
+// channel c at pixel (x, y) is sourceValueAt(x, y, c), exact in half floats, and whose alpha is 1 (the image is
+// opaque, so that a writer that unpremultiplies its input gets the same RGB). Returns the bounds of the image.
+float sourceValueAt(int x, int y, int c) { return (c == 3) ? 1.f : (float)(x + 8 * y + 32 * c) / 256.f; }
+
+OfxRectI setScaledSource(Clip& src, int W, int H, double rs)
+{
+    const OfxRectI b = { 0, 0, (int)std::ceil(W * rs), (int)std::ceil(H * rs) };
+    setupClipImage(&src, b.x2, b.y2, kOfxImageComponentRGBA, kOfxBitDepthFloat, true);
+    const double rsv[2] = { rs, rs };
+    pSetDoubleN(PH(&src.image), kOfxImageEffectPropRenderScale, 2, rsv);
+    const double rod[4] = { 0., 0., (double)W, (double)H };
+    pSetDoubleN(PH(&src.props), kOfxImageEffectPropRegionOfDefinition, 4, rod);
+    for (int y = 0; y < b.y2; ++y) {
+        float* row = reinterpret_cast<float*>(clipRow(&src, y));
+        for (int x = 0; x < b.x2; ++x) {
+            for (int c = 0; c < 4; ++c) row[x * 4 + c] = sourceValueAt(x, y, c);
+        }
+    }
+    return b;
+}
+
+OfxRectI setScaledSource(WriterSession& s, int W, int H, double rs) { return setScaledSource(s.source(), W, H, rs); }
+
+// The bytes of the file, or "(no file)"; and a file of a few bytes that a test checks are kept (Natron#2413: File, which
+// a render at a proxy scale must not change)
+std::string fileBytes(const std::string& file)
+{
+    std::ifstream f(file, std::ios::binary);
+    if (!f) return "(no file)";
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+const char* const kKeptBytes = "the full-size images, which a render at a proxy scale keeps";
+void plantKeptFile(const std::string& file) { std::ofstream(file, std::ios::binary | std::ios::trunc) << kKeptBytes; }
+
+// Natron#2413: in the Writer context, the writers render at their Proxy Scale (they refused any scale other than 1,
+// #438), for a render to disk at a proxy scale, into Proxy File, at scales 0.5 and 0.75 (not a power of two, #194); File
+// is not changed (an existing File is kept byte for byte):
+//  - WritePFM, WriteOIIO (EXR, PNG) and WritePNG: getRegionOfDefinition succeeds, with the RoD of scale 1 (canonical
+//    coordinates); isIdentity is not an identity; the begin, render and end succeed, and the file is the output RoD at
+//    that scale (ceil(8 s) x ceil(4 s) pixels), with the pixels of the source (PFM and EXR, whose values are exact;
+//    PNG is in sRGB);
+//  - WriteOIIO EXR with Clip To RoD: the display window is the format at that scale (the data window, the source's
+//    RoD, is half of it), not the full-size format;
+//  - an interactive render (kOfxImageEffectPropInteractiveRenderStatus 1) at that scale that would write a file
+//    (WritePFM, WriteOIIO EXR) fails with an error message and writes nothing, and an existing file is kept; its begin
+//    and end succeed (an image file's begin writes nothing); at scale 1, an interactive render still writes the file;
+//    with "Overwrite" unchecked, an interactive render at that scale of an existing file writes nothing, and succeeds;
+//  - WriteFFmpeg: a movie at that scale is the size of the scaled RoD; an interactive begin at that scale fails and
+//    creates no file, and while a movie renders at scale 1, its end does not end that render, nor (#507, with the
+//    interactive render status in the arguments that match an end with its begin) while a movie renders at that scale
+//    in an interactive session (kOfxPropIsInteractive 1); a frame at another render scale than the begin's fails with
+//    an error message, in both directions;
+//  - the General context keeps #438: getRegionOfDefinition fails without a message, the begin and render fail with
+//    one, and no file is written;
+//  - a non-uniform scale (0.5 x 1) fails the begin and render with an error message;
+//  - a 2-view EXR (Views All, Split Views: two parts, written by the render of view 0) at scale 0.5, scan-line and
+//    tiled: each part has its view's RoD at that scale, and both the format at that scale as display window; the
+//    interactive render at that scale of view 1, which only passes its input through, succeeds;
+//  - Proxy File and Proxy Scale: another render scale than Proxy Scale, an empty Proxy File, Proxy File equal to File,
+//    or with another extension, fail with an error message, and change neither file (WritePFM; WriteFFmpeg's begin
+//    for the first two); at scale 1, Proxy File is not used;
+//  - WriteOIIO's EXR proxy at a Proxy Scale of 0.33 holds its proxy scale (the attribute "proxyScale",
+//    kIOProxyScaleAttribute), which ReadOIIO reads back exactly (not the ratio of the sizes), and a ReadOIIO render at
+//    that scale reads the proxy; the render scales are 0.33 (1 + 1e-9), within the tolerance.
 int testWriterRenderScale(const std::string& outFile)
 {
-    const std::string file = outFile + ".i438.pfm";
     int failures = 0;
     const Expect expect { failures };
-    auto exists = [&file]() { return fileSize(file) >= 0; };
+    const int W = 8, H = 4;
+    struct ImageCase {
+        const char* pluginId;
+        const char* ext;
+        bool exactValues; // the file holds the source's values (else only its size is checked)
+    };
+    const ImageCase imageCases[] = {
+        { "fr.inria.openfx.WritePFM", "pfm", true },
+        { "fr.inria.openfx.WriteOIIO", "exr", true },
+        { "fr.inria.openfx.WriteOIIO", "png", false },
+        { "fr.inria.openfx.WritePNG", "png", false },
+    };
+    auto shortName = [](const char* pluginId) { return std::string(pluginId + std::strlen("fr.inria.openfx.")); };
     for (double scale : { 0.5, 0.75 }) {
         char at[32];
         std::snprintf(at, sizeof(at), "at scale %g", scale);
-        std::printf("==== WritePFM %s: the render fails with an error message (issues #438, #194) ====\n", at);
-        std::remove(file.c_str());
-        WriterSession s;
-        if (s.create(file, 8, 4, 1, WriterParams(), "fr.inria.openfx.WritePFM")) return failures + 1;
-        msgClear(nullptr);
-        OfxStatus st = s.regionOfDefinition(scale);
-        std::string error = persistentError();
-        expect(!ok(st) && error.empty(), std::string("getRegionOfDefinition ") + at + " fails (" + std::to_string(st) + ") without a message: \"" + error + "\"");
-        // isIdentity: a writer is never an identity, at any scale (it used to fail without a message, #194)
-        msgClear(nullptr);
-        st = s.isIdentity(scale);
-        error = persistentError();
-        expect(st == kOfxStatReplyDefault && error.empty(),
-               std::string("isIdentity ") + at + " is not an identity (" + std::to_string(st) + "), without a message: \"" + error + "\"");
-        msgClear(nullptr);
-        st = s.begin(1, scale);
-        error = persistentError();
-        expect(!ok(st) && error.find("render scale") != std::string::npos,
-              std::string("beginSequenceRender ") + at + " fails (" + std::to_string(st) + ") with a message: \"" + error + "\"");
-        msgClear(nullptr);
-        st = s.end(1, scale);
-        error = persistentError();
-        expect(ok(st) && error.empty(),
-               std::string("endSequenceRender ") + at + " succeeds (" + std::to_string(st) + "), without a message: \"" + error + "\"");
-        msgClear(nullptr);
-        st = s.render(1, scale);
-        error = persistentError();
-        expect(!ok(st) && error.find("render scale") != std::string::npos,
-              std::string("render ") + at + " fails (" + std::to_string(st) + ") with a message: \"" + error + "\"");
-        expect(!exists(), std::string("no file is written ") + at);
-        // (no msgClear: a successful render must clear the error itself, as a host shows it until then)
-        expect(s.renderAll(1) == 0 && exists(), std::string("after the failures ") + at + ", at scale 1, the file is written");
-        error = persistentError();
-        expect(error.empty(), std::string("after the failures ") + at + ", the render at scale 1 leaves no error: \"" + error + "\"");
-        std::remove(file.c_str());
+        for (const ImageCase& c : imageCases) {
+            const std::string file = outFile + ".i2413.proxy." + c.ext; // Proxy File, which the render writes
+            const std::string full = outFile + ".i2413." + c.ext; // File, which keeps the full-size images
+            const ScopedRemove removeFile({ file, full });
+            const std::string tag = shortName(c.pluginId) + " " + c.ext + " " + at;
+            std::printf("==== %s: Proxy File is the output RoD at the render scale, File is kept (Natron#2413) ====\n", tag.c_str());
+            std::remove(file.c_str());
+            plantKeptFile(full);
+            WriterSession s;
+            if (s.create(full, W, H, 1, WriterParams(), c.pluginId)) return failures + 1;
+            s.setProxyFile(file, scale);
+            msgClear(nullptr);
+            OfxRectD rod {};
+            OfxStatus st = s.regionOfDefinition(scale, &rod);
+            expect(ok(st) && (rod.x1 == 0.) && (rod.y1 == 0.) && (rod.x2 == W) && (rod.y2 == H),
+                   tag + ": getRegionOfDefinition succeeds (" + std::to_string(st) + "), RoD " + std::to_string(rod.x2) + " x " + std::to_string(rod.y2));
+            st = s.isIdentity(scale);
+            expect(st == kOfxStatReplyDefault, tag + ": isIdentity is not an identity (" + std::to_string(st) + ")");
+            const OfxRectI win = setScaledSource(s, W, H, scale);
+            const OfxStatus bst = s.begin(1, scale);
+            st = s.render(1, scale, win);
+            const OfxStatus est = s.end(1, scale);
+            const std::string error = persistentError();
+            expect(ok(bst) && ok(st) && ok(est), tag + ": begin, render and end succeed (" + std::to_string(bst) + ", " + std::to_string(st) + ", " + std::to_string(est) + "; error: \"" + error + "\")");
+            OIIO::ImageSpec spec;
+            const std::vector<float> pix = (fileSize(file) >= 0) ? readPixelsOIIO<float>(file, &spec) : std::vector<float>();
+            expect(!pix.empty() && (spec.width == win.x2) && (spec.height == win.y2),
+                   tag + ": the file is " + std::to_string(spec.width) + " x " + std::to_string(spec.height) + ", expected " + std::to_string(win.x2) + " x " + std::to_string(win.y2));
+            if (c.exactValues && !pix.empty() && (spec.width == win.x2) && (spec.height == win.y2)) {
+                int wrong = 0;
+                std::string first;
+                for (int r = 0; r < spec.height; ++r) {
+                    const int y = spec.height - 1 - r; // (the file's rows are top-down)
+                    for (int x = 0; x < spec.width; ++x) {
+                        for (int ch = 0; ch < 3; ++ch) {
+                            const float v = pix[((size_t)r * spec.width + x) * spec.nchannels + ch];
+                            if (std::fabs(v - sourceValueAt(x, y, ch)) > 1e-6f) {
+                                if (!wrong++) {
+                                    first = ", the first at (" + std::to_string(x) + ", " + std::to_string(y) + ") channel " + std::to_string(ch) + ": " + std::to_string(v)
+                                        + " instead of " + std::to_string(sourceValueAt(x, y, ch));
+                                }
+                            }
+                        }
+                    }
+                }
+                expect(wrong == 0, tag + ": the file has the source's RGB values (" + std::to_string(wrong) + " wrong" + first + ")");
+            }
+            expect(fileBytes(full) == kKeptBytes, tag + ": File is not changed");
+        }
+        {
+            const std::string file = outFile + ".i2413.cliptorod.proxy.exr";
+            const std::string full = outFile + ".i2413.cliptorod.exr";
+            const ScopedRemove removeFile({ file, full });
+            const std::string tag = std::string("WriteOIIO exr, Clip To RoD, ") + at;
+            std::printf("==== %s: the display window is the format at the render scale (Natron#2413) ====\n", tag.c_str());
+            std::remove(file.c_str());
+            std::remove(full.c_str());
+            WriterSession s;
+            if (s.create(full, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) return failures + 1;
+            s.setProxyFile(file, scale);
+            s.setInt("clipToRoD", 1);
+            msgClear(nullptr);
+            // the source's RoD is the lower half of the format (8 x 4)
+            const OfxRectI win = setScaledSource(s, W, H / 2, scale);
+            const int failed = (ok(s.begin(1, scale)) ? 0 : 1) + (ok(s.render(1, scale, win)) ? 0 : 1) + (ok(s.end(1, scale)) ? 0 : 1);
+            expect(!failed, tag + ": begin, render and end succeed (error: \"" + persistentError() + "\")");
+            OIIO::ImageSpec spec;
+            const std::vector<float> pix = (fileSize(file) >= 0) ? readPixelsOIIO<float>(file, &spec) : std::vector<float>();
+            const int fullW = (int)std::floor(W * scale + 0.5), fullH = (int)std::floor(H * scale + 0.5);
+            expect(!pix.empty() && (spec.width == win.x2) && (spec.height == win.y2) && (spec.full_width == fullW) && (spec.full_height == fullH),
+                   tag + ": data window " + std::to_string(spec.width) + " x " + std::to_string(spec.height) + " (expected " + std::to_string(win.x2) + " x "
+                       + std::to_string(win.y2) + "), display window " + std::to_string(spec.full_width) + " x " + std::to_string(spec.full_height) + " (expected "
+                       + std::to_string(fullW) + " x " + std::to_string(fullH) + ")");
+        }
+        for (const ImageCase& c : { imageCases[0], imageCases[1] }) {
+            const std::string file = outFile + ".i2413.interactive.proxy." + c.ext; // Proxy File
+            const std::string full = outFile + ".i2413.interactive." + c.ext; // File
+            const ScopedRemove removeFile({ file, full });
+            const std::string tag = shortName(c.pluginId) + " " + c.ext + ", interactive, " + at;
+            std::printf("==== %s: no file is written (Natron#2413) ====\n", tag.c_str());
+            std::remove(file.c_str());
+            std::remove(full.c_str());
+            WriterSession s;
+            if (s.create(full, W, H, 1, WriterParams(), c.pluginId)) return failures + 1;
+            s.setProxyFile(file, scale);
+            s.setInteractiveRenderStatus(true);
+            const OfxRectI win = setScaledSource(s, W, H, scale);
+            msgClear(nullptr);
+            OfxStatus st = s.begin(1, scale);
+            expect(ok(st), tag + ": the begin succeeds (" + std::to_string(st) + "), since an image file's begin writes nothing (error: \"" + persistentError() + "\")");
+            st = s.render(1, scale, win);
+            const std::string error = persistentError();
+            expect(!ok(st) && (error.find("interactive") != std::string::npos), tag + ": the render fails (" + std::to_string(st) + ") with a message: \"" + error + "\"");
+            expect((fileSize(file) < 0) && (fileSize(full) < 0), tag + ": no file is written");
+            st = s.end(1, scale);
+            expect(ok(st), tag + ": the end succeeds (" + std::to_string(st) + ")");
+            // at scale 1, an interactive render writes File
+            setScaledSource(s, W, H, 1.);
+            st = s.render(1, 1., OfxRectI { 0, 0, W, H });
+            const std::string fullBytes = fileBytes(full);
+            expect(ok(st) && (fileSize(full) > 0) && (fileSize(file) < 0),
+                   tag + ": at scale 1, the interactive render writes File, not Proxy File (" + std::to_string(st) + ", error: \"" + persistentError() + "\")");
+            // a render to disk at the scale writes Proxy File, which a later interactive one at the scale keeps
+            setScaledSource(s, W, H, scale);
+            s.setInteractiveRenderStatus(false);
+            st = s.render(1, scale, win);
+            const long size = fileSize(file);
+            expect(ok(st) && (size > 0), tag + ": a render to disk at the scale writes Proxy File (" + std::to_string(st) + ", error: \"" + persistentError() + "\")");
+            s.setInteractiveRenderStatus(true);
+            st = s.render(1, scale, win);
+            OIIO::ImageSpec spec;
+            std::vector<float> pix = (fileSize(file) >= 0) ? readPixelsOIIO<float>(file, &spec) : std::vector<float>();
+            expect(!ok(st) && (fileSize(file) == size) && (spec.width == win.x2) && (spec.height == win.y2),
+                   tag + ": then the interactive render at the scale fails, and keeps Proxy File (" + std::to_string(spec.width) + " x " + std::to_string(spec.height) + ")");
+            // with "Overwrite" unchecked, the render keeps the existing file at any scale: it writes nothing, and does
+            // not fail
+            s.setInt("overwrite", 0);
+            msgClear(nullptr);
+            st = s.render(1, scale, win);
+            pix = (fileSize(file) >= 0) ? readPixelsOIIO<float>(file, &spec) : std::vector<float>();
+            expect(ok(st) && (fileSize(file) == size) && (spec.width == win.x2) && (spec.height == win.y2),
+                   tag + ": with Overwrite unchecked, the interactive render at the scale keeps Proxy File, and succeeds (" + std::to_string(st) + ", error: \""
+                       + persistentError() + "\")");
+            expect(fileBytes(full) == fullBytes, tag + ": the renders at the scale do not change File");
+        }
+        {
+            const int MW = 64, MH = 48, N = 2;
+            const std::string movie = outFile + ".i2413.proxy.mov"; // Proxy File
+            const std::string fullMovie = outFile + ".i2413.mov"; // File
+            const ScopedRemove removeFile({ movie, fullMovie });
+            const std::string tag = std::string("WriteFFmpeg ") + at;
+            std::printf("==== %s: the movie is the output RoD at the render scale (Natron#2413) ====\n", tag.c_str());
+            auto probe = [&](int* w, int* h, const std::string& file) {
+                int depth = 0;
+                std::vector<std::vector<int>> v;
+                return probePixels(file, {}, w, h, &depth, &v) ? -1 : (int)v.size();
+            };
+            {
+                std::remove(movie.c_str());
+                std::remove(fullMovie.c_str());
+                WriterSession s;
+                if (s.create(fullMovie, MW, MH, N, WriterParams())) return failures + 1;
+                s.setProxyFile(movie, scale);
+                const OfxRectI win = setScaledSource(s, MW, MH, scale);
+                msgClear(nullptr);
+                int failed = ok(s.begin(N, scale)) ? 0 : 1;
+                for (int t = 1; t <= N; ++t) failed += ok(s.render(t, scale, win)) ? 0 : 1;
+                failed += ok(s.end(N, scale)) ? 0 : 1;
+                expect(!failed, tag + ": begin, renders and end succeed (error: \"" + persistentError() + "\")");
+                expect(fileSize(fullMovie) < 0, tag + ": File is not written");
+                int w = 0, h = 0;
+                const int n = probe(&w, &h, movie);
+                expect((w == win.x2) && (h == win.y2) && (n == N),
+                       tag + ": Proxy File is " + std::to_string(w) + " x " + std::to_string(h) + ", " + std::to_string(n) + " frames (expected "
+                           + std::to_string(win.x2) + " x " + std::to_string(win.y2) + ")");
+            }
+            {
+                std::remove(movie.c_str());
+                std::remove(fullMovie.c_str());
+                WriterSession s;
+                if (s.create(fullMovie, MW, MH, N, WriterParams())) return failures + 1;
+                s.setProxyFile(movie, scale);
+                const OfxRectI win = setScaledSource(s, MW, MH, scale);
+                s.setInteractiveRenderStatus(true);
+                msgClear(nullptr);
+                OfxStatus st = s.begin(N, scale);
+                const std::string error = persistentError();
+                expect(!ok(st) && (error.find("interactive") != std::string::npos) && (fileSize(movie) < 0) && (fileSize(fullMovie) < 0),
+                       tag + ": an interactive begin fails (" + std::to_string(st) + ") with a message, and creates no file: \"" + error + "\"");
+                expect(ok(s.end(N, scale)), tag + ": its end succeeds");
+                s.setInteractiveRenderStatus(false);
+                // a frame at another render scale than the begin's, in both directions
+                msgClear(nullptr);
+                OfxStatus bst = s.begin(N);
+                st = s.render(1, scale, win);
+                std::string mismatch = persistentError();
+                s.end(N);
+                expect(ok(bst) && !ok(st) && (mismatch.find("single render scale") != std::string::npos),
+                       tag + ": a frame at the scale in a movie begun at scale 1 fails (" + std::to_string(st) + ") with a message: \"" + mismatch + "\"");
+                std::remove(movie.c_str());
+                msgClear(nullptr);
+                bst = s.begin(N, scale);
+                setScaledSource(s, MW, MH, 1.);
+                st = s.render(1, 1., OfxRectI { 0, 0, MW, MH });
+                mismatch = persistentError();
+                s.end(N, scale);
+                expect(ok(bst) && !ok(st) && (mismatch.find("single render scale") != std::string::npos),
+                       tag + ": a frame at scale 1 in a movie begun at the scale fails (" + std::to_string(st) + ") with a message: \"" + mismatch + "\"");
+            }
+            {
+                // an interactive begin and end at the scale during a movie render at scale 1 (#507)
+                std::remove(movie.c_str());
+                std::remove(fullMovie.c_str());
+                WriterSession s;
+                if (s.create(fullMovie, MW, MH, N, WriterParams())) return failures + 1;
+                s.setProxyFile(movie, scale);
+                msgClear(nullptr);
+                int failed = (ok(s.begin(N)) ? 0 : 1) + (ok(s.render(1)) ? 0 : 1);
+                s.setInteractiveRenderStatus(true);
+                const OfxStatus ist = s.begin(N, scale);
+                failed += ok(s.end(N, scale)) ? 0 : 1;
+                s.setInteractiveRenderStatus(false);
+                failed += (ok(s.render(2)) ? 0 : 1) + (ok(s.end(N)) ? 0 : 1);
+                int w = 0, h = 0;
+                const int n = probe(&w, &h, fullMovie);
+                expect(!ok(ist) && !failed && (w == MW) && (h == MH) && (n == N),
+                       tag + ": an interactive begin and end during a render at scale 1 leave it whole: " + std::to_string(w) + " x " + std::to_string(h) + ", "
+                           + std::to_string(n) + " frames (error: \"" + persistentError() + "\")");
+            }
+            {
+                // #507: in an interactive session (kOfxPropIsInteractive 1 in every begin and end), a movie render at the
+                // scale, and an interactive begin at the same scale and frame range, rejected: its end (interactive
+                // render status 1) is not the end of the movie render (status 0)
+                std::remove(movie.c_str());
+                std::remove(fullMovie.c_str());
+                WriterSession s;
+                if (s.create(fullMovie, MW, MH, N, WriterParams())) return failures + 1;
+                s.setProxyFile(movie, scale);
+                const OfxRectI win = setScaledSource(s, MW, MH, scale);
+                s.setInteractive(true);
+                msgClear(nullptr);
+                int failed = (ok(s.begin(N, scale)) ? 0 : 1) + (ok(s.render(1, scale, win)) ? 0 : 1);
+                s.setInteractiveRenderStatus(true);
+                const OfxStatus ist = s.begin(N, scale);
+                failed += ok(s.end(N, scale)) ? 0 : 1;
+                s.setInteractiveRenderStatus(false);
+                failed += (ok(s.render(2, scale, win)) ? 0 : 1) + (ok(s.end(N, scale)) ? 0 : 1);
+                int w = 0, h = 0;
+                const int n = probe(&w, &h, movie);
+                expect(!ok(ist) && !failed && (w == win.x2) && (h == win.y2) && (n == N),
+                       tag + ", interactive session: the end of a rejected interactive begin does not end the movie render: " + std::to_string(w) + " x "
+                           + std::to_string(h) + ", " + std::to_string(n) + " frames (error: \"" + persistentError() + "\")");
+            }
+        }
+        {
+            const std::string file = outFile + ".i2413.general.pfm";
+            const ScopedRemove removeFile({ file });
+            const std::string tag = std::string("WritePFM, General context, ") + at;
+            std::printf("==== %s: the render fails with an error message (#438) ====\n", tag.c_str());
+            std::remove(file.c_str());
+            WriterSession s;
+            if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WritePFM", kOfxImageEffectContextGeneral)) return failures + 1;
+            for (const char* name : { kOfxImageEffectProxyParamName, "proxyScale" }) {
+                PropSet* props = s.context().params.count(name) ? s.context().params[name].props : nullptr;
+                const bool secret = props && props->props.count(kOfxParamPropSecret) && !props->props[kOfxParamPropSecret].i.empty()
+                    && (props->props[kOfxParamPropSecret].i[0] == 1);
+                expect(secret, tag + ": the param " + name + " is secret");
+            }
+            const OfxRectI win = setScaledSource(s, W, H, scale);
+            msgClear(nullptr);
+            OfxStatus st = s.regionOfDefinition(scale);
+            std::string error = persistentError();
+            expect(!ok(st) && error.empty(), tag + ": getRegionOfDefinition fails (" + std::to_string(st) + ") without a message: \"" + error + "\"");
+            st = s.begin(1, scale);
+            error = persistentError();
+            expect(!ok(st) && (error.find("General context") != std::string::npos), tag + ": the begin fails (" + std::to_string(st) + ") with a message: \"" + error + "\"");
+            s.end(1, scale);
+            msgClear(nullptr);
+            st = s.render(1, scale, win);
+            error = persistentError();
+            expect(!ok(st) && (error.find("General context") != std::string::npos), tag + ": the render fails (" + std::to_string(st) + ") with a message: \"" + error + "\"");
+            expect(fileSize(file) < 0, tag + ": no file is written");
+            setScaledSource(s, W, H, 1.);
+            expect(s.renderAll(1) == 0 && (fileSize(file) > 0), tag + ": at scale 1, the file is written");
+        }
     }
     {
-        std::printf("==== WriteFFmpeg: an endSequenceRender at scale 0.5 ends the movie ====\n");
-        const int N = 2;
-        const std::string movie = outFile + ".i438.mov";
-        std::remove(movie.c_str());
+        const std::string file = outFile + ".i2413.nonuniform.pfm";
+        const ScopedRemove removeFile({ file });
+        const std::string tag = "WritePFM, scale 0.5 x 1";
+        std::printf("==== %s: a non-uniform scale fails with an error message (Natron#2413) ====\n", tag.c_str());
+        std::remove(file.c_str());
         WriterSession s;
-        if (s.create(movie, 64, 48, N, WriterParams())) return failures + 1;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WritePFM")) return failures + 1;
+        s.setRenderScaleY(1.);
         msgClear(nullptr);
-        int failed = ok(s.begin(N)) ? 0 : 1;
-        for (int t = 1; t <= N; ++t) failed += ok(s.render(t)) ? 0 : 1;
-        expect(!failed, "beginSequenceRender and the renders at scale 1 succeed (error: \"" + persistentError() + "\")");
+        OfxStatus st = s.begin(1, 0.5);
+        std::string error = persistentError();
+        expect(!ok(st) && (error.find("uniform") != std::string::npos), tag + ": the begin fails (" + std::to_string(st) + ") with a message: \"" + error + "\"");
+        s.end(1, 0.5);
         msgClear(nullptr);
-        // (#507: no begin was rejected, so an end at another render scale than the active render's is its end)
-        const OfxStatus st = s.end(N, 0.5);
-        const std::string error = persistentError();
-        expect(ok(st) && error.empty(), "endSequenceRender at scale 0.5 succeeds (" + std::to_string(st) + "), without a message: \"" + error + "\"");
-        // (before the instance is destroyed, which also closes the movie)
-        int nFrames = 0, nIFrames = 0;
-        expect(!probeVideoFrames(movie, &nFrames, &nIFrames) && (nFrames == N),
-               "the movie is complete: " + std::to_string(nFrames) + " frames");
-        std::remove(movie.c_str());
+        st = s.render(1, 0.5, OfxRectI { 0, 0, W / 2, H });
+        error = persistentError();
+        expect(!ok(st) && (error.find("uniform") != std::string::npos), tag + ": the render fails (" + std::to_string(st) + ") with a message: \"" + error + "\"");
+        expect(fileSize(file) < 0, tag + ": no file is written");
+    }
+    {
+        // a 2-view EXR, Views All (the render of view 0 writes both, the render of view 1 passes its input through),
+        // Split Views (a part per view), Clip To RoD: view 0's RoD is the format (8 x 4), view 1's its lower half
+        setMultiPlanarHost();
+        const ViewCountGuard viewCount(2);
+        const double scale = 0.5;
+        for (int tiled = 0; tiled < 2; ++tiled) {
+            const std::string file = outFile + ".i2413.views.proxy.exr"; // Proxy File
+            const std::string full = outFile + ".i2413.views.exr"; // File
+            const ScopedRemove removeFile({ file, full });
+            const std::string tag = std::string("WriteOIIO 2-view EXR, Split Views, ") + (tiled ? "tiled" : "scan-line") + ", at scale 0.5";
+            std::printf("==== %s: each part is its view's RoD at the render scale (Natron#2413) ====\n", tag.c_str());
+            std::remove(file.c_str());
+            Clip view1; // (declared before the session, which points to it)
+            view1.name = kOfxImageEffectSimpleSourceClipName;
+            view1.connected = true;
+            WriterParams wp;
+            wp.ints.emplace_back("partSplitting", 1); // Split Views
+            if (tiled) wp.ints.emplace_back("tileSize", 1); // 64
+            WriterSession s;
+            std::remove(full.c_str());
+            if (s.create(full, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) return failures + 1;
+            s.setProxyFile(file, scale);
+            s.setInt("clipToRoD", 1);
+            const OfxRectI win0 = setScaledSource(s, W, H, scale);
+            const OfxRectI win1 = setScaledSource(view1, W, H / 2, scale);
+            s.source().views[1] = &view1;
+            (void)s.clipPreferences();
+            msgClear(nullptr);
+            const OfxStatus bst = s.begin(1, scale);
+            const OfxStatus st = ok(bst) ? s.render(1, scale, win0, 0) : bst;
+            // the render of view 1 passes its input through, and writes nothing: also if it is interactive
+            s.setInteractiveRenderStatus(true);
+            const OfxStatus st1 = ok(st) ? s.render(1, scale, win1, 1) : st;
+            s.setInteractiveRenderStatus(false);
+            const OfxStatus est = ok(bst) ? s.end(1, scale) : bst;
+            expect(ok(bst) && ok(st) && ok(est), tag + ": begin, the render of view 0 and end succeed (error: \"" + persistentError() + "\")");
+            expect(ok(st1), tag + ": the interactive render of view 1, which writes no file, succeeds (" + std::to_string(st1) + ")");
+            std::vector<OIIO::ImageSpec> specs;
+            if (auto in = OIIO::ImageInput::open(file)) {
+                for (int n = 0; in->seek_subimage(n, 0); ++n) specs.push_back(in->spec());
+                (void)in->geterror();
+            }
+            const OfxRectI wins[2] = { win0, win1 };
+            bool good = specs.size() == 2;
+            for (size_t n = 0; good && (n < specs.size()); ++n) {
+                const OIIO::ImageSpec& sp = specs[n];
+                std::printf("  part %zu: %dx%d, display %dx%d, tiles %dx%d\n", n, sp.width, sp.height, sp.full_width, sp.full_height, sp.tile_width, sp.tile_height);
+                good = (sp.width == wins[n].x2) && (sp.height == wins[n].y2) && (sp.full_width == W / 2) && (sp.full_height == H / 2)
+                    && (sp.tile_width == (tiled ? 64 : 0));
+            }
+            expect(good, tag + ": " + std::to_string(specs.size()) + " parts, each with its view's RoD at the scale (4x2, 4x1) and the display window 4x2");
+            expect(fileSize(full) < 0, tag + ": File is not written");
+        }
+    }
+    {
+        // Proxy File and Proxy Scale (WritePFM, 8 x 4): the render at a reduced scale writes Proxy File only at Proxy
+        // Scale, and never changes File; at scale 1, Proxy File is not used
+        const std::string full = outFile + ".i2413.pp.pfm"; // File
+        const std::string proxy = outFile + ".i2413.pp.proxy.pfm"; // Proxy File
+        const ScopedRemove removeFiles({ full, proxy, outFile + ".i2413.pp.proxy.exr" });
+        // a render (begin, render, end) at renderScale with these Proxy File and Proxy Scale; the error message, or ""
+        OfxStatus lastBegin = kOfxStatOK; // (the status of the begin of the last run())
+        auto run = [&](const std::string& proxyFile, double proxyScale, double renderScale, OfxStatus* status) {
+            WriterSession s;
+            if (s.create(full, W, H, 1, WriterParams(), "fr.inria.openfx.WritePFM")) { *status = kOfxStatFailed; return std::string("(no instance)"); }
+            s.setProxyFile(proxyFile, proxyScale);
+            const OfxRectI win = setScaledSource(s, W, H, renderScale);
+            msgClear(nullptr);
+            const OfxStatus bst = s.begin(1, renderScale);
+            lastBegin = bst;
+            OfxStatus st = s.render(1, renderScale, win);
+            const std::string error = persistentError();
+            const OfxStatus est = s.end(1, renderScale);
+            *status = !ok(bst) ? bst : !ok(st) ? st : est;
+            return error;
+        };
+        const size_t slash = full.find_last_of('/');
+        const std::string sameFileThroughDot = (slash == std::string::npos) ? "./" + full : full.substr(0, slash) + "/./" + full.substr(slash + 1);
+        struct Refused {
+            const char* what;
+            std::string proxyFile;
+            double proxyScale;
+            const char* message; // in the error message
+        };
+        const Refused refused[] = {
+            { "a render scale of 0.5 at a Proxy Scale of 0.25", proxy, 0.25, "Proxy Scale is 0.25" },
+            { "an empty Proxy File", "", 0.5, "Proxy File is empty" },
+            { "Proxy File is File", full, 0.5, "is File" },
+            { "Proxy File is File, through \"/./\"", sameFileThroughDot, 0.5, "is File" },
+            { "Proxy File has another extension than File", outFile + ".i2413.pp.proxy.exr", 0.5, "must have the extension of File" },
+        };
+        for (const Refused& c : refused) {
+            const std::string tag = std::string("WritePFM at scale 0.5, ") + c.what;
+            std::printf("==== %s: the render fails, and neither file is changed (Natron#2413) ====\n", tag.c_str());
+            plantKeptFile(full);
+            std::remove(proxy.c_str());
+            std::remove((outFile + ".i2413.pp.proxy.exr").c_str());
+            OfxStatus st;
+            const std::string error = run(c.proxyFile, c.proxyScale, 0.5, &st);
+            expect(!ok(st) && !ok(lastBegin) && (error.find(c.message) != std::string::npos),
+                   tag + ": the begin (" + std::to_string(lastBegin) + ") and the render fail with a message: \"" + error + "\"");
+            expect((fileBytes(full) == kKeptBytes) && (fileSize(proxy) < 0) && (fileSize(outFile + ".i2413.pp.proxy.exr") < 0), tag + ": neither file is changed");
+        }
+        {
+            // the same existing file under another name: a hard link (POSIX and NTFS), and, on a file system that
+            // ignores the case (checked here), a case variant of the file name; and a case variant of a File that does
+            // not exist yet, which the writer takes for File on MS Windows and macOS (IOUtility.h, sameFileUtf8())
+            const std::string link = outFile + ".i2413.pp.link.pfm";
+            const ScopedRemove removeLink({ link });
+            const size_t base = (slash == std::string::npos) ? 0 : slash + 1;
+            std::string variant = full;
+            for (size_t i = base; i < variant.size() - 4; ++i) variant[i] = (char)std::toupper((unsigned char)variant[i]);
+            plantKeptFile(full);
+            std::remove(link.c_str());
+            std::error_code ec;
+            std::filesystem::create_hard_link(full, link, ec);
+            const bool caseInsensitive = (variant != full) && (fileSize(variant) >= 0);
+            struct Alias {
+                const char* what;
+                std::string proxyFile;
+                bool run; // else skipped, with the reason
+                const char* skip;
+            } aliases[] = {
+                { "Proxy File is a hard link to File", link, !ec, "the file system makes no hard links" },
+                { "Proxy File is File in another case", variant, caseInsensitive, "the file system is case-sensitive" },
+            };
+            for (const Alias& c : aliases) {
+                const std::string tag = std::string("WritePFM at scale 0.5, ") + c.what;
+                if (!c.run) {
+                    std::printf("  SKIP: %s: %s\n", tag.c_str(), c.skip);
+                    continue;
+                }
+                std::printf("==== %s: the render fails, and File is not changed (Natron#2413) ====\n", tag.c_str());
+                OfxStatus st;
+                const std::string error = run(c.proxyFile, 0.5, 0.5, &st);
+                expect(!ok(st) && (error.find("is File") != std::string::npos) && (fileBytes(full) == kKeptBytes),
+                       tag + ": fails (" + std::to_string(st) + ") with a message, and File is not changed: \"" + error + "\"");
+            }
+            std::remove(link.c_str());
+            std::remove(full.c_str());
+#if defined(_WIN32) || defined(__APPLE__)
+            const bool refuseVariant = true;
+#else
+            const bool refuseVariant = false;
+#endif
+            const std::string tag = std::string("WritePFM at scale 0.5, Proxy File is a case variant of a File that does not exist yet");
+            std::printf("==== %s: %s (Natron#2413) ====\n", tag.c_str(), refuseVariant ? "the render fails" : "the proxy is written");
+            OfxStatus st;
+            const std::string error = run(variant, 0.5, 0.5, &st);
+            if (refuseVariant) {
+                expect(!ok(st) && (error.find("is File") != std::string::npos) && (fileSize(full) < 0) && (fileSize(variant) < 0),
+                       tag + ": fails (" + std::to_string(st) + ") with a message, and writes nothing: \"" + error + "\"");
+            } else {
+                expect(ok(st) && (fileSize(variant) > 0) && (fileSize(full) < 0), tag + ": writes Proxy File only (" + std::to_string(st) + ", error: \"" + error + "\")");
+            }
+            std::remove(variant.c_str());
+        }
+        {
+            const std::string tag = "WritePFM at scale 1, with a Proxy File";
+            std::printf("==== %s: File is written, Proxy File is not used (Natron#2413) ====\n", tag.c_str());
+            std::remove(full.c_str());
+            std::remove(proxy.c_str());
+            OfxStatus st;
+            const std::string error = run(proxy, 0.5, 1., &st);
+            OIIO::ImageSpec spec;
+            const std::vector<float> pix = (fileSize(full) >= 0) ? readPixelsOIIO<float>(full, &spec) : std::vector<float>();
+            expect(ok(st) && (spec.width == W) && (spec.height == H) && (fileSize(proxy) < 0),
+                   tag + ": File is " + std::to_string(spec.width) + " x " + std::to_string(spec.height) + ", and Proxy File is not written (" + std::to_string(st) + ", error: \"" + error + "\")");
+        }
+    }
+    {
+        // a movie (WriteFFmpeg): the begin checks Proxy Scale and Proxy File, before it creates the movie
+        const int MW = 64, MH = 48, N = 2;
+        const std::string full = outFile + ".i2413.pp.mov";
+        const std::string proxy = outFile + ".i2413.pp.proxy.mov";
+        const ScopedRemove removeFiles({ full, proxy });
+        for (int empty = 0; empty < 2; ++empty) {
+            const std::string tag = std::string("WriteFFmpeg at scale 0.5, ") + (empty ? "an empty Proxy File" : "a Proxy Scale of 0.25");
+            std::printf("==== %s: the begin fails, and creates no file (Natron#2413) ====\n", tag.c_str());
+            std::remove(full.c_str());
+            std::remove(proxy.c_str());
+            WriterSession s;
+            if (s.create(full, MW, MH, N, WriterParams())) return failures + 1;
+            s.setProxyFile(empty ? std::string() : proxy, empty ? 0.5 : 0.25);
+            setScaledSource(s, MW, MH, 0.5);
+            msgClear(nullptr);
+            const OfxStatus st = s.begin(N, 0.5);
+            const std::string error = persistentError();
+            s.end(N, 0.5);
+            expect(!ok(st) && (error.find(empty ? "Proxy File is empty" : "Proxy Scale is 0.25") != std::string::npos) && (fileSize(full) < 0) && (fileSize(proxy) < 0),
+                   tag + ": the begin fails (" + std::to_string(st) + ") with a message, and creates no file: \"" + error + "\"");
+        }
+    }
+    {
+        // the proxy scale in an EXR proxy file, which ReadOIIO reads back: File (8 x 4, a constant 0.25) at scale 1,
+        // and Proxy File (3 x 2, a constant 0.75) at a Proxy Scale of 0.33, rendered at a render scale within the
+        // tolerance of it (as a host may compute it), but not 0.33. The ratio of the sizes would be 3/8 x 1/2.
+        const double proxyScale = 0.33, renderScale = 0.33 * (1. + 1e-9);
+        const std::string full = outFile + ".i2413.ps.exr";
+        const std::string proxy = outFile + ".i2413.ps.proxy.exr";
+        const ScopedRemove removeFiles({ full, proxy });
+        const std::string tag = "WriteOIIO EXR at a Proxy Scale of 0.33, read by ReadOIIO";
+        std::printf("==== %s: the proxy scale is stored, and read back exactly (Natron#2413) ====\n", tag.c_str());
+        std::remove(full.c_str());
+        std::remove(proxy.c_str());
+        auto fillSource = [](Clip& src, const OfxRectI& b, float v) {
+            for (int y = 0; y < b.y2; ++y) {
+                float* row = reinterpret_cast<float*>(clipRow(&src, y));
+                for (int x = 0; x < b.x2; ++x) {
+                    row[4 * x] = row[4 * x + 1] = row[4 * x + 2] = v;
+                    row[4 * x + 3] = 1.f;
+                }
+            }
+        };
+        {
+            WriterSession s;
+            if (s.create(full, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) return failures + 1;
+            s.setProxyFile(proxy, proxyScale);
+            OfxRectI win = setScaledSource(s, W, H, 1.);
+            fillSource(s.source(), win, 0.25f);
+            msgClear(nullptr);
+            int failed = (ok(s.begin(1, 1.)) ? 0 : 1) + (ok(s.render(1, 1., win)) ? 0 : 1) + (ok(s.end(1, 1.)) ? 0 : 1);
+            win = setScaledSource(s, W, H, renderScale);
+            fillSource(s.source(), win, 0.75f);
+            failed += (ok(s.begin(1, renderScale)) ? 0 : 1) + (ok(s.render(1, renderScale, win)) ? 0 : 1) + (ok(s.end(1, renderScale)) ? 0 : 1);
+            expect(!failed, tag + ": File at scale 1 and Proxy File at a render scale of 0.33 (1 + 1e-9) are written (error: \"" + persistentError() + "\")");
+        }
+        OIIO::ImageSpec fullSpec, proxySpec;
+        (void)readPixelsOIIO<float>(full, &fullSpec);
+        (void)readPixelsOIIO<float>(proxy, &proxySpec);
+        const OIIO::ParamValue* fullAttr = fullSpec.find_attribute("proxyScale"); // (kIOProxyScaleAttribute)
+        const float stored = proxySpec.get_float_attribute("proxyScale", -1.f);
+        expect((proxySpec.width == 3) && (proxySpec.height == 2) && (stored == (float)proxyScale) && !fullAttr,
+               tag + ": Proxy File is " + std::to_string(proxySpec.width) + " x " + std::to_string(proxySpec.height) + " with a proxy scale of "
+                   + std::to_string(stored) + " (expected 3 x 2, 0.33), File has none (" + (fullAttr ? "it has one" : "none") + ")");
+        // ReadOIIO, File and Proxy File: the proxy threshold and the original proxy scale are 0.33, and a render at
+        // the render scale reads Proxy File
+        OfxPlugin* p = findPlugin("fr.inria.openfx.ReadOIIO");
+        if (!p) { std::printf("  FAIL: ReadOIIO not found\n"); return failures + 1; }
+        Effect ctx;
+        if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextReader) != 0) { std::printf("  FAIL: load/describe\n"); return failures + 1; }
+        Effect inst;
+        LoadedPlugin loaded(p); // (destroyed before inst)
+        setOverrideString(&ctx, kOfxImageEffectFileParamName, full);
+        inst.delegate = &ctx;
+        setInstanceProps(inst, W, H, 1, kOfxImageEffectContextReader);
+        if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); return failures + 1; }
+        loaded.created(&inst);
+        instanceChanged(p, inst, kOfxImageEffectFileParamName);
+        setOverrideString(&ctx, kOfxImageEffectProxyParamName, proxy);
+        instanceChanged(p, inst, kOfxImageEffectProxyParamName);
+        for (const char* name : { "proxyThreshold", "originalProxyScale" }) {
+            ParamRec& v = ctx.params[name];
+            expect((paramDouble(&v, 0) == proxyScale) && (paramDouble(&v, 1) == proxyScale),
+                   tag + ": ReadOIIO's " + name + " is " + std::to_string(paramDouble(&v, 0)) + " x " + std::to_string(paramDouble(&v, 1)) + ", expected exactly 0.33 x 0.33");
+        }
+        Clip* out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
+        if (!out) { std::printf("  FAIL: no Output clip\n"); return failures + 1; }
+        out->connected = true;
+        setupClipImage(out, 3, 2, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        const double rsv[2] = { renderScale, renderScale };
+        pSetDoubleN(PH(&out->image), kOfxImageEffectPropRenderScale, 2, rsv);
+        { PropSet o; (void)p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&o)); }
+        PropSet a = makeRenderInArgs(1., 3, 2);
+        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rsv);
+        msgClear(nullptr);
+        const OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+        const float v = reinterpret_cast<const float*>(clipRow(out, 0))[0];
+        expect(ok(st) && (v == 0.75f), tag + ": a ReadOIIO render at the render scale reads Proxy File: " + std::to_string(v) + " (0.75; File: 0.25), status "
+                                           + std::to_string(st) + " (error: \"" + persistentError() + "\")");
     }
     if (!failures) std::printf("  PASS\n");
     return failures;
@@ -7812,7 +8418,7 @@ public:
         : IO::GenericWriterPlugin(handle, extensions, true, true, false, true) {}
 
 private:
-    void encode(const std::string& filename, OfxTime, const std::string&, const float*, const OfxRectI&, float, int, int, int, int) override
+    void encode(const std::string& filename, OfxTime, const std::string&, const float*, const OfxRectI&, const OfxPointD&, float, int, int, int, int) override
     {
         const Mode mode = gTestWriterMode;
         const std::vector<char> data((mode == Mode::eWrite) ? kTestWriterFileSize : 10, 'x');
@@ -7988,7 +8594,7 @@ public:
         : IO::GenericWriterPlugin(handle, extensions, true, true, false, true) {}
 
 private:
-    void encode(const std::string& filename, OfxTime, const std::string&, const float* pixelData, const OfxRectI& bounds, float, int pixelDataNComps, int, int, int rowBytes) override
+    void encode(const std::string& filename, OfxTime, const std::string&, const float* pixelData, const OfxRectI& bounds, const OfxPointD&, float, int pixelDataNComps, int, int, int rowBytes) override
     {
         const int w = bounds.x2 - bounds.x1, h = bounds.y2 - bounds.y1;
         gPremultEncodedComps = pixelDataNComps;
@@ -12821,14 +13427,15 @@ int testWriterNoOverwrite(const std::string& outFile)
 //   - "no end" (Natron 2.6): no end for the rejected begin, with the active render's arguments, at scale 0.5,
 //     interactive, or with another frame range: the active render's own end must end it (an end taken for the
 //     rejected begin's would leave the movie without its trailer, and the instance locked);
-//   - "end": the rejected begin's end comes at once, at render scale 0.5 (writers render at scale 1 only), or with
-//     another frame range (frames 1 to 2): it does nothing;
+//   - "end": the rejected begin's end comes at once, at render scale 0.5, or with another frame range (frames 1 to 2):
+//     it does nothing;
 //   - "end that ends the active render": the rejected begin's end has the active render's arguments (scale 1, frames 1
 //     to 3, or a host whose ends have no frame range and step, as before openfx#443): it ends the active render,
 //     whose next frames then fail; the instance is not locked;
-//   - "reverse": a begin at scale 0.5 is rejected while nothing is active, and its end comes after a new begin;
+//   - "reverse": an interactive begin (kOfxImageEffectPropInteractiveRenderStatus) at scale 0.5, which writers refuse
+//     (Natron#2413), is rejected while nothing is active, and its end comes after a new begin;
 //   - "another end": a begin at scale 0.5 is rejected and ended, then the active render is ended at scale 0.5 (a
-//     host whose end has other arguments than its begin, as test-writer-render-scale's): that end is its end.
+//     host whose end has other arguments than its begin): that end is its end.
 // The active render must write all its frames (unless the rejected begin's end ended it), and the next render of the
 // instance must work.
 int testWriterOverlappingBeginEnd(const std::string& outFile)
@@ -12848,6 +13455,7 @@ int testWriterOverlappingBeginEnd(const std::string& outFile)
         int rejectedLast = N; // the last frame of the rejected begin (its first one is 1)
         bool endsWithoutFrameRange = false; // no frame range and step in the ends
         bool endsActive = false; // the rejected begin's end has the active render's arguments: it ends that render
+        bool interactiveRenderStatus = false; // kOfxImageEffectPropInteractiveRenderStatus of the rejected begin and its end
     };
     const Case cases[] = {
         { "overlapping, scale 1, no end", 1., false, false, false },
@@ -12855,7 +13463,7 @@ int testWriterOverlappingBeginEnd(const std::string& outFile)
         { "overlapping, scale 0.5, then its end", 0.5, false, true, false },
         { "overlapping, scale 0.5, no end", 0.5, false, false, false },
         { "overlapping, interactive, no end", 1., true, false, false },
-        { "scale 0.5 while nothing is active, its end after a new begin", 0.5, false, true, true },
+        { "interactive render status, scale 0.5, while nothing is active, its end after a new begin", 0.5, false, true, true, 1., N, false, false, true },
         { "overlapping, scale 0.5, then its end, and the active render's end at scale 0.5", 0.5, false, true, false, 0.5 },
         { "overlapping, frames 1 to 2, then its end", 1., false, true, false, 1., 2 },
         { "overlapping, frames 1 to 2, no end", 1., false, false, false, 1., 2 },
@@ -12873,14 +13481,18 @@ int testWriterOverlappingBeginEnd(const std::string& outFile)
         std::string error;
         auto reject = [&]() {
             s.setInteractive(c.interactive);
+            s.setInteractiveRenderStatus(c.interactiveRenderStatus);
             rejected = s.begin(c.rejectedLast, c.scale);
             error = persistentError();
             s.setInteractive(false);
+            s.setInteractiveRenderStatus(false);
         };
         auto endRejected = [&]() {
             s.setInteractive(c.interactive);
+            s.setInteractiveRenderStatus(c.interactiveRenderStatus);
             rejectedEnd = s.end(c.rejectedLast, c.scale);
             s.setInteractive(false);
+            s.setInteractiveRenderStatus(false);
         };
         if (c.reverse) {
             reject();

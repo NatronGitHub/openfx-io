@@ -71,7 +71,6 @@ NAMESPACE_OFX_IO_ENTER
 
 #define kSupportsTiles 0
 #define kSupportsMultiResolution 1
-#define kSupportsRenderScale 0 // Writers do not support render scale: all images must be rendered/written at full resolution
 
 // in the Writer context, the script name must be kOfxImageEffectFileParamName, @see kOfxImageEffectContextWriter
 #define kParamFilename kOfxImageEffectFileParamName
@@ -88,6 +87,32 @@ NAMESPACE_OFX_IO_ENTER
     "an image file is rewritten at each frame, a video file gets all the frames. "                                  \
     "With Overwrite unchecked, an existing image file is kept. "                                                    \
     "In the file name, %V is replaced by the view name and %v by its first letter (e.g. L or R)."
+
+// The name of the proxy file param of the reader and writer contexts (kOfxImageEffectProxyParamName, a Tuttle extension
+// in openfx's ofxImageEffect.h, not in upstream OFX: "The parameter name to use in reader and writer contexts for the
+// proxy file name"), as GenericReader's Proxy File
+#define kParamProxy kOfxImageEffectProxyParamName
+#define kParamProxyLabel "Proxy File"
+#define kParamProxyHint                                                                                              \
+    "The output file(s) of the renders at the Proxy Scale (e.g. a render in proxy mode), instead of File, which "      \
+    "keeps the full-size images. "                                                                                    \
+    "It takes the same frame number and view patterns as File (###, %03d, %V, %v), and must have the extension of "   \
+    "File, which gives the format of both. It must not be File. "                                                     \
+    "If it is empty, a render at a reduced scale fails, and File is not changed. "                                    \
+    "At a render scale of 1, it is not used."
+
+// The scale of the proxy files. On the reference host, the Write node has only a proxy file knob: the scale is the
+// project's proxy setting, and the Write node renders at the active scale (its public reference guide, Write node);
+// its Read node has a proxy format, to decide when it reads its proxy file. OFX has no project proxy setting, so the
+// writers carry the scale on the node: every proxy file of a sequence then has the same, known scale, which ReadOIIO
+// reads back (kIOProxyScaleAttribute).
+#define kParamProxyScale "proxyScale"
+#define kParamProxyScaleLabel "Proxy Scale"
+#define kParamProxyScaleHint                                                                                       \
+    "The scale at which Proxy File is written. A render at a reduced scale (a render scale other than 1) must be " \
+    "at this scale, or it fails, so that every proxy file of a sequence has the same, known scale. Between 0 and " \
+    "1 (excluded). At a render scale of 1, it is not used."
+#define kParamProxyScaleDefault 0.5 // (the reference host's default project proxy scale)
 
 #define kParamOverwrite "overwrite"
 #define kParamOverwriteLabelAndHint "Overwrite", "Overwrite existing files when rendering. When unchecked, the frames whose image file exists are not rendered, and if the movie file exists, the render fails, and the movie is not changed."
@@ -192,6 +217,8 @@ GenericWriterPlugin::GenericWriterPlugin(OfxImageEffectHandle handle,
     , _inputClip(NULL)
     , _outputClip(NULL)
     , _fileParam(NULL)
+    , _proxyFileParam(NULL)
+    , _proxyScaleParam(NULL)
     , _overwrite(NULL)
     , _frameRange(NULL)
     , _firstFrame(NULL)
@@ -222,6 +249,8 @@ GenericWriterPlugin::GenericWriterPlugin(OfxImageEffectHandle handle,
     _outputClip = fetchClip(kOfxImageEffectOutputClipName);
 
     _fileParam = fetchStringParam(kParamFilename);
+    _proxyFileParam = fetchStringParam(kParamProxy);
+    _proxyScaleParam = fetchDoubleParam(kParamProxyScale);
     _overwrite = fetchBooleanParam(kParamOverwrite);
     _frameRange = fetchChoiceParam(kParamFrameRange);
     _firstFrame = fetchIntParam(kParamFirstFrame);
@@ -341,7 +370,9 @@ GenericWriterPlugin::isIdentity(const IsIdentityArguments& /*args*/,
                                 int& /*view*/, std::string& /*plane*/)
 {
     // A writer is never an identity, at any render scale: this action fetches no image, and failing here without a
-    // message would hide the render's error message about the render scale (#194)
+    // message would hide the render's error message (#194), e.g. that of an interactive render at a render scale
+    // other than 1 (isReducedInteractiveRender(): this action has no kOfxImageEffectPropInteractiveRenderStatus, see
+    // the inArgs of kOfxImageEffectActionIsIdentity in ofxImageEffect.h).
     return false;
 }
 
@@ -924,11 +955,151 @@ removeWritePermissionOfAll(const string& filename,
 }
 } // namespace
 
-// The render actions (render, beginSequenceRender) at a render scale other than 1 fail with an error message (#438): a
-// writer writes full-resolution images. getRegionOfDefinition fails silently instead, because a host may call it at
-// another scale to find out whether the plug-in supports render scales (Natron calls getRegionOfDefinition at scale
-// 0.5, then never renders this plug-in at a scale other than 1). isIdentity and endSequenceRender fetch no image, and
-// accept any scale.
+// In the Writer context, writers render at any uniform render scale (Natron#2413, a render to disk at a proxy scale):
+// the file holds the image that the host renders, the output RoD at the render scale (Coords::toPixelEnclosing(), as
+// beginSequenceRender() gives it to beginEncode()), and a display window (WriteOIIO) is the format at that scale (see
+// checkRenderScale() for the General context and non-uniform scales). OFX has no property that declares render-scale
+// support: a host that probes it calls getRegionOfDefinition at another scale, which succeeds in the Writer context
+// (the RoD is in canonical coordinates, the same at every scale). Natron 2.5 and RB-2.6 never probe a writer: they
+// set "no render scale" for the Writer context (Engine/OfxEffectInstance.cpp), and render writers at scale 1 only.
+// Natron's render-scale branch for Natron#2413 probes writers as the other effects, and renders a writer at another
+// scale only in its own render to disk.
+
+namespace {
+// Whether a render (or sequence render) is interactive and at a render scale other than 1: it fails with an error
+// message and writes nothing (reducedInteractiveRenderError()), so that a writer never writes a proxy file as a side
+// effect of the user's work at a proxy scale (the renders at a reduced scale never write File: outputFile()). This is
+// the conservative choice: writing Proxy File would also be safe, and passing the input through without writing would
+// let a host take a file that was never written for a rendered one.
+// kOfxImageEffectPropInteractiveRenderStatus (ofxImageEffect.h, inArgs of the begin and end sequence render
+// and render actions): "This property is set to 1 on all render calls that have been triggered because a user is
+// actively modifying an effect (or up stream effect) in an interactive session. This typically means that the effect is
+// not being rendered as a part of a sequence, but as a single frame." A host that does not set it (it appeared in OFX
+// 1.2) renders as before: the Support library reads it as 0, a render that is not interactive. The flag does not
+// cover playback, which is not interactive (status 0): a host must not ask a writer for a render at a reduced scale
+// outside its own render to disk, since the writer writes the file of every render that is not interactive (Natron's
+// render-scale branch renders a writer that another render pulls at scale 1, where it passes its input through
+// without writing).
+bool
+isReducedInteractiveRender(bool interactiveRenderStatus,
+                           const OfxPointD& renderScale)
+{
+    return interactiveRenderStatus && ((renderScale.x != 1.) || (renderScale.y != 1.));
+}
+
+// Whether the instance is in the Writer context (a Tuttle extension), in which the host knows that it writes files
+bool
+isWriterContext(const ImageEffect& effect)
+{
+#ifdef OFX_EXTENSIONS_TUTTLE
+    return effect.getContext() == eContextWriter;
+#else
+    unused(effect);
+
+    return false;
+#endif
+}
+
+[[noreturn]] void
+reducedInteractiveRenderError(ImageEffect& effect,
+                              const OfxPointD& renderScale)
+{
+    stringstream ss;
+    ss << "Writers write no file in an interactive render at a render scale other than 1 (the host asked for "
+       << renderScale.x << " x " << renderScale.y << "): render to disk to write the file at a proxy scale.";
+    persistentErrorAndThrow(effect, ss.str());
+}
+} // namespace
+
+void
+GenericWriterPlugin::checkRenderScale(const OfxPointD& renderScale)
+{
+    if ((renderScale.x == 1.) && (renderScale.y == 1.)) {
+        return;
+    }
+    // In the General context, a host treats a writer as any other effect, and may render it at a proxy scale in a
+    // viewer, a playback or the render of another effect, with kOfxImageEffectPropInteractiveRenderStatus 0: the
+    // writer would write proxy files whenever the user works at a proxy scale. Only the Writer context, in which the
+    // host knows that the effect writes files, renders at a render scale other than 1, into Proxy File (outputFile());
+    // the General context keeps #438 (Proxy File and Proxy Scale are secret there).
+    if (!isWriterContext(*this)) {
+        renderScaleError(*this, "Writers in the General context render", renderScale);
+    }
+    // A non-uniform scale gives pixels of another aspect ratio (the PAR times y / x) than the PAR that the file holds
+    if (renderScale.x != renderScale.y) {
+        stringstream ss;
+        ss << "Writers render at a uniform render scale only, but the host asked for a render scale of " << renderScale.x
+           << " x " << renderScale.y << '.';
+        persistentErrorAndThrow(*this, ss.str());
+    }
+}
+
+string
+GenericWriterPlugin::outputFile(const string& filename,
+                                double time,
+                                const OfxPointD& renderScale,
+                                string* file) const
+{
+    if ((renderScale.x == 1.) && (renderScale.y == 1.)) {
+        *file = filename;
+
+        return string();
+    }
+    // Proxy File is written at Proxy Scale only (kParamProxyScaleHint)
+    const double proxyScale = _proxyScaleParam->getValueAtTime(time);
+    if (!((0. < proxyScale) && (proxyScale < 1.))) {
+        stringstream ss;
+        ss << "Proxy Scale is " << proxyScale << ": set it between 0 and 1 (excluded) to render at a reduced scale.";
+
+        return ss.str();
+    }
+    const auto atProxyScale = [proxyScale](double scale) { return std::fabs(scale - proxyScale) <= proxyScale * kIOProxyScaleRelativeTolerance; };
+    if (!atProxyScale(renderScale.x) || !atProxyScale(renderScale.y)) {
+        stringstream ss;
+        ss << "The host asked for a render scale of " << renderScale.x << " x " << renderScale.y << ", but Proxy Scale is "
+           << proxyScale << ": render at the Proxy Scale, or change it. Nothing was written.";
+
+        return ss.str();
+    }
+    // (the host gives Proxy File with its frame number and view patterns replaced, as File)
+    string proxy;
+    _proxyFileParam->getValueAtTime(time, proxy);
+    if (proxy.empty()) {
+        stringstream ss;
+        // (as the reference host's Write node in its proxy mode: "You must specify a proxy file name to write to.")
+        ss << "Proxy File is empty: specify a proxy file name to write to, to render at a reduced scale (the host asked "
+           << "for a render scale of " << renderScale.x << " x " << renderScale.y << "). File holds the full-size images, "
+           << "and was not changed.";
+
+        return ss.str();
+    }
+    // The format comes from File (its extension, or the params that the plug-in guessed from it, e.g. WriteFFmpeg's
+    // Format and Codec), and so does the choice between an image file and a movie (isImageFile()): the proxy must be
+    // a file of the same kind.
+    if (extension(proxy) != extension(filename)) {
+        return string("Proxy File \"") + proxy + "\" must have the extension of File \"" + filename + "\", which gives the format of both.";
+    }
+    if (sameFileUtf8(proxy, filename)) {
+        return string("Proxy File \"") + proxy + "\" is File: set Proxy File to another file, so that the renders at a reduced scale do not write over the full-size images.";
+    }
+    *file = proxy;
+
+    return string();
+}
+
+string
+GenericWriterPlugin::outputFileOrFail(const string& filename,
+                                      double time,
+                                      const OfxPointD& renderScale)
+{
+    string file;
+    const string error = outputFile(filename, time, renderScale, &file);
+    if (!error.empty()) {
+        persistentErrorAndThrow(*this, error);
+    }
+
+    return file;
+}
 
 namespace {
 // Whether a writer that fails with status posts a persistent error with it (#527): kOfxStatFailed ("plugin to post
@@ -981,12 +1152,15 @@ GenericWriterPlugin::render(const RenderArguments& args)
     // in the writers, which remove and create it; if one fails, it may then remove the file of the other one.
     string filename;
     _fileParam->getValueAtTime(args.time, filename);
+    // The file that this render writes: File, or Proxy File at a render scale other than 1 (Natron#2413)
+    string written;
+    const string writtenError = outputFile(filename, args.time, args.renderScale, &written);
     // A render that writes no file (it passes an input view through, renderFile()) leaves the file as it is: it does
     // not remove it after a failure or an abort, nor change its mode, since the render of the view that writes it may
     // run at the same time, with the same file name (#757).
     if (passThroughView(args.renderView)) {
         try {
-            renderFile(args, filename);
+            renderFile(args, writtenError.empty() ? written : filename);
         } catch (const OFX::Exception::Suite& e) {
             if (hasPersistentError(e.status())) {
                 _errorPending = true;
@@ -996,6 +1170,23 @@ GenericWriterPlugin::render(const RenderArguments& args)
 
         return;
     }
+    // An interactive render at a render scale other than 1 fails if it would write the file, before anything is
+    // written: it leaves the file as it is, and does not mark an active movie render as failed. The renders that write
+    // no file at any scale do not fail: a view that is passed through (above), and an existing image file that
+    // "Overwrite" unchecked keeps (renderFile()), since a host can't take a file for one that this render wrote.
+    if (isReducedInteractiveRender(args.interactiveRenderStatus, args.renderScale) && !(writtenError.empty() && keepsExistingFile(written))) {
+        _errorPending = true;
+        checkRenderScale(args.renderScale); // (the message of a scale that the writer never renders comes first)
+        reducedInteractiveRenderError(*this, args.renderScale);
+    }
+    // A render at a render scale other than 1 without a Proxy File that it can write fails before anything is written:
+    // File keeps the full-size images.
+    if (!writtenError.empty()) {
+        _errorPending = true;
+        checkRenderScale(args.renderScale);
+        persistentErrorAndThrow(*this, writtenError);
+    }
+    filename = written;
     const bool movie = !isImageFile(extension(filename));
     FileStamp before;
     if (movie) {
@@ -1041,16 +1232,13 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
 {
     const double time = args.time;
 
-    if (!kSupportsRenderScale && ((args.renderScale.x != 1.) || (args.renderScale.y != 1.))) {
-        renderScaleError(*this, "Writers render", args.renderScale);
-    }
-
     // A reversed render window (x1 > x2 or y1 > y2) can only come from a host bug: the buffer sizes below would be
     // negative, and the encoder would get bounds of a negative size (#545, see renderWindowInBounds()). Only the order
     // is checked: a window larger than the input is valid (the writer writes black out of the input).
     if ((args.renderWindow.x1 > args.renderWindow.x2) || (args.renderWindow.y1 > args.renderWindow.y2)) {
         persistentErrorAndThrow(*this, "The render window is reversed (x1 > x2 or y1 > y2).");
     }
+    checkRenderScale(args.renderScale);
 
     if (!_inputClip) {
         throwSuiteStatusException(kOfxStatFailed);
@@ -1204,6 +1392,25 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
         return;
     }
 
+    // A movie holds frames of the size that beginEncode() opened it with, the output RoD at the render scale of its
+    // sequence render: a frame at another scale would not fit it.
+    if (!isImageFile(extension(filename))) {
+        bool active;
+        SequenceArgs activeArgs {};
+        {
+            IOAutoMutex lock(_sequenceArgsMutex);
+            active = _sequenceRenderActive;
+            activeArgs = _activeArgs;
+        }
+        if (active && ((activeArgs.renderScaleX != args.renderScale.x) || (activeArgs.renderScaleY != args.renderScale.y))) {
+            stringstream ss;
+            ss << "The frame is rendered at a render scale of " << args.renderScale.x << " x " << args.renderScale.y
+               << ", but the movie was opened at " << activeArgs.renderScaleX << " x " << activeArgs.renderScaleY
+               << " by the start of the sequence render: a movie is written at a single render scale.";
+            persistentErrorAndThrow(*this, ss.str());
+        }
+    }
+
     if (viewToRender == kGenericWriterViewAll) {
         int nViews = getViewCount();
         for (int v = 0; v < nViews; ++v) {
@@ -1314,7 +1521,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
         if (encodesSequenceViewOnly() && (viewIndex != _sequenceView)) {
             return;
         }
-        encode(filename, time, viewNames.begin()->second, data.srcPixelData, args.renderWindow, pixelAspectRatio, data.pixelComponentsCount, dstNCompsStartIndex, dstNComps, data.rowBytes);
+        encode(filename, time, viewNames.begin()->second, data.srcPixelData, args.renderWindow, args.renderScale, pixelAspectRatio, data.pixelComponentsCount, dstNCompsStartIndex, dstNComps, data.rowBytes);
     } else {
         /*
            Use the beginEncodeParts/encodePart/endEncodeParts API when there are multiple views/planes to render
@@ -1451,7 +1658,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
             for (map<int, string>::const_iterator view = viewNames.begin(); view != viewNames.end(); ++view) {
                 allViewsWindows[view->first] = allViewsWindow;
             }
-            beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, planeNames(layouts), packingRequired, packingMapping, allViewsWindows);
+            beginEncodeParts(encodeData.getData(), filename, time, args.renderScale, pixelAspectRatio, partsSplit, viewNames, planeNames(layouts), packingRequired, packingMapping, allViewsWindows);
             encodePart(encodeData.getData(), filename, tmpMemPtr, nChannels, 0, tmpRowBytes);
 
             break;
@@ -1527,7 +1734,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                     return;
                 }
                 if (firstView) {
-                    beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, planeNames(layouts), packingRequired, packingMapping, viewWindows);
+                    beginEncodeParts(encodeData.getData(), filename, time, args.renderScale, pixelAspectRatio, partsSplit, viewNames, planeNames(layouts), packingRequired, packingMapping, viewWindows);
                 }
 
                 encodePart(encodeData.getData(), filename, tmpMemPtr, nChannels, partIndex, tmpRowBytes);
@@ -1555,7 +1762,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
                 }
                 if (firstView) {
                     layouts = planeLayouts(datas);
-                    beginEncodeParts(encodeData.getData(), filename, time, pixelAspectRatio, partsSplit, viewNames, planeNames(layouts), packingRequired, packingMapping, viewWindows);
+                    beginEncodeParts(encodeData.getData(), filename, time, args.renderScale, pixelAspectRatio, partsSplit, viewNames, planeNames(layouts), packingRequired, packingMapping, viewWindows);
                 }
                 for (vector<ImageData>::const_iterator it = datas.begin(); it != datas.end(); ++it) {
                     if (abort()) {
@@ -1918,16 +2125,14 @@ void
 GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& args)
 {
     // #507: a beginSequenceRender that fails while the sequence render of a movie is active (one that overlaps it, or
-    // one at a render scale other than 1) may be followed by its own endSequenceRender (Natron 2.6 sends none), which must
-    // not end the active render. OFX gives no id that matches an end with its begin, and the spec does not say
-    // whether a host ends a rejected begin (the \post of kOfxImageEffectActionBeginSequenceRender describes a
-    // successful one), so the end is matched by its arguments (see _activeArgs), whichever the host does.
-    const SequenceArgs sequenceArgs { args.renderScale.x, args.renderScale.y, args.isInteractive, args.frameRange, args.frameStep };
+    // an interactive one at a render scale other than 1) may be followed by its own endSequenceRender (Natron 2.6 sends
+    // none), which must not end the active render. OFX gives no id that matches an end with its begin, and the spec
+    // does not say whether a host ends a rejected begin (the \post of kOfxImageEffectActionBeginSequenceRender
+    // describes a successful one), so the end is matched by its arguments (see _activeArgs), whichever the host does.
+    const SequenceArgs sequenceArgs { args.renderScale.x, args.renderScale.y, args.isInteractive, args.interactiveRenderStatus, args.frameRange, args.frameStep };
     bool claimed = false; // this sequence render is the active one
     try {
-        if (!kSupportsRenderScale && ((args.renderScale.x != 1.) || (args.renderScale.y != 1.))) {
-            renderScaleError(*this, "Writers render", args.renderScale);
-        }
+        checkRenderScale(args.renderScale);
 
         string filename;
         _fileParam->getValue(filename);
@@ -1935,6 +2140,16 @@ GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& arg
         if (!checkExtension(ext)) {
             persistentErrorAndThrow(*this, string("Unsupported file extension: ") + ext);
         }
+        // An interactive sequence render of a movie at a render scale other than 1 fails before beginEncode(), which
+        // would create the movie (e.g. WriteFFmpeg's); a rejected begin (#507). That of an image file writes nothing:
+        // its renders decide (render()).
+        if (isReducedInteractiveRender(args.interactiveRenderStatus, args.renderScale) && !isImageFile(ext)) {
+            reducedInteractiveRenderError(*this, args.renderScale);
+        }
+        // At a render scale other than 1, the file is Proxy File, which must be valid (Natron#2413, outputFile()): a
+        // movie before beginEncode() creates it, an image sequence before its first frame (each render checks its own
+        // frame's file again, render()).
+        filename = outputFileOrFail(filename, args.frameRange.min, args.renderScale);
         checkChoiceParams(std::nullopt);
 
         // A movie holds all the frames of one sequence render: one at a time on an instance, and an overlapping one
@@ -1972,8 +2187,7 @@ GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& arg
         double par;
         getOutputRoD(args.frameRange.min, args.view, &rod, &par);
 
-        ////Since the generic writer doesn't support tiles and multi-resolution, the RoD is necesserarily the
-        ////output image size.
+        // The writer does not support tiles: the output image is the RoD, at the render scale
         OfxRectI rodPixel;
         Coords::toPixelEnclosing(rod, args.renderScale, par, &rodPixel);
 
@@ -2008,7 +2222,7 @@ GenericWriterPlugin::endSequenceRender(const EndSequenceRenderArguments& args)
     // writer of a movie (WriteFFmpeg) is sequential: no image-file sequence render runs alongside its movie render.
     // The end of a rejected begin does not end the active movie render (#507, see _rejected).
     {
-        const SequenceArgs sequenceArgs { args.renderScale.x, args.renderScale.y, args.isInteractive, args.frameRange, args.frameStep };
+        const SequenceArgs sequenceArgs { args.renderScale.x, args.renderScale.y, args.isInteractive, args.interactiveRenderStatus, args.frameRange, args.frameStep };
         IOAutoMutex lock(_sequenceArgsMutex);
         const bool active = _sequenceRenderActive;
         if (!active || !sequenceArgs.mayEnd(_activeArgs)) {
@@ -2286,10 +2500,15 @@ bool
 GenericWriterPlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
                                            OfxRectD& rod)
 {
-    if (!kSupportsRenderScale && ((args.renderScale.x != 1.) || (args.renderScale.y != 1.))) {
-        throwSuiteStatusException(kOfxStatFailed);
+    // Any render scale that the writer renders (the RoD is in canonical coordinates); in the General context, a scale
+    // other than 1 fails without a message, as a host may call this action at another scale to find out whether the
+    // plug-in supports render scales (checkRenderScale())
+    if ((args.renderScale.x != 1.) || (args.renderScale.y != 1.)) {
+        if (!isWriterContext(*this)) {
+            throwSuiteStatusException(kOfxStatFailed);
 
-        return false;
+            return false;
+        }
     }
     // with one view selected, the other views output its image (renderFile()), and have its RoD, as in the reference
     // host (#757)
@@ -2312,7 +2531,8 @@ GenericWriterPlugin::getRegionsOfInterest(const OFX::RegionsOfInterestArguments&
     // image). A movie: beginSequenceRender failed instead (#470).
     string filename;
     _fileParam->getValueAtTime(time, filename);
-    if (!keepsExistingFile(filename)) { // as in renderFile()
+    string written; // (none if the render will fail, outputFile())
+    if (!outputFile(filename, time, args.renderScale, &written).empty() || !keepsExistingFile(written)) { // as in render()
         // set the RoI, since the default is the full input RoD
         OfxRectD roi = args.regionOfInterest;
         if (gHostIsMultiView && (getViewToRender() == kGenericWriterViewAll) && (args.view == 0)) {
@@ -2340,6 +2560,7 @@ GenericWriterPlugin::encode(const string& /*filename*/,
                             const string& /*viewName*/,
                             const float* /*pixelData*/,
                             const OfxRectI& /*bounds*/,
+                            const OfxPointD& /*renderScale*/,
                             const float /*pixelAspectRatio*/,
                             const int /*pixelDataNComps*/,
                             const int /*dstNCompsStartIndex*/,
@@ -2353,6 +2574,7 @@ void
 GenericWriterPlugin::beginEncodeParts(void* /*user_data*/,
                                       const string& /*filename*/,
                                       OfxTime /*time*/,
+                                      const OfxPointD& /*renderScale*/,
                                       float /*pixelAspectRatio*/,
                                       LayerViewsPartsEnum /*partsSplitting*/,
                                       const map<int, string>& /*viewsToRender*/,
@@ -3088,6 +3310,43 @@ GenericWriterDescribeInContextBegin(ImageEffectDescriptor& desc,
         param->setScriptName(kParamFilename);
         param->setAnimates(false);
         desc.addClipPreferencesSlaveParam(*param);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+
+    //////////Proxy file and scale, used in the Writer context only (checkRenderScale())
+#ifdef OFX_EXTENSIONS_TUTTLE
+    const bool writerContext = (context == eContextWriter);
+#else
+    const bool writerContext = false;
+#endif
+    {
+        StringParamDescriptor* param = desc.defineStringParam(kParamProxy);
+        param->setLabel(kParamProxyLabel);
+        param->setStringType(eStringTypeFilePath);
+        param->setFilePathExists(false);
+        param->setHint(kParamProxyHint);
+        param->setScriptName(kParamProxy);
+        param->setAnimates(false);
+        if (!writerContext) {
+            param->setIsSecretAndDisabled(true); // (a reduced scale is refused outside the Writer context, #438)
+        }
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        DoubleParamDescriptor* param = desc.defineDoubleParam(kParamProxyScale);
+        param->setLabel(kParamProxyScaleLabel);
+        param->setHint(kParamProxyScaleHint);
+        param->setDefault(kParamProxyScaleDefault);
+        param->setRange(0., 1.); // (0 and 1 excluded: outputFile())
+        param->setDisplayRange(0., 1.);
+        param->setAnimates(false);
+        if (!writerContext) {
+            param->setIsSecretAndDisabled(true);
+        }
         if (page) {
             page->addChild(*param);
         }

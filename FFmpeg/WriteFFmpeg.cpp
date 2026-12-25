@@ -2582,6 +2582,7 @@ private:
                         const string& viewName,
                         const float* pixelData,
                         const OfxRectI& bounds,
+                        const OfxPointD& renderScale,
                         const float pixelAspectRatio,
                         const int pixelDataNComps,
                         const int dstNCompsStartIndex,
@@ -6276,38 +6277,6 @@ urlToLocalPath(const string& url,
     return false;
 }
 
-// The canonical form of a path given in UTF-8 (as are OFX strings): absolute, with the symbolic links,
-// "." and ".." resolved, even if the file (or its directory) does not exist yet.
-static std::filesystem::path
-canonicalPathUtf8(const string& utf8)
-{
-    namespace fs = std::filesystem;
-#ifdef _WIN32
-    const fs::path p(OFX::utf8_to_utf16(utf8));
-#else
-    const fs::path p(utf8);
-#endif
-    std::error_code ec;
-    // A symbolic link whose target does not exist yet (weakly_canonical() does not resolve it, since its status
-    // fails) is followed, so that its target is written, and the link kept, as when the movie was written in place.
-    fs::path q = p;
-    for (int depth = 0; (depth < 40) && fs::is_symlink(fs::symlink_status(q, ec)) && !fs::exists(q, ec); ++depth) {
-        const fs::path target = fs::read_symlink(q, ec);
-        if (ec) {
-            break;
-        }
-        q = target.is_absolute() ? target : (q.parent_path() / target);
-    }
-    fs::path c = fs::weakly_canonical(q, ec);
-    if (!ec) {
-        return c;
-    }
-    // e.g. a directory that can not be read: at least an absolute, lexically normal path
-    c = fs::absolute(p, ec);
-
-    return (ec ? p : c).lexically_normal();
-}
-
 // The canonical path of url (as given to avio_open()) if it is a local file, else an empty path.
 static std::filesystem::path
 canonicalLocalPath(const string& url)
@@ -7216,6 +7185,7 @@ WriteFFmpegPlugin::encode(const string& filename,
                           const string& /*viewName*/,
                           const float* pixelData,
                           const OfxRectI& bounds,
+                          const OfxPointD& /*renderScale*/,
                           const float pixelAspectRatio,
                           const int pixelDataNComps,
                           const int dstNCompsStartIndex,

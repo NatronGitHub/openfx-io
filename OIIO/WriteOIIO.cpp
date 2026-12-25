@@ -436,7 +436,8 @@ enum EParamWrapMode {
     "Exif:*) and ignores the others. A name that the format itself defines (e.g. OpenEXR's version, "              \
     "chromaticities) must have that format's type, or it is dropped or converted. The names that this plug-in "    \
     "writes from its other params (compression, CompressionQuality, Orientation, PixelAspectRatio, ICCProfile, "   \
-    "multiView, view, openexr:lineOrder, wrapmodes, textureformat, dataWindow, displayWindow) and the names that " \
+    "multiView, view, openexr:lineOrder, wrapmodes, textureformat, dataWindow, displayWindow), the proxy scale "   \
+    "that it writes at a render scale other than 1 (" kIOProxyScaleAttribute "), and the names that "               \
     "start with oiio: or maketx: (instructions to OpenImageIO) are refused. A line that can't be read fails the "  \
     "render, with its line number."
 
@@ -516,6 +517,7 @@ private:
                         const string& viewName,
                         const float* pixelData,
                         const OfxRectI& bounds,
+                        const OfxPointD& renderScale,
                         const float pixelAspectRatio,
                         const int pixelDataNComps,
                         const int pixelDataNCompsStartIndex,
@@ -557,7 +559,7 @@ private:
         map<int, OfxRectI> viewsBounds;
         viewsBounds[0] = bounds;
 
-        beginEncodeParts(data.getData(), filename, time, pixelAspectRatio, eLayerViewsSinglePart, viewsToRender, comps, false, packingMapping, viewsBounds);
+        beginEncodeParts(data.getData(), filename, time, renderScale, pixelAspectRatio, eLayerViewsSinglePart, viewsToRender, comps, false, packingMapping, viewsBounds);
         encodePart(data.getData(), filename, pixelData, pixelDataNComps, 0, rowBytes);
         endEncodeParts(data.getData());
     }
@@ -566,6 +568,7 @@ private:
     virtual void beginEncodeParts(void* user_data,
                                   const string& filename,
                                   OfxTime time,
+                                  const OfxPointD& renderScale,
                                   float pixelAspectRatio,
                                   LayerViewsPartsEnum partsSplitting,
                                   const map<int, string>& viewsToRender,
@@ -1273,7 +1276,7 @@ canEmbedICCProfile(const ImageOutput& output)
 static const char* const kMetadataPluginNames[] = { "compression", "CompressionQuality", "Orientation",
                                                     "PixelAspectRatio", "ICCProfile", "multiView", "view",
                                                     "openexr:lineOrder", "wrapmodes", "textureformat",
-                                                    "dataWindow", "displayWindow" };
+                                                    "dataWindow", "displayWindow", kIOProxyScaleAttribute };
 static const char* const kMetadataRefusedPrefixes[] = { "oiio:", "maketx:", "ICCProfile:" };
 // the most numbers in a typed value (e.g. float[1024]): a header attribute, not image data, and the size of the
 // attribute that OpenImageIO allocates (a typo such as matrix[2000000000] would ask for 128 GB)
@@ -2062,6 +2065,7 @@ void
 WriteOIIOPlugin::beginEncodeParts(void* user_data,
                                   const string& filename,
                                   OfxTime time,
+                                  const OfxPointD& renderScale,
                                   float pixelAspectRatio,
                                   LayerViewsPartsEnum partsSplitting,
                                   const map<int, string>& viewsToRender,
@@ -2173,14 +2177,14 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             _clipToRoD->getValue(clipToRoD);
         }
         if (clipToRoD) {
-            // The file has the source's pixels and PAR (pixelAspectRatio, see getOutputRoD()): the format, in
-            // canonical coordinates, is converted to them, to the nearest pixel (toPixelNearest()), so that the file is
-            // consistent when the format has another PAR (PAL from a source of PAR 2: 784.8 / 2 = 392 pixels, not 720).
+            // The file has the source's pixels and PAR (pixelAspectRatio, see getOutputRoD()) at the render scale (the
+            // bounds): the format, in canonical coordinates, is converted to them, to the nearest pixel
+            // (toPixelNearest()), so that the file is consistent when the format has another PAR (PAL from a source of
+            // PAR 2: 784.8 / 2 = 392 pixels, not 720), and at a render scale other than 1 (Natron#2413).
             OfxRectI format;
             double formatPar;
             getSelectedOutputFormat(time, viewsToRender.begin()->first, &format, &formatPar);
-            const OfxPointD rs1 = { 1., 1. };
-            Coords::toPixelNearest(Coords::formatToCanonical(format, formatPar), rs1, pixelAspectRatio, &display);
+            Coords::toPixelNearest(Coords::formatToCanonical(format, formatPar), renderScale, pixelAspectRatio, &display);
         }
     }
     {
@@ -2191,6 +2195,12 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         if (!error.empty()) {
             persistentErrorAndThrow(*this, error);
         }
+    }
+    if ((renderScale.x != 1.) || (renderScale.y != 1.)) {
+        // A file written at a render scale other than 1 is Proxy File, at Proxy Scale (GenericWriter's outputFile(),
+        // Natron#2413), which ReadOIIO reads to detect the scale of a proxy file (kIOProxyScaleAttribute): the formats
+        // that can't hold it drop it
+        spec.attribute(kIOProxyScaleAttribute, (float)_proxyScaleParam->getValueAtTime(time));
     }
     int quality = 100;
     if (!_quality->getIsSecret()) {

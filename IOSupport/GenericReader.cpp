@@ -1867,7 +1867,10 @@ GenericReaderPlugin::render(const RenderArguments& args)
     unsigned int renderMipmapLevel = getLevelFromScale((std::min)(args.renderScale.x, args.renderScale.y));
     const bool notPowerOfTwo = (args.renderScale.x > 0.) && (args.renderScale.y > 0.)
                                && ((args.renderScale.x != args.renderScale.y) || (args.renderScale.x != Coords::scaleFromMipmapLevel(renderMipmapLevel)));
-    const bool atProxyScale = (args.renderScale.x == proxyOriginalScale.x) && (args.renderScale.y == proxyOriginalScale.y);
+    // (within the tolerance with which GenericWriter writes a proxy file at its Proxy Scale, and of the float in which
+    // the file holds it, kIOProxyScaleRelativeTolerance)
+    const auto sameScale = [](double a, double b) { return std::fabs(a - b) <= std::fabs(b) * kIOProxyScaleRelativeTolerance; };
+    const bool atProxyScale = sameScale(args.renderScale.x, proxyOriginalScale.x) && sameScale(args.renderScale.y, proxyOriginalScale.y);
     unsigned int proxyMipMapThresholdLevel = (proxyScaleThreshold.x == 0 || proxyScaleThreshold.y == 0) ? renderMipmapLevel : getLevelFromScale((std::min)(proxyScaleThreshold.x, proxyScaleThreshold.y));
     unsigned int originalProxyMipMapLevel = (proxyOriginalScale.x == 0 || proxyOriginalScale.y == 0) ? renderMipmapLevel : getLevelFromScale((std::min)(proxyOriginalScale.x, proxyOriginalScale.y));
 
@@ -3091,6 +3094,19 @@ GenericReaderPlugin::detectProxyScale(const string& originalFileName,
         ret.x = 1.;
         ret.y = 1.;
         setPersistentMessage(Message::eMessageError, "", "Cannot read the proxy file.");
+
+        return ret;
+    }
+    // The proxy scale that the proxy file holds, relative to the full-resolution file's (1 if it holds none), is
+    // exact: the ratio of the sizes is not, since a writer rounds the image at its render scale up to whole pixels
+    // (e.g. 3 x 2 pixels for 8 x 4 at 0.33)
+    OfxPointD proxyScale, originalScale;
+    if (getFileProxyScale(proxyFileName, sequenceTime, &proxyScale)) {
+        if (!getFileProxyScale(originalFileName, sequenceTime, &originalScale)) {
+            originalScale.x = originalScale.y = 1.;
+        }
+        ret.x = proxyScale.x / originalScale.x;
+        ret.y = proxyScale.y / originalScale.y;
 
         return ret;
     }

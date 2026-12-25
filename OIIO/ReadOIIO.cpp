@@ -29,6 +29,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio> // std::snprintf (getFileProxyScale())
+#include <cstdlib> // std::strtod
 #include <cstring> // memset
 #include <fstream>
 #include <iostream>
@@ -509,6 +511,8 @@ private:
     std::unique_ptr<ImageInput> openFile(const string& filename, vector<ImageSpec>* subimages, vector<int>* fileSubimages = nullptr);
 
     virtual bool getFrameBounds(const string& filename, OfxTime time, int view, OfxRectI* bounds, OfxRectI* format, double* par, string* error, int* tile_width, int* tile_height) OVERRIDE FINAL;
+
+    virtual bool getFileProxyScale(const string& filename, OfxTime time, OfxPointD* scale) OVERRIDE FINAL;
 
     virtual bool getFrameBoundsAndMipmapLevel(const string& filename, OfxTime time, int view, unsigned int level, OfxRectI* bounds, OfxRectI* format, double* par, string* error, int* tile_width, int* tile_height, unsigned int* fileLevel, OfxPointD* fileLevelOffset) OVERRIDE FINAL;
 
@@ -3191,6 +3195,42 @@ ReadOIIOPlugin::getFrameBounds(const string& filename,
     OfxPointD fileLevelOffset;
 
     return getFrameBoundsAndMipmapLevel(filename, time, view, 0, bounds, format, par, error, tile_width, tile_height, &fileLevel, &fileLevelOffset);
+}
+
+// The proxy scale of the file (kIOProxyScaleAttribute, a float, as WriteOIIO writes it) in its first subimage, the same
+// in x and y. The float is given as the shortest decimal that it is the float of (e.g. 0.33 for 0.33f, which is
+// 0.33000001311...), so that a Proxy Scale typed as a decimal is detected exactly; at most 9 digits give every float.
+bool
+ReadOIIOPlugin::getFileProxyScale(const string& filename,
+                                  OfxTime /*time*/,
+                                  OfxPointD* scale)
+{
+    vector<ImageSpec> subimages;
+    getSpecs(filename, &subimages);
+    if (subimages.empty()) {
+        return false;
+    }
+    const ParamValue* p = subimages.front().find_attribute(kIOProxyScaleAttribute, TypeFloat);
+    if (!p) {
+        return false;
+    }
+    const float v = *static_cast<const float*>(p->data());
+    if (!((0.f < v) && (v <= 1.f))) {
+        return false;
+    }
+    double d = v;
+    for (int digits = 1; digits <= 9; ++digits) {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%.*g", digits, d);
+        const double shortest = std::strtod(text, nullptr); // (in the same locale as snprintf())
+        if ((float)shortest == v) {
+            d = shortest;
+            break;
+        }
+    }
+    scale->x = scale->y = d;
+
+    return true;
 }
 
 // Whether the RAW file filename has a 2x2 Bayer CFA or a 6x6 Fuji X-Trans one, so that its half-size image is
