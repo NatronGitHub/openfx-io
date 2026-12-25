@@ -67,9 +67,10 @@
  *    without grain; a cancel sets nothing, says nothing and stops the fetches; the progress is updated before each
  *    plane of the model and after each frame; the params are set in one edit block; a grain that gets weaker with
  *    the brightness gets its negative Intensity back (Intensity accepts either sign); on a Sample of pixel aspect
- *    ratio 2, the widths come back in square pixels; connecting the Sample sets Frame Range to the Sample's frames
- *    from the current one, at most as many as Analyze Sample measures with the rectangle (256 of 256 x 256 pixels),
- *    and centres the sample rectangle; a render needs no region of the Sample inputs.
+ *    ratio 2, the widths come back in square pixels; connecting the Sample sets Frame Range to the Sample's whole
+ *    frame range, whatever the current frame (for a Sample longer than the 65536 frames that Analyze Sample measures,
+ *    65536 frames from the current one, ending at the Sample's last frame at most), and centres the sample rectangle;
+ *    a render needs no region of the Sample inputs.
  *  - SeGrain's clip preferences: version 2 supports multiple clip depths and PARs, and the Output has the Source's
  *    components (general context), depth, PAR and premultiplication whatever the Sample inputs are, which keep their
  *    own depth (float for half) and PAR, the Mask getting the Output's; on a host without multiple depths and PARs
@@ -1855,20 +1856,32 @@ testSeGrainAnalyze()
 
     {
         std::printf("==== SeGrain 2: connecting the Sample sets the frame range and centres the sample rectangle ====\n");
-        // (GrainFit::setSampleDefaults(): the Sample's frames from the current one, as many as analyzeSample()
-        // accepts with the rectangle, 2^24 pixels times frames: 256 frames of 256 x 256 pixels)
+        // (GrainFit::setSampleDefaults(): the Sample's whole frame range, 1 to 1000 here, since analyzeSample() reads
+        // each frame once and holds a few at a time; at most GrainFit::kMaxSampleFrames, 65536, frames)
         check(ok(instanceChanged(p, inst, "Sample", kOfxChangeUserEdited, kOfxTypeClip)), "instanceChanged(Sample)");
         const ParamRec& range = ctx.params["sampleFrameRange"];
-        check(range.hasOv && (range.ov.i == std::vector<int> { 1, 256 }), "Frame Range is the Sample's from frame 1, 256 frames: 1-256 (%d-%d)",
+        check(range.hasOv && (range.ov.i == std::vector<int> { 1, 1000 }), "Frame Range is the Sample's whole frame range: 1-1000 (%d-%d)",
               paramInt(&ctx.params["sampleFrameRange"], 0), paramInt(&ctx.params["sampleFrameRange"], 1));
         check((value("bottomLeft", 0) == 128.) && (value("bottomLeft", 1) == 128.) && (value("size", 0) == 256.) && (value("size", 1) == 256.),
               "the rectangle is the 256 x 256 square at the centre of the Sample (%g %g, %g x %g)", value("bottomLeft", 0),
               value("bottomLeft", 1), value("size", 0), value("size", 1));
-        // connected at frame 900: from there to the end of the Sample's frame range
+        // connected at frame 900: the whole frame range still, not from the current frame
         ctx.params["sampleFrameRange"].ov.i = { 1, 1 };
         check(ok(instanceChanged(p, inst, "Sample", kOfxChangeUserEdited, kOfxTypeClip, 900.)), "instanceChanged(Sample) at frame 900");
-        check(range.ov.i == std::vector<int> { 900, 1000 }, "at frame 900, Frame Range is 900-1000 (%d-%d)", paramInt(&ctx.params["sampleFrameRange"], 0),
+        check(range.ov.i == std::vector<int> { 1, 1000 }, "at frame 900, Frame Range is 1-1000 (%d-%d)", paramInt(&ctx.params["sampleFrameRange"], 0),
               paramInt(&ctx.params["sampleFrameRange"], 1));
+        // a Sample of 100000 frames, longer than the 65536 that analyzeSample() measures: 65536 frames from the
+        // current one, or the last 65536 when the current one is closer to the end (34465 to 100000)
+        const double longRange[2] = { 1., 100000. }, sampleRange[2] = { 1., 1000. };
+        pSetDoubleN(PH(&sample->props), kOfxImageEffectPropFrameRange, 2, longRange);
+        for (const auto& k : { std::make_pair(10., std::vector<int> { 10, 65545 }), std::make_pair(90000., std::vector<int> { 34465, 100000 }) }) {
+            ctx.params["sampleFrameRange"].ov.i = { 1, 1 };
+            check(ok(instanceChanged(p, inst, "Sample", kOfxChangeUserEdited, kOfxTypeClip, k.first)), "100000 frames: instanceChanged(Sample) at frame %g",
+                  k.first);
+            check(range.ov.i == k.second, "100000 frames, at frame %g: Frame Range is %d-%d (%d-%d)", k.first, k.second[0], k.second[1],
+                  paramInt(&ctx.params["sampleFrameRange"], 0), paramInt(&ctx.params["sampleFrameRange"], 1));
+        }
+        pSetDoubleN(PH(&sample->props), kOfxImageEffectPropFrameRange, 2, sampleRange);
     }
 
     {
@@ -1992,7 +2005,9 @@ testSeGrainAnalyze()
         check(ok(instanceChanged(p, inst, "analyzeSample")), "instanceChanged(analyzeSample)");
         check(gMessages.find("in 1 frame (frame 2),") != std::string::npos && gMessages.find("Without Sample Clean") != std::string::npos,
               "the message says that the fit is approximate: %s", gMessages.c_str());
-        // (the local mean takes away part of the grain: the sizes come out smaller, here by 1.7 % to 5.6 %)
+        // (the local mean takes away part of the grain: the sizes come out smaller, here by 1.7 % to 5.7 % with
+        // Apple clang; the snapped bin edges of openfx-supportext#510 move a local mean's sizes by up to 0.2 % on
+        // levels that spread, within the margin of the 6 % bound)
         for (int c = 0; c < 3; ++c) {
             const double v = value(names[c][0], 0);
             check((v > 0.94 * sizes[c][0]) && (v <= sizes[c][0]), "%s[0] = %.4g (rendered %g, %+.1f %%)", names[c][0], v, sizes[c][0],
@@ -2341,7 +2356,7 @@ testSeGrainAnalyze()
             { "a Sample with an alpha below 1", [&] { sample->imageAtTime = [&](double t) -> PropSet* { return (frameOf(t) >= 0) ? &transparent.image : nullptr; }; },
               [&] { sample->imageAtTime = sampleAt; }, "OfxMessageError: Analyze Sample: no part of the sample could be measured" },
             { "a Sample without grain (its Sample Clean)", [&] { sample->imageAtTime = clean->imageAtTime; },
-              [&] { sample->imageAtTime = sampleAt; }, "OfxMessageError: Analyze Sample: the sample has no grain (it is the same as its clean input, or flat)" },
+              [&] { sample->imageAtTime = sampleAt; }, "OfxMessageError: Analyze Sample: the sample has no grain (it is the same as the clean plate, or flat)" },
         };
         for (const auto& k : cases) {
             k.set();
