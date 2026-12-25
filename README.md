@@ -377,6 +377,18 @@ openfx-io is licensed under the GPL 2.0 or later, so it can be distributed under
 also carries libraries under licences that are compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO:
 Apache 2.0; libheif: LGPL 3.0; a LibRaw with the AMaZE demosaic pack: GPL 3.0), so each bundle is distributed under the
 GPL 3.0 as a whole, and says so in its `README.txt`.
+The `rocky9`, `windows_ucrt64` and macOS bundles also carry, at the root of the zip, `SOURCES.txt`, which says where
+the complete corresponding source of everything in the bundle is, and `sources/`, the list of those sources, both
+written by Natron's
+[`source-archive.sh collect`](https://github.com/NatronGitHub/Natron/blob/RB-2.6/tools/license/source-archive.sh).
+`SOURCES.txt` is also published next to each dated zip, as `openfx-io-master-<platform>-<YYYYMMDD>-<short
+sha>.SOURCES.txt`. Before the bundles are published, the `sources` job of [`ci.yml`](.github/workflows/ci.yml)
+uploads that source to this repository's releases: `natron-sources` (openfx-io at the bundles' commit, with its
+submodules, and the list of each bundle's sources) and `natron-sources-upstream-<N>` (the upstream archives, and
+Natron's scripts at their commits). It deletes, after 30 days, the `natron-sources` files of the commits whose bundles
+are no longer published. The `ubuntu_24` bundle has no `SOURCES.txt`: its FFmpeg, OpenColorIO, libjxl, OpenImageIO
+and SeExpr, which CI builds from upstream tarballs, could be listed, but it also carries Ubuntu's own libraries (x264,
+x265 and the other Debian packages), whose sources are Debian source packages, which `source-archive.sh` can't list.
 A bundle built with SeExpr (whose SeGrain compiles pocketfft), testing or not, also carries in
 `IO.ofx.bundle/Contents/Resources/Licenses` the notice that pocketfft's licence requires in binary distributions:
 `pocketfft/LICENSE_pocketfft.txt` (BSD-3-Clause), which CMake installs and `io-licences` checks.
