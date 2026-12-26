@@ -223,7 +223,8 @@
  *     - a JPEG XL file (Natron#980; skipped without OpenImageIO's jpegxl plug-in): the Quality param is visible, quality
  *       100 (the default) is lossless, and quality 50 is lossy and smaller
  *     - EXR and TIFF textures (issue #81): the Texture Format param is visible for both (it was EXR-only), the file is
- *       tiled and MIP-mapped, and the Wrap Mode param is written as its "wrapmodes" attribute
+ *       tiled and MIP-mapped, and the Wrap Mode S and T params (issue #835), shown only for Plain Texture and Shadow,
+ *       are written as its "wrapmodes" attribute, "s,t"
  *     - a PNG file in a Display P3 color space with a Color Interop ID (issue #82; skipped without OpenImageIO 3.1 or
  *       a libpng with cICP): the file has the cICP chunk of Display P3, not the sRGB chunk
  *
@@ -6026,39 +6027,64 @@ int testWriteOIIOSingleViewOutput(const std::string& outFile)
 
 // #81: WriteOIIO's Texture Format in every format that OpenImageIO writes tiled and MIP-mapped (ImageOutput::supports()
 // "tiles", and "mipmap" or "multiimage"), not only EXR: the param is visible for a TIFF file, which is then written as a tiled,
-// MIP-mapped texture (it was hidden, and the file written as a plain image); and the Wrap Mode param, visible once a
-// Texture Format is chosen, written as the "wrapmodes" attribute of the texture (the default, black, is what
-// OpenImageIO's make_texture() wrote before the param). Each texture is written over an existing file.
+// MIP-mapped texture (it was hidden, and the file written as a plain image); and the Wrap Mode S and T params (#835),
+// visible only for the Texture Formats whose wrap modes make_texture() keeps (Plain Texture and Shadow, not None or
+// LatLong, which it writes periodic,clamp) and hidden again for a PNG file name, written as the "wrapmodes" attribute
+// of the texture, "s,t" (the default, black,black, is what OpenImageIO's make_texture() wrote before the params). Each
+// texture is written over an existing file.
 int testWriteOIIOTextures(const std::string& outFile)
 {
     const int W = 64, H = 48;
-    std::printf("==== WriteOIIO textures: EXR and TIFF, Wrap Mode (issue #81) ====\n");
+    std::printf("==== WriteOIIO textures: EXR and TIFF, Wrap Mode S and T (issues #81, #835) ====\n");
     struct Case {
         const char* ext;
-        const char* wrapMode; // the label of the Wrap Mode option (nullptr: the default)
+        const char* wrapModeS; // the label of the Wrap Mode S option (nullptr: the default)
+        const char* wrapModeT; // the label of the Wrap Mode T option (nullptr: the default)
         const char* wrapmodes; // the expected attribute
     };
     const Case cases[] = {
-        { "exr", nullptr, "black,black" },
-        { "exr", "Clamp", "clamp,clamp" },
-        { "tif", "Periodic", "periodic,periodic" },
-        { "tif", "Mirror", "mirror,mirror" },
+        { "exr", nullptr, nullptr, "black,black" },
+        { "exr", "Clamp", "Periodic", "clamp,periodic" },
+        { "tif", "Periodic", "Periodic", "periodic,periodic" },
+        { "tif", "Mirror", "Black", "mirror,black" },
+    };
+    // (the Wrap Mode params are shown for these Texture Formats only)
+    const std::pair<const char*, bool> formatsShowingWrapModes[] = {
+        { "None", false }, { "Shadow", true }, { "LatLong Environment", false }, { "Plain Texture", true }
     };
     int failures = 0;
     for (const Case& c : cases) {
         const std::string file = outFile + ".i81." + c.ext;
-        const std::string label = std::string(c.ext) + ", Wrap Mode " + (c.wrapMode ? c.wrapMode : "(default)");
+        const std::string label = std::string(c.ext) + ", Wrap Mode " + (c.wrapModeS ? c.wrapModeS : "(default)") + " "
+            + (c.wrapModeT ? c.wrapModeT : "(default)");
         // (an existing file, which the texture replaces: make_texture() renames its temporary file over it)
         std::ofstream(file, std::ios::binary) << "an existing file";
         WriterSession s;
         if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
         if (paramIsSecret(s, "textureFormat")) { std::printf("  FAIL: %s: the Texture Format param is not visible\n", label.c_str()); ++failures; continue; }
-        if (!paramIsSecret(s, "wrapMode")) { std::printf("  FAIL: %s: the Wrap Mode param is visible without a Texture Format\n", label.c_str()); ++failures; }
-        if (!s.setChoice("textureFormat", "Plain Texture")) { ++failures; continue; }
-        s.instanceChanged(kOfxTypeParameter, "textureFormat");
-        if (paramIsSecret(s, "wrapMode")) { std::printf("  FAIL: %s: the Wrap Mode param is not visible with a Texture Format\n", label.c_str()); ++failures; continue; }
-        if (c.wrapMode && !s.setChoice("wrapMode", c.wrapMode)) { ++failures; continue; }
+        bool visibility = true;
+        for (const auto& [format, shown] : formatsShowingWrapModes) { // (ends with Plain Texture, which the render writes)
+            if (std::strcmp(format, "None") != 0) {
+                if (!s.setChoice("textureFormat", format)) { visibility = false; break; }
+                s.instanceChanged(kOfxTypeParameter, "textureFormat");
+            }
+            for (const char* param : { "wrapModeS", "wrapModeT" }) {
+                if (paramIsSecret(s, param) == shown) {
+                    std::printf("  FAIL: %s: the %s param is %s with Texture Format %s\n", label.c_str(), param, shown ? "hidden" : "visible", format);
+                    visibility = false;
+                }
+            }
+        }
+        if (!visibility) { ++failures; continue; }
+        if (c.wrapModeS && !s.setChoice("wrapModeS", c.wrapModeS)) { ++failures; continue; }
+        if (c.wrapModeT && !s.setChoice("wrapModeT", c.wrapModeT)) { ++failures; continue; }
         if (s.renderAll(1)) { std::printf("  FAIL: %s: the render: \"%s\"\n", label.c_str(), persistentError().c_str()); ++failures; continue; }
+        // (a file name in a format without textures hides them, whatever the Texture Format)
+        s.setFilename(outFile + ".i81.png");
+        if (!ok(s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName))) { std::printf("  FAIL: %s: the change to a PNG file name\n", label.c_str()); ++failures; }
+        for (const char* param : { "wrapModeS", "wrapModeT" }) {
+            if (!paramIsSecret(s, param)) { std::printf("  FAIL: %s: the %s param is visible for a PNG file\n", label.c_str(), param); ++failures; }
+        }
         auto in = OIIO::ImageInput::open(file);
         if (!in) { std::printf("  FAIL: %s: cannot read back %s: %s\n", label.c_str(), file.c_str(), OIIO::geterror().c_str()); ++failures; continue; }
         const OIIO::ImageSpec spec = in->spec();
@@ -6462,7 +6488,8 @@ int testWriteOIIOPixelAspectRatio(const std::string& outFile)
 // names reach the formats that hold them (ImageDescription and Artist in TIFF); the attributes are in a texture too
 // (Texture Format, whose file make_texture() writes). A line that can't be read, or that gives a name that the
 // plug-in writes from its params or an instruction to OpenImageIO (oiio:, maketx:), fails the render with its line
-// number, and its error is shown as soon as the param changes.
+// number, and its error is shown as soon as the param changes. wrapmodes (#835), which the Wrap Mode params write in
+// a texture, is refused only there: a plain EXR or TIFF file has the line's value.
 int testWriteOIIOMetadata(const std::string& outFile)
 {
     const int W = 16, H = 8;
@@ -6557,6 +6584,64 @@ int testWriteOIIOMetadata(const std::string& outFile)
             const bool good = fv && ((std::string(name) == "frameRateRatio") ? ((fv[0] == 24000) && (fv[1] == 1001)) : ((fv[0] == 4) && (fv[1] == 3)));
             check(name, good, describe(name));
         }
+    }
+    // #835: wrapmodes in a plain EXR or TIFF file (TIFFTAG_PIXAR_WRAPMODES), and refused in a texture, whether the
+    // Texture Format is set before or after the Metadata line, or the file name changes from a format without
+    // textures (PNG, where the line is accepted) to EXR
+    for (const char* ext : { "exr", "tif" }) {
+        const std::string file = outFile + ".i835meta." + ext;
+        const ScopedRemove removeFile { file };
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+        msgClear(nullptr);
+        s.setString("metadata", "wrapmodes = clamp,periodic\n");
+        s.instanceChanged(kOfxTypeParameter, "metadata");
+        const std::string shownError = persistentError();
+        if (!shownError.empty()) { std::printf("  FAIL: %s: wrapmodes in a plain file showed \"%s\"\n", ext, shownError.c_str()); ++failures; }
+        if (s.renderAll(1)) { std::printf("  FAIL: %s: wrapmodes in a plain file: the render: \"%s\"\n", ext, persistentError().c_str()); ++failures; continue; }
+        auto in = OIIO::ImageInput::open(file);
+        if (!in) { std::printf("  FAIL: %s: cannot read back %s: %s\n", ext, file.c_str(), OIIO::geterror().c_str()); ++failures; continue; }
+        const std::string wrapmodes = in->spec().get_string_attribute("wrapmodes");
+        in->close();
+        std::printf("  %s, wrapmodes in Metadata: \"%s\"\n", ext, wrapmodes.c_str());
+        if (wrapmodes != "clamp,periodic") { std::printf("  FAIL: %s: expected wrapmodes \"clamp,periodic\"\n", ext); ++failures; }
+    }
+    enum class Order { textureFirst, metadataFirst, fromPNG };
+    for (const Order order : { Order::textureFirst, Order::metadataFirst, Order::fromPNG }) {
+        const std::string file = outFile + ".i835metatex.exr";
+        const ScopedRemove removeFile { file };
+        const char* const label = (order == Order::textureFirst) ? "Texture Format, then wrapmodes"
+            : (order == Order::metadataFirst)                    ? "wrapmodes, then Texture Format"
+                                                                 : "Texture Format and wrapmodes in PNG, then EXR";
+        const char* const expected = "\"wrapmodes\" is written by this plug-in";
+        WriterSession s;
+        if (s.create((order == Order::fromPNG) ? (outFile + ".i835metatex.png") : file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+        msgClear(nullptr);
+        const auto setTexture = [&] {
+            if (!s.setChoice("textureFormat", "Plain Texture")) return false;
+            s.instanceChanged(kOfxTypeParameter, "textureFormat");
+            return true;
+        };
+        if ((order != Order::metadataFirst) && !setTexture()) { ++failures; continue; }
+        s.setString("metadata", "wrapmodes = clamp,periodic\n");
+        s.instanceChanged(kOfxTypeParameter, "metadata");
+        if ((order == Order::metadataFirst) && !setTexture()) { ++failures; continue; }
+        if (order == Order::fromPNG) {
+            // (accepted in PNG, which can't be a texture; refused once the file name is EXR)
+            const std::string pngError = persistentError();
+            if (!pngError.empty()) { std::printf("  FAIL: %s: the PNG file showed \"%s\"\n", label, pngError.c_str()); ++failures; }
+            s.setFilename(file);
+            s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName);
+        }
+        const std::string shownError = persistentError();
+        msgClear(nullptr);
+        const OfxStatus st = s.begin(1);
+        const OfxStatus rst = ok(st) ? s.render(1) : st;
+        if (ok(st)) (void)s.end(1);
+        const std::string error = persistentError();
+        std::printf("  texture, %s: render %d, error \"%s\"\n", label, rst, error.c_str());
+        if (ok(rst) || (error.find(expected) == std::string::npos)) { std::printf("  FAIL: %s: expected a failed render with an error that contains \"%s\"\n", label, expected); ++failures; }
+        if (shownError != error) { std::printf("  FAIL: %s: the change of the param showed \"%s\", not the error of the render\n", label, shownError.c_str()); ++failures; }
     }
     // invalid lines: the error is shown when the param changes, and the render fails with it
     struct Bad {
