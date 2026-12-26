@@ -378,7 +378,7 @@ static const PresetStruct gPresets[NUMPRESETS] = {
 
 #define kParamSampleFrameRange "sampleFrameRange"
 #define kParamSampleFrameRangeLabel "Frame Range"
-#define kParamSampleFrameRangeHint "The first and last frames analyzed (both included, within the Sample's frame range). When the Sample input is connected while this is 1-1 (its default), it is set to frames of the Sample that include the current one (or the nearest frame of the Sample), at most as many as Analyze Sample can measure with the sample rectangle (256 frames of 256 x 256 pixels). A host that can't fetch other frames than the current one gives only the current frame."
+#define kParamSampleFrameRangeHint "The first and last frames analyzed (both included, within the Sample's frame range). When the Sample input is connected while this is 1-1 (its default), it is set to the whole frame range of the Sample. Analyze Sample reads each frame once and holds only a few at a time, so a long range takes time, not memory; it measures at most 65536 frames, and a longer Sample gets 65536 frames from the current one (from the Sample's first frame if the current one is before it), moved back to end at the Sample's last frame at most. A host that can't fetch other frames than the current one gives only the current frame."
 
 #define kParamAnalyzeSample "analyzeSample"
 #define kParamAnalyzeSampleLabel "Analyze Sample"
