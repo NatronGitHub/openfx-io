@@ -3239,7 +3239,7 @@ WriteFFmpegPlugin::setColorTags(AVCodecContext* avCodecContext,
     const bool isHD = isRec709Format(avCodecContext->codec_id, avCodecContext->height); // false for JPEG
 
     if (isYUV && (avCodecContext->color_trc == AVCOL_TRC_UNSPECIFIED)) {
-        // getColorInfo() sets the transfer function of every colorspace it knows
+        // getColorInfo() sets the transfer function of every colorspace it knows, except gamma 1.8
         if (avCodecContext->color_primaries == AVCOL_PRI_UNSPECIFIED) {
             const AVRational displayRatio = { avCodecContext->width, avCodecContext->height };
             if (isHD) {
@@ -3346,7 +3346,7 @@ WriteFFmpegPlugin::getColorInfo(AVColorPrimaries* color_primaries,
     string saved;
     assert(_ocio.get());
     _ocio->getOutputColorspace(saved);
-    // the primaries and transfer function of the colorspace named selection
+    // the primaries and transfer function of the colorspace named selection; false if no test below matches its name
     auto colorInfoOfName = [&](const string& selection) {
         // The linear colorspaces first: their names often contain the name of their primaries ("Linear sRGB / REC.709
         // D65" in natron, "Linear Rec.709 (sRGB)" and lin_rec709_srgb in the OCIO 2 configs), which the other tests below
@@ -3373,6 +3373,15 @@ WriteFFmpegPlugin::getColorInfo(AVColorPrimaries* color_primaries,
                 // reference of nuke-default and blender: Rec.709 primaries, like their sRGB/rec709
                 *color_primaries = AVCOL_PRI_BT709;
             }
+        } else if ((selection == "Gamma1.8") || (selection.compare(0, 4, "g18_") == 0)) {
+            // Gamma1.8 in nuke-default, g18_rec709_tx in the OCIO 2 configs: ITU-T H.273 has no code for a gamma of
+            // 1.8, so getColorInfo() leaves the tags unspecified, and setColorTags() gives a Y'CbCr stream the usual
+            // video defaults (tested before Rec709: the alias names the primaries too)
+        } else if (selection.compare(0, 4, "g22_") == 0) {
+            // g22_rec709, g22_encoded_rec709, ... (aliases of "Gamma 2.2 Encoded Rec.709" in natron), g22_ap1_tx in the
+            // OCIO 2 configs (tested before Rec709, which the name of the primaries would match)
+            *color_primaries = (selection.find("rec709") != string::npos) ? AVCOL_PRI_BT709 : AVCOL_PRI_UNSPECIFIED;
+            *color_trc = AVCOL_TRC_GAMMA22; ///< also ITU-R BT470M / ITU-R BT1700 625 PAL & SECAM
         } else if ((selection.find("sRGB") != string::npos) || // sRGB in nuke-default and blender
             (selection.find("srgb") != string::npos) || (selection == "sRGB Curve") || // natron
             (selection == "sRGB D65") || // blender-cycles
@@ -3383,6 +3392,11 @@ WriteFFmpegPlugin::getColorInfo(AVColorPrimaries* color_primaries,
             *color_trc = AVCOL_TRC_IEC61966_2_1; ///< IEC 61966-2-1 (sRGB or sYCC)
         } else if ((selection.find("Rec709") != string::npos) || // Rec709 in nuke-default
                    (selection.find("rec709") != string::npos) || (selection == "Rec 709 Curve") || // natron
+                   // BT.1886, the EOTF of BT.709 displays, has no code in ITU-T H.273, and BT.709 is the usual tag
+                   // for it (as for natron's "Gamma 2.4 Encoded Rec.709", by its alias g24_encoded_rec709)
+                   (selection == "Rec 1886 Curve") || // natron
+                   (selection == "BT1886") || (selection == "Gamma2.4") || // nuke-default
+                   (selection == "Rec.1886 - Curve") || // OCIO's built-in studio configs
                    (selection == "nuke_rec709") || // nuke_rec709 in blender
                    (selection == "Rec.709 - Full") || // aces 1.0.0
                    (selection == "out_rec709full") || // aces 1.0.0
@@ -3405,17 +3419,21 @@ WriteFFmpegPlugin::getColorInfo(AVColorPrimaries* color_primaries,
         } else if ((selection.find("Rec2020") != string::npos) || (selection == "Rec 2020 12 Bit Curve")) { // natron
             *color_primaries = AVCOL_PRI_BT2020;
             *color_trc = AVCOL_TRC_BT2020_12;
+        } else {
+            return false;
         }
+
+        return true;
     };
-    // the tags of the name of the colorspace of the param's value (a role, as a menu edit saves it, an alias or a
-    // colorspace) in the config (GenericOCIO::colorspaceOwnName(): the names above are colorspace names, e.g.
-    // compositing_log is Cineon Log Curve in Natron's natron config), else those of the value itself (e.g. the
-    // alias g24_rec709, whose colorspace is "Gamma 2.4 Encoded Rec.709" in Natron's natron config), as WriteOIIO and
-    // WritePNG match either
-    const string ownName = _ocio->colorspaceOwnName(saved);
-    colorInfoOfName(ownName);
-    if ((*color_trc == AVCOL_TRC_UNSPECIFIED) && (ownName != saved)) {
-        colorInfoOfName(saved);
+    // the tags of the first of the names of the param's value (a role, as a menu edit saves it, an alias or a
+    // colorspace) that the tests above match (GenericOCIO::colorspaceNamesToMatch(): its colorspace's own name, e.g.
+    // compositing_log is Cineon Log Curve in Natron's natron config, then its aliases, e.g. g24_encoded_rec709 for
+    // "Gamma 2.4 Encoded Rec.709" and g22_encoded_rec709 for "Gamma 2.2 Encoded Rec.709" in Natron's natron config,
+    // then the value), the names that WriteOIIO and WritePNG match too
+    for (const string& name : _ocio->colorspaceNamesToMatch(saved)) {
+        if (colorInfoOfName(name)) {
+            break;
+        }
     }
 #endif // ifdef OFX_IO_USING_OCIO
 } // WriteFFmpegPlugin::getColorInfo

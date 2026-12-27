@@ -22,7 +22,7 @@
  * Writes an image using the OpenImageIO library.
  */
 
-#include <algorithm> // std::any_of(), std::replace()
+#include <algorithm> // std::any_of(), std::find(), std::replace()
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -2361,25 +2361,28 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
 #ifdef OFX_IO_USING_OCIO
     string ocioColorspace;
     _ocio->getOutputColorspaceAtTime(time, ocioColorspace);
-    // the param's value (a role, as a menu edit saves it, an alias or a colorspace) or the name of its colorspace in
-    // the config (colorspaceOwnName(): the names below are colorspace names, e.g. compositing_log is Cineon Log Curve
-    // in Natron's natron config, color_picking is sRGB in nuke-default)
-    const string ownName = _ocio->colorspaceOwnName(ocioColorspace);
-    auto is = [&](const char* name) { return (ocioColorspace == name) || (ownName == name); };
+    // the names of the param's value (a role, as a menu edit saves it, an alias or a colorspace), any of which may be
+    // one of the names below (colorspaceNamesToMatch(): the name of its colorspace in the config, e.g. compositing_log
+    // is Cineon Log Curve in Natron's natron config and color_picking is sRGB in nuke-default, then that colorspace's
+    // aliases, e.g. Gamma2.2 for "Gamma 2.2 Encoded Rec.709" in Natron's natron config, then the value)
+    const std::vector<string> names = _ocio->colorspaceNamesToMatch(ocioColorspace);
+    auto is = [&](const char* name) { return std::find(names.begin(), names.end(), name) != names.end(); };
     float gamma = 0.f;
     string colorSpaceStr;
-    if (is("Gamma1.8")) {
+    if (is("Gamma1.8") || is("g18_rec709")) {
         // Gamma1.8 in nuke-default
+        // g18_rec709 (and g22_rec709 below) in OCIO's built-in studio configs, which have no Gamma1.8 or Gamma2.2
         colorSpaceStr = "GammaCorrected";
         gamma = 1.8f;
-    } else if (is("Gamma2.2") || is("vd8") || is("vd10") || is("vd16") || is("VD16")) {
+    } else if (is("Gamma2.2") || is("g22_rec709") || is("vd8") || is("vd10") || is("vd16") || is("VD16")) {
         // Gamma2.2 in nuke-default
         // vd8, vd10, vd16 in spi-anim and spi-vfx
         // VD16 in blender
         colorSpaceStr = "GammaCorrected";
         gamma = 2.2f;
-    } else if (is("sRGB") || is("sRGB D65") || is("sRGB (D60 sim.)") || is("out_srgbd60sim") || is("rrt_srgb") || is("srgb8")) {
+    } else if (is("sRGB") || is("sRGB Curve") || is("sRGB D65") || is("sRGB (D60 sim.)") || is("out_srgbd60sim") || is("rrt_srgb") || is("srgb8")) {
         // sRGB in nuke-default and blender
+        // sRGB Curve (the color_picking role) in natron, as in WritePNG and WriteFFmpeg
         // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
         // rrt_srgb in aces
         // srgb8 in spi-vfx

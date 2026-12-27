@@ -288,8 +288,8 @@ public:
                                                OCIO_NAMESPACE::ColorSpaceVisibility visibility = OCIO_NAMESPACE::COLORSPACE_ALL);
     // colorspaceNameInConfig(name), in config
     static std::string colorspaceNameInConfig(const OCIO_NAMESPACE::ConstConfigRcPtr& config, const char* name);
-    // colorspaceOwnName(name), in config
-    static std::string colorspaceOwnName(const OCIO_NAMESPACE::ConstConfigRcPtr& config, const std::string& name);
+    // colorspaceNamesToMatch(name), in config
+    static std::vector<std::string> colorspaceNamesToMatch(const OCIO_NAMESPACE::ConstConfigRcPtr& config, const std::string& name);
 #endif
     // The colorspace of the config that is the colorspace interopID (a Color Interop ID, e.g. lin_p3d65_scene, as
     // OpenImageIO 3 names the colorspace of a file), for a config that has no colorspace, alias or role of that name:
@@ -313,13 +313,15 @@ public:
     // which differs for Linear and KodakLog only: in a config whose colorspace "Linear" is not scene_linear's, a file's
     // "Linear" gives that colorspace, and a new instance's "linear" the role scene_linear.
     std::string colorspaceNameInConfig(const char* name) const;
-    // The own name of the colorspace that a saved colorspace param value stands for in the config (getConfig()): a
-    // role or an alias gives the name of its colorspace (e.g. compositing_log gives "Cineon Log Curve" in Natron's
-    // natron config, color_picking gives "sRGB" in nuke-default), for the writers' tables of file metadata, which
-    // list colorspace names, while the param keeps the name that a menu edit saves (a role's name). name unchanged if
-    // the config has no such colorspace (a named transform, an unknown name), without a config, or without
-    // OpenColorIO. Thread-safe.
-    std::string colorspaceOwnName(const std::string& name) const;
+    // The names under which the writers look up a saved colorspace param value (a role, as a menu edit saves it, an
+    // alias or a colorspace) in their tables of file metadata, which list colorspace names, in that order: the own
+    // name of its colorspace in the config (getConfig()), e.g. compositing_log gives "Cineon Log Curve" in Natron's
+    // natron config and color_picking gives "sRGB" in nuke-default; then that colorspace's aliases, e.g. Gamma2.2 for
+    // "Gamma 2.2 Encoded Rec.709" in Natron's natron config, whose own name no table lists; then the value itself, if
+    // it is none of these (a role's name). The value alone if the config has no such colorspace (a named transform,
+    // an unknown name), without a config, or without OpenColorIO. WriteFFmpeg takes the first name that its tests
+    // match; WritePNG and WriteOIIO take the first row of their table that any of the names matches. Thread-safe.
+    std::vector<std::string> colorspaceNamesToMatch(const std::string& name) const;
     // swap the input and output colorspace params
     void swapColorspaces(double time);
     static void describeInContextInverseAndSwap(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page);

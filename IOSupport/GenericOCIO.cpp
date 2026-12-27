@@ -1942,7 +1942,7 @@ GenericOCIO::colorspaceNameInConfig(const OCIO::ConstConfigRcPtr& config,
     // save for that colorspace (newColorspaceName()): its own name, not an alias (e.g. sRGB, an alias of sRGB D65 in
     // natron/config.ocio of OpenColorIO-Configs Natron-v2.6_r2), or the role's name for a role's colorspace
     // (canonicalizeColorSpace(), e.g. color_picking for sRGB in nuke-default, whose writers' metadata
-    // colorspaceOwnName() gives). A named transform, or a name that resolves to nothing, stays.
+    // colorspaceNamesToMatch() gives). A named transform, or a name that resolves to nothing, stays.
     OCIO::ConstColorSpaceRcPtr cs = config->getColorSpace(name);
     if (!cs) {
         cs = config->getColorSpace(colorSpaceName(config, name));
@@ -1953,23 +1953,33 @@ GenericOCIO::colorspaceNameInConfig(const OCIO::ConstConfigRcPtr& config,
 #endif
 
 #ifdef OFX_IO_USING_OCIO
-string
-GenericOCIO::colorspaceOwnName(const OCIO::ConstConfigRcPtr& config,
-                               const string& name)
+std::vector<string>
+GenericOCIO::colorspaceNamesToMatch(const OCIO::ConstConfigRcPtr& config,
+                                    const string& name)
 {
-    const OCIO::ConstColorSpaceRcPtr cs = (config && !name.empty()) ? config->getColorSpace(name.c_str()) : OCIO::ConstColorSpaceRcPtr();
+    std::vector<string> names;
+    // (getColorSpace() resolves a role and an alias to its colorspace; aliases: OpenColorIO 2.1 and later)
+    if (const OCIO::ConstColorSpaceRcPtr cs = (config && !name.empty()) ? config->getColorSpace(name.c_str()) : OCIO::ConstColorSpaceRcPtr()) {
+        names.emplace_back(cs->getName());
+        for (std::size_t i = 0; i < cs->getNumAliases(); ++i) {
+            names.emplace_back(cs->getAlias(i));
+        }
+    }
+    if (std::find(names.begin(), names.end(), name) == names.end()) {
+        names.push_back(name);
+    }
 
-    return cs ? string(cs->getName()) : name;
+    return names;
 }
 #endif
 
-string
-GenericOCIO::colorspaceOwnName(const string& name) const
+std::vector<string>
+GenericOCIO::colorspaceNamesToMatch(const string& name) const
 {
 #ifdef OFX_IO_USING_OCIO
-    return colorspaceOwnName(getConfig(), name); // (getConfig(): may be called on a render thread)
+    return colorspaceNamesToMatch(getConfig(), name); // (getConfig(): may be called on a render thread)
 #else
-    return name;
+    return { name };
 #endif
 }
 
