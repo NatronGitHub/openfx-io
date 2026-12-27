@@ -630,7 +630,9 @@ GenericOCIO::loadConfig()
         }
 #endif
     }
-    (void)_config.exchange(std::move(config)); // (the old one is released here)
+    // (with the error of a file that didn't load, for the renders that take this config: getConfig(error))
+    const string error = config ? string() : configFileError();
+    (void)_config.exchange(std::move(config), error); // (the old one is released here)
 #ifdef OFX_OCIO_CHOICE
     if (mainConfig()) {
         if (gHostIsNatron) {
@@ -652,6 +654,19 @@ GenericOCIO::loadConfig()
 #endif
 #endif
 } // GenericOCIO::loadConfig
+
+#ifdef OFX_IO_USING_OCIO
+OCIO::ConstConfigRcPtr
+GenericOCIO::getConfig(string* error) const
+{
+    OCIO::ConstConfigRcPtr config = _config.get(error);
+    if (!config && error->empty()) {
+        *error = configFileError();
+    }
+
+    return config;
+}
+#endif
 
 bool
 GenericOCIO::configIsDefault() const
@@ -826,9 +841,10 @@ GenericOCIO::isIdentity(double time) const
 {
     assert(_created);
 #ifdef OFX_IO_USING_OCIO
-    const OCIO::ConstConfigRcPtr config = getConfig(); // (may be called on a render thread)
+    string error;
+    const OCIO::ConstConfigRcPtr config = getConfig(&error); // (may be called on a render thread)
     if (!config) {
-        persistentErrorAndThrow(*_parent, configFileError());
+        persistentErrorAndThrow(*_parent, error);
     }
     string inputSpace;
     string outputSpace;

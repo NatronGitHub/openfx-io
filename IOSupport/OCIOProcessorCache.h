@@ -128,6 +128,8 @@ private:
 // threads use it concurrently. get() returns a copy taken under the lock: a render uses only its copy, which another
 // thread can't replace meanwhile, and the config it points to is const and stays alive while it is held (#275). The
 // replaced config is released without the lock (by the caller of exchange(), or by the last render that holds it).
+// With a config that didn't load (null), it may keep the error of that load, which get(error) returns with the copy:
+// the error of the file that this copy comes from, even if the main thread has loaded another one since.
 class OCIOSharedConfig {
 public:
     OCIO_NAMESPACE::ConstConfigRcPtr get() const
@@ -137,14 +139,27 @@ public:
         return _config;
     }
 
+    // the config, and in *error the error that exchange() set with it ("" if none)
+    OCIO_NAMESPACE::ConstConfigRcPtr get(std::string* error) const
+    {
+        IOAutoMutex guard(_mutex);
+        *error = _error;
+
+        return _config;
+    }
+
     // the config, without the lock: only on the main thread, the only one that replaces it
     const OCIO_NAMESPACE::ConstConfigRcPtr& getOnMainThread() const { return _config; }
 
-    // replace the config by cfg; returns the old one
-    OCIO_NAMESPACE::ConstConfigRcPtr exchange(OCIO_NAMESPACE::ConstConfigRcPtr cfg)
+    // replace the config by cfg, and its error by error (that of a cfg that didn't load); returns the old config
+    OCIO_NAMESPACE::ConstConfigRcPtr exchange(OCIO_NAMESPACE::ConstConfigRcPtr cfg,
+                                              std::string error = std::string())
     {
-        IOAutoMutex guard(_mutex);
-        _config.swap(cfg);
+        {
+            IOAutoMutex guard(_mutex);
+            _config.swap(cfg);
+            _error.swap(error);
+        }
 
         return cfg;
     }
@@ -163,8 +178,9 @@ public:
     }
 
 private:
-    mutable IOMutex _mutex; // guards _config; never held while calling out (no lock order)
+    mutable IOMutex _mutex; // guards _config and _error; never held while calling out (no lock order)
     OCIO_NAMESPACE::ConstConfigRcPtr _config;
+    std::string _error; //< the error of the load that gave a null _config ("" if none)
 };
 
 NAMESPACE_OFX_IO_EXIT

@@ -358,13 +358,16 @@ public:
     {
         return _config.get();
     }
+    // the same, and in *error, if it is null, the error of the file that didn't load (configFileError() when it was
+    // loaded; it reads the current param, which may have changed since)
+    OCIO_NAMESPACE::ConstConfigRcPtr getConfig(std::string* error) const;
     OCIO_NAMESPACE::ConstProcessorRcPtr getOrCreateProcessor(double time) const;
 
 #endif
     bool configIsDefault() const;
     // the error of a config file that doesn't load ("" if it loaded); main thread
     std::string configError() const;
-    // the text of that error, which the renders give too (any thread)
+    // the text of that error for the current param; the renders give that of their config (getConfig(error))
     std::string configFileError() const;
 
     // Each of the following functions re-reads the OCIO config: Not optimal but more clear.

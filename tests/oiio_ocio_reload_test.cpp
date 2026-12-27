@@ -32,6 +32,8 @@
  * ocioInputSpaceSet param, which this test never sets): a test that sets it would no longer cover the fix.
  * The messages of the renders and changes during the loop (thousands) are not printed, only counted.
  * After the changes, with $OCIO set again, a render must succeed.
+ * Then the error of a render with the config of a file that didn't load must name that file, also when the param has
+ * changed since (a host that sets the param before its instance changed action loads it).
  *
  * Usage: oiio_ocio_reload_test <scratch dir>   (needs $OCIO, see tests/CMakeLists.txt)
  * Exit status: 0 = all checks passed.
@@ -176,6 +178,20 @@ main(int argc,
     check(rendersDuring > 0, "renders ran during the changes");
     // (kChanges is even: the last change set $OCIO)
     check(render(p, inst, out), "after the changes, a render with $OCIO: %s", persistentError().c_str());
+
+    // The error of a render with a config that didn't load names the file that failed, even after the param changed
+    // again: the host sets the param to $OCIO, but the instance changed action that loads it hasn't run yet (as when
+    // a render took its copy of the config just before the main thread loaded the next file). Before, the error read
+    // the current param, and named a file that loads.
+    setOverrideString(&ctx, "ocioConfigFile", missing);
+    (void)instanceChanged(p, inst, "ocioConfigFile");
+    setOverrideString(&ctx, "ocioConfigFile", ocio);
+    const bool renderedMissing = render(p, inst, out);
+    const std::string error = persistentError();
+    check(!renderedMissing && (error.find(missing) != std::string::npos), "a render with the config of %s fails, naming it: %s",
+          missing.c_str(), error.c_str());
+    check(ok(instanceChanged(p, inst, "ocioConfigFile")) && render(p, inst, out), "then, once $OCIO is loaded, a render succeeds: %s",
+          persistentError().c_str());
 
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
