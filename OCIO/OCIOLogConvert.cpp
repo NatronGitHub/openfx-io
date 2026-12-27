@@ -24,7 +24,6 @@
 
 #ifdef OFX_IO_USING_OCIO
 
-#include <cstdlib>
 #include <stdexcept> // std::runtime_error
 #include <tuple> // std::tie
 #include <utility> // std::swap
@@ -75,8 +74,6 @@ static_assert(kPluginVersionMajorReferencePremult <= kPluginVersionMajor, "the f
 #define kParamOperationHint "Operation to perform. Lin is the SCENE_LINEAR profile and Log is the COMPOSITING_LOG profile of the OCIO configuration."
 #define kParamOperationOptionLogToLin "Log to Lin", "", "log2lin"
 #define kParamOperationOptionLinToLog "Lin to Log", "", "lin2log"
-
-static bool gWasOCIOEnvVarFound = false;
 
 class OCIOLogConvertPlugin
     : public OCIOPluginBase {
@@ -322,47 +319,10 @@ OCIOLogConvertPluginFactory<majorVersion>::describeInContext(ImageEffectDescript
 {
     OCIOPluginBase::describeInContextClips(desc, context, /*maskMix=*/true);
 
-    char* file = std::getenv("OCIO");
-    AutoSetAndRestoreThreadLocale locale;
-    OCIO::ConstConfigRcPtr config;
-    if (file != NULL) {
-        try {
-            config = OCIO::Config::CreateFromFile(file);
-            gWasOCIOEnvVarFound = true;
-        } catch (OCIO::Exception& e) {
-        }
-    }
-
     // make some pages and to things in
     PageParamDescriptor* page = desc.definePageParam("Controls");
 
-    ////////// OCIO config file
-    {
-        StringParamDescriptor* param = desc.defineStringParam(kOCIOParamConfigFile);
-        param->setLabelAndHint(kOCIOParamConfigFileLabel);
-        param->setStringType(eStringTypeFilePath);
-        param->setFilePathExists(true);
-        // the OCIO config can only be set in a portable fashion using the environment variable.
-        // Nuke, for example, doesn't support changing the entries in a ChoiceParam outside of describeInContext.
-        // disable it, and set the default from the env variable.
-        assert(getImageEffectHostDescription());
-        // param->setEnabled(false); // done in constructor
-        if (file == NULL) {
-            param->setDefault("WARNING: Open an OCIO config file, or set the OCIO environnement variable");
-        } else if (!config) {
-            string s("ERROR: Invalid OCIO configuration '");
-            s += file;
-            s += '\'';
-            param->setDefault(s);
-        } else {
-            param->setDefault(file);
-        }
-        param->setAnimates(false);
-        desc.addClipPreferencesSlaveParam(*param);
-        if (page) {
-            page->addChild(*param);
-        }
-    }
+    const OCIO::ConstConfigRcPtr config = GenericOCIO::describeInContextConfigFile(desc, page);
     {
         PushButtonParamDescriptor* param = desc.definePushButtonParam(kOCIOHelpButton);
         param->setLabel(kOCIOHelpButtonLabel);

@@ -70,7 +70,6 @@ NAMESPACE_OFX_ENTER
 NAMESPACE_OFX_IO_ENTER
 
 #ifdef OFX_IO_USING_OCIO
-static bool gWasOCIOEnvVarFound = false;
 static bool gHostIsNatron = false;
 
 // the file of the current config (OCIO::GetCurrentConfig()): $OCIO, "" if it is not set
@@ -2137,9 +2136,9 @@ defineNewColorspaceParam(ImageEffectDescriptor& desc,
 #endif
 
 #ifdef OFX_IO_USING_OCIO
-// The config of $OCIO, which gives the colorspace menus of describeInContextInput(), describeInContextOutput() and
-// describeInContextWorkingSpace() their entries (NULL if $OCIO is not set or doesn't load), and its file name (NULL if
-// $OCIO is not set)
+// The config of $OCIO, which gives the default of the OCIO Config File param (describeInContextConfigFile()) and the
+// colorspace menus of describeInContextInput(), describeInContextOutput() and describeInContextWorkingSpace() their
+// entries (NULL if $OCIO is not set or doesn't load), and its file name (NULL if $OCIO is not set)
 struct EnvConfig {
     const char* file = NULL;
     OCIO::ConstConfigRcPtr config;
@@ -2154,7 +2153,6 @@ envConfig()
     if (env.file != NULL) {
         try {
             env.config = OCIO::Config::CreateFromFile(env.file);
-            gWasOCIOEnvVarFound = true;
         } catch (OCIO::Exception& e) {
         }
     }
@@ -2219,6 +2217,36 @@ describeColorspaceParams(ImageEffectDescriptor& desc,
 }
 #endif // OFX_IO_USING_OCIO
 
+#ifdef OFX_IO_USING_OCIO
+OCIO::ConstConfigRcPtr
+GenericOCIO::describeInContextConfigFile(ImageEffectDescriptor& desc,
+                                         PageParamDescriptor* page)
+{
+    const EnvConfig env = envConfig();
+    StringParamDescriptor* param = desc.defineStringParam(kOCIOParamConfigFile);
+    param->setLabelAndHint(kOCIOParamConfigFileLabel);
+    param->setStringType(eStringTypeFilePath);
+    param->setFilePathExists(true);
+    param->setAnimates(false);
+    desc.addClipPreferencesSlaveParam(*param);
+    // the OCIO config can only be set in a portable fashion using the environment variable (OFX has no project
+    // config): its default is $OCIO. Nuke, for example, doesn't support changing the entries in a ChoiceParam outside
+    // of describeInContext.
+    if (env.file == NULL) {
+        param->setDefault("WARNING: Open an OCIO config file, or set the OCIO environment variable");
+    } else if (env.config) {
+        param->setDefault(env.file);
+    } else {
+        param->setDefault(string("ERROR: Invalid OCIO configuration '") + env.file + '\'');
+    }
+    if (page) {
+        page->addChild(*param);
+    }
+
+    return env.config;
+}
+#endif // OFX_IO_USING_OCIO
+
 void
 GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
                                     ContextEnum /*context*/,
@@ -2230,36 +2258,7 @@ GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
 #ifdef OFX_IO_USING_OCIO
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
 
-    const EnvConfig env = envConfig();
-    const char* file = env.file;
-    const OCIO::ConstConfigRcPtr& config = env.config;
-
-    ////////// OCIO config file
-    {
-        StringParamDescriptor* param = desc.defineStringParam(kOCIOParamConfigFile);
-        param->setLabelAndHint(kOCIOParamConfigFileLabel);
-        param->setStringType(eStringTypeFilePath);
-        param->setFilePathExists(true);
-        param->setAnimates(false);
-        desc.addClipPreferencesSlaveParam(*param);
-        // the OCIO config can only be set in a portable fashion using the environment variable.
-        // Nuke, for example, doesn't support changing the entries in a ChoiceParam outside of describeInContext.
-        // disable it, and set the default from the env variable.
-        assert(getImageEffectHostDescription());
-        if (file == NULL) {
-            param->setDefault("WARNING: Open an OCIO config file, or set the OCIO environment variable");
-        } else if (config) {
-            param->setDefault(file);
-        } else {
-            string s("ERROR: Invalid OCIO configuration '");
-            s += file;
-            s += '\'';
-            param->setDefault(s);
-        }
-        if (page) {
-            page->addChild(*param);
-        }
-    }
+    const OCIO::ConstConfigRcPtr config = describeInContextConfigFile(desc, page);
 
     ///////////Input Color-space
     describeColorspaceParams(desc, page, config, kOCIOParamInputSpace, kOCIOParamInputSpaceChoice, kOCIOParamInputSpaceNew,

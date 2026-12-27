@@ -351,6 +351,13 @@ public:
     // (OCIONewColorspace), and in the config of $OCIO the default entry of the menu (a reset of the menu then sets it).
     static void describeInContextInput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, OCIONewColorspace newColorspace, const char* inputSpaceLabel = kOCIOParamInputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);
     static void describeInContextOutput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, OCIONewColorspace newColorspace, const char* outputSpaceLabel = kOCIOParamOutputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);
+#ifdef OFX_IO_USING_OCIO
+    // The OCIO Config File param (kOCIOParamConfigFile), whose default is $OCIO (a warning if $OCIO is not set, an
+    // error if it doesn't load), for describeInContextInput() and the OCIO plug-ins without an input colorspace
+    // (OCIOLogConvert, OCIONamedTransform); returns the config of $OCIO, which gives their menus their entries (NULL if
+    // $OCIO is not set or doesn't load). The Help button (kOCIOHelpButton) is the plug-in's, where its page wants it.
+    static OCIO_NAMESPACE::ConstConfigRcPtr describeInContextConfigFile(OFX::ImageEffectDescriptor& desc, OFX::PageParamDescriptor* page);
+#endif
     // The working space of OCIOCDLTransform and OCIOFileTransform: the input colorspace params (kOCIOParamInputSpace and
     // its menu), with label and hint, for an effect without the OCIO Config File param of describeInContextInput(),
     // whose GenericOCIO then uses the current config (OCIO::GetCurrentConfig(), from $OCIO), and whose new instances

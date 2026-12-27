@@ -23,7 +23,6 @@
 
 #ifdef OFX_IO_USING_OCIO
 
-#include <cstdlib>
 #include <mutex>
 #include <stdexcept> // std::runtime_error
 #include <string>
@@ -531,40 +530,11 @@ OCIONamedTransformPluginFactory::describeInContext(ImageEffectDescriptor& desc,
 {
     OCIOPluginBase::describeInContextClips(desc, context, /*maskMix=*/true);
 
-    // the config of $OCIO: the default of the config file param, and the entries of the menu
-    const char* file = std::getenv("OCIO");
-    AutoSetAndRestoreThreadLocale locale;
-    OCIO::ConstConfigRcPtr config;
-    if (file != NULL) {
-        try {
-            config = OCIO::Config::CreateFromFile(file);
-        } catch (const OCIO::Exception&) {
-        }
-    }
-
     PageParamDescriptor* page = desc.definePageParam("Controls");
 
-    ////////// OCIO config file
-    {
-        StringParamDescriptor* param = desc.defineStringParam(kOCIOParamConfigFile);
-        param->setLabelAndHint(kOCIOParamConfigFileLabel);
-        param->setStringType(eStringTypeFilePath);
-        param->setFilePathExists(true);
-        // the OCIO config can only be set in a portable fashion using the environment variable (OFX has no project
-        // config): its default is $OCIO
-        if (file == NULL) {
-            param->setDefault("WARNING: Open an OCIO config file, or set the OCIO environment variable");
-        } else if (!config) {
-            param->setDefault(string("ERROR: Invalid OCIO configuration '") + file + '\'');
-        } else {
-            param->setDefault(file);
-        }
-        param->setAnimates(false);
-        desc.addClipPreferencesSlaveParam(*param);
-        if (page) {
-            page->addChild(*param);
-        }
-    }
+    // the config of $OCIO: the default of the config file param, and the entries of the menu
+    const OCIO::ConstConfigRcPtr config = GenericOCIO::describeInContextConfigFile(desc, page);
+    AutoSetAndRestoreThreadLocale locale; // (buildNamedTransformMenu())
     {
         PushButtonParamDescriptor* param = desc.definePushButtonParam(kOCIOHelpButton);
         param->setLabel(kOCIOHelpButtonLabel);
