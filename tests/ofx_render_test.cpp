@@ -11984,7 +11984,9 @@ int testUsualColorspaces(const std::string& outFile)
 // (natron_names.ocio: Gamma2.2 for "Gamma 2.2 Encoded Rec.709", GenericOCIO::colorspaceNamesToMatch() gives the
 // aliases): WriteOIIO's and WritePNG's gAMA chunk of 2.2, and WriteOIIO's of 1.8 for "Gamma 1.8 Encoded Rec.709" by
 // its alias g18_rec709 (OCIO's studio configs), where the own name gave no metadata; and for natron's
-// color_picking (sRGB Curve), which their tables lacked: WritePNG's sRGB chunk and WriteOIIO's sRGB in an EXR file.
+// color_picking (sRGB Curve), which their tables lacked: WritePNG's sRGB chunk and WriteOIIO's sRGB in an EXR file;
+// and WritePNG's gAMA chunk of 1/1.8 (55556) for "Gamma 1.8 Encoded Rec.709" by its alias g18_rec709 (OCIO's studio
+// configs), where it wrote the invalid gAMA value 0xFFFFFFFE for any gamma 1.8 colorspace.
 // The EXR case needs OpenImageIO 3.1.9 or later, the first that stores the colorspace in an OpenEXR file, as its
 // colorInteropID attribute (v3.1.9.0 src/openexr.imageio/exroutput.cpp:1030-1037, read back by exrinput.cpp:708-711);
 // older ones drop oiio:ColorSpace when writing and read every OpenEXR file as "Linear" (v2.5.19.1
@@ -12031,6 +12033,7 @@ int testWritersResolveRoles(const std::string& outFile)
         { &natron, "fr.inria.openfx.WritePNG", ".png", nullptr, "Gamma2.2", "Gamma 2.2 Encoded Rec.709", true, "gAMA 45455", nullptr },
         { &natron, "fr.inria.openfx.WriteOIIO", ".png", "8i", "Gamma2.2", "Gamma 2.2 Encoded Rec.709", true, "gAMA 45455", nullptr },
         { &natron, "fr.inria.openfx.WriteOIIO", ".png", "8i", "g18_rec709", "Gamma 1.8 Encoded Rec.709", true, "gAMA 55556", nullptr },
+        { &natron, "fr.inria.openfx.WritePNG", ".png", nullptr, "g18_rec709", "Gamma 1.8 Encoded Rec.709", true, "gAMA 55556", nullptr },
     };
     int failures = 0;
     // the metadata of the file written with the Output Colorspace space: with chunks, the PNG file's sRGB chunk

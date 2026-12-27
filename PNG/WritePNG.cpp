@@ -310,14 +310,12 @@ writePNGHeader(png_structp sp,
         png_set_sRGB_gAMA_and_cHRM(sp, ip, PNG_sRGB_INTENT_ABSOLUTE);
         break;
     case ePNGGamma18:
-#ifdef PNG_GAMMA_MAC_18 // appeared in libpng 1.5.4
-        png_set_gAMA_fixed(sp, ip, PNG_GAMMA_MAC_18);
-#else
-        png_set_gAMA(sp, ip, 1.0f / 1.8);
-#endif
+        // (not PNG_GAMMA_MAC_18, -2 in libpng's png.h: a flag of png_set_gamma() and png_set_alpha_mode(), which set
+        // the gamma of the reading transforms, not a gAMA value; png_set_gAMA_fixed() wrote it as 0xFFFFFFFE)
+        png_set_gAMA(sp, ip, 1.0 / 1.8);
         break;
     case ePNGGamma22:
-        png_set_gAMA(sp, ip, 1.0f / 2.2);
+        png_set_gAMA(sp, ip, 1.0 / 2.2);
         break;
     case ePNGGammaLinear:
 #ifdef PNG_GAMMA_LINEAR // appeared in libpng 1.5.4
