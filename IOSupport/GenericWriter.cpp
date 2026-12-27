@@ -53,6 +53,7 @@
 #ifdef OFX_IO_USING_OCIO
 #include "GenericOCIO.h"
 #endif
+#include "IOPremult.h"
 
 #ifdef OFX_IO_USING_OCIO
 namespace OCIO = OCIO_NAMESPACE;
@@ -162,9 +163,7 @@ enum FormatTypeEnum {
     "its alpha for a file format with alpha that stores premultiplied colors. A file format without alpha that "   \
     "stores premultiplied colors gets the RGB of the input as it is, converted, whether the input is premultiplied " \
     "or not.\n"                                                                                                  \
-    "The color is divided and multiplied only where the alpha is between 0 and 1: where the alpha is 1 or more, "   \
-    "infinite or NaN, the color is left as it is, and where it is 0 or less, the premultiplied color is black. The "   \
-    "alpha is not changed.\n"                                                                                     \
+    kIOPremultRuleHint                                                                                            \
     "This is set automatically from the input stream information, but can be adjusted if this information is wrong."
 #define kParamInputPremultOptionOpaqueHint "The image is opaque and so has no premultiplication state, as if the alpha component in all pixels were set to the white point.", "opaque"
 #define kParamInputPremultOptionPreMultipliedHint "The image is premultiplied by its alpha (also called \"associated alpha\").", "premult"
@@ -736,7 +735,7 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                 } else if (userPremult == eImagePreMultiplied) {
                     assert(pluginExpectedPremult == eImageUnPreMultiplied);
                     if (pluginExpectedPremult == eImageUnPreMultiplied) {
-                        unPremultPixelData(renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
+                        premultIOPixelData(*this, PremultDirectionEnum::eUnpremultiply, /*rgbaSupported=*/true, renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
                     } else {
                         copyPixels(*this, renderWindowClipped, renderScale,
                                    srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes,
@@ -746,7 +745,7 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                     assert(userPremult == eImageUnPreMultiplied);
                     assert(pluginExpectedPremult == eImagePreMultiplied);
                     if (alphaOK) {
-                        premultPixelData(renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
+                        premultIOPixelData(*this, PremultDirectionEnum::ePremultiply, /*rgbaSupported=*/true, renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
                     } else {
                         // a format without alpha gets the RGB as it is, as with a colour conversion (the table below:
                         // "false | U | P | no | NO"): premultiplying would merge it over black only without a conversion
@@ -798,7 +797,7 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                     // see https://github.com/NatronGitHub/Natron/issues/582#issuecomment-792465844
                     if (alphaOK || pluginExpectedPremult == eImageUnPreMultiplied) {
                         // unpremult before colorspace conversion, only if the plugin expects unpremult data (eg WritePNG)
-                        unPremultPixelData(renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
+                        premultIOPixelData(*this, PremultDirectionEnum::eUnpremultiply, /*rgbaSupported=*/true, renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
                     } else {
                         copyPixels(*this, renderWindowClipped, renderScale,
                                    srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes,
@@ -816,7 +815,7 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                 // ... but only if output format supports alpha (alphaOK)
                 // see https://github.com/NatronGitHub/Natron/issues/582#issuecomment-792465844
                 if (alphaOK && (pluginExpectedPremult == eImagePreMultiplied) && (srcMappedComponents == ePixelComponentRGBA)) {
-                    premultPixelData(renderWindowClipped, renderScale, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
+                    premultIOPixelData(*this, PremultDirectionEnum::ePremultiply, /*rgbaSupported=*/true, renderWindowClipped, renderScale, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
                 }
             } // if (isOCIOIdentity) {
         } // if (overlaps)
@@ -2303,103 +2302,6 @@ GenericWriterPlugin::setEndOfSequenceWarning(const string& warning)
     if (!warning.empty() && !_errorPending) {
         setPersistentMessage(Message::eMessageWarning, "", warning);
     }
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/** @brief render for the filter */
-
-////////////////////////////////////////////////////////////////////////////////
-// basic plugin render function, just a skelington to instantiate templates from
-
-static void
-setupAndProcess(PixelProcessorFilterBase& processor,
-                int premultChannel,
-                const OfxRectI& renderWindow,
-                const OfxPointD& renderScale,
-                const void* srcPixelData,
-                const OfxRectI& srcBounds,
-                PixelComponentEnum srcPixelComponents,
-                int srcPixelComponentCount,
-                BitDepthEnum srcPixelDepth,
-                int srcRowBytes,
-                void* dstPixelData,
-                const OfxRectI& dstBounds,
-                PixelComponentEnum dstPixelComponents,
-                int dstPixelComponentCount,
-                BitDepthEnum dstPixelDepth,
-                int dstRowBytes)
-{
-    assert(srcPixelData && dstPixelData);
-
-    // unPremultPixelData() and premultPixelData() checked that the bit depths and components are the same
-    assert((srcPixelDepth == dstPixelDepth) && (srcPixelComponents == dstPixelComponents));
-
-    // set the images
-    processor.setDstImg(dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstPixelDepth, dstRowBytes);
-    processor.setSrcImg(srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, 0);
-
-    // set the render window
-    processor.setRenderWindow(renderWindow, renderScale);
-
-    // The Reference rule (ofxsMaskMix.h, PremultRuleEnum), as the reference host's Read and Write do around their
-    // colour conversion (black box, SupportExt#414): the colour is divided by every alpha 0 < a < 1 (no FLT_EPSILON
-    // threshold), left as it is where a >= 1, +inf or NaN, and black after the premult where a <= 0; the alpha is
-    // kept bit for bit. The premult multiplies by the alpha of its source: after an unpremult and the colour
-    // conversion, which leaves alpha as it is, the alpha that the unpremult divided by, so that the colour comes back
-    // within rounding. The reference host converts no straight file to premultiplied or back: for the premult alone
-    // (a straight file or input) and the unpremult alone (a straight format), the rule is the inverse of the measured
-    // unpremult, so that a straight image round-trips at every a > 0, and the premult is openfx-misc's Premult with
-    // Clamp Alpha, its default (no multiply at a >= 1).
-    processor.setPremultMaskMix(true, premultChannel, 1., /*premultInvert=*/false, PremultRuleEnum::ePremultRuleReference);
-
-    // Call the base class process member, this will call the derived templated process code
-    processor.process();
-}
-
-void
-GenericWriterPlugin::unPremultPixelData(const OfxRectI& renderWindow,
-                                        const OfxPointD& renderScale,
-                                        const void* srcPixelData,
-                                        const OfxRectI& srcBounds,
-                                        PixelComponentEnum srcPixelComponents,
-                                        int srcPixelComponentCount,
-                                        BitDepthEnum srcPixelDepth,
-                                        int srcRowBytes,
-                                        void* dstPixelData,
-                                        const OfxRectI& dstBounds,
-                                        PixelComponentEnum dstPixelComponents,
-                                        int dstPixelComponentCount,
-                                        BitDepthEnum dstBitDepth,
-                                        int dstRowBytes)
-{
-    assert(srcPixelData && dstPixelData);
-
-    checkPremultImages(*this, "Unpremultiplying", /*rgbaSupported=*/true, srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth);
-    PixelCopierUnPremult<float, 4, 1, float, 4, 1> fred(*this);
-    setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-}
-
-void
-GenericWriterPlugin::premultPixelData(const OfxRectI& renderWindow,
-                                      const OfxPointD& renderScale,
-                                      const void* srcPixelData,
-                                      const OfxRectI& srcBounds,
-                                      PixelComponentEnum srcPixelComponents,
-                                      int srcPixelComponentCount,
-                                      BitDepthEnum srcPixelDepth,
-                                      int srcRowBytes,
-                                      void* dstPixelData,
-                                      const OfxRectI& dstBounds,
-                                      PixelComponentEnum dstPixelComponents,
-                                      int dstPixelComponentCount,
-                                      BitDepthEnum dstBitDepth,
-                                      int dstRowBytes)
-{
-    assert(srcPixelData && dstPixelData);
-
-    checkPremultImages(*this, "Premultiplying", /*rgbaSupported=*/true, srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth);
-    PixelCopierPremult<float, 4, 1, float, 4, 1> fred(*this);
-    setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
 }
 
 void

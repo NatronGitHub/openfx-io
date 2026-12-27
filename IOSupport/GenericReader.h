@@ -673,36 +673,6 @@ private:
                         const OfxRectI& dstBounds,
                         int dstRowBytes);
 
-    void premultPixelData(const OfxRectI& renderWindow,
-                          const OfxPointD& renderScale,
-                          const void* srcPixelData,
-                          const OfxRectI& srcBounds,
-                          OFX::PixelComponentEnum srcPixelComponents,
-                          int srcPixelComponentCount,
-                          OFX::BitDepthEnum srcPixelDepth,
-                          int srcRowBytes,
-                          void* dstPixelData,
-                          const OfxRectI& dstBounds,
-                          OFX::PixelComponentEnum dstPixelComponents,
-                          int dstPixelComponentCount,
-                          OFX::BitDepthEnum dstBitDepth,
-                          int dstRowBytes);
-
-    void unPremultPixelData(const OfxRectI& renderWindow,
-                            const OfxPointD& renderScale,
-                            const void* srcPixelData,
-                            const OfxRectI& srcBounds,
-                            OFX::PixelComponentEnum srcPixelComponents,
-                            int srcPixelComponentCount,
-                            OFX::BitDepthEnum srcPixelDepth,
-                            int srcRowBytes,
-                            void* dstPixelData,
-                            const OfxRectI& dstBounds,
-                            OFX::PixelComponentEnum dstPixelComponents,
-                            int dstPixelComponentCount,
-                            OFX::BitDepthEnum dstBitDepth,
-                            int dstRowBytes);
-
     // sequenceTime is the sequence (file) time, passed to getFrameBounds()
     OfxPointD detectProxyScale(const std::string& originalFileName, const std::string& proxyFileName, OfxTime sequenceTime);
 

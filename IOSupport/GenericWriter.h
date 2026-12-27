@@ -667,36 +667,6 @@ namespace IO {
                                     const int dstRowBytes,
                                     void* dstPixelData);
 
-        void unPremultPixelData(const OfxRectI& renderWindow,
-                                const OfxPointD& renderScale,
-                                const void* srcPixelData,
-                                const OfxRectI& srcBounds,
-                                OFX::PixelComponentEnum srcPixelComponents,
-                                int srcPixelComponentCount,
-                                OFX::BitDepthEnum srcPixelDepth,
-                                int srcRowBytes,
-                                void* dstPixelData,
-                                const OfxRectI& dstBounds,
-                                OFX::PixelComponentEnum dstPixelComponents,
-                                int dstPixelComponentCount,
-                                OFX::BitDepthEnum dstBitDepth,
-                                int dstRowBytes);
-
-        void premultPixelData(const OfxRectI& renderWindow,
-                              const OfxPointD& renderScale,
-                              const void* srcPixelData,
-                              const OfxRectI& srcBounds,
-                              OFX::PixelComponentEnum srcPixelComponents,
-                              int srcPixelComponentCount,
-                              OFX::BitDepthEnum srcPixelDepth,
-                              int srcRowBytes,
-                              void* dstPixelData,
-                              const OfxRectI& dstBounds,
-                              OFX::PixelComponentEnum dstPixelComponents,
-                              int dstPixelComponentCount,
-                              OFX::BitDepthEnum dstBitDepth,
-                              int dstRowBytes);
-
         void getPackingOptions(bool* allCheckboxHidden, std::vector<int>* packingMapping) const;
 
         /// The render action of the file filename (the file param at args.time), without the removal of a partial
