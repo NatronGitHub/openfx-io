@@ -47,6 +47,7 @@
 #include <cstdio>
 #include <cstring> // strncpy
 #include <filesystem> // std::filesystem::weakly_canonical
+#include <initializer_list>
 #include <iterator> // std::size
 #include <map>
 #include <mutex>
@@ -82,6 +83,7 @@
 extern "C" {
 #include <errno.h>
 #include <libavcodec/avcodec.h>
+#include <libavcodec/version.h> // LIBAVCODEC_IDENT
 #include <libavformat/avformat.h>
 #include <libavformat/avio.h>
 #include <libavutil/avstring.h> // av_match_name
@@ -3442,15 +3444,35 @@ WriteFFmpegPlugin::getColorInfo(AVColorPrimaries* color_primaries,
 #endif // ifdef OFX_IO_USING_OCIO
 } // WriteFFmpegPlugin::getColorInfo
 
+// Is fmt one of the named muxers of libavformat/movenc.c? The muxers of movenc.c are those with a write_tmcd option
+// (#344: their AVClass has it, FFmpeg n9.1 movenc.c:130, rather than a list of their names). mov_init() sets the mode
+// of each from its name (n9.1 movenc.c:8343-8354), and the modes change what the muxer writes (the tmcd track, the
+// compressor name). FFmpeg has no flag or option that tells the modes apart, so the names that select a mode are
+// tested here, as movenc does (an exception to the format-agnostic rule).
+static bool
+isMovencMuxerNamed(const AVOutputFormat* fmt,
+                   std::initializer_list<const char*> names)
+{
+    if (!muxerHasOption(fmt, "write_tmcd")) {
+        return false;
+    }
+    for (const char* name : names) {
+        if (!std::strcmp(fmt->name, name)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // Does the output format write the start timecode as a timecode (tmcd) track?
-// The muxers that can are those with a write_tmcd option (#344: the muxers of libavformat/movenc.c, whose AVClass
-// has it, FFmpeg n9.0.2 movenc.c:129, rather than a list of their names).
+// The muxers that can are those of libavformat/movenc.c (isMovencMuxerNamed()).
 // In mov_init() (n8.0 movenc.c:7999-8000, n9.0.2 movenc.c:8341-8342), the write_tmcd muxer
 // option is -1 (auto) by default, which writes a tmcd track only in the mov and mp4 formats ("mov->write_tmcd == -1
 // && (mov->mode == MODE_MOV || mov->mode == MODE_MP4) || mov->write_tmcd == 1"), and the user may set
 // it in the Format Options: write_tmcd=0 writes no tmcd track, and write_tmcd=1 writes one in every
 // format of the mov family (e.g. 3gp). That default is resolved by the muxer's init, which needs an output file, so the
-// names of the two formats are tested here, as movenc does.
+// names of the two formats are tested here, as movenc does (isMovencMuxerNamed()).
 bool
 WriteFFmpegPlugin::writesTimecodeTrack(const AVOutputFormat* fmt) const
 {
@@ -3475,7 +3497,7 @@ WriteFFmpegPlugin::writesTimecodeTrack(const AVOutputFormat* fmt) const
         }
     }
 
-    return (writeTmcd == 1) || ((writeTmcd == -1) && (!std::strcmp(fmt->name, "mov") || !std::strcmp(fmt->name, "mp4")));
+    return (writeTmcd == 1) || ((writeTmcd == -1) && isMovencMuxerNamed(fmt, { "mov", "mp4" }));
 }
 
 // The validated and normalized Start Timecode, or an empty string if it is empty.
@@ -6978,14 +7000,26 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     }
     const bool hasFormatOptions = av_dict_count(formatOptions.get()) > 0;
 
-    // The QuickTime compressor names of ProRes, DNxHD/DNxHR, and others: the mov muxer writes the 'encoder' metadata of
-    // the video stream as the compressor name of its sample description, or else nothing (or an XDCAM name for MPEG-2)
-    // (find_compressor(), n9.0.2 libavformat/movenc.c:2737-2749, called at :2846), when it writes the 'moov' atom: at
-    // the end, or in avformat_write_header() for a fragmented movie (movflags empty_moov, implied by frag_keyframe,
-    // movenc.c:8155-8186, 8895-8897), so it is set before. The mov demuxer reads it back as the 'encoder' metadata of
-    // the stream (mov.c:2853-2858). The ffmpeg CLI also sets it on the stream, to the encoder name, when it creates the
-    // stream (set_encoder_id(), fftools/ffmpeg_mux_init.c:1112-1129, called at :1403); the matroska muxer then writes
-    // it as the ENCODER tag of the track, as for the CLI. FFmpeg has none of these names. The ProRes and H.264 names are
+    // The 'encoder' metadata of the video stream (all citations are FFmpeg n9.1). Every muxer gets what the ffmpeg CLI
+    // sets when it creates the stream: "Lavc<version> <encoder>", or "Lavc <encoder>" when the encoder or the muxer is
+    // bitexact (flags or fflags +bitexact) (set_encoder_id(), fftools/ffmpeg_mux_init.c:1209-1229, called at :1513,
+    // with the bitexact tests at :1506-1510, :3699-3705 and check_opt_bitexact(), :54-68). For instance, the matroska
+    // muxer writes it as the ENCODER tag of the track (every stream tag but a few, mkv_check_tag_name(),
+    // libavformat/matroskaenc.c:2292-2303, called at :2318).
+    // The one exception: the mov, mp4 and avif muxers write it as the compressor name of the sample description
+    // (find_compressor(), libavformat/movenc.c:2827-2838, called at :2938, the first 31 bytes; the other modes of
+    // movenc.c, such as 3gp, ignore it), and those get the QuickTime compressor name of ProRes, DNxHD/DNxHR, and the
+    // other codecs below, where it has one. Without the 'encoder' metadata, find_compressor() writes an XDCAM name for
+    // MPEG-2 at 1280x720, 1440x1080 and 1920x1080 (movenc.c:2830-2832, 2839-2854), which is the QuickTime name of
+    // those formats, so MPEG-2 at these sizes gets none; any other codec gets the CLI's string as its compressor name,
+    // as with the CLI. The muxer writes the 'moov' atom at the end, in avformat_write_header() for a movie with
+    // movflags empty_moov (movenc.c:9115-9121), or at the first fragment flush for a fragmented movie without it
+    // (mov_flush_fragment(), movenc.c:6895-6937), so the metadata is set before. The mov demuxer reads the compressor
+    // name back as the 'encoder' metadata of the stream (mov_parse_stsd_video(), libavformat/mov.c:2973-2981).
+    // FFmpeg has no flag or option that tells which muxer writes a sample description with this name, so the muxers
+    // are told by their names (isMovencMuxerNamed(), as find_compressor() tests the modes), and the XDCAM sizes are
+    // those of find_compressor(): exceptions to the format-agnostic rule.
+    // FFmpeg has none of the QuickTime names. The ProRes and H.264 names are
     // those that Apple's encoder writes (the AVFoundation AVAssetWriter of macOS 27, with each AVVideoCodecType).
     // The DNxHR 444 and HQX names are those of the sample files below, and the others follow them. The other names
     // are those of the QuickTime 7 codecs; they were not checked against a file of Apple's encoder.
@@ -7080,8 +7114,23 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     if (AV_CODEC_ID_QTRLE == videoCodec->id) {
         encoder = "Animation";
     }
-    if (encoder != nullptr) {
-        av_dict_set(&_streamVideo.stream->metadata, "encoder", encoder, 0);
+    // what the ffmpeg CLI sets: the Format Options reach the muxer only in avformat_init_output(), so their fflags are
+    // evaluated here, from 0, as check_opt_bitexact() does
+    bool bitexact = (_streamVideo.codecContext->flags & AV_CODEC_FLAG_BITEXACT) != 0;
+    const AVDictionaryEntry* fflags = av_dict_get(header_params.get(), "fflags", nullptr, 0);
+    const AVOption* fflagsOption = fflags ? av_opt_find(_formatContext, "fflags", nullptr, 0, 0) : nullptr;
+    int fflagsValue = 0;
+    if (fflagsOption && (av_opt_eval_flags(_formatContext, fflagsOption, fflags->value, &fflagsValue) >= 0) && (fflagsValue & AVFMT_FLAG_BITEXACT)) {
+        bitexact = true;
+    }
+    const string encoderId = string(bitexact ? "Lavc" : LIBAVCODEC_IDENT) + " " + videoCodec->name;
+    const bool quickTimeNames = isMovencMuxerNamed(avOutputFormat, { "mov", "mp4", "avif" });
+    const int codedWidth = _streamVideo.codecContext->width;
+    const int codedHeight = _streamVideo.codecContext->height;
+    const bool xdcamName = quickTimeNames && (AV_CODEC_ID_MPEG2VIDEO == videoCodec->id)
+        && (((codedWidth == 1280) && (codedHeight == 720)) || ((codedWidth == 1440) && (codedHeight == 1080)) || ((codedWidth == 1920) && (codedHeight == 1080)));
+    if (!xdcamName) {
+        av_dict_set(&_streamVideo.stream->metadata, "encoder", (quickTimeNames && encoder) ? encoder : encoderId.c_str(), 0);
     }
 
     // #255: the tmcd track that this muxer writes (see probeTimecodeTrack()), before the muxer is initialized, which

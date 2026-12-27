@@ -433,7 +433,8 @@ if(TARGET io_tests_ofx)
   # NCLC metadata of every Y'CbCr encoder come from FFmpeg's generic API, not from lists of names
   io_render_test(test-writeffmpeg-generic-tags --generic-tags)
   # test-writeffmpeg-quicktime (#335): the compressor names of the QuickTime sample descriptions, and the depth of
-  # DNxHD with Alpha checked
+  # DNxHD with Alpha checked; the encoder name, as with the ffmpeg CLI, in a Matroska track and for a codec with no
+  # QuickTime name
   io_render_test(test-writeffmpeg-quicktime --quicktime)
   # test-writeffmpeg-prores-rates (#335): the data rates of the ProRes profiles, each larger than the one before
   io_render_test(test-writeffmpeg-prores-rates --prores-rates)

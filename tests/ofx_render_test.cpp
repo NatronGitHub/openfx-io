@@ -437,7 +437,9 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/version.h> // LIBAVCODEC_IDENT
 #include <libavformat/avformat.h>
+#include <libavutil/avstring.h> // av_strcasecmp
 #include <libavutil/dict.h>
 #include <libavutil/frame.h>
 #include <libavutil/imgutils.h>
@@ -15106,6 +15108,8 @@ int64_t videoPacketBytes(const std::string& file)
 // - prores_videotoolbox gets the name of its profile (Codec Options profile=..., or auto), where it opens.
 // - DNxHD has no alpha: with Alpha checked, the depth of the sample description is 24 (it was 32, movenc.c:2852-2856,
 //   read back by mov.c:2871).
+// - A muxer that writes no sample description (Matroska), and a codec that has no QuickTime name, get the encoder's
+//   name, as with the ffmpeg CLI; MPEG-2 at an XDCAM size keeps the XDCAM name of the mov muxer.
 int testWriteFFmpegQuickTime(const std::string& outFile)
 {
     int failures = 0;
@@ -15152,6 +15156,51 @@ int testWriteFFmpegQuickTime(const std::string& outFile)
             const int depth = c.alpha ? 32 : 24;
             expect(v.containerDepth == depth, "the depth of the sample description is " + std::to_string(v.containerDepth) + ", expected " + std::to_string(depth));
         }
+        std::remove(file.c_str());
+    }
+
+    // Every other case gets the 'encoder' metadata that the ffmpeg CLI sets on the stream (set_encoder_id(), FFmpeg
+    // n9.1 fftools/ffmpeg_mux_init.c:1209-1229): "Lavc<version> <encoder>", or "Lavc <encoder>" with fflags or flags
+    // +bitexact. The matroska muxer writes it as the ENCODER tag of the track (matroskaenc.c:2292-2303), and the mov
+    // muxer as the compressor name of a codec that has no QuickTime name (find_compressor(), movenc.c:2827-2838),
+    // which the demuxers read back. WriteFFmpeg wrote the QuickTime name in Matroska, and nothing for another codec.
+    // MPEG-2 at an XDCAM size keeps the XDCAM compressor name that the mov muxer writes (movenc.c:2839-2854).
+    struct OtherCase {
+        const char* label;
+        const char* encoder; // the FFmpeg encoder
+        const char* shortName; // codecShortName
+        const char* suffix; // of the output file
+        int width, height;
+        const char* formatOptions; // Format Options
+        const char* codecOptions; // Codec Options
+        std::string expected; // the 'encoder' metadata of the stream; "XDCAM...": its prefix
+    };
+    const OtherCase others[] = {
+        { "Matroska, ProRes 422 HQ", "prores_ks", "prores_ksapch", ".mkv", 256, 120, "", "", LIBAVCODEC_IDENT " prores_ks" },
+        { "Matroska, ProRes 422 HQ, fflags +bitexact", "prores_ks", "prores_ksapch", ".mkv", 256, 120, "fflags=+bitexact", "", "Lavc prores_ks" },
+        { "Matroska, ProRes 422 HQ, flags +bitexact", "prores_ks", "prores_ksapch", ".mkv", 256, 120, "", "flags=+bitexact", "Lavc prores_ks" },
+        { "MOV, MPEG-4 (no QuickTime name)", "mpeg4", "mpeg4", ".mov", 256, 120, "", "", LIBAVCODEC_IDENT " mpeg4" },
+        { "MOV, MPEG-2 1920x1080 (XDCAM name)", "mpeg2video", "mpeg2video", ".mov", 1920, 1080, "", "", "XDCAM" },
+    };
+    for (const OtherCase& c : others) {
+        if (!avcodec_find_encoder_by_name(c.encoder)) {
+            std::printf("SKIP: no %s encoder: %s\n", c.encoder, c.label);
+            continue;
+        }
+        std::printf("  -- %s\n", c.label);
+        const std::string file = outFile + ".i335" + c.suffix;
+        WriterParams wp;
+        wp.strings = { { "codecShortName", c.shortName }, { "formatOptions", c.formatOptions }, { "codecOptions", c.codecOptions } };
+        wp.pattern = WriterParams::Pattern::eColor;
+        if (testWriteFFmpeg(file, c.width, c.height, 1, wp)) { ++failures; continue; }
+        StreamInfo v;
+        if (probeStream(file, &v)) { ++failures; continue; }
+        std::string name; // the tag names of Matroska are upper case
+        for (const auto& [key, value] : v.metadata) {
+            if (!av_strcasecmp(key.c_str(), "encoder")) name = value;
+        }
+        const bool ok = c.expected == "XDCAM" ? name.rfind("XDCAM", 0) == 0 : name == c.expected;
+        expect(ok, std::string("the encoder of the stream is \"") + name + "\", expected \"" + c.expected + (c.expected == "XDCAM" ? "...\"" : "\""));
         std::remove(file.c_str());
     }
 
