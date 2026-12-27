@@ -5185,16 +5185,11 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     avStream->time_base = av_add_q(time_base, zero);
     // The requested frame rate, even if the codec's time base is reduced (MPEG-4 part 2, see clipFrameRate()):
     // the mov muxer initializes the timecode from it (libavformat/movenc.c: mov_check_timecode_track() calls
-    // av_timecode_init_from_string() with src_st->avg_frame_rate), and since FFmpeg 9.1 (commit 30359442a7,
-    // "avformat/movenc: always derive timecode timescale from timecode rate") the tmcd track's timescale
-    // is fps * 1000 for drop-frame, rate.num if rate.den is 1001, else fps (mov_create_timecode_track()),
-    // and its frame duration is that timescale divided by avg_frame_rate, rounded (mov_write_tmcd_tag()).
-    // With the reduced 40999/342, a 119.88 fps non-drop-frame timecode would be written at 120/1 fps. The other
-    // non-integer rates that are not x/1001 (e.g. 12.5, 25/2) are written at the rounded rate (13) whatever the
-    // codec, and FFmpeg 8.0.4, 8.1.4 and 9.0.3 do the same above a video track timescale of 100000 (e.g. 120 for
-    // 119.88): beginEncode() warns about it where the FFmpeg in use does that (probeTimecodeTrack(), #255).
-    // The earlier releases copy the video track's timescale, which gives the video frame rate (40999/342) in both
-    // cases.
+    // av_timecode_init_from_string() with src_st->avg_frame_rate), and the tmcd track's frame duration is its
+    // timescale divided by avg_frame_rate, rounded (mov_write_tmcd_tag()). With the reduced 40999/342, whose
+    // denominator is neither 1 nor 1001, the releases that derive the timescale from the rate would write a 119.88 fps
+    // timecode at 120 fps. How that timescale depends on the FFmpeg release, and the warning of beginEncode() where
+    // the FFmpeg in use writes the track at a rounded rate: see the #255 block before probeTimecodeTrack().
     // set before avformat_write_header(), as the ffmpeg CLI does (n8.0 fftools/ffmpeg_mux.c:623)
     avStream->avg_frame_rate = frame_rate;
 
