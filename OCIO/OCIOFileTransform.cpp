@@ -200,7 +200,7 @@ OCIOFileTransformPlugin::OCIOFileTransformPlugin(OfxImageEffectHandle handle,
     updateCCCId();
     // assigned only once constructed: its constructor sets the working space and its menu, and a host may send
     // instanceChanged for them during kOfxActionCreateInstance (#549), which changedParam() ignores while _ocio is NULL
-    _ocio.reset(new GenericOCIO(this, OCIOColorspaceMenu::colorspaces, OCIONewColorspace { OCIO::ROLE_SCENE_LINEAR }));
+    _ocio.reset(new GenericOCIO(this, OCIOColorspaceMenu::colorspaces, ocioWorkingSpaceNew()));
 }
 
 OCIOFileTransformPlugin::~OCIOFileTransformPlugin()

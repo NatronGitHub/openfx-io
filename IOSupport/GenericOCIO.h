@@ -202,6 +202,17 @@ struct OCIONewColorspace {
     bool inParam = false;
 };
 
+#ifdef OFX_IO_USING_OCIO
+// The colorspace of a new instance's working space, the role scene_linear: describeInContextWorkingSpace() gives it to
+// the menu's default, and OCIOCDLTransform and OCIOFileTransform to their GenericOCIO, which must agree. (A function,
+// not a constexpr constant: OCIO::ROLE_SCENE_LINEAR is an extern const char*, not a constant expression.)
+inline OCIONewColorspace
+ocioWorkingSpaceNew()
+{
+    return OCIONewColorspace { OCIO_NAMESPACE::ROLE_SCENE_LINEAR };
+}
+#endif
+
 #if defined(OFX_IO_USING_OCIO) && defined(OFX_OCIO_CHOICE)
 struct OCIOMenuEntries; // (GenericOCIO.cpp)
 #endif
@@ -361,7 +372,7 @@ public:
     // The working space of OCIOCDLTransform and OCIOFileTransform: the input colorspace params (kOCIOParamInputSpace and
     // its menu), with label and hint, for an effect without the OCIO Config File param of describeInContextInput(),
     // whose GenericOCIO then uses the current config (OCIO::GetCurrentConfig(), from $OCIO), and whose new instances
-    // get the role scene_linear (newColorspace is not used: OCIONewColorspace { scene_linear }).
+    // get the role scene_linear (ocioWorkingSpaceNew(), which their GenericOCIO must get too).
     static void describeInContextWorkingSpace(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* label, const char* hint);
     static void describeInContextContext(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page);
 

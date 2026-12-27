@@ -2298,7 +2298,7 @@ GenericOCIO::describeInContextWorkingSpace(ImageEffectDescriptor& desc,
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
 
     describeColorspaceParams(desc, page, envConfig().config, kOCIOParamInputSpace, kOCIOParamInputSpaceChoice, kOCIOParamInputSpaceNew,
-                             OCIONewColorspace { OCIO::ROLE_SCENE_LINEAR }, label, hint, OCIOColorspaceMenu::colorspaces);
+                             ocioWorkingSpaceNew(), label, hint, OCIOColorspaceMenu::colorspaces);
 #else
     (void)desc;
     (void)page;
