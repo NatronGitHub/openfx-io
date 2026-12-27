@@ -678,12 +678,12 @@ GenericOCIO::configFileError() const
     string filename;
 #ifdef OFX_IO_USING_OCIO
     if (!_ocioConfigFile) {
-        return "Invalid OCIO config. (the OCIO environment variable, \"" + currentConfigFileName() + "\")";
+        return "Invalid OCIO config file \"" + currentConfigFileName() + "\" (the OCIO environment variable)";
     }
     _ocioConfigFile->getValue(filename);
 #endif
 
-    return "Invalid OCIO config. file \"" + filename + "\"";
+    return "Invalid OCIO config file \"" + filename + "\"";
 }
 
 string
