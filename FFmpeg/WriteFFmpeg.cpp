@@ -3388,7 +3388,11 @@ WriteFFmpegPlugin::getColorInfo(AVColorPrimaries* color_primaries,
             (selection == "sRGB (D60 sim.)") || // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
             (selection == "out_srgbd60sim") || (selection == "rrt_srgb") || // rrt_srgb in aces
             (selection == "srgb8")) { // srgb8 in spi-vfx
-            *color_primaries = isP3D65 ? AVCOL_PRI_SMPTE432 : AVCOL_PRI_BT709; // "sRGB Encoded P3-D65" (Display P3) in natron
+            // "sRGB Encoded P3-D65" (Display P3) in natron; "sRGB Encoded AP1" (srgb_encoded_ap1, ...) in OCIO's studio
+            // configs: ITU-T H.273 has no code for the ACES AP1 primaries, so they stay unspecified (this tests the
+            // colorspace's name, not a codec or container name)
+            const bool isAP1 = (selection.find("AP1") != string::npos) || (selection.find("ap1") != string::npos);
+            *color_primaries = isP3D65 ? AVCOL_PRI_SMPTE432 : isAP1 ? AVCOL_PRI_UNSPECIFIED : AVCOL_PRI_BT709;
             *color_trc = AVCOL_TRC_IEC61966_2_1; ///< IEC 61966-2-1 (sRGB or sYCC)
         } else if ((selection.find("Rec709") != string::npos) || // Rec709 in nuke-default
                    (selection.find("rec709") != string::npos) || (selection == "Rec 709 Curve") || // natron

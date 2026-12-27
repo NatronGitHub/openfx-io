@@ -11999,7 +11999,8 @@ int testUsualColorspaces(const std::string& outFile)
 // Rec.709" gets the BT.709 primaries and the gamma 2.2 transfer function by its aliases, "Gamma 2.4 Encoded Rec.709"
 // (by its alias g24_encoded_rec709) and "Rec 1886 Curve" the BT.709 primaries and transfer function, where each had
 // the SD defaults; "Gamma 1.8 Encoded Rec.709" keeps the SD defaults (ITU-T H.273 has no gamma 1.8), although its
-// alias g18_rec709 names the Rec. 709 primaries. The file's colorspace metadata is the saved name.
+// alias g18_rec709 names the Rec. 709 primaries; "sRGB Encoded AP1" gets the sRGB transfer function and no primaries
+// (it had BT.709's). The file's colorspace metadata is the saved name.
 int testWritersResolveRoles(const std::string& outFile)
 {
     std::printf("==== WriteOIIO, WritePNG and WriteFFmpeg: the file metadata of an Output Colorspace saved as a role ====\n");
@@ -12140,6 +12141,8 @@ int testWritersResolveRoles(const std::string& outFile)
         { "Rec 1886 Curve", AVCOL_PRI_BT709, AVCOL_TRC_BT709 },
         // (by its alias g18_encoded_rec709: unspecified, then setColorTags()'s SD defaults, not the Rec709 test's tags)
         { "Gamma 1.8 Encoded Rec.709", AVCOL_PRI_SMPTE170M, AVCOL_TRC_BT709 },
+        // (OCIO's studio configs: no H.273 code for the AP1 primaries; setColorTags() keeps them, the transfer is set)
+        { "sRGB Encoded AP1", AVCOL_PRI_UNSPECIFIED, AVCOL_TRC_IEC61966_2_1 },
     };
     for (const auto& v : videos) {
         std::string movieName = v.role;

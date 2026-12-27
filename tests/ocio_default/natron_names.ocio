@@ -9,8 +9,9 @@ ocio_profile_version: 2
 # P3-D65, whose alias Display P3 WriteFFmpeg tags with the Display P3 primaries; Gamma 2.2 Encoded Rec.709 and Gamma
 # 2.4 Encoded Rec.709, with some of r2's aliases in r2's order, and Rec 1886 Curve, which the writers tag by their
 # aliases or by name (GenericOCIO::colorspaceNamesToMatch()); and Gamma 1.8 Encoded Rec.709, which r2 lacks, with two
-# aliases of OCIO's built-in studio configs, for WriteFFmpeg's g18_ test; the transforms are scales, so that each
-# colorspace differs from the others
+# aliases of OCIO's built-in studio configs, for WriteFFmpeg's g18_ test; and sRGB Encoded AP1, which r2 lacks, with
+# two aliases of OCIO's studio configs, which WriteFFmpeg tags sRGB without primaries; the transforms are scales, so
+# that each colorspace differs from the others
 
 search_path: ""
 strictparsing: true
@@ -104,3 +105,10 @@ colorspaces:
     bitdepth: 32f
     isdata: false
     to_scene_reference: !<MatrixTransform> {matrix: [0.45, 0, 0, 0, 0, 0.45, 0, 0, 0, 0, 0.45, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: sRGB Encoded AP1
+    aliases: [srgb_encoded_ap1, srgb_ap1]
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.55, 0, 0, 0, 0, 0.55, 0, 0, 0, 0, 0.55, 0, 0, 0, 0, 1]}
