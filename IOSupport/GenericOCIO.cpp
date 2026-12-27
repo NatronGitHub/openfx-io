@@ -70,7 +70,6 @@ NAMESPACE_OFX_ENTER
 NAMESPACE_OFX_IO_ENTER
 
 #ifdef OFX_IO_USING_OCIO
-static bool gWasOCIOEnvVarFound = false;
 static bool gHostIsNatron = false;
 
 // the file of the current config (OCIO::GetCurrentConfig()): $OCIO, "" if it is not set
@@ -286,7 +285,8 @@ fallbackColorspaceName(const OCIO::ConstConfigRcPtr& config)
 }
 
 // The colorspace of an empty colorspace param (OCIONewColorspace): the canonical name of the colorspace of name
-// (colorSpaceName(): a role, a colorspace, or a usual name such as rec709) if the config has it, as the declared
+// (colorSpaceName(): a usual name such as rec709 first, then a role or a colorspace; the other order than
+// GenericOCIO::colorspaceNameInConfig(), see OCIONewColorspace::name) if the config has it, as the declared
 // default that the readers and writers had in the config of $OCIO; else, with fallback, fallbackColorspaceName(), and
 // without, that name as it is (it works again with a config that has it). Without a config (a config file that
 // doesn't load), the name as it is: a config that loads later resolves it (fixColorspaceAtTime()).
@@ -678,12 +678,12 @@ GenericOCIO::configFileError() const
     string filename;
 #ifdef OFX_IO_USING_OCIO
     if (!_ocioConfigFile) {
-        return "Invalid OCIO config. (the OCIO environment variable, \"" + currentConfigFileName() + "\")";
+        return "Invalid OCIO config file \"" + currentConfigFileName() + "\" (the OCIO environment variable)";
     }
     _ocioConfigFile->getValue(filename);
 #endif
 
-    return "Invalid OCIO config. file \"" + filename + "\"";
+    return "Invalid OCIO config file \"" + filename + "\"";
 }
 
 string
@@ -1937,11 +1937,12 @@ GenericOCIO::colorspaceNameInConfig(const OCIO::ConstConfigRcPtr& config,
     if (!config || !*name) {
         return name;
     }
-    // name if the config has it (a colorspace, an alias or a role), else the pick for a usual name; then the name that
-    // a menu edit and a new node's default save for that colorspace (newColorspaceName()): its own name, not an alias
-    // (e.g. sRGB, an alias of sRGB D65 in natron/config.ocio of OpenColorIO-Configs Natron-v2.6_r2), or the role's
-    // name for a role's colorspace (canonicalizeColorSpace(), e.g. color_picking for sRGB in nuke-default, whose
-    // writers' metadata colorspaceOwnName() gives). A named transform, or a name that resolves to nothing, stays.
+    // name if the config has it (a colorspace, an alias or a role), else the pick for a usual name (the exact name
+    // first, unlike newColorspaceName(), see GenericOCIO.h); then the name that a menu edit and a new node's default
+    // save for that colorspace (newColorspaceName()): its own name, not an alias (e.g. sRGB, an alias of sRGB D65 in
+    // natron/config.ocio of OpenColorIO-Configs Natron-v2.6_r2), or the role's name for a role's colorspace
+    // (canonicalizeColorSpace(), e.g. color_picking for sRGB in nuke-default, whose writers' metadata
+    // colorspaceOwnName() gives). A named transform, or a name that resolves to nothing, stays.
     OCIO::ConstColorSpaceRcPtr cs = config->getColorSpace(name);
     if (!cs) {
         cs = config->getColorSpace(colorSpaceName(config, name));
@@ -2137,9 +2138,9 @@ defineNewColorspaceParam(ImageEffectDescriptor& desc,
 #endif
 
 #ifdef OFX_IO_USING_OCIO
-// The config of $OCIO, which gives the colorspace menus of describeInContextInput(), describeInContextOutput() and
-// describeInContextWorkingSpace() their entries (NULL if $OCIO is not set or doesn't load), and its file name (NULL if
-// $OCIO is not set)
+// The config of $OCIO, which gives the default of the OCIO Config File param (describeInContextConfigFile()) and the
+// colorspace menus of describeInContextInput(), describeInContextOutput() and describeInContextWorkingSpace() their
+// entries (NULL if $OCIO is not set or doesn't load), and its file name (NULL if $OCIO is not set)
 struct EnvConfig {
     const char* file = NULL;
     OCIO::ConstConfigRcPtr config;
@@ -2154,7 +2155,6 @@ envConfig()
     if (env.file != NULL) {
         try {
             env.config = OCIO::Config::CreateFromFile(env.file);
-            gWasOCIOEnvVarFound = true;
         } catch (OCIO::Exception& e) {
         }
     }
@@ -2219,6 +2219,36 @@ describeColorspaceParams(ImageEffectDescriptor& desc,
 }
 #endif // OFX_IO_USING_OCIO
 
+#ifdef OFX_IO_USING_OCIO
+OCIO::ConstConfigRcPtr
+GenericOCIO::describeInContextConfigFile(ImageEffectDescriptor& desc,
+                                         PageParamDescriptor* page)
+{
+    const EnvConfig env = envConfig();
+    StringParamDescriptor* param = desc.defineStringParam(kOCIOParamConfigFile);
+    param->setLabelAndHint(kOCIOParamConfigFileLabel);
+    param->setStringType(eStringTypeFilePath);
+    param->setFilePathExists(true);
+    param->setAnimates(false);
+    desc.addClipPreferencesSlaveParam(*param);
+    // the OCIO config can only be set in a portable fashion using the environment variable (OFX has no project
+    // config): its default is $OCIO. Nuke, for example, doesn't support changing the entries in a ChoiceParam outside
+    // of describeInContext.
+    if (env.file == NULL) {
+        param->setDefault("WARNING: Open an OCIO config file, or set the OCIO environment variable");
+    } else if (env.config) {
+        param->setDefault(env.file);
+    } else {
+        param->setDefault(string("ERROR: Invalid OCIO configuration '") + env.file + '\'');
+    }
+    if (page) {
+        page->addChild(*param);
+    }
+
+    return env.config;
+}
+#endif // OFX_IO_USING_OCIO
+
 void
 GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
                                     ContextEnum /*context*/,
@@ -2230,36 +2260,7 @@ GenericOCIO::describeInContextInput(ImageEffectDescriptor& desc,
 #ifdef OFX_IO_USING_OCIO
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
 
-    const EnvConfig env = envConfig();
-    const char* file = env.file;
-    const OCIO::ConstConfigRcPtr& config = env.config;
-
-    ////////// OCIO config file
-    {
-        StringParamDescriptor* param = desc.defineStringParam(kOCIOParamConfigFile);
-        param->setLabelAndHint(kOCIOParamConfigFileLabel);
-        param->setStringType(eStringTypeFilePath);
-        param->setFilePathExists(true);
-        param->setAnimates(false);
-        desc.addClipPreferencesSlaveParam(*param);
-        // the OCIO config can only be set in a portable fashion using the environment variable.
-        // Nuke, for example, doesn't support changing the entries in a ChoiceParam outside of describeInContext.
-        // disable it, and set the default from the env variable.
-        assert(getImageEffectHostDescription());
-        if (file == NULL) {
-            param->setDefault("WARNING: Open an OCIO config file, or set the OCIO environment variable");
-        } else if (config) {
-            param->setDefault(file);
-        } else {
-            string s("ERROR: Invalid OCIO configuration '");
-            s += file;
-            s += '\'';
-            param->setDefault(s);
-        }
-        if (page) {
-            page->addChild(*param);
-        }
-    }
+    const OCIO::ConstConfigRcPtr config = describeInContextConfigFile(desc, page);
 
     ///////////Input Color-space
     describeColorspaceParams(desc, page, config, kOCIOParamInputSpace, kOCIOParamInputSpaceChoice, kOCIOParamInputSpaceNew,
@@ -2299,7 +2300,7 @@ GenericOCIO::describeInContextWorkingSpace(ImageEffectDescriptor& desc,
     gHostIsNatron = (getImageEffectHostDescription()->isNatron);
 
     describeColorspaceParams(desc, page, envConfig().config, kOCIOParamInputSpace, kOCIOParamInputSpaceChoice, kOCIOParamInputSpaceNew,
-                             OCIONewColorspace { OCIO::ROLE_SCENE_LINEAR }, label, hint, OCIOColorspaceMenu::colorspaces);
+                             ocioWorkingSpaceNew(), label, hint, OCIOColorspaceMenu::colorspaces);
 #else
     (void)desc;
     (void)page;

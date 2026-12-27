@@ -400,7 +400,7 @@ OCIOCDLTransformPlugin::OCIOCDLTransformPlugin(OfxImageEffectHandle handle,
     // (version 2: GenericOCIO's constructor gives an empty Working Space the role scene_linear, a new instance, as the
     // colorspaces of the other OCIO plug-ins, #720.) Assigned only once constructed: a host may send instanceChanged for
     // that change during kOfxActionCreateInstance (#549), which changedParam() ignores while _ocio is NULL.
-    _ocio.reset(new GenericOCIO(this, OCIOColorspaceMenu::colorspaces, OCIONewColorspace { OCIO::ROLE_SCENE_LINEAR }));
+    _ocio.reset(new GenericOCIO(this, OCIOColorspaceMenu::colorspaces, ocioWorkingSpaceNew()));
 }
 
 OCIOCDLTransformPlugin::~OCIOCDLTransformPlugin()

@@ -50,6 +50,42 @@ NAMESPACE_OFX_IO_ENTER
 
 #if defined(OFX_SUPPORTS_OPENGLRENDER)
 
+namespace {
+// The sampling parameters of a texture of the host, which applyGL() sets for its draw: the constructor binds the
+// texture to texture unit 0 and saves them, and the destructor binds it there again and gives them back (also when the
+// draw throws), so that the host's texture keeps its state
+class TextureSamplingGuard {
+public:
+    TextureSamplingGuard(GLenum target, GLuint texture)
+        : _target(target)
+        , _texture(texture)
+    {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(_target, _texture);
+        for (int i = 0; i < kParams; ++i) {
+            glGetTexParameteriv(_target, kParamNames[i], &_values[i]);
+        }
+    }
+    ~TextureSamplingGuard()
+    {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(_target, _texture);
+        for (int i = 0; i < kParams; ++i) {
+            glTexParameteri(_target, kParamNames[i], _values[i]);
+        }
+    }
+    TextureSamplingGuard(const TextureSamplingGuard&) = delete;
+    TextureSamplingGuard& operator=(const TextureSamplingGuard&) = delete;
+
+private:
+    static constexpr int kParams = 4;
+    static constexpr GLenum kParamNames[kParams] = { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T };
+    const GLenum _target;
+    const GLuint _texture;
+    GLint _values[kParams] = {};
+};
+} // namespace
+
 // The fragment shader. Without keepAlpha, OCIO processes the RGBA pixels; with keepAlpha, OCIO sees an alpha of 1, and
 // the output alpha is the source's. Then the overlay (OCIOOverlayEnum, in GenericOCIO.h).
 static string
@@ -145,39 +181,44 @@ GenericOCIO::applyGL(const Texture* srcImg,
     }
 
     glEnable(GL_TEXTURE_2D);
-    glActiveTexture(GL_TEXTURE0);
-    int srcTarget = srcImg->getTarget();
-    glBindTexture(srcTarget, srcImg->getIndex());
-    glTexParameteri(srcTarget, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(srcTarget, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(srcTarget, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(srcTarget, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    const int srcTarget = srcImg->getTarget();
+    {
+        // (the source on texture unit 0, its sampling parameters given back at the end of this block, before the last
+        // error check)
+        const TextureSamplingGuard sampling(srcTarget, srcImg->getIndex());
+        // (one texel per pixel: the quad below draws the source at its bounds, in pixels. A linear filter would give a
+        // pixel next to a NaN or an infinity a NaN, from the zero weight of that texel, where the CPU render keeps it.)
+        glTexParameteri(srcTarget, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(srcTarget, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(srcTarget, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(srcTarget, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-    // Step 6: Enable the fragment shader program, and all needed textures
-    glBuilder->useProgram();
-    glUniform1i(glGetUniformLocation(glBuilder->getProgramHandle(), "tex1"), 0); // image texture
+        // Step 6: Enable the fragment shader program, and all needed textures
+        glBuilder->useProgram();
+        glUniform1i(glGetUniformLocation(glBuilder->getProgramHandle(), "tex1"), 0); // image texture
 
-    // Bind textures and apply texture mapping
-    glBuilder->useAllTextures(); // LUT textures
-    glBuilder->useAllUniforms();
+        // Bind textures and apply texture mapping
+        glBuilder->useAllTextures(); // LUT textures
+        glBuilder->useAllUniforms();
 
-    if (GL_NO_ERROR != glGetError()) {
-        throwSuiteStatusException(kOfxStatFailed);
+        if (GL_NO_ERROR != glGetError()) {
+            throwSuiteStatusException(kOfxStatFailed);
+        }
+        const OfxRectI& srcBounds = srcImg->getBounds();
+
+        glPushMatrix();
+        glBegin(GL_QUADS);
+        glTexCoord2f(0.0f, 0.0f);
+        glVertex2f(srcBounds.x1, srcBounds.y1);
+        glTexCoord2f(0.0f, 1.0f);
+        glVertex2f(srcBounds.x1, srcBounds.y2);
+        glTexCoord2f(1.0f, 1.0f);
+        glVertex2f(srcBounds.x2, srcBounds.y2);
+        glTexCoord2f(1.0f, 0.0f);
+        glVertex2f(srcBounds.x2, srcBounds.y1);
+        glEnd();
+        glPopMatrix();
     }
-    const OfxRectI& srcBounds = srcImg->getBounds();
-
-    glPushMatrix();
-    glBegin(GL_QUADS);
-    glTexCoord2f(0.0f, 0.0f);
-    glVertex2f(srcBounds.x1, srcBounds.y1);
-    glTexCoord2f(0.0f, 1.0f);
-    glVertex2f(srcBounds.x1, srcBounds.y2);
-    glTexCoord2f(1.0f, 1.0f);
-    glVertex2f(srcBounds.x2, srcBounds.y2);
-    glTexCoord2f(1.0f, 0.0f);
-    glVertex2f(srcBounds.x2, srcBounds.y1);
-    glEnd();
-    glPopMatrix();
     if (GL_NO_ERROR != glGetError()) {
         throwSuiteStatusException(kOfxStatFailed);
     }

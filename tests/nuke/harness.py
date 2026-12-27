@@ -107,8 +107,11 @@ def run_command(command, log, timeout, **kwargs):
 
 
 def read_pfm(path):
-    """Reads a PFM file: an array of rows from the bottom, (h, w, comps)
-    (openfx's ofxhost.pfm.read_pfm(), which returns rows from the top)."""
+    """Reads a PFM file into an array of rows from the bottom.
+
+    The array is (h, w, comps). openfx's ofxhost.pfm.read_pfm() returns
+    rows from the top.
+    """
     pixels = pfm.read_pfm(path)[::-1]
     return pixels if pixels.ndim == 3 else pixels[..., np.newaxis]
 

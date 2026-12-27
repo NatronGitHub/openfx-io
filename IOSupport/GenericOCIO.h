@@ -195,12 +195,28 @@ enum class OCIOColorspaceMenu {
 // GenericOCIO constructor and to describeInContextInput() and describeInContextOutput(); the readers and writers give
 // it only to these, with inParam, since their GenericOCIO is built by GenericReaderPlugin and GenericWriterPlugin.
 struct OCIONewColorspace {
-    const char* name = nullptr; //< a role, a colorspace or a name of colorSpaceName() (e.g. rec709); NULL: none
+    // a role, a colorspace or a usual name (e.g. rec709); NULL: none. The usual names are mapped first, then the exact
+    // name (newColorspaceName() in GenericOCIO.cpp): "Linear" or "linear" always gives the role scene_linear, and
+    // "KodakLog" the config's Cineon curve (else the role compositing_log), as the declared defaults of the released
+    // versions resolved them, so that their projects load as before (a project doesn't save a param at its default).
+    // colorspaceNameInConfig(), for a file's metadata, tries the exact name first.
+    const char* name = nullptr;
     bool fallback = false; //< if the config has no name: its default role, else its first colorspace; else name, kept
     // describeInContextInput() and describeInContextOutput() record name (without fallback) in a secret param that is
     // not saved (kOCIOParamInputSpaceNew, kOCIOParamOutputSpaceNew), which the GenericOCIO constructor reads
     bool inParam = false;
 };
+
+#ifdef OFX_IO_USING_OCIO
+// The colorspace of a new instance's working space, the role scene_linear: describeInContextWorkingSpace() gives it to
+// the menu's default, and OCIOCDLTransform and OCIOFileTransform to their GenericOCIO, which must agree. (A function,
+// not a constexpr constant: OCIO::ROLE_SCENE_LINEAR is an extern const char*, not a constant expression.)
+inline OCIONewColorspace
+ocioWorkingSpaceNew()
+{
+    return OCIONewColorspace { OCIO_NAMESPACE::ROLE_SCENE_LINEAR };
+}
+#endif
 
 #if defined(OFX_IO_USING_OCIO) && defined(OFX_OCIO_CHOICE)
 struct OCIOMenuEntries; // (GenericOCIO.cpp)
@@ -292,6 +308,10 @@ public:
     // that a menu edit saves: its own name (not an alias), or its role's name (scene_linear, ...). A pick is a
     // reasonable default, not always the same transform (in an ACES config, "sRGB" gives an output transform). Without
     // OpenColorIO or a config: name (a null name: an empty string). Thread-safe.
+    // The exact name comes first, so that a file's metadata gets the config's own colorspace of that name. The
+    // colorspace of a new instance (OCIONewColorspace::name) is looked up in the other order, the usual names first,
+    // which differs for Linear and KodakLog only: in a config whose colorspace "Linear" is not scene_linear's, a file's
+    // "Linear" gives that colorspace, and a new instance's "linear" the role scene_linear.
     std::string colorspaceNameInConfig(const char* name) const;
     // The own name of the colorspace that a saved colorspace param value stands for in the config (getConfig()): a
     // role or an alias gives the name of its colorspace (e.g. compositing_log gives "Cineon Log Curve" in Natron's
@@ -351,10 +371,17 @@ public:
     // (OCIONewColorspace), and in the config of $OCIO the default entry of the menu (a reset of the menu then sets it).
     static void describeInContextInput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, OCIONewColorspace newColorspace, const char* inputSpaceLabel = kOCIOParamInputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);
     static void describeInContextOutput(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, OCIONewColorspace newColorspace, const char* outputSpaceLabel = kOCIOParamOutputSpaceLabel, OCIOColorspaceMenu menu = OCIOColorspaceMenu::colorspaces);
+#ifdef OFX_IO_USING_OCIO
+    // The OCIO Config File param (kOCIOParamConfigFile), whose default is $OCIO (a warning if $OCIO is not set, an
+    // error if it doesn't load), for describeInContextInput() and the OCIO plug-ins without an input colorspace
+    // (OCIOLogConvert, OCIONamedTransform); returns the config of $OCIO, which gives their menus their entries (NULL if
+    // $OCIO is not set or doesn't load). The Help button (kOCIOHelpButton) is the plug-in's, where its page wants it.
+    static OCIO_NAMESPACE::ConstConfigRcPtr describeInContextConfigFile(OFX::ImageEffectDescriptor& desc, OFX::PageParamDescriptor* page);
+#endif
     // The working space of OCIOCDLTransform and OCIOFileTransform: the input colorspace params (kOCIOParamInputSpace and
     // its menu), with label and hint, for an effect without the OCIO Config File param of describeInContextInput(),
     // whose GenericOCIO then uses the current config (OCIO::GetCurrentConfig(), from $OCIO), and whose new instances
-    // get the role scene_linear (newColorspace is not used: OCIONewColorspace { scene_linear }).
+    // get the role scene_linear (ocioWorkingSpaceNew(), which their GenericOCIO must get too).
     static void describeInContextWorkingSpace(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page, const char* label, const char* hint);
     static void describeInContextContext(OFX::ImageEffectDescriptor& desc, OFX::ContextEnum context, OFX::PageParamDescriptor* page);
 

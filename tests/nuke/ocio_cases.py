@@ -122,8 +122,9 @@ INF_GAMUT = (
     " 1033 and 1062)")
 VIEW_ALPHA = (
     "an infinite or NaN red gives a NaN alpha on both sides: the plug-in's"
-    " channel view is a 4x4 matrix (OCIO/OCIODisplay.cpp:654-664,"
-    " OCIO::MatrixTransform::View), whose alpha row multiplies red by 0,"
+    " channel view is a 4x4 matrix (OCIO::MatrixTransform::View, in the"
+    " channel view of OCIODisplayPlugin::getProcessor() in"
+    " OCIO/OCIODisplay.cpp), whose alpha row multiplies red by 0,"
     " and 0 times an infinite or NaN value is NaN (the same view without a"
     " channel selector, d_sdr, keeps alpha 1); the reference gives the same"
     " NaN alpha, black box (a logged run of its Channel View A)")
