@@ -255,6 +255,7 @@ public:
     void changedParam(const OFX::InstanceChangedArgs& args, const std::string& paramName);
     void purgeCaches();
     // the colorspace that an empty input colorspace param gets in the instance's config (OCIONewColorspace), or ""
+    // (any thread)
     void getNewInputColorspace(std::string& v) const;
     void getInputColorspace(std::string& v) const;
     void getInputColorspaceAtTime(double time, std::string& v) const;
@@ -530,9 +531,13 @@ private:
     // the main thread (OFX ofxThreadSafety.rst: "An instance must be able to handle simultaneous actions called on the
     // main and render threads"), whose instance changed action loads a new config (loadConfig()).
     // - _config has its own mutex (see OCIOSharedConfig). Only loadConfig() and purgeCaches(), on the main thread,
-    //   replace it; the main thread may thus read it without the lock (mainConfig()). Other threads take a copy with
-    //   getConfig(), and use only that copy in an action: the config it points to is const and stays alive while they
-    //   hold it.
+    //   replace it; the main thread may thus read it without the lock (mainConfig()), and never passes mainConfig() to
+    //   code that may run on another thread. Other threads take a copy with getConfig(), and use only that copy in a
+    //   computation (getOrCreateProcessor(), processingColorspaces()...): the config it points to is const and stays
+    //   alive while they hold it, which is memory-safe. A render action may take several copies, one per call (e.g.
+    //   isIdentity() and getOrCreateProcessor() in apply(), or ReadOIIO's persistent warning): while the main thread
+    //   loads another config, a warning, file metadata or error of one render may then come from two configs, and the
+    //   next render corrects it.
     // - _procCache has its own mutex (see OCIOProcessorCache).
     // - Neither lock is held while taking the other one, or while calling out (lock order: none).
     OCIOSharedConfig _config;

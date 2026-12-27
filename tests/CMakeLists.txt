@@ -868,6 +868,24 @@ if(TARGET io_tests_ofx)
             "${_io_tsan_env}" COMMAND $<TARGET_FILE:oiio_layer_menu_test_tsan> "${B}/.oiio_layer_menu_tsan")
   endif()
 
+  # test-oiio-ocio-reload: ReadOIIO renders on one thread while the main thread sets its OCIO config file param, again
+  # and again, to $OCIO and to a missing file: the renders' persistent warning read the config of the main thread
+  # (GenericOCIO::mainConfig()), which Natron crashed on, on a null config
+  set(_io_ocio_reload_srcs ${T}/oiio_ocio_reload_test.cpp ${S}/OIIO/ReadOIIO.cpp ${S}/OIIO/OIIOGlobal.cpp ${_io_reader_srcs})
+  io_test_program(oiio_ocio_reload_test OFX THREADS SOURCES ${_io_ocio_reload_srcs})
+  io_test(test-oiio-ocio-reload DIR "${B}/.oiio_ocio_reload" ENV "${_io_ocio_env}"
+          COMMAND $<TARGET_FILE:oiio_ocio_reload_test> "${B}/.oiio_ocio_reload")
+  if(IO_TESTS_SANITIZERS AND NOT WIN32)
+    # test-oiio-ocio-reload-tsan: the same with ThreadSanitizer, which reported the data race on every run without the
+    # fix on macOS. Its config changes during renders give false positives with uninstrumented OpenColorIO libraries
+    # (see test-ocio-processor-cache-renders-tsan below, and tests/tsan.supp): CI's linux-sanitizers job excludes it,
+    # and the weekly linux-tsan runs it against a TSan-built OpenColorIO (#471); it also runs locally on macOS
+    io_test_program(oiio_ocio_reload_test_tsan OFX THREADS SOURCES ${_io_ocio_reload_srcs} DEFINITIONS NDEBUG
+                    SANITIZE -fsanitize=thread)
+    io_test(test-oiio-ocio-reload-tsan DIR "${B}/.oiio_ocio_reload_tsan" ENV "${_io_ocio_env}"
+            "${_io_tsan_env}" COMMAND $<TARGET_FILE:oiio_ocio_reload_test_tsan> "${B}/.oiio_ocio_reload_tsan")
+  endif()
+
   # test-oiio-one-channel: ReadOIIO's output components and pixels for files of one channel (and of a channel and
   # alpha, or a one-channel layer and another layer), by channel name, as the reference host reads them (tests/nuke),
   # and grey TIFF files whose PhotometricInterpretation is MinIsWhite (#595); -multiplane: also the Output Layer menu,

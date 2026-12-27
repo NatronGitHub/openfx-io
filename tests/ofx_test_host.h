@@ -640,11 +640,16 @@ std::string gPersistentError;
 // The current persistent warning message of the plug-in, if any (cleared by clearPersistentMessage).
 std::string gPersistentWarning;
 
-// Prints the message on stderr, with its kind ("msg" or "persist") and type, and appends it to gMessages (called
-// with gMessagesMutex locked)
+// false: recordMessage() doesn't print (a test whose loop sends thousands of messages); read under gMessagesMutex
+bool gEchoMessages = true;
+
+// Prints the message on stderr (if gEchoMessages), with its kind ("msg" or "persist") and type, and appends it to
+// gMessages (called with gMessagesMutex locked)
 void recordMessage(const char* kind, const char* type, const char* text)
 {
-    std::fprintf(stderr, "[ofx %s/%s] %s\n", kind, type ? type : "?", text);
+    if (gEchoMessages) {
+        std::fprintf(stderr, "[ofx %s/%s] %s\n", kind, type ? type : "?", text);
+    }
     gMessages += std::string(type ? type : "?") + ": " + text + "\n";
 }
 

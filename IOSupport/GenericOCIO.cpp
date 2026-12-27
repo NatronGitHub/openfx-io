@@ -1706,7 +1706,9 @@ GenericOCIO::getNewInputColorspace(string& v) const
 {
     assert(_inputSpace);
     const Side& side = _sides[0];
-    v = side.newColorspace.empty() ? string() : newColorspaceName(mainConfig(), side.newColorspace, side.newColorspaceFallback);
+    // (getConfig(), not mainConfig(): may be called on a render thread, e.g. by ReadOIIO's persistent warning, while the
+    // main thread loads another config: newColorspaceName() then uses this copy only, CP.2, R.37)
+    v = side.newColorspace.empty() ? string() : newColorspaceName(getConfig(), side.newColorspace, side.newColorspaceFallback);
 }
 
 void
