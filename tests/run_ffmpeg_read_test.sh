@@ -154,6 +154,10 @@
 #                              that is not listed fails the run. Names: dnxhr-10bit-white (check_dnxhr_white).
 #   FFMPEG_READ_TEST_KEEP=dir  generate the clips in dir (with a PART, in dir/PART) and keep them
 #   FFMPEG_READ_TEST_ARGS=...  extra harness arguments (e.g. --verbose)
+#   FFMPEG_READ_TEST_COMMAND_TIMEOUT=seconds
+#                              the time each run of ffmpeg, ffprobe or the harness may take (a whole number, default
+#                              300; 0: no limit); one that takes longer is killed, named in a "TIMEOUT: " line, and
+#                              fails the run
 #   FFMPEG_READ_TEST_BIN=path  the harness (required): ctest -R '^test-ffmpeg-read-' sets it to the CMake build's
 #                              ffmpeg_read_test; by hand, e.g. FFMPEG_READ_TEST_BIN=build/tests/ffmpeg_read_test
 #
@@ -198,6 +202,70 @@ if [ -n "${FFMPEG_READ_TEST_KEEP:-}" ]; then
 else
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
+fi
+
+# Each run of the ffmpeg and ffprobe CLIs and of the harness ends within FFMPEG_READ_TEST_COMMAND_TIMEOUT seconds
+# (default 300; 0: no limit): a command takes a few seconds, a part at most a few minutes, and ctest stops a part at
+# 1800 s without saying where it was. ffmpeg and ffprobe are shell functions, and $bin (the harness, also run by the
+# CR LF wrapper of the timecode part, a /bin/sh script) is a wrapper script; both run the program under timeout(1)
+# (GNU coreutils, also MSYS2's, or the BSD one of macOS). A command that times out is killed, and its line "TIMEOUT: ..."
+# (the command and its arguments, with the file it read) is printed at once, on the script's own stderr (fd 9: the
+# sections send the commands' output to files), and again at the end, where it fails the run. Without a timeout(1)
+# that takes these options, the commands run unbounded.
+commandTimeout="${FFMPEG_READ_TEST_COMMAND_TIMEOUT:-300}"
+if ! [[ "$commandTimeout" =~ ^[0-9]+$ ]]; then
+    echo "error: FFMPEG_READ_TEST_COMMAND_TIMEOUT='$commandTimeout' is not a number of seconds (0: no limit)." >&2
+    exit 2
+fi
+exec 9>&2
+timeoutsFile="$tmp/timeouts.txt"
+: > "$timeoutsFile"
+# bounded NAME PROGRAM ARGS...: runs PROGRAM ARGS under the timeout; on a timeout, prints and records NAME ARGS
+bounded() {
+    local name="$1" program="$2" start=$SECONDS status=0 arg line
+    shift 2
+    "$timeoutBin" --foreground -k 30 -s TERM "$commandTimeout" "$program" "$@" || status=$?
+    # (124: timed out; 137: killed by timeout's -k with GNU timeout, or by anything else, hence the elapsed time)
+    if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+        line="$name"
+        for arg in "$@"; do
+            if [ -n "$arg" ] && [[ "$arg" != *[!A-Za-z0-9_./:=,+@%-]* ]]; then
+                line="$line $arg"
+            else
+                line="$line '${arg//\'/\'\\\'\'}'"
+            fi
+        done
+        if [ "$status" -eq 124 ] || [ $((SECONDS - start)) -ge "$commandTimeout" ]; then
+            line="TIMEOUT: $name did not finish in $commandTimeout s and was killed: $line"
+            echo "$line" >> "$timeoutsFile"
+        else
+            line="KILLED: $name was killed (status 137) after $((SECONDS - start)) s: $line"
+        fi
+        { echo "$line" >&9; } 2>/dev/null || echo "$line" >&2
+    fi
+    return "$status"
+}
+timeoutBin=""
+if [ "$commandTimeout" -gt 0 ]; then
+    if timeoutBin="$(command -v timeout)" && "$timeoutBin" --foreground -k 1 -s TERM 10 true >/dev/null 2>&1; then
+        ffmpegBin="$(command -v ffmpeg)"
+        ffmpeg() { bounded ffmpeg "$ffmpegBin" "$@"; }
+        if ffprobeBin="$(command -v ffprobe)"; then
+            ffprobe() { bounded ffprobe "$ffprobeBin" "$@"; }
+        fi
+        boundedHarness="$tmp/bounded_harness.sh"
+        {
+            echo '#!/usr/bin/env bash'
+            declare -p commandTimeout timeoutsFile timeoutBin
+            declare -f bounded
+            printf 'bounded ffmpeg_read_test %q "$@"\n' "$bin"
+        } > "$boundedHarness"
+        chmod +x "$boundedHarness"
+        bin="$boundedHarness"
+    else
+        echo "NOTE: no timeout(1) that takes --foreground, -k and -s: the commands run without a time limit"
+        timeoutBin=""
+    fi
 fi
 
 # skip REASON: the current section is not run; the last line gives their number. ctest hides the output of a passing
@@ -3302,6 +3370,11 @@ fi
 # A run of one part whose check was skipped (partSkipped) exits with status 77, which ctest reports as a skip
 # (SKIP_RETURN_CODE in tests/CMakeLists.txt), unless something failed (with FFMPEG_READ_TEST_STRICT=1, an
 # unexpected skip fails)
+if [ -s "$timeoutsFile" ]; then
+    echo "FAIL: commands that did not finish in $commandTimeout s (FFMPEG_READ_TEST_COMMAND_TIMEOUT):"
+    cat "$timeoutsFile"
+    rc=1
+fi
 if [ "$rc" -eq 0 ] && [ -n "$only_part" ] && [ "$partSkipped" = 1 ]; then
     echo "PART $only_part SKIPPED ($nskipped sections not run)"
     exit 77
