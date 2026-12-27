@@ -352,12 +352,16 @@ if(TARGET io_tests_ofx)
           fr.inria.openfx.ReadOIIO fr.inria.openfx.WriteOIIO fr.inria.openfx.RunScript)
 
   # test-render: WriteFFmpeg encodes, ReadFFmpeg decodes (round trips)
-  # (also WritePNG with libpng, for the disk-full part of test-writer-remove-partial-file)
+  # (also WritePNG with libpng, for the disk-full part of test-writer-remove-partial-file; and WriteEXR and ReadEXR,
+  # for the proxy scale in test-writer-render-scale)
   set(_io_render_srcs ${T}/ofx_render_test.cpp ${_io_plugin_srcs} ${S}/PFM/ReadPFM.cpp ${S}/PFM/WritePFM.cpp)
   set(_io_render_libs)
   if(_io_t_png)
     list(APPEND _io_render_srcs ${S}/PNG/WritePNG.cpp)
     set(_io_render_libs io_png)
+  endif()
+  if(_io_t_exr)
+    list(APPEND _io_render_srcs ${S}/EXR/ReadEXR.cpp ${S}/EXR/WriteEXR.cpp)
   endif()
   io_test_program(ofx_render_test OFX SOURCES ${_io_render_srcs} LIBS ${_io_render_libs})
   io_test(test-render ENV "${_io_ocio_env}" COMMAND ofx_render_test "${B}/.render_out.mov")
@@ -549,7 +553,8 @@ if(TARGET io_tests_ofx)
   # test-writer-render-scale (Natron#2413): the writers (WritePFM, WriteOIIO EXR and PNG, WritePNG, WriteFFmpeg) in the
   # Writer context at render scales 0.5 and 0.75 write the output RoD at that scale (EXR: also with two views, and the
   # display window); an interactive render at that scale that would write a file fails with an error message; a movie
-  # frame at another scale than its begin's fails; the General context and a non-uniform scale fail (#438)
+  # frame at another scale than its begin's fails; the General context and a non-uniform scale fail (#438); the EXR
+  # proxies of WriteOIIO and WriteEXR hold their proxy scale, which ReadOIIO and ReadEXR read back
   io_render_test(test-writer-render-scale --writer-render-scale)
   if(NOT WIN32)
     # test-writer-umask (#458): with umask 000 (DaVinci Resolve), the files that WriteOIIO, WritePFM, WritePNG and

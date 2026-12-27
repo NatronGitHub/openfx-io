@@ -29,8 +29,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio> // std::snprintf (getFileProxyScale())
-#include <cstdlib> // std::strtod
 #include <cstring> // memset
 #include <fstream>
 #include <iostream>
@@ -3198,8 +3196,7 @@ ReadOIIOPlugin::getFrameBounds(const string& filename,
 }
 
 // The proxy scale of the file (kIOProxyScaleAttribute, a float, as WriteOIIO writes it) in its first subimage, the same
-// in x and y. The float is given as the shortest decimal that it is the float of (e.g. 0.33 for 0.33f, which is
-// 0.33000001311...), so that a Proxy Scale typed as a decimal is detected exactly; at most 9 digits give every float.
+// in x and y (proxyScaleFromFloat())
 bool
 ReadOIIOPlugin::getFileProxyScale(const string& filename,
                                   OfxTime /*time*/,
@@ -3214,21 +3211,11 @@ ReadOIIOPlugin::getFileProxyScale(const string& filename,
     if (!p) {
         return false;
     }
-    const float v = *static_cast<const float*>(p->data());
-    if (!((0.f < v) && (v <= 1.f))) {
+    const std::optional<double> d = proxyScaleFromFloat(*static_cast<const float*>(p->data()));
+    if (!d) {
         return false;
     }
-    double d = v;
-    for (int digits = 1; digits <= 9; ++digits) {
-        char text[32];
-        std::snprintf(text, sizeof(text), "%.*g", digits, d);
-        const double shortest = std::strtod(text, nullptr); // (in the same locale as snprintf())
-        if ((float)shortest == v) {
-            d = shortest;
-            break;
-        }
-    }
-    scale->x = scale->y = d;
+    scale->x = scale->y = *d;
 
     return true;
 }

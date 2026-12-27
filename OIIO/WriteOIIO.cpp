@@ -2238,9 +2238,9 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     }
     if ((renderScale.x != 1.) || (renderScale.y != 1.)) {
         // A file written at a render scale other than 1 is Proxy File, at Proxy Scale (GenericWriter's outputFile(),
-        // Natron#2413), which ReadOIIO reads to detect the scale of a proxy file (kIOProxyScaleAttribute): the formats
-        // that can't hold it drop it
-        spec.attribute(kIOProxyScaleAttribute, (float)_proxyScaleParam->getValueAtTime(time));
+        // Natron#2413), which ReadOIIO and ReadEXR read to detect the scale of a proxy file (kIOProxyScaleAttribute): the
+        // formats that can't hold it drop it
+        spec.attribute(kIOProxyScaleAttribute, static_cast<float>(_proxyScaleParam->getValueAtTime(time)));
     }
     int quality = 100;
     if (!_quality->getIsSecret()) {

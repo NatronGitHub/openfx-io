@@ -49,6 +49,7 @@ GCC_DIAG_OFF(deprecated)
 #include <ImathBox.h>
 #include <ImfChannelList.h>
 #include <ImfCompression.h>
+#include <ImfFloatAttribute.h>
 #include <ImfFrameBuffer.h>
 #include <ImfHeader.h>
 #include <ImfInputFile.h>
@@ -139,6 +140,9 @@ private:
     // the render window is in the host's RoD but out of the cached frame bounds: read the header again (the file may
     // have changed)
     virtual bool refreshFrameBounds(const string& filename, OfxTime time, int view) OVERRIDE FINAL;
+
+    // the proxy scale in the header of the file (of its first part), as WriteEXR and WriteOIIO write it
+    virtual bool getFileProxyScale(const string& filename, OfxTime time, OfxPointD* scale) OVERRIDE FINAL;
 
     /**
      * @brief Called when the input image/video file changed.
@@ -774,6 +778,7 @@ struct File {
         , displayWindow()
         , dataWindow()
         , pixelAspectRatio(1.)
+        , proxyScale()
     {
     }
 
@@ -783,7 +788,7 @@ struct File {
     {
         return channel_map == other.channel_map && part.channelNames == other.part.channelNames && part.multiView == other.part.multiView
             && part.name == other.part.name && part.lumas == other.part.lumas && sameRect(displayWindow, other.displayWindow) && sameRect(dataWindow, other.dataWindow)
-            && pixelAspectRatio == other.pixelAspectRatio;
+            && pixelAspectRatio == other.pixelAspectRatio && proxyScale == other.proxyScale;
     }
 
     bool operator!=(const File& other) const { return !(*this == other); }
@@ -793,6 +798,7 @@ struct File {
     OfxRectI displayWindow;
     OfxRectI dataWindow;
     float pixelAspectRatio;
+    std::optional<double> proxyScale; // the proxy scale that the file holds (kIOProxyScaleAttribute), if any
 
 private:
     static bool sameRect(const OfxRectI& a, const OfxRectI& b) { return a.x1 == b.x1 && a.y1 == b.y1 && a.x2 == b.x2 && a.y2 == b.y2; }
@@ -804,12 +810,16 @@ File::File(const Imf_::Header& header)
     , displayWindow()
     , dataWindow()
     , pixelAspectRatio(1.)
+    , proxyScale()
 {
     ViewsLayersMap layersMap;
     getLayers(part, &layersMap, nullptr);
     mapViewChannels(header, part, layersMap, layersMap.begin(), &channel_map);
     getWindows(header, &displayWindow, &dataWindow);
     pixelAspectRatio = header.pixelAspectRatio();
+    if (const Imf_::FloatAttribute* a = header.findTypedAttribute<Imf_::FloatAttribute>(kIOProxyScaleAttribute)) {
+        proxyScale = proxyScaleFromFloat(a->value());
+    }
 }
 
 // The header information of the files read, by file name (one small entry per file name, until the purge caches
@@ -1500,6 +1510,26 @@ ReadEXRPlugin::refreshFrameBounds(const string& filename,
         // getFrameBounds() or decode() report the error
         return false;
     }
+}
+
+bool
+ReadEXRPlugin::getFileProxyScale(const string& filename,
+                                 OfxTime /*time*/,
+                                 OfxPointD* scale)
+{
+    std::optional<double> proxyScale;
+    try {
+        proxyScale = Exr::FileManager::s_readerManager.get(filename).proxyScale;
+    } catch (const std::exception&) {
+        // getFrameBounds() reports the error (detectProxyScale() reads the bounds first)
+        return false;
+    }
+    if (!proxyScale) {
+        return false;
+    }
+    scale->x = scale->y = *proxyScale;
+
+    return true;
 }
 
 mDeclareReaderPluginFactory(ReadEXRPluginFactory, ;, false);

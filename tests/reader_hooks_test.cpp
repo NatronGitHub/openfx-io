@@ -86,8 +86,10 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility> // std::make_pair
@@ -838,11 +840,11 @@ testClipPreferencesPar(OfxPlugin* pDefault, const std::string& prefix)
 }
 
 // 1d. IOUtility.h: getLevelFromScale() for an invalid scale (0 or less: std::log() gave -inf or NaN, converted to
-// int).
+// int); floatToInt(); proxyScaleFromFloat() and isAtProxyScale().
 void
 testIOUtility()
 {
-    std::printf("==== IOUtility: getLevelFromScale(), floatToInt() ====\n");
+    std::printf("==== IOUtility: getLevelFromScale(), floatToInt(), proxyScaleFromFloat(), isAtProxyScale() ====\n");
     const struct { double s; unsigned int level; } levels[] = { { 1., 0 }, { 0.5, 1 }, { 0.25, 2 }, { 0.125, 3 }, { 0.3, 2 }, { 2., 0 }, { 0., 0 }, { -0.5, 0 } };
     for (const auto& l : levels) {
         const unsigned int level = getLevelFromScale(l.s);
@@ -868,6 +870,19 @@ testIOUtility()
         const int i16 = floatToInt<65536>(v.v);
         check(i8 == v.i8 && i16 == v.i16, "floatToInt(%g) = %d, %d (expected %d, %d)", v.v, i8, i16, v.i8, v.i16);
     }
+
+    // proxyScaleFromFloat() (the proxy scale that a file holds, kIOProxyScaleAttribute): the shortest decimal of the
+    // float, none out of (0, 1] or for NaN; isAtProxyScale(): within the relative tolerance
+    const struct { float v; double scale; } scales[] = { { 0.33f, 0.33 }, { 0.5f, 0.5 }, { 1.f, 1. }, { 0.1f, 0.1 }, { 1.f / 3.f, 0.33333334 } };
+    for (const auto& c : scales) {
+        const std::optional<double> d = proxyScaleFromFloat(c.v);
+        check(d && (*d == c.scale) && (static_cast<float>(*d) == c.v), "proxyScaleFromFloat(%.9g) = %.17g (expected %.17g)", c.v, d ? *d : -1., c.scale);
+    }
+    for (float v : { 0.f, -0.5f, 1.5f, std::numeric_limits<float>::infinity(), nan }) {
+        check(!proxyScaleFromFloat(v), "proxyScaleFromFloat(%g) is none", v);
+    }
+    check(isAtProxyScale(0.33 * (1. + 1e-9), 0.33) && isAtProxyScale(0.33, 0.33) && !isAtProxyScale(0.33 * (1. + 1e-5), 0.33) && !isAtProxyScale(static_cast<double>(nan), 0.33),
+          "isAtProxyScale(): 0.33 (1 + 1e-9) and 0.33 are at 0.33, 0.33 (1 + 1e-5) and NaN are not");
 }
 
 // the sequence frame that the reader decoded for a render at time t, or -1

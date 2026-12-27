@@ -105,7 +105,7 @@ NAMESPACE_OFX_IO_ENTER
 // project's proxy setting, and the Write node renders at the active scale (its public reference guide, Write node);
 // its Read node has a proxy format, to decide when it reads its proxy file. OFX has no project proxy setting, so the
 // writers carry the scale on the node: every proxy file of a sequence then has the same, known scale, which ReadOIIO
-// reads back (kIOProxyScaleAttribute).
+// and ReadEXR read back (kIOProxyScaleAttribute).
 #define kParamProxyScale "proxyScale"
 #define kParamProxyScaleLabel "Proxy Scale"
 #define kParamProxyScaleHint                                                                                       \
@@ -1053,8 +1053,7 @@ GenericWriterPlugin::outputFile(const string& filename,
 
         return ss.str();
     }
-    const auto atProxyScale = [proxyScale](double scale) { return std::fabs(scale - proxyScale) <= proxyScale * kIOProxyScaleRelativeTolerance; };
-    if (!atProxyScale(renderScale.x) || !atProxyScale(renderScale.y)) {
+    if (!isAtProxyScale(renderScale.x, proxyScale) || !isAtProxyScale(renderScale.y, proxyScale)) {
         stringstream ss;
         ss << "The host asked for a render scale of " << renderScale.x << " x " << renderScale.y << ", but Proxy Scale is "
            << proxyScale << ": render at the Proxy Scale, or change it. Nothing was written.";

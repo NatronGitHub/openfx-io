@@ -1868,9 +1868,8 @@ GenericReaderPlugin::render(const RenderArguments& args)
     const bool notPowerOfTwo = (args.renderScale.x > 0.) && (args.renderScale.y > 0.)
                                && ((args.renderScale.x != args.renderScale.y) || (args.renderScale.x != Coords::scaleFromMipmapLevel(renderMipmapLevel)));
     // (within the tolerance with which GenericWriter writes a proxy file at its Proxy Scale, and of the float in which
-    // the file holds it, kIOProxyScaleRelativeTolerance)
-    const auto sameScale = [](double a, double b) { return std::fabs(a - b) <= std::fabs(b) * kIOProxyScaleRelativeTolerance; };
-    const bool atProxyScale = sameScale(args.renderScale.x, proxyOriginalScale.x) && sameScale(args.renderScale.y, proxyOriginalScale.y);
+    // the file holds it, isAtProxyScale())
+    const bool atProxyScale = isAtProxyScale(args.renderScale.x, proxyOriginalScale.x) && isAtProxyScale(args.renderScale.y, proxyOriginalScale.y);
     unsigned int proxyMipMapThresholdLevel = (proxyScaleThreshold.x == 0 || proxyScaleThreshold.y == 0) ? renderMipmapLevel : getLevelFromScale((std::min)(proxyScaleThreshold.x, proxyScaleThreshold.y));
     unsigned int originalProxyMipMapLevel = (proxyOriginalScale.x == 0 || proxyOriginalScale.y == 0) ? renderMipmapLevel : getLevelFromScale((std::min)(proxyOriginalScale.x, proxyOriginalScale.y));
 
