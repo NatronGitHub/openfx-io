@@ -11,8 +11,10 @@
  * (kNatronOfxImageEffectPropOpenGLContextData), which caches the shader.
  *
  * Each case renders a premultiplied RGBA float image, with values below 0 and above 1, alpha from 0 to 1, and three
- * non-finite components, on the CPU and with OpenGL, and every component of every other pixel must have the same class
- * (NaN, +inf, -inf or finite) and agree within the case's tolerance (rounding, not bit for bit). The cases:
+ * non-finite components, on the CPU and with OpenGL, and every component of every other pixel must agree, by the
+ * Maintainer Guide's threshold for a GPU render against the CPU render (Code (plug-ins)): the same class (NaN, +inf,
+ * -inf or finite), and within the case's tolerance, by default a relative 1e-5 with an absolute floor of 1e-6, looser
+ * only where the case says why (rounding, not bit for bit). The cases:
  *   - OCIOFileTransform version 2 (the shader that keeps the source's alpha: OCIO sees an alpha of 1) and version 1
  *     (the shader that hands alpha to OCIO) with a 4x4 matrix (.ctf) that reads and writes alpha, so that the two
  *     versions' outputs differ (checked on the CPU renders) and each OpenGL render must match its own version's;
@@ -318,15 +320,23 @@ valueClass(float v)
     return ValueClass::finite;
 }
 
+// The tolerance of a case: a finite component of the OpenGL render within max(rel * |cpu|, floor) of the CPU render's,
+// by default the guide's (see the top of this file), looser only where the case says why
+struct Tolerance {
+    double rel = 1e-5;
+    double floor = 1e-6;
+};
+const Tolerance kGpuTolerance;
+
 // The pixels of the source's non-finite components (kNonFiniteComponents), which compare() leaves out: the two renders
 // need not agree on them. On the OpenGL side, the shader is GLSL 1.20 (OCIO::GPU_LANGUAGE_GLSL_1_2, "#version 120"),
 // where "it is not required that the precision of internal processing match the IEEE floating-point specification for
 // floating-point operations" and "treatment of conditions such as divide by 0 may lead to an unspecified result" (The
 // OpenGL Shading Language 1.20, 4.1.4 Floats): llvmpipe (Mesa 26.2) drops the zero terms of OCIO's matrices (an
 // infinite red leaves green finite), where CGL and the CPU give NaN. On the CPU side, OCIO's fast pow
-// (OPTIMIZATION_FAST_LOG_EXP_POW, in OPTIMIZATION_DEFAULT) gives a finite value for an infinity, and its CDL and LUTs
-// give finite values for some NaN or infinite inputs, where the shaders give NaN, an infinity or another value
-// (measured on both renderers).
+// (OPTIMIZATION_FAST_LOG_EXP_POW, see main()) gives a finite value for an infinity, and its CDL and LUTs give finite
+// values for some NaN or infinite inputs, where the shaders give NaN, an infinity or another value (measured on both
+// renderers).
 bool
 isNonFiniteSourcePixel(size_t pixel)
 {
@@ -337,13 +347,15 @@ isNonFiniteSourcePixel(size_t pixel)
     return false;
 }
 
-// Every component of the OpenGL render agrees with the CPU render's: both have the same class (NaN, +inf, -inf or
-// finite: a NaN matches a NaN, an infinity the infinity of the same sign), and a finite component is within tolerance
-// of the CPU's, relative to it above 1; and the CPU render is not the source, so that the comparison tests a transform
+// Every component of the OpenGL render agrees with the CPU render's, by tolerance: both have the same class (NaN, +inf,
+// -inf or finite: a NaN matches a NaN, an infinity the infinity of the same sign), and a finite component is within
+// max(tolerance.rel * |cpu|, tolerance.floor) of the CPU's; and the CPU render is not the source, so that the
+// comparison tests a transform. Prints the largest relative difference of the components past the floor (the
+// smallest rel that the case would pass with), which sets the tolerances of main().
 void
-compare(const char* what, const std::vector<float>& cpu, const std::vector<float>& gl, const std::vector<float>& src, double tolerance)
+compare(const char* what, const std::vector<float>& cpu, const std::vector<float>& gl, const std::vector<float>& src, const Tolerance& tolerance)
 {
-    double maxDiff = 0., maxChange = 0.;
+    double maxRel = 0., maxChange = 0.;
     int worst = -1, bad = 0, classMismatches = 0, firstMismatch = -1, nonFinite = 0;
     for (size_t i = 0; i < cpu.size(); ++i) {
         if (isNonFiniteSourcePixel(i / 4)) {
@@ -359,10 +371,12 @@ compare(const char* what, const std::vector<float>& cpu, const std::vector<float
             ++nonFinite;
             continue;
         }
-        const double d = std::fabs((double)gl[i] - (double)cpu[i]) / (std::max)(1., std::fabs((double)cpu[i]));
-        if (!(d <= tolerance)) ++bad;
-        if (d > maxDiff) {
-            maxDiff = d;
+        const double d = std::fabs((double)gl[i] - (double)cpu[i]);
+        // (the relative difference that the component needs: 0 within the floor)
+        const double needed = (d <= tolerance.floor) ? 0. : d / std::fabs((double)cpu[i]);
+        if (!(needed <= tolerance.rel)) ++bad;
+        if (needed > maxRel) {
+            maxRel = needed;
             worst = (int)i;
         }
         maxChange = (std::max)(maxChange, std::fabs((double)cpu[i] - (double)src[i]));
@@ -378,10 +392,10 @@ compare(const char* what, const std::vector<float>& cpu, const std::vector<float
     }
     if (worst >= 0) {
         const int px = worst / 4;
-        check(bad == 0, "%s: OpenGL render within %g of the CPU render (largest difference %g, at pixel (%d, %d) component %d: OpenGL %g, CPU %g; %d components off)",
-              what, tolerance, maxDiff, px % kW, px / kW, worst % 4, gl[worst], cpu[worst], bad);
+        check(bad == 0, "%s: OpenGL render within a relative %g (floor %g) of the CPU render (largest relative difference %.3g, at pixel (%d, %d) component %d: OpenGL %.9g, CPU %.9g; %d components off)",
+              what, tolerance.rel, tolerance.floor, maxRel, px % kW, px / kW, worst % 4, gl[worst], cpu[worst], bad);
     } else {
-        check(true, "%s: OpenGL render identical to the CPU render", what);
+        check(true, "%s: OpenGL render within the floor %g of the CPU render", what, tolerance.floor);
     }
 }
 
@@ -424,7 +438,7 @@ std::vector<float>
 testCase(const char* what,
          OfxPlugin* p,
          const std::function<void(Effect& ctx)>& setParams,
-         double tolerance,
+         const Tolerance& tolerance,
          const CaseOptions& options = {})
 {
     std::printf("==== %s (version %u) ====\n", what, p ? p->pluginVersionMajor : 0u);
@@ -658,17 +672,27 @@ main(int argc, char** argv)
     write3DLut(lut3d);
     writeAlphaMatrix(matrix);
 
-    // the tolerances, relative above 1, just above the largest differences measured with CGL's generic float renderer
-    // (macOS 27, arm64) and llvmpipe (Mesa 26.2, x86-64): CDL 1.3e-5, the same values on both renderers (so on the
-    // CPU side, OCIO's CPU processor), 2e-5 leaving a margin for CI's macOS, whose renderer was not measured; the LUTs
-    // and the matrix 1.2e-7 (1 ulp near 1)
-    const double kCDLTolerance = 2e-5;
-    const double kLutTolerance = 3e-7;
+    // The tolerances: the default (kGpuTolerance) where the measured differences are within it (the matrices and the
+    // LUTs: none past the floor), looser for the powers, with the largest relative differences past the floor measured
+    // with CGL's generic float renderer (macOS 27, arm64) and llvmpipe (Mesa 26.2, x86-64, Ubuntu 26.04's OpenColorIO
+    // 2.5.1). Their precision: the CPU render's OCIO processor (OPTIMIZATION_DEFAULT, GenericOCIO::applyProcessor())
+    // includes OPTIMIZATION_FAST_LOG_EXP_POW ("For CPU processor, in SSE mode, use a faster approximation for log, exp,
+    // and pow.", OpenColorIO 2.5's OpenColorTypes.h), whose error is up to a few 1e-5 of the power's value: the worst
+    // components have the same CPU and OpenGL values on both renderers, so the difference is the CPU side's. The CDL's
+    // saturation and OCIODisplay's saturation then mix the three channels, up to about 2, so that this error also lands
+    // on outputs near 0, as an absolute difference past the default floor of 1e-6. (A check: with
+    // OCIO_OPTIMIZATION_FLAGS=0xbbc3fc3, OPTIMIZATION_VERY_GOOD without OPTIMIZATION_FAST_LOG_EXP_POW, every case is
+    // within the default tolerance.)
+    // CDL (the power, then the saturation): with a floor of 2e-6, up to a relative 4.2e-5 on both renderers (with the
+    // default floor, 5.1e-4 near 0). The floor is just above the largest absolute difference on outputs below 0.02,
+    // 1.3e-6 on CGL and 1.4e-6 on llvmpipe: the fast pow's error, about 1e-5 of the channels that the saturation mixes
+    // (up to about 0.1 for an output near 0), is absolute there.
+    const Tolerance kCDLTolerance { 5e-5, 2e-6 };
     const auto alphaMatrix = [&matrix](Effect& ctx) { setOverrideString(&ctx, "file", matrix); };
     const std::vector<float> matrixV2 = testCase("OCIOFileTransform, alpha matrix, alpha kept", findPlugin(kFileTransformIdentifier, 2),
-                                                 alphaMatrix, kLutTolerance);
+                                                 alphaMatrix, kGpuTolerance);
     const std::vector<float> matrixV1 = testCase("OCIOFileTransform, alpha matrix, alpha processed", findPlugin(kFileTransformIdentifier, 1),
-                                                 alphaMatrix, kLutTolerance);
+                                                 alphaMatrix, kGpuTolerance);
     checkVersionsDiffer(matrixV2, matrixV1);
     const auto grade = [](Effect& ctx) { setGrade(ctx, kGrade, kGradeSaturation); };
     CaseOptions changeGrade;
@@ -682,19 +706,23 @@ main(int argc, char** argv)
     offOrigin.origin = { -3, 5 };
     testCase("OCIOCDLTransform, alpha kept, bounds (-3, 5) (13, 13)", findPlugin(kCDLIdentifier, 2), grade, kCDLTolerance, offOrigin);
     testCase("OCIOFileTransform, 1D LUT", findPlugin(kFileTransformIdentifier, 2),
-             [&lut1d](Effect& ctx) { setOverrideString(&ctx, "file", lut1d); }, kLutTolerance);
+             [&lut1d](Effect& ctx) { setOverrideString(&ctx, "file", lut1d); }, kGpuTolerance);
     testCase("OCIOFileTransform, 3D LUT", findPlugin(kFileTransformIdentifier, 2),
-             [&lut3d](Effect& ctx) { setOverrideString(&ctx, "file", lut3d); }, kLutTolerance);
+             [&lut3d](Effect& ctx) { setOverrideString(&ctx, "file", lut3d); }, kGpuTolerance);
     testCase("OCIONamedTransform, a matrix, alpha kept", findPlugin(kNamedTransformIdentifier, 1),
              [&namedTransformConfig](Effect& ctx) {
                  setOverrideString(&ctx, "ocioConfigFile", namedTransformConfig);
                  setOverrideString(&ctx, "namedTransform", "both");
              },
-             kLutTolerance);
+             kGpuTolerance);
 
-    // the features of #766: OCIODisplay's powers (the square root of the view, the gamma, and their inverses) round
-    // as the CDL's, up to 2.3e-5 in the inverse direction (CGL's generic float renderer, macOS 27, arm64)
-    const double kDisplayTolerance = 4e-5;
+    // the features of #766: OCIODisplay's powers (the square root of the view, the gamma) round as the CDL's (see
+    // above): up to a relative 5.8e-5 with the default floor, on both renderers; in the inverse direction (the square,
+    // the inverse gamma and saturation), with a floor of 1e-5, up to 1.24e-4 on both (with the default floor, 4.8e-3
+    // near 0). The floor is just above the largest absolute difference on outputs below 0.08, 8.8e-6 on CGL and 8.9e-6
+    // on llvmpipe: the same absolute error, from the larger channels that the inverse saturation mixes.
+    const Tolerance kDisplayTolerance { 6e-5, 1e-6 };
+    const Tolerance kDisplayInverseTolerance { 1.3e-4, 1e-5 };
     const auto display = [](Effect& ctx) {
         setOverrideString(&ctx, "ocioInputSpace", "x1");
         setOverrideString(&ctx, "display", "monitor");
@@ -709,7 +737,7 @@ main(int argc, char** argv)
                  display(ctx);
                  setOverrideInt(&ctx, "direction", 1);
              },
-             kDisplayTolerance);
+             kDisplayInverseTolerance);
     CaseOptions toRGB;
     toRGB.change = [](OfxPlugin* p, Effect& ctx, Effect& inst) {
         setOverrideInt(&ctx, "channelSelector", 0); // RGB
@@ -732,7 +760,7 @@ main(int argc, char** argv)
                  setOverrideString(&ctx, "file", lut1d);
                  setOverrideString(&ctx, "ocioInputSpace", "x2");
              },
-             kLutTolerance);
+             kGpuTolerance);
 
     std::filesystem::remove_all(dirPath, ec);
     glDeleteFramebuffers(1, &gFramebuffer);
