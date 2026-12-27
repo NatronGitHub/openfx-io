@@ -470,7 +470,7 @@ if(TARGET io_tests_ofx)
   # writer wrote only the headers of a tiled file); tiled EXR and TIFF files have the pixels of their scan-line files,
   # and an IFF file (tiled by its writer) is written (#378); zstd and lj2k EXRs must warn if the file does not have
   # that compression, and LJ2K Quality is shown only for EXR + lj2k; a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
-  # lossless; EXR and TIFF textures with their Wrap Mode (#81); a Display P3 PNG has its cICP chunk (#82)
+  # lossless; EXR and TIFF textures with their Wrap Mode S and T (#81, #835); a Display P3 PNG has its cICP chunk (#82)
   io_render_test(test-writeoiio-files --writeoiio-files OUT "${B}/.render_out.i362")
   # test-writeoiio-exr-features (#619, #682, #799): WriteOIIO, Line Order randomY (a tiled file and a texture; increasingY
   # in a scan-line file; the texture's MIP-map levels rounded down), Tile Size Custom (64x32 tiles in EXR and TIFF, at most the
@@ -490,7 +490,8 @@ if(TARGET io_tests_ofx)
   # (0,0), moved by the offset where the format holds negative origins (#558); the PAR of the output format (Input,
   # Project, Fixed) as the PixelAspectRatio of EXR, TIFF and DPX files, and with Clip To RoD the display window in
   # the source's pixels; the Metadata param's typed and guessed attributes in EXR, TIFF and a texture, its SMPTE
-  # timecode and keycode in EXR and DPX, and its refused and invalid lines
+  # timecode and keycode in EXR and DPX, and its refused and invalid lines; wrapmodes in plain EXR and TIFF files,
+  # refused in a texture (#835)
   io_render_test(test-writeoiio-windows-metadata --writeoiio-windows-metadata OUT "${B}/.render_out.i81")
   # test-writeoiio-clip-prefs (#536): WriteOIIO in a multi-planar host, Writer and General contexts: the
   # getClipPreferences that finds the output plane again shows Output Components and sets the clip components and the

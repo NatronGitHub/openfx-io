@@ -22,7 +22,7 @@
  * Writes an image using the OpenImageIO library.
  */
 
-#include <algorithm> // std::replace()
+#include <algorithm> // std::any_of(), std::replace()
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -32,7 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring> // std::memcpy()
-#include <iterator> // std::size()
+#include <iterator> // std::begin(), std::end(), std::size()
 #include <limits>
 #include <list>
 #include <map>
@@ -389,15 +389,22 @@ enum EParamTextureformat {
     eParamTextureformatShadow
 };
 
-// #81: the "wrapmodes" attribute of a texture, which tells a renderer how to look it up outside of its image
-// (OpenImageIO's TextureSystem and maketx --wrap)
-#define kParamOutputWrapMode "wrapMode"
-#define kParamOutputWrapModeLabel "Wrap Mode"
-#define kParamOutputWrapModeHint                                                                                     \
-    "How a renderer that reads the texture looks it up outside of the image, in both directions (the \"wrapmodes\" " \
-    "attribute of the file, as maketx --wrap writes it). OpenImageIO's maketx writes LatLong environment maps with " \
-    "periodic,clamp whatever this param is, and textures whose data window is not the display window with black, "   \
-    "unless the mode is clamp. [EXR, TIFF textures]"
+// #81, #835: the "wrapmodes" attribute of a texture, "s,t", which tells a renderer how to look it up outside of its
+// image (OpenImageIO's TextureSystem, and maketx --swrap and --twrap); not shown for LatLong, for which make_texture()
+// writes periodic,clamp (OpenImageIO 3.1.17 maketexture.cpp:1641-1643)
+#define kParamOutputWrapModeS "wrapModeS"
+#define kParamOutputWrapModeSLabel "Wrap Mode S"
+#define kParamOutputWrapModeSHint                                                                                     \
+    "How a renderer that reads the texture looks it up left and right of the image (s, the horizontal direction: the " \
+    "first mode of the \"wrapmodes\" attribute of the file, as maketx --swrap writes it). Textures whose data window " \
+    "is not the display window are written with black,black unless each mode is clamp or black. [EXR, TIFF textures]"
+#define kParamOutputWrapModeT "wrapModeT"
+#define kParamOutputWrapModeTLabel "T"
+#define kParamOutputWrapModeTHint                                                                                   \
+    "How a renderer that reads the texture looks it up above and below the image (t, the vertical direction: the "   \
+    "second mode of the \"wrapmodes\" attribute of the file, as maketx --twrap writes it). Textures whose data "    \
+    "window is not the display window are written with black,black unless each mode is clamp or black. [EXR, TIFF " \
+    "textures]"
 // (the option IDs are the wrap mode names of the "wrapmodes" attribute)
 #define kWrapModeBlack "black"
 #define kWrapModeClamp "clamp"
@@ -436,12 +443,13 @@ enum EParamWrapMode {
     "Exif:*) and ignores the others. A name that the format itself defines (e.g. OpenEXR's version, "              \
     "chromaticities) must have that format's type, or it is dropped or converted. The names that this plug-in "    \
     "writes from its other params (compression, CompressionQuality, Orientation, PixelAspectRatio, ICCProfile, "   \
-    "multiView, view, openexr:lineOrder, wrapmodes, textureformat, dataWindow, displayWindow), the proxy scale "   \
-    "that it writes at a render scale other than 1 (" kIOProxyScaleAttribute "), and the names that "               \
-    "start with oiio: or maketx: (instructions to OpenImageIO) are refused. A line that can't be read fails the "  \
-    "render, with its line number."
+    "multiView, view, openexr:lineOrder, textureformat, dataWindow, displayWindow, and wrapmodes in a texture), "   \
+    "the proxy scale that it writes at a render scale other than 1 (" kIOProxyScaleAttribute "), and the names "    \
+    "that start with oiio: or maketx: (instructions to OpenImageIO) are refused. wrapmodes, the standard OpenEXR "   \
+    "attribute of the wrap modes of a texture map (e.g. \"wrapmodes = clamp,periodic\"), can be set on an image "    \
+    "that is not a texture. A line that can't be read fails the render, with its line number."
 
-static string addMetadataAttributes(const string& text, ImageSpec* spec);
+static string addMetadataAttributes(const string& text, bool texture, ImageSpec* spec);
 
 #define kParamOutputChannels kNatronOfxParamOutputChannels
 #define kParamOutputChannelsChoice kParamOutputChannels "Choice"
@@ -608,6 +616,9 @@ private:
 private:
     // #619: true if ACES Compliant is checked, and shown (an EXR file, and an OpenImageIO that writes the container)
     bool writesACESContainer() const { return !_acesCompliant->getIsSecret() && _acesCompliant->getValue(); }
+
+    // the Texture Format of a file written by output: None if its format can't write textures
+    EParamTextureformat getTextureformat(const ImageOutput& output) const;
     // Sets the error of the last failed call on data.output (and the write error of data.file, if any) as the
     // persistent message, and fails the render.
     [[noreturn]] void reportOutputError(const WriteOIIOEncodePlanesData& data);
@@ -640,7 +651,8 @@ private:
     ChoiceParam* _orientation;
     ChoiceParam* _compression;
     ChoiceParam* _textureformat;
-    ChoiceParam* _wrapMode;
+    ChoiceParam* _wrapModeS;
+    ChoiceParam* _wrapModeT;
     StringParam* _metadata;
     ChoiceParam* _tileSize;
     IntParam* _tileWidth;
@@ -676,7 +688,8 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     , _orientation(NULL)
     , _compression(NULL)
     , _textureformat(NULL)
-    , _wrapMode(NULL)
+    , _wrapModeS(NULL)
+    , _wrapModeT(NULL)
     , _metadata(NULL)
     , _tileSize(NULL)
     , _tileWidth(NULL)
@@ -709,7 +722,8 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
     _compression = fetchChoiceParam(kParamOutputCompression);
     _lineOrder = fetchChoiceParam(kParamOutputLineOrder);
     _textureformat = fetchChoiceParam(kParamOutputTextureformat);
-    _wrapMode = fetchChoiceParam(kParamOutputWrapMode);
+    _wrapModeS = fetchChoiceParam(kParamOutputWrapModeS);
+    _wrapModeT = fetchChoiceParam(kParamOutputWrapModeT);
     _metadata = fetchStringParam(kParamOutputMetadata);
     _tileSize = fetchChoiceParam(kParamTileSize);
     _tileWidth = fetchIntParam(kParamTileWidth);
@@ -859,7 +873,7 @@ WriteOIIOPlugin::changedParam(const InstanceChangedArgs& args,
         sendMessage(Message::eMessageMessage, "", oiioLibraryInfo());
     } else if ((paramName == kParamOutputCompression) || (paramName == kParamOutputTextureformat) || (paramName == kParamTileSize)
                || (paramName == kParamACESCompliant) || (paramName == kParamPartsSplitting) || (paramName == kParamViewsSelector)) {
-        // (the params of the compression, e.g. Quality, are shown with it, and the Wrap Mode with a Texture Format,
+        // (the params of the compression, e.g. Quality, are shown with it, and the Wrap Modes with a Texture Format,
         // whoever sets them: a user edit, or a script, whose change is a plug-in edit in Natron; the constructor sets
         // them for a new or loaded instance)
         string filename;
@@ -882,14 +896,18 @@ WriteOIIOPlugin::changedParam(const InstanceChangedArgs& args,
 
     GenericWriterPlugin::changedParam(args, paramName);
 
-    if (paramName == kParamOutputMetadata) {
+    if ((paramName == kParamOutputMetadata) || (paramName == kParamOutputTextureformat) || (paramName == kOfxImageEffectFileParamName)) {
         // show an error in the text at once, not only at the render, which may come after a long render of the
         // inputs (#81). (After GenericWriterPlugin::changedParam(), which clears the persistent message at each
-        // param change, and thus this one once the text is valid.)
+        // param change, and thus this one once the text is valid.) Also when the file or the Texture Format
+        // changes, which decide whether wrapmodes is refused (#835).
         string metadata;
         _metadata->getValue(metadata);
+        string filename;
+        _fileParam->getValue(filename);
+        const std::unique_ptr<ImageOutput> output = createFormatOutput(filename);
         ImageSpec checked;
-        const string error = addMetadataAttributes(metadata, &checked);
+        const string error = addMetadataAttributes(metadata, output && (getTextureformat(*output) != eParamTextureformatNone), &checked);
         if (!error.empty()) {
             setPersistentMessage(Message::eMessageError, "", error);
         }
@@ -1011,7 +1029,7 @@ WriteOIIOPlugin::checkChoiceParams(std::optional<double> time)
 {
     // (read as beginEncodeParts() reads them, with getValue(); the hidden ones are not used, their visibility follows
     // the file name)
-    for (ChoiceParam* param : { _bitDepth, _orientation, _compression, _lineOrder, _tileSize, _textureformat, _wrapMode, _parts, _views, _heroView }) {
+    for (ChoiceParam* param : { _bitDepth, _orientation, _compression, _lineOrder, _tileSize, _textureformat, _wrapModeS, _wrapModeT, _parts, _views, _heroView }) {
         if ( param && !param->getIsSecret() ) {
             checkChoiceValue(*this, *param, param->getValue());
         }
@@ -1238,6 +1256,14 @@ supportsTextureOutput(const ImageOutput& output)
     return writesTiles(output) && (output.supports("mipmap") || output.supports("multiimage"));
 }
 
+EParamTextureformat
+WriteOIIOPlugin::getTextureformat(const ImageOutput& output) const
+{
+    return supportsTextureOutput(output)
+        ? ofxsChoiceToEnum(_textureformat->getValue(), eParamTextureformatShadow).value_or(eParamTextureformatNone)
+        : eParamTextureformatNone;
+}
+
 // The formats whose OpenImageIO writer embeds the "ICCProfile" attribute of the spec in the file, and whose reader
 // reads it back (#82). OpenImageIO has no supports() query for it (#335), so they are listed by name; each one was
 // checked with a write and a read-back with OpenImageIO 3.1.17 (png_pvt.h:697-708, jpegoutput.cpp:322-351,
@@ -1275,8 +1301,13 @@ canEmbedICCProfile(const ImageOutput& output)
 // image to 2x2 pixels.
 static const char* const kMetadataPluginNames[] = { "compression", "CompressionQuality", "Orientation",
                                                     "PixelAspectRatio", "ICCProfile", "multiView", "view",
-                                                    "openexr:lineOrder", "wrapmodes", "textureformat",
-                                                    "dataWindow", "displayWindow", kIOProxyScaleAttribute };
+                                                    "openexr:lineOrder", "textureformat", "dataWindow",
+                                                    "displayWindow", kIOProxyScaleAttribute };
+// #835: the names that WriteOIIO writes from its other params only in a texture: wrapmodes, from Wrap Mode S and T
+// (make_texture() copies it from its config over the line). In an image that is not a texture, nothing writes it, and
+// a line may give it: it is a standard OpenEXR attribute (ImfStandardAttributes.h, "wrapmodes"), which OpenImageIO's
+// OpenEXR writer stores as a string and its TIFF writer as TIFFTAG_PIXAR_WRAPMODES (3.1.17 tiffoutput.cpp:1069-1070).
+static const char* const kMetadataTextureNames[] = { "wrapmodes" };
 static const char* const kMetadataRefusedPrefixes[] = { "oiio:", "maketx:", "ICCProfile:" };
 // the most numbers in a typed value (e.g. float[1024]): a header attribute, not image data, and the size of the
 // attribute that OpenImageIO allocates (a typo such as matrix[2000000000] would ask for 128 GB)
@@ -1588,9 +1619,11 @@ addTypedMetadataAttribute(string_view typeName,
 // #81: adds the attributes of text, the value of the Metadata param (see kParamOutputMetadataHint), to spec. Returns
 // an empty string, or the error of the first line that can't be read. Without a type, the value is an int, a float or
 // a string, as oiiotool --attrib guesses it (OpenImageIO 3.1.17 oiiotool.cpp:1480-1491), except that nan, inf and hex
-// floats are strings, and that an integer out of the range of int (e.g. 99999999999) is a float, not clamped.
+// floats are strings, and that an integer out of the range of int (e.g. 99999999999) is a float, not clamped. texture
+// tells whether the file is a texture, in which the names of kMetadataTextureNames are refused too.
 static string
 addMetadataAttributes(const string& text,
+                      bool texture,
                       ImageSpec* spec)
 {
     std::map<string, int> lineOfName; // the line of each name, in lower case (find_attribute() ignores the case)
@@ -1620,10 +1653,13 @@ addMetadataAttributes(const string& text,
         if (name.empty()) {
             return where + "no name";
         }
-        for (const char* owned : kMetadataPluginNames) {
-            if (Strutil::iequals(name, owned)) {
-                return where + "\"" + string(name) + "\" is written by this plug-in from its params";
-            }
+        const auto owns = [&](const auto& names) {
+            return std::any_of(std::begin(names), std::end(names), [&](const char* owned) { return Strutil::iequals(name, owned); });
+        };
+        const bool ownedInTexture = texture && owns(kMetadataTextureNames);
+        if (owns(kMetadataPluginNames) || ownedInTexture) {
+            return where + "\"" + string(name) + "\" is written by this plug-in from "
+                + (ownedInTexture ? "Wrap Mode S and T in a texture" : "its params");
         }
         for (const char* prefix : kMetadataRefusedPrefixes) {
             if (Strutil::istarts_with(name, prefix)) {
@@ -1731,9 +1767,12 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename,
         const bool hasTexture = supportsTextureOutput(*output);
         if (_textureformat) {
             _textureformat->setIsSecretAndDisabled(!hasTexture);
-        }
-        if (_wrapMode && _textureformat) {
-            _wrapMode->setIsSecretAndDisabled(!hasTexture || (_textureformat->getValue() == eParamTextureformatNone));
+            // (make_texture() keeps the wrap modes of Plain Texture and Shadow only)
+            const int textureformat = _textureformat->getValue();
+            const bool wrapModes = hasTexture && ((textureformat == eParamTextureformatPlain) || (textureformat == eParamTextureformatShadow));
+            for (ChoiceParam* param : { _wrapModeS, _wrapModeT }) {
+                param->setIsSecretAndDisabled(!wrapModes);
+            }
         }
         if (_parts) {
             _parts->setIsSecretAndDisabled(!output->supports("multiimage") || aces);
@@ -1786,8 +1825,8 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename,
         if (_textureformat) {
             _textureformat->setIsSecretAndDisabled(true);
         }
-        if (_wrapMode) {
-            _wrapMode->setIsSecretAndDisabled(true);
+        for (ChoiceParam* param : { _wrapModeS, _wrapModeT }) {
+            param->setIsSecretAndDisabled(true);
         }
         if (_parts) {
             _parts->setIsSecretAndDisabled(true);
@@ -2188,10 +2227,11 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         }
     }
     {
-        // the Metadata param (#81; it can't give the names that the other params set below, kMetadataPluginNames)
+        // the Metadata param (#81; it can't give the names that the other params set below, kMetadataPluginNames,
+        // nor, in a texture, kMetadataTextureNames)
         string metadata;
         _metadata->getValue(metadata);
-        const string error = addMetadataAttributes(metadata, &spec);
+        const string error = addMetadataAttributes(metadata, getTextureformat(*data->output) != eParamTextureformatNone, &spec);
         if (!error.empty()) {
             persistentErrorAndThrow(*this, error);
         }
@@ -2656,9 +2696,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         }
     }
 
-    const EParamTextureformat textureformat = supportsTextureOutput(*data->output)
-        ? ofxsChoiceToEnum(_textureformat->getValue(), eParamTextureformatShadow).value_or(eParamTextureformatNone)
-        : eParamTextureformatNone;
+    const EParamTextureformat textureformat = getTextureformat(*data->output);
     if (textureformat != eParamTextureformatNone) {
         // Textures are written by ImageBufAlgo::make_texture() in encodePart(), which
         // creates the tiled, MIP-mapped file itself.
@@ -2670,11 +2708,12 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         }
         data->makeTexture = true;
         {
-            // (the same mode in s and t, as maketx --wrap)
+            // (s,t, as maketx --swrap and --twrap write them)
             static const char* const kWrapModes[] = { kWrapModeBlack, kWrapModeClamp, kWrapModePeriodic, kWrapModeMirror }; // EParamWrapMode
-            const int wrapMode_i = _wrapMode->getValue();
-            const char* const wrapMode = ((wrapMode_i >= 0) && (wrapMode_i <= eParamWrapModeMirror)) ? kWrapModes[wrapMode_i] : kWrapModes[eParamWrapModeBlack];
-            data->textureWrapModes = string(wrapMode) + ',' + wrapMode;
+            const auto wrapMode = [](const ChoiceParam& param) {
+                return kWrapModes[ofxsChoiceToEnum(param.getValue(), eParamWrapModeMirror).value_or(eParamWrapModeBlack)];
+            };
+            data->textureWrapModes = string(wrapMode(*_wrapModeS)) + ',' + wrapMode(*_wrapModeT);
         }
         switch (textureformat) {
         case eParamTextureformatLatLong:
@@ -3089,7 +3128,8 @@ WriteOIIOPlugin::writePart(WriteOIIOEncodePlanesData& data,
             config.tile_height = 64;
             config.tile_depth = 1;
         }
-        // (make_texture() writes the "wrapmodes" of config, OpenImageIO 3.1.17 maketexture.cpp:1604-1605)
+        // (make_texture() writes black,black by default, OpenImageIO 3.1.17 maketexture.cpp:1604-1605, and copies the
+        // "wrapmodes" of config over it, maketx_merge_spec() at :668-679, called at :2004)
         config.attribute("wrapmodes", data.textureWrapModes);
         // #605: written through a TextureOutput, which stops at the first failed write
         declareTextureOutput();
@@ -3569,10 +3609,10 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
             page->addChild(*param);
         }
     }
-    {
-        ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamOutputWrapMode);
-        param->setLabel(kParamOutputWrapModeLabel);
-        param->setHint(kParamOutputWrapModeHint);
+    for (const bool s : { true, false }) {
+        ChoiceParamDescriptor* param = desc.defineChoiceParam(s ? kParamOutputWrapModeS : kParamOutputWrapModeT);
+        param->setLabel(s ? kParamOutputWrapModeSLabel : kParamOutputWrapModeTLabel);
+        param->setHint(s ? kParamOutputWrapModeSHint : kParamOutputWrapModeTHint);
         assert(param->getNOptions() == eParamWrapModeBlack);
         param->appendOption(kParamOutputWrapModeOptionBlack);
         assert(param->getNOptions() == eParamWrapModeClamp);
@@ -3582,6 +3622,9 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         assert(param->getNOptions() == eParamWrapModeMirror);
         param->appendOption(kParamOutputWrapModeOptionMirror);
         param->setDefault(eParamWrapModeBlack);
+        if (s) {
+            param->setLayoutHint(eLayoutHintNoNewLine, 1);
+        }
         if (page) {
             page->addChild(*param);
         }
