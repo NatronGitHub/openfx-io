@@ -107,7 +107,7 @@ or the prefixes of the groups above):
 ```sh
 test-ffmpeg-read # FFmpeg reader-core: frame-accuracy + seek validation (test-ffmpeg-read-PART: one test per part of run_ffmpeg_read_test.sh)
 test-ffmpeg-leaks-asan # the reader core frees what it allocates: LeakSanitizer on one clip (#519; Linux, IO_TESTS_SANITIZERS)
-test-ofx      # OFX entry-point + action tests (plugin code linked directly)
+test-ofx-entrypoints # the OFX C entry points: plug-in count, identifiers, versions (the actions: test-ofx14)
 test-render   # full WriteFFmpeg encode -> ReadFFmpeg decode round-trip
 test-dnxhr444-noise # WriteFFmpeg DNxHR 444 on binary RGB noise: FFmpeg's encoder must not abort (#267)
 test-writeffmpeg-encoder-corrections # WriteFFmpeg: Codec Options that FFmpeg's encoders mishandle are corrected with a warning (bf without AV_CODEC_CAP_DELAY #389, dnxhd qmax #330 and 10-bit mbd=rd #269); the wrong timecode track rate of FFmpeg 9.1 (12.5 fps) and 8.0.4, 8.1.4, 9.0.3 (119.88 fps) is warned about (#255)
@@ -1098,17 +1098,20 @@ directions. In the General context, the writers keep #438's refusal (getRegionOf
 begin and render with one), and a non-uniform scale (0.5 x 1) fails the begin and render with an error message. Proxy
 File and Proxy Scale (WritePFM, at scale 0.5): a Proxy Scale of 0.25, an empty Proxy File, Proxy File equal to File (the
 same name, and through `/./`) and a Proxy File with another extension than File's each fail the render with their
-message, and change neither file. For an image sequence rendered from frame 1 to 3 while the host's current time is
-frame 5, the begin compares the two names at frame 1: it fails when Proxy File is File's pattern, and succeeds when
-Proxy File is File's name at frame 5. At scale 1, File is written and Proxy File is not used. WriteFFmpeg at scale 0.5: a
-Proxy Scale of 0.25 and an empty Proxy File fail the begin, which creates no file. WriteOIIO's and WriteEXR's EXR at a
-Proxy Scale of 0.33, rendered at 0.33 (1 + 1e-9) (a render scale that a host computes may differ in its last bits; it
-is within the tolerance): the 3x2 proxy holds the float attribute `proxyScale` 0.33, and the full-size file none;
-ReadOIIO and ReadEXR, with File and Proxy File set to them, set their proxy threshold and original proxy scale to
-exactly 0.33 (not the ratio of the sizes: 3/8 x 1/2 for ReadOIIO, and 5/8 x 1 for ReadEXR on WriteOIIO's proxy, whose
-data window, which ReadEXR grows by a pixel, differs from its display window), and their render at that render scale
-reads the proxy. Without OpenEXR, ofx_render_test has no WriteEXR and ReadEXR, and prints a SKIP line for each of
-their cases.
+message, and change neither file. So do a Proxy File that is a hard link to File (skipped, with a SKIP line, where the
+file system makes no hard links) and File's name in another case, on a case-insensitive file system only (a SKIP line on
+the others, e.g. on Linux); a case variant of a File that does not exist yet fails and writes nothing on MS Windows and
+macOS, and is written as Proxy File on the others (as `sameFileUtf8()`, IOUtility.h, decides). For an image sequence
+rendered from frame 1 to 3 while the host's current time is frame 5, the begin compares the two names at frame 1: it
+fails when Proxy File is File's pattern, and succeeds when Proxy File is File's name at frame 5. At scale 1, File is
+written and Proxy File is not used. WriteFFmpeg at scale 0.5: a Proxy Scale of 0.25 and an empty Proxy File fail the
+begin, which creates no file. WriteOIIO's and WriteEXR's EXR at a Proxy Scale of 0.33, rendered at 0.33 (1 + 1e-9) (a
+render scale that a host computes may differ in its last bits; it is within the tolerance): the 3x2 proxy holds the
+float attribute `proxyScale` 0.33, and the full-size file none; ReadOIIO and ReadEXR, with File and Proxy File set to
+them, set their proxy threshold and original proxy scale to exactly 0.33 (not the ratio of the sizes: 3/8 x 1/2 for
+ReadOIIO, and 5/8 x 1 for ReadEXR on WriteOIIO's proxy, whose data window, which ReadEXR grows by a pixel, differs from
+its display window), and their render at that render scale reads the proxy. Without OpenEXR, ofx_render_test has no
+WriteEXR and ReadEXR, and prints a SKIP line for each of their cases.
 
 `test-runscript` checks that RunScript's render at a render scale other than 1 fails with an error message
 (`runscript_render_test`, POSIX only), which also checks that a short write of the script file (RLIMIT_FSIZE of 64
