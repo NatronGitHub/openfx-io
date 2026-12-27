@@ -38,7 +38,8 @@ called_from_lib:libOpenImageIO_Util.so
 # an unlocked mutex". So the TSan tests that go through them don't pass with Ubuntu's libraries:
 # test-ocio-processor-cache-tsan, whose purges during renders give those reports, and so do its config changes during
 # renders, where the last reference to the old config frees processors of OCIO's own processor cache with a reference
-# count decrement that TSan doesn't see (Config::~Config, a flake of CI run 51293960303); test-exr-tsan,
+# count decrement that TSan doesn't see (Config::~Config, a flake of CI run 51293960303); test-oiio-ocio-reload-tsan,
+# whose renders run during config changes too; test-exr-tsan,
 # test-exr-multiplanar-tsan, test-exr-tsan-debug. CI's linux-sanitizers job excludes them (ctest -E in
 # .github/workflows/ci.yml), and runs test-ocio-processor-cache-renders-tsan, without the purges and the config
 # changes during renders, instead. CI's linux-tsan job (weekly and manual runs) runs all the TSan tests against

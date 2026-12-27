@@ -389,9 +389,10 @@ OCIOLookTransformPlugin::getProcessor(OfxTime time)
     }
 
     AutoSetAndRestoreThreadLocale locale;
-    const OCIO::ConstConfigRcPtr config = _ocio->getConfig();
+    string error;
+    const OCIO::ConstConfigRcPtr config = _ocio->getConfig(&error);
     if (!config) {
-        persistentErrorAndThrow(*this, _ocio->configFileError()); // (the text of configMessage())
+        persistentErrorAndThrow(*this, error); // (the error of the file of this config, as configMessage())
     }
 
     string inputSpace;
