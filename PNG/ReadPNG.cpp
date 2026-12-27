@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio> // fopen, fread...
 #include <cstdlib>
+#include <initializer_list>
 #include <iomanip>
 #include <locale>
 #include <png.h> // includes setjmp.h
@@ -1321,31 +1322,33 @@ ReadPNGPlugin::guessParamsFromFilename(const string& filename,
 
 #ifdef OFX_IO_USING_OCIO
     switch (pngColorspace) {
-    case ePNGColorSpaceGammaCorrected:
-        if (std::fabs(gamma - 1.8) < 0.05) {
-            if (_ocio->hasColorspace("Gamma1.8")) {
-                // nuke-default
-                *colorspace = "Gamma1.8";
-            }
-        } else if (std::fabs(gamma - 2.2) < 0.05) {
-            if (_ocio->hasColorspace("Gamma2.2")) {
-                // nuke-default
-                *colorspace = "Gamma2.2";
-            } else if (_ocio->hasColorspace("VD16")) {
-                // VD16 in blender
-                *colorspace = "VD16";
-            } else if (_ocio->hasColorspace("vd16")) {
-                // vd16 in spi-anim and spi-vfx
-                *colorspace = "vd16";
-            } else {
-                // (the colorspace of the config for the usual name sRGB, if it has one)
-                const string srgb = _ocio->colorspaceNameInConfig("sRGB");
-                if (_ocio->hasColorspace(srgb.c_str())) {
-                    *colorspace = srgb;
+    case ePNGColorSpaceGammaCorrected: {
+        // the first of the names that the config has (Gamma1.8 and Gamma2.2 in nuke-default, Gamma2.2 also an alias of
+        // "Gamma 2.2 Encoded Rec.709" in natron, VD16 in blender, vd16 in spi-anim and spi-vfx, g18_rec709 and
+        // g22_rec709 in OCIO's built-in studio configs), under the name that a menu edit saves
+        // (colorspaceNameInConfig(): the colorspace's own name, not an alias)
+        auto pick = [&](std::initializer_list<const char*> names) {
+            for (const char* name : names) {
+                const string inConfig = _ocio->colorspaceNameInConfig(name);
+                if (_ocio->hasColorspace(inConfig.c_str())) {
+                    *colorspace = inConfig;
+
+                    return true;
                 }
+            }
+
+            return false;
+        };
+        if (std::fabs(gamma - 1.8) < 0.05) {
+            pick({ "Gamma1.8", "g18_rec709" });
+        } else if (std::fabs(gamma - 2.2) < 0.05) {
+            // else the colorspace of the config for the usual name sRGB, if it has one
+            if (!pick({ "Gamma2.2", "VD16", "vd16", "g22_rec709" })) {
+                pick({ "sRGB" });
             }
         }
         break;
+    }
     case ePNGColorSpacesRGB:
     case ePNGColorSpaceRec709: {
         const string usual = _ocio->colorspaceNameInConfig((pngColorspace == ePNGColorSpacesRGB) ? "sRGB" : "Rec709");
