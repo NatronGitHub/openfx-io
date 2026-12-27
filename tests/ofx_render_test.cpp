@@ -268,9 +268,9 @@
  *     - the profiles generated from sRGB, Rec.709 (BT.1886), Display P3, ACEScg and a look: matrix/TRC profiles (ICC
  *       2.4), and a CLUT one (ICC 4) for the look; through lcms2, a grid of file values gives the colours that
  *       OpenColorIO gives, within a few times the measured Delta E (and the CLUT profile's B2A0 gives the values
- *       inside the cube back); an OCIO 1 config without interchange roles, as Natron's, gives the same through the
- *       fallback (scene_linear is linear Rec.709), with its warning; a data colour space, an unknown one and a config
- *       without interchange and scene_linear roles fail with a message
+ *       inside the cube back); an OCIO 1 config without interchange roles gives the same through the fallback
+ *       (scene_linear is linear Rec.709), with its warning; a data colour space, an unknown one and a config without
+ *       interchange and scene_linear roles fail with a message
  *     - WritePNG and WriteOIIO (PNG, JPEG, TIFF, WebP, JPEG XL; skipped without the writer): From OCIO Colour Space
  *       embeds the profile that Save ICC Profile... writes (a PNG file has iCCP and no sRGB chunk, also for a colour
  *       space with the Color Interop ID of sRGB, with OpenColorIO 2.5), From File the file's; None embeds nothing
@@ -6865,8 +6865,9 @@ static void xyzD65ToLabD50(const double xyz[3], const double white[3], double la
 
 #endif // OFX_IO_ICC_GENERATOR
 
-// Writes the OCIO 1 config of the fallback test in dir (as those that Natron 2.6 ships, e.g. nuke-default: no
-// interchange role, scene_linear is linear Rec.709, sRGB and rec709 are 1D LUTs to it), with its LUT files; its path
+// Writes the OCIO 1 config of the fallback test in dir (as nuke-default without the aces_interchange role that the
+// configs Natron 2.6 ships have: scene_linear is linear Rec.709, sRGB and rec709 are 1D LUTs to it), with its LUT
+// files; its path
 static std::string writeOCIO1Config(const std::string& dir)
 {
     auto writeLut = [&](const char* name, double (*decode)(double)) {
@@ -7316,7 +7317,7 @@ static int testICCProfileWriters(const std::string& outFile, const std::string& 
             ++failures;
         }
     }
-    // the fallback (an OCIO 1 config without interchange roles, as Natron's): every sequence render ends with its
+    // the fallback (an OCIO 1 config without interchange roles): every sequence render ends with its
     // warning. As Natron renders an image sequence, frames 1 and 2 are two one-frame sequence renders that overlap:
     // the end of frame 1 posts the warning, the end of frame 2's render clears the persistent message (as
     // GenericWriterPlugin does after each frame: here, by the test), and the end of frame 2 must post it again.

@@ -248,7 +248,8 @@ makeXYZGroup(const OCIO::ConstConfigRcPtr& config,
     if (cs->isData()) {
         throw std::runtime_error("Cannot generate the ICC profile: the colour space \"" + colorspace + "\" is data (not colours): set Embed ICC Profile to None");
     }
-    // (the colour spaces of an OCIO 1 config, such as the ones that Natron 2.6 ships, are all scene-referred)
+    // (an OCIO 1 config has only scene-referred colour spaces, and so do the natron and nuke-default configs that
+    // Natron 2.6 ships, from OpenColorIO-Configs Natron-v2.6_r2: neither has display_colorspaces)
     const bool display = (cs->getReferenceSpaceType() == OCIO::REFERENCE_SPACE_DISPLAY);
     if (display && !config->hasRole(OCIO::ROLE_INTERCHANGE_DISPLAY)) {
         // (OpenColorIO's heuristics only find scene-referred colour spaces, and a scene-referred interchange space
@@ -286,11 +287,11 @@ makeXYZGroup(const OCIO::ConstConfigRcPtr& config,
 
         return g;
     }
-    // The fallback, for the configs without interchange roles whose colour spaces OpenColorIO doesn't recognize: the
-    // OCIO 1 configs that Natron 2.6 ships (NatronGitHub/Natron#2154 adds the roles) have no linear colour space with
-    // known primaries other than their reference, and no sRGB one, that the heuristics can use (nuke-default and
-    // natron have no ACES colour space; blender's "Linear ACES" is a FileTransform, which the heuristics skip). The
-    // scene_linear colour space is assumed to be linear Rec.709 (sRGB primaries, D65 white), as in those configs.
+    // The fallback, for the configs without interchange roles whose colour spaces OpenColorIO doesn't recognize, such
+    // as OCIO 1 configs made before the roles existed. The configs that Natron 2.6 ships don't take it: natron (an OCIO
+    // profile 2 config) and nuke-default (still OCIO 1) of OpenColorIO-Configs Natron-v2.6_r2 both have the
+    // aces_interchange role, on their ACES2065-1 colour space (NatronGitHub/Natron#2154). The scene_linear colour
+    // space is assumed to be linear Rec.709 (sRGB primaries, D65 white), as it is in natron and nuke-default.
     assert(!display);
     if (!config->hasRole(OCIO::ROLE_SCENE_LINEAR)) {
         throw std::runtime_error(string("Cannot generate the ICC profile of the colour space \"") + colorspace + "\": the OCIO config has no " + OCIO::ROLE_INTERCHANGE_SCENE + " role, and no " + OCIO::ROLE_SCENE_LINEAR + " role");
