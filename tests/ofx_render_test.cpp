@@ -3432,8 +3432,8 @@ public:
     OfxStatus begin(int nFrames, double renderScale = 1.) { return sequenceAction(kOfxImageEffectActionBeginSequenceRender, 1., nFrames, 1., renderScale); }
     OfxStatus end(int nFrames, double renderScale = 1.) { return sequenceAction(kOfxImageEffectActionEndSequenceRender, 1., nFrames, 1., renderScale); }
     // the same with the host's frame range and frame step
-    OfxStatus begin(double first, double last, double step) { return sequenceAction(kOfxImageEffectActionBeginSequenceRender, first, last, step); }
-    OfxStatus end(double first, double last, double step) { return sequenceAction(kOfxImageEffectActionEndSequenceRender, first, last, step); }
+    OfxStatus begin(double first, double last, double step, double renderScale = 1.) { return sequenceAction(kOfxImageEffectActionBeginSequenceRender, first, last, step, renderScale); }
+    OfxStatus end(double first, double last, double step, double renderScale = 1.) { return sequenceAction(kOfxImageEffectActionEndSequenceRender, first, last, step, renderScale); }
 
     // the project size, offset and pixel aspect ratio (kOfxImageEffectPropProjectSize, ...), in canonical coordinates
     void setProject(const OfxPointD& size, const OfxPointD& offset, double par)
@@ -7683,6 +7683,57 @@ std::string fileBytes(const std::string& file)
 const char* const kKeptBytes = "the full-size images, which a render at a proxy scale keeps";
 void plantKeptFile(const std::string& file) { std::ofstream(file, std::ios::binary | std::ios::trunc) << kKeptBytes; }
 
+// Whether id is that of an EXR plug-in (WriteEXR, ReadEXR), which ofx_render_test links only when OpenEXR is found
+// (tests/CMakeLists.txt): the only plug-ins whose tests may be skipped here
+static bool
+isExrPlugin(const char* id)
+{
+    return std::strstr(id, "EXR") != nullptr;
+}
+
+// A reader (Reader context) with File full and then Proxy File proxy, set as a user sets them, so that it detects the
+// scale of the proxy (proxyThreshold, originalProxyScale), for testWriterRenderScale()
+class ProxyReader {
+public:
+    ProxyReader() = default;
+    ProxyReader(const ProxyReader&) = delete;
+    ProxyReader& operator=(const ProxyReader&) = delete;
+
+    // 0 if the instance was created; -1 if readerId is an EXR plug-in that is not built (a SKIP line is printed); 1 on
+    // a failure (a FAIL line is printed). W and H: the size of the full-size image; tag: the case, for the messages.
+    int open(const char* readerId, const std::string& full, const std::string& proxy, int W, int H, const std::string& tag)
+    {
+        _p = findPlugin(readerId);
+        if (!_p && isExrPlugin(readerId)) {
+            std::printf("  SKIP: %s: %s is not built (no OpenEXR)\n", tag.c_str(), readerId);
+            return -1;
+        }
+        if (!_p) { std::printf("  FAIL: %s not found\n", readerId); return 1; }
+        if (loadAndDescribe(_p, _ctx, _ctx, kOfxImageEffectContextReader) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+        _loaded = std::make_unique<LoadedPlugin>(_p);
+        setOverrideString(&_ctx, kOfxImageEffectFileParamName, full);
+        _inst.delegate = &_ctx;
+        setInstanceProps(_inst, W, H, 1, kOfxImageEffectContextReader);
+        if (!ok(_p->mainEntry(kOfxActionCreateInstance, EH(_inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); return 1; }
+        _loaded->created(&_inst);
+        instanceChanged(_p, _inst, kOfxImageEffectFileParamName);
+        setOverrideString(&_ctx, kOfxImageEffectProxyParamName, proxy);
+        instanceChanged(_p, _inst, kOfxImageEffectProxyParamName);
+        return 0;
+    }
+
+    OfxPlugin* plugin() const { return _p; }
+    // the params and clips of the instance
+    Effect& context() { return _ctx; }
+    Effect& instance() { return _inst; }
+
+private:
+    OfxPlugin* _p = nullptr;
+    Effect _ctx;
+    Effect _inst;
+    std::unique_ptr<LoadedPlugin> _loaded; // (destroyed before _inst)
+};
+
 // Natron#2413: in the Writer context, the writers render at their Proxy Scale (they refused any scale other than 1,
 // #438), for a render to disk at a proxy scale, into Proxy File, at scales 0.5 and 0.75 (not a power of two, #194); File
 // is not changed (an existing File is kept byte for byte):
@@ -7710,9 +7761,11 @@ void plantKeptFile(const std::string& file) { std::ofstream(file, std::ios::bina
 //  - Proxy File and Proxy Scale: another render scale than Proxy Scale, an empty Proxy File, Proxy File equal to File,
 //    or with another extension, fail with an error message, and change neither file (WritePFM; WriteFFmpeg's begin
 //    for the first two); at scale 1, Proxy File is not used;
-//  - WriteOIIO's EXR proxy at a Proxy Scale of 0.33 holds its proxy scale (the attribute "proxyScale",
-//    kIOProxyScaleAttribute), which ReadOIIO reads back exactly (not the ratio of the sizes), and a ReadOIIO render at
-//    that scale reads the proxy; the render scales are 0.33 (1 + 1e-9), within the tolerance.
+//  - WriteOIIO's and WriteEXR's EXR proxy at a Proxy Scale of 0.33 holds its proxy scale (the attribute "proxyScale",
+//    kIOProxyScaleAttribute), which ReadOIIO and ReadEXR read back exactly (not the ratio of the formats), and their
+//    render at that scale reads the proxy; the render scales are 0.33 (1 + 1e-9), within the tolerance.
+//  - a proxy of other software (no proxy scale) whose data window is a crop of its display window: ReadOIIO and
+//    ReadEXR take the scale from the ratio of the formats.
 int testWriterRenderScale(const std::string& outFile)
 {
     int failures = 0;
@@ -8178,6 +8231,40 @@ int testWriterRenderScale(const std::string& outFile)
             std::remove(variant.c_str());
         }
         {
+            // an image sequence (File x.####.pfm) rendered from frame 1 to 3 while the host's current time is frame 5
+            // (getValue() gives File and Proxy File with frame 5's number, getValueAtTime() each frame's): the begin
+            // compares Proxy File with File at the first frame
+            auto frameFile = [&outFile](double t) {
+                char n[16];
+                std::snprintf(n, sizeof(n), "%04d", (int)t);
+                return outFile + ".i2413.seq." + n + ".pfm";
+            };
+            const ScopedRemove removeFrames({ frameFile(1.), frameFile(2.), frameFile(3.), frameFile(5.) });
+            for (int fixedProxy = 0; fixedProxy < 2; ++fixedProxy) {
+                const std::string tag = std::string("WritePFM at scale 0.5, frames 1 to 3 at the current time 5, ")
+                    + (fixedProxy ? "Proxy File is File's name at frame 5" : "Proxy File is File's pattern");
+                std::printf("==== %s: the begin %s (Natron#2413) ====\n", tag.c_str(), fixedProxy ? "succeeds" : "fails, and writes nothing");
+                WriterSession s;
+                if (s.create(frameFile(5.), W, H, 3, WriterParams(), "fr.inria.openfx.WritePFM")) return failures + 1;
+                s.setProxyFile(frameFile(5.), 0.5);
+                s.context().params[kOfxImageEffectFileParamName].stringAtTime = frameFile;
+                if (!fixedProxy) {
+                    s.context().params[kOfxImageEffectProxyParamName].stringAtTime = frameFile;
+                }
+                setScaledSource(s, W, H, 0.5);
+                msgClear(nullptr);
+                const OfxStatus st = s.begin(1., 3., 1., 0.5);
+                const std::string error = persistentError();
+                (void)s.end(1., 3., 1., 0.5);
+                if (fixedProxy) {
+                    expect(ok(st), tag + ": the begin succeeds (" + std::to_string(st) + ", error: \"" + error + "\")");
+                } else {
+                    expect(!ok(st) && (error.find("is File") != std::string::npos) && (fileSize(frameFile(1.)) < 0) && (fileSize(frameFile(5.)) < 0),
+                           tag + ": the begin fails (" + std::to_string(st) + ") with a message, and writes nothing: \"" + error + "\"");
+                }
+            }
+        }
+        {
             const std::string tag = "WritePFM at scale 1, with a Proxy File";
             std::printf("==== %s: File is written, Proxy File is not used (Natron#2413) ====\n", tag.c_str());
             std::remove(full.c_str());
@@ -8213,15 +8300,22 @@ int testWriterRenderScale(const std::string& outFile)
                    tag + ": the begin fails (" + std::to_string(st) + ") with a message, and creates no file: \"" + error + "\"");
         }
     }
-    {
-        // the proxy scale in an EXR proxy file, which ReadOIIO reads back: File (8 x 4, a constant 0.25) at scale 1,
-        // and Proxy File (3 x 2, a constant 0.75) at a Proxy Scale of 0.33, rendered at a render scale within the
-        // tolerance of it (as a host may compute it), but not 0.33. The ratio of the sizes would be 3/8 x 1/2.
+    // the proxy scale in an EXR proxy file (WriteOIIO's and WriteEXR's), which ReadOIIO and ReadEXR read back: File (8
+    // x 4, a constant 0.25) at scale 1, and Proxy File (3 x 2, a constant 0.75) at a Proxy Scale of 0.33, rendered at a
+    // render scale within the tolerance of it (as a host may compute it), but not 0.33. Without the attribute, the
+    // readers would take the ratio of the formats, which is not 0.33: 3/8 x 1/4 for WriteOIIO's proxy (its format is
+    // the format at the scale, 3 x 1), 3/8 x 1/2 for WriteEXR's.
+    for (const char* writerId : { "fr.inria.openfx.WriteOIIO", "fr.inria.openfx.WriteEXR" }) {
+        if (!findPlugin(writerId) && isExrPlugin(writerId)) {
+            std::printf("  SKIP: %s EXR at a Proxy Scale of 0.33: %s is not built (no OpenEXR)\n", shortName(writerId).c_str(), writerId);
+            continue;
+        }
         const double proxyScale = 0.33, renderScale = 0.33 * (1. + 1e-9);
-        const std::string full = outFile + ".i2413.ps.exr";
-        const std::string proxy = outFile + ".i2413.ps.proxy.exr";
+        // (names of their own for each writer: ReadEXR caches the headers by file name)
+        const std::string full = outFile + ".i2413.ps." + shortName(writerId) + ".exr";
+        const std::string proxy = outFile + ".i2413.ps." + shortName(writerId) + ".proxy.exr";
         const ScopedRemove removeFiles({ full, proxy });
-        const std::string tag = "WriteOIIO EXR at a Proxy Scale of 0.33, read by ReadOIIO";
+        const std::string tag = shortName(writerId) + " EXR at a Proxy Scale of 0.33";
         std::printf("==== %s: the proxy scale is stored, and read back exactly (Natron#2413) ====\n", tag.c_str());
         std::remove(full.c_str());
         std::remove(proxy.c_str());
@@ -8236,7 +8330,7 @@ int testWriterRenderScale(const std::string& outFile)
         };
         {
             WriterSession s;
-            if (s.create(full, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) return failures + 1;
+            if (s.create(full, W, H, 1, WriterParams(), writerId)) return failures + 1;
             s.setProxyFile(proxy, proxyScale);
             OfxRectI win = setScaledSource(s, W, H, 1.);
             fillSource(s.source(), win, 0.25f);
@@ -8255,41 +8349,72 @@ int testWriterRenderScale(const std::string& outFile)
         expect((proxySpec.width == 3) && (proxySpec.height == 2) && (stored == (float)proxyScale) && !fullAttr,
                tag + ": Proxy File is " + std::to_string(proxySpec.width) + " x " + std::to_string(proxySpec.height) + " with a proxy scale of "
                    + std::to_string(stored) + " (expected 3 x 2, 0.33), File has none (" + (fullAttr ? "it has one" : "none") + ")");
-        // ReadOIIO, File and Proxy File: the proxy threshold and the original proxy scale are 0.33, and a render at
+        // the reader, File and Proxy File: the proxy threshold and the original proxy scale are 0.33, and a render at
         // the render scale reads Proxy File
-        OfxPlugin* p = findPlugin("fr.inria.openfx.ReadOIIO");
-        if (!p) { std::printf("  FAIL: ReadOIIO not found\n"); return failures + 1; }
-        Effect ctx;
-        if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextReader) != 0) { std::printf("  FAIL: load/describe\n"); return failures + 1; }
-        Effect inst;
-        LoadedPlugin loaded(p); // (destroyed before inst)
-        setOverrideString(&ctx, kOfxImageEffectFileParamName, full);
-        inst.delegate = &ctx;
-        setInstanceProps(inst, W, H, 1, kOfxImageEffectContextReader);
-        if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); return failures + 1; }
-        loaded.created(&inst);
-        instanceChanged(p, inst, kOfxImageEffectFileParamName);
-        setOverrideString(&ctx, kOfxImageEffectProxyParamName, proxy);
-        instanceChanged(p, inst, kOfxImageEffectProxyParamName);
-        for (const char* name : { "proxyThreshold", "originalProxyScale" }) {
-            ParamRec& v = ctx.params[name];
-            expect((paramDouble(&v, 0) == proxyScale) && (paramDouble(&v, 1) == proxyScale),
-                   tag + ": ReadOIIO's " + name + " is " + std::to_string(paramDouble(&v, 0)) + " x " + std::to_string(paramDouble(&v, 1)) + ", expected exactly 0.33 x 0.33");
+        for (const char* readerId : { "fr.inria.openfx.ReadOIIO", "fr.inria.openfx.ReadEXR" }) {
+            const std::string rtag = tag + ", read by " + shortName(readerId);
+            ProxyReader reader;
+            const int opened = reader.open(readerId, full, proxy, W, H, rtag);
+            if (opened < 0) continue;
+            if (opened > 0) return failures + 1;
+            OfxPlugin* p = reader.plugin();
+            Effect& ctx = reader.context();
+            Effect& inst = reader.instance();
+            for (const char* name : { "proxyThreshold", "originalProxyScale" }) {
+                ParamRec& v = ctx.params[name];
+                expect((paramDouble(&v, 0) == proxyScale) && (paramDouble(&v, 1) == proxyScale),
+                       rtag + ": " + name + " is " + std::to_string(paramDouble(&v, 0)) + " x " + std::to_string(paramDouble(&v, 1)) + ", expected exactly 0.33 x 0.33");
+            }
+            Clip* out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
+            if (!out) { std::printf("  FAIL: no Output clip\n"); return failures + 1; }
+            out->connected = true;
+            setupClipImage(out, 3, 2, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+            const double rsv[2] = { renderScale, renderScale };
+            pSetDoubleN(PH(&out->image), kOfxImageEffectPropRenderScale, 2, rsv);
+            { PropSet o; (void)p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&o)); }
+            PropSet a = makeRenderInArgs(1., 3, 2);
+            pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rsv);
+            msgClear(nullptr);
+            const OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
+            const float v = reinterpret_cast<const float*>(clipRow(out, 0))[0];
+            expect(ok(st) && (v == 0.75f), rtag + ": a render at the render scale reads Proxy File: " + std::to_string(v) + " (0.75; File: 0.25), status "
+                                               + std::to_string(st) + " (error: \"" + persistentError() + "\")");
         }
-        Clip* out = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
-        if (!out) { std::printf("  FAIL: no Output clip\n"); return failures + 1; }
-        out->connected = true;
-        setupClipImage(out, 3, 2, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
-        const double rsv[2] = { renderScale, renderScale };
-        pSetDoubleN(PH(&out->image), kOfxImageEffectPropRenderScale, 2, rsv);
-        { PropSet o; (void)p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&o)); }
-        PropSet a = makeRenderInArgs(1., 3, 2);
-        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rsv);
-        msgClear(nullptr);
-        const OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
-        const float v = reinterpret_cast<const float*>(clipRow(out, 0))[0];
-        expect(ok(st) && (v == 0.75f), tag + ": a ReadOIIO render at the render scale reads Proxy File: " + std::to_string(v) + " (0.75; File: 0.25), status "
-                                           + std::to_string(st) + " (error: \"" + persistentError() + "\")");
+    }
+    {
+        // a proxy of other software (no proxyScale attribute): File (8 x 4) and an EXR proxy whose display window is 4 x
+        // 2 and whose data window is a crop of it (1 x 1 at x = 1). The readers take the scale from the ratio of the
+        // formats, 0.5 x 0.5, not from that of the data windows, which a file crops to its content (3/8 x 3/4: the
+        // readers grow the cropped data window by a pixel on each side).
+        const std::string full = outFile + ".i2413.crop.exr";
+        const std::string proxy = outFile + ".i2413.crop.proxy.exr";
+        const ScopedRemove removeFiles({ full, proxy });
+        auto writeExr = [](const std::string& file, int x, int y, int w, int h, int fullW, int fullH) {
+            OIIO::ImageSpec spec(w, h, 4, OIIO::TypeDesc::FLOAT);
+            spec.x = x;
+            spec.y = y;
+            spec.full_x = spec.full_y = 0;
+            spec.full_width = fullW;
+            spec.full_height = fullH;
+            const std::vector<float> pixels((size_t)w * h * 4, 0.5f);
+            std::unique_ptr<OIIO::ImageOutput> out(OIIO::ImageOutput::create(file));
+            const bool written = out && out->open(file, spec) && out->write_image(OIIO::TypeDesc::FLOAT, pixels.data()) && out->close();
+            (void)OIIO::geterror();
+            return written;
+        };
+        const bool written = writeExr(full, 0, 0, W, H, W, H) && writeExr(proxy, 1, 0, 1, 1, W / 2, H / 2);
+        expect(written, "the 8 x 4 file and the cropped 4 x 2 proxy are written");
+        for (const char* readerId : { "fr.inria.openfx.ReadOIIO", "fr.inria.openfx.ReadEXR" }) {
+            const std::string tag = shortName(readerId) + ", a proxy whose data window is a crop of its display window";
+            std::printf("==== %s: the proxy scale is the ratio of the formats (Natron#2413) ====\n", tag.c_str());
+            ProxyReader reader;
+            const int opened = reader.open(readerId, full, proxy, W, H, tag);
+            if (opened < 0) continue;
+            if (opened > 0) return failures + 1;
+            ParamRec& v = reader.context().params["originalProxyScale"];
+            expect((paramDouble(&v, 0) == 0.5) && (paramDouble(&v, 1) == 0.5),
+                   tag + ": originalProxyScale is " + std::to_string(paramDouble(&v, 0)) + " x " + std::to_string(paramDouble(&v, 1)) + ", expected 0.5 x 0.5");
+        }
     }
     if (!failures) std::printf("  PASS\n");
     return failures;
@@ -8301,7 +8426,8 @@ int testWriterRenderScale(const std::string& outFile)
 //  - the Project format of a huge project, or of a tiny pixel aspect ratio (GenericWriter::getSelectedOutputFormat()):
 //    the RoD is clamped to the range of int
 //  - WriteFFmpeg, frames up to INT_MAX (the last frame plus the step overflowed an int, which gave the "failed" value);
-//    frames beyond the range of int, and a NaN frame range and step: beginSequenceRender fails with an error; fielded
+//    frames beyond the range of int, an infinite frame range, and a NaN frame range and step: beginSequenceRender fails
+//    with an error (GenericWriter's for a NaN or infinite range, also for an image writer, WritePFM); fielded
 //    renders (a frame step of 0.5, which was 0: the second frame waited forever), for positive and negative frames: the
 //    movie has the images of the whole frames; an fps of 1e12 (from the input clip)
 int testWriterIntRanges(const std::string& outFile)
@@ -8343,8 +8469,35 @@ int testWriterIntRanges(const std::string& outFile)
         std::remove(file.c_str());
     }
 
+    std::printf("==== GenericWriter (WritePFM), a NaN or infinite frame range: beginSequenceRender fails with an error ====\n");
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        const struct {
+            const char* what;
+            double first, last;
+        } cases[] = {
+            { "a NaN frame range", nan, nan },
+            { "frames 1 to +inf", 1., inf },
+            { "frames -inf to 1", -inf, 1. },
+        };
+        for (const auto& c : cases) {
+            const std::string file = outFile + ".i184r.pfm";
+            WriterSession s;
+            if (s.create(file, 8, 4, 1, WriterParams(), "fr.inria.openfx.WritePFM")) return failures + 1;
+            msgClear(nullptr);
+            const OfxStatus beginStatus = s.begin(c.first, c.last, 1.);
+            const std::string error = persistentError();
+            expect(!ok(beginStatus) && (error.find("is out of the range of frame numbers") != std::string::npos),
+                   std::string("WritePFM, ") + c.what + ": beginSequenceRender = " + std::to_string(beginStatus) + ", error: \"" + error + "\"");
+            s.end(c.first, c.last, 1.);
+            std::remove(file.c_str());
+        }
+    }
+
     std::printf("==== WriteFFmpeg, frames near and out of the range of int, a frame step of 0.5, a NaN frame range (issue #184) ====\n");
     const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
     const char* const kOutOfRange = "is out of the range of frame numbers";
     // fielded renders: the images rendered at the whole frames are grey levels 0.2, 0.5 and 0.8, at the half frames white
     const std::vector<float> fieldGreys = { 0.2f, 1.f, 0.5f, 1.f, 0.8f };
@@ -8368,6 +8521,8 @@ int testWriterIntRanges(const std::string& outFile)
 #else
         { "a NaN frame range and step", nan, nan, nan, {}, 0, kOutOfRange, {}, 0. },
 #endif
+        { "frames 1 to +inf", 1., inf, 1., {}, 0, kOutOfRange, {}, 0. },
+        { "frames -inf to 1", -inf, 1., 1., {}, 0, kOutOfRange, {}, 0. },
         { "a fielded render, frames 1 to 3 at a step of 0.5", 1., 3., 0.5, { 1., 1.5, 2., 2.5, 3. }, 3, nullptr, fieldGreys, 0. },
         { "a fielded render, frames -3 to -1 at a step of 0.5", -3., -1., 0.5, { -3., -2.5, -2., -1.5, -1. }, 3, nullptr, fieldGreys, 0. },
         { "an fps of 1e12", 1., 2., 1., { 1., 2. }, 0, nullptr, {}, 1e12 },

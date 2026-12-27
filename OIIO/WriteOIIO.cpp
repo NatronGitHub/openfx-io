@@ -2238,9 +2238,9 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
     }
     if ((renderScale.x != 1.) || (renderScale.y != 1.)) {
         // A file written at a render scale other than 1 is Proxy File, at Proxy Scale (GenericWriter's outputFile(),
-        // Natron#2413), which ReadOIIO reads to detect the scale of a proxy file (kIOProxyScaleAttribute): the formats
-        // that can't hold it drop it
-        spec.attribute(kIOProxyScaleAttribute, (float)_proxyScaleParam->getValueAtTime(time));
+        // Natron#2413), which ReadOIIO and ReadEXR read to detect the scale of a proxy file (kIOProxyScaleAttribute): the
+        // formats that can't hold it drop it
+        spec.attribute(kIOProxyScaleAttribute, static_cast<float>(_proxyScaleParam->getValueAtTime(time)));
     }
     int quality = 100;
     if (!_quality->getIsSecret()) {
@@ -2661,7 +2661,12 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             // (the other layers in alphanumeric order, as the reference host writes them, ignoring case as the match
             // above does; the parts of a layer keep the order of the views)
             std::stable_sort(others.begin(), others.end(), [&](int a, int b) { return Strutil::iless(layerName(a), layerName(b)); });
-            first.insert(first.end(), others.begin(), others.end());
+            // (appended one by one: GCC 14 warns, -Wstringop-overflow, about the memmove of a range insert() here,
+            // which it can't prove copies within the new storage, although the two vectors are distinct)
+            first.reserve(first.size() + others.size());
+            for (int i : others) {
+                first.push_back(i);
+            }
             if (!std::is_sorted(first.begin(), first.end())) {
                 data->fileOrder = first;
             }

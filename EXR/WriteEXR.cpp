@@ -33,6 +33,7 @@ GCC_DIAG_OFF(deprecated)
 #include <ImfArray.h>
 #include <ImfChannelList.h>
 #include <ImfCompression.h>
+#include <ImfFloatAttribute.h>
 #include <ImfFrameBuffer.h>
 #include <ImfHeader.h>
 #include <ImfOutputFile.h>
@@ -197,11 +198,11 @@ WriteEXRPlugin::checkChoiceParams(std::optional<double> time)
 
 void
 WriteEXRPlugin::encode(const string& filename,
-                       const OfxTime /*time*/,
+                       const OfxTime time,
                        const string& /*viewName*/,
                        const float* pixelData,
                        const OfxRectI& bounds,
-                       const OfxPointD& /*renderScale*/,
+                       const OfxPointD& renderScale,
                        const float pixelAspectRatio,
                        const int pixelDataNComps,
                        const int /*dstNCompsStartIndex*/,
@@ -252,6 +253,12 @@ WriteEXRPlugin::encode(const string& filename,
 
         Imf_::Header exrheader(exrDispW, exrDataW, pixelAspectRatio,
                                Imath::V2f(0, 0), 1, Imf_::INCREASING_Y, compression);
+        if ((renderScale.x != 1.) || (renderScale.y != 1.)) {
+            // A file written at a render scale other than 1 is Proxy File, at Proxy Scale (GenericWriter's
+            // outputFile(), Natron#2413), which ReadEXR and ReadOIIO read to detect the scale of a proxy file
+            // (kIOProxyScaleAttribute), as WriteOIIO writes it
+            exrheader.insert(kIOProxyScaleAttribute, Imf_::FloatAttribute(static_cast<float>(_proxyScaleParam->getValueAtTime(time))));
+        }
 
         Imf_::PixelType pixelType;
         if (depth == 32) {

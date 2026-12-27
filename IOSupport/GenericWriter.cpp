@@ -53,6 +53,7 @@
 #ifdef OFX_IO_USING_OCIO
 #include "GenericOCIO.h"
 #endif
+#include "IOPremult.h"
 
 #ifdef OFX_IO_USING_OCIO
 namespace OCIO = OCIO_NAMESPACE;
@@ -105,7 +106,7 @@ NAMESPACE_OFX_IO_ENTER
 // project's proxy setting, and the Write node renders at the active scale (its public reference guide, Write node);
 // its Read node has a proxy format, to decide when it reads its proxy file. OFX has no project proxy setting, so the
 // writers carry the scale on the node: every proxy file of a sequence then has the same, known scale, which ReadOIIO
-// reads back (kIOProxyScaleAttribute).
+// and ReadEXR read back (kIOProxyScaleAttribute).
 #define kParamProxyScale "proxyScale"
 #define kParamProxyScaleLabel "Proxy Scale"
 #define kParamProxyScaleHint                                                                                       \
@@ -162,9 +163,7 @@ enum FormatTypeEnum {
     "its alpha for a file format with alpha that stores premultiplied colors. A file format without alpha that "   \
     "stores premultiplied colors gets the RGB of the input as it is, converted, whether the input is premultiplied " \
     "or not.\n"                                                                                                  \
-    "The color is divided and multiplied only where the alpha is between 0 and 1: where the alpha is 1 or more, "   \
-    "infinite or NaN, the color is left as it is, and where it is 0 or less, the premultiplied color is black. The "   \
-    "alpha is not changed.\n"                                                                                     \
+    kIOPremultRuleHint                                                                                            \
     "This is set automatically from the input stream information, but can be adjusted if this information is wrong."
 #define kParamInputPremultOptionOpaqueHint "The image is opaque and so has no premultiplication state, as if the alpha component in all pixels were set to the white point.", "opaque"
 #define kParamInputPremultOptionPreMultipliedHint "The image is premultiplied by its alpha (also called \"associated alpha\").", "premult"
@@ -736,7 +735,7 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                 } else if (userPremult == eImagePreMultiplied) {
                     assert(pluginExpectedPremult == eImageUnPreMultiplied);
                     if (pluginExpectedPremult == eImageUnPreMultiplied) {
-                        unPremultPixelData(renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
+                        premultIOPixelData(*this, PremultDirectionEnum::eUnpremultiply, /*rgbaSupported=*/true, renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
                     } else {
                         copyPixels(*this, renderWindowClipped, renderScale,
                                    srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes,
@@ -746,7 +745,7 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                     assert(userPremult == eImageUnPreMultiplied);
                     assert(pluginExpectedPremult == eImagePreMultiplied);
                     if (alphaOK) {
-                        premultPixelData(renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
+                        premultIOPixelData(*this, PremultDirectionEnum::ePremultiply, /*rgbaSupported=*/true, renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
                     } else {
                         // a format without alpha gets the RGB as it is, as with a colour conversion (the table below:
                         // "false | U | P | no | NO"): premultiplying would merge it over black only without a conversion
@@ -798,7 +797,7 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                     // see https://github.com/NatronGitHub/Natron/issues/582#issuecomment-792465844
                     if (alphaOK || pluginExpectedPremult == eImageUnPreMultiplied) {
                         // unpremult before colorspace conversion, only if the plugin expects unpremult data (eg WritePNG)
-                        unPremultPixelData(renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
+                        premultIOPixelData(*this, PremultDirectionEnum::eUnpremultiply, /*rgbaSupported=*/true, renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
                     } else {
                         copyPixels(*this, renderWindowClipped, renderScale,
                                    srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes,
@@ -816,7 +815,7 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                 // ... but only if output format supports alpha (alphaOK)
                 // see https://github.com/NatronGitHub/Natron/issues/582#issuecomment-792465844
                 if (alphaOK && (pluginExpectedPremult == eImagePreMultiplied) && (srcMappedComponents == ePixelComponentRGBA)) {
-                    premultPixelData(renderWindowClipped, renderScale, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
+                    premultIOPixelData(*this, PremultDirectionEnum::ePremultiply, /*rgbaSupported=*/true, renderWindowClipped, renderScale, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
                 }
             } // if (isOCIOIdentity) {
         } // if (overlaps)
@@ -1034,16 +1033,13 @@ GenericWriterPlugin::checkRenderScale(const OfxPointD& renderScale)
     }
 }
 
-string
+GenericWriterPlugin::OutputFile
 GenericWriterPlugin::outputFile(const string& filename,
                                 double time,
-                                const OfxPointD& renderScale,
-                                string* file) const
+                                const OfxPointD& renderScale) const
 {
     if ((renderScale.x == 1.) && (renderScale.y == 1.)) {
-        *file = filename;
-
-        return string();
+        return { filename, string() };
     }
     // Proxy File is written at Proxy Scale only (kParamProxyScaleHint)
     const double proxyScale = _proxyScaleParam->getValueAtTime(time);
@@ -1051,15 +1047,14 @@ GenericWriterPlugin::outputFile(const string& filename,
         stringstream ss;
         ss << "Proxy Scale is " << proxyScale << ": set it between 0 and 1 (excluded) to render at a reduced scale.";
 
-        return ss.str();
+        return { string(), ss.str() };
     }
-    const auto atProxyScale = [proxyScale](double scale) { return std::fabs(scale - proxyScale) <= proxyScale * kIOProxyScaleRelativeTolerance; };
-    if (!atProxyScale(renderScale.x) || !atProxyScale(renderScale.y)) {
+    if (!isAtProxyScale(renderScale.x, proxyScale) || !isAtProxyScale(renderScale.y, proxyScale)) {
         stringstream ss;
         ss << "The host asked for a render scale of " << renderScale.x << " x " << renderScale.y << ", but Proxy Scale is "
            << proxyScale << ": render at the Proxy Scale, or change it. Nothing was written.";
 
-        return ss.str();
+        return { string(), ss.str() };
     }
     // (the host gives Proxy File with its frame number and view patterns replaced, as File)
     string proxy;
@@ -1071,20 +1066,18 @@ GenericWriterPlugin::outputFile(const string& filename,
            << "for a render scale of " << renderScale.x << " x " << renderScale.y << "). File holds the full-size images, "
            << "and was not changed.";
 
-        return ss.str();
+        return { string(), ss.str() };
     }
     // The format comes from File (its extension, or the params that the plug-in guessed from it, e.g. WriteFFmpeg's
     // Format and Codec), and so does the choice between an image file and a movie (isImageFile()): the proxy must be
     // a file of the same kind.
     if (extension(proxy) != extension(filename)) {
-        return string("Proxy File \"") + proxy + "\" must have the extension of File \"" + filename + "\", which gives the format of both.";
+        return { string(), string("Proxy File \"") + proxy + "\" must have the extension of File \"" + filename + "\", which gives the format of both." };
     }
     if (sameFileUtf8(proxy, filename)) {
-        return string("Proxy File \"") + proxy + "\" is File: set Proxy File to another file, so that the renders at a reduced scale do not write over the full-size images.";
+        return { string(), string("Proxy File \"") + proxy + "\" is File: set Proxy File to another file, so that the renders at a reduced scale do not write over the full-size images." };
     }
-    *file = proxy;
-
-    return string();
+    return { proxy, string() };
 }
 
 string
@@ -1092,13 +1085,12 @@ GenericWriterPlugin::outputFileOrFail(const string& filename,
                                       double time,
                                       const OfxPointD& renderScale)
 {
-    string file;
-    const string error = outputFile(filename, time, renderScale, &file);
-    if (!error.empty()) {
-        persistentErrorAndThrow(*this, error);
+    OutputFile output = outputFile(filename, time, renderScale);
+    if (!output.error.empty()) {
+        persistentErrorAndThrow(*this, output.error);
     }
 
-    return file;
+    return std::move(output.file);
 }
 
 namespace {
@@ -1153,14 +1145,13 @@ GenericWriterPlugin::render(const RenderArguments& args)
     string filename;
     _fileParam->getValueAtTime(args.time, filename);
     // The file that this render writes: File, or Proxy File at a render scale other than 1 (Natron#2413)
-    string written;
-    const string writtenError = outputFile(filename, args.time, args.renderScale, &written);
+    const OutputFile written = outputFile(filename, args.time, args.renderScale);
     // A render that writes no file (it passes an input view through, renderFile()) leaves the file as it is: it does
     // not remove it after a failure or an abort, nor change its mode, since the render of the view that writes it may
     // run at the same time, with the same file name (#757).
     if (passThroughView(args.renderView)) {
         try {
-            renderFile(args, writtenError.empty() ? written : filename);
+            renderFile(args, written.error.empty() ? written.file : filename);
         } catch (const OFX::Exception::Suite& e) {
             if (hasPersistentError(e.status())) {
                 _errorPending = true;
@@ -1174,19 +1165,19 @@ GenericWriterPlugin::render(const RenderArguments& args)
     // written: it leaves the file as it is, and does not mark an active movie render as failed. The renders that write
     // no file at any scale do not fail: a view that is passed through (above), and an existing image file that
     // "Overwrite" unchecked keeps (renderFile()), since a host can't take a file for one that this render wrote.
-    if (isReducedInteractiveRender(args.interactiveRenderStatus, args.renderScale) && !(writtenError.empty() && keepsExistingFile(written))) {
+    if (isReducedInteractiveRender(args.interactiveRenderStatus, args.renderScale) && !(written.error.empty() && keepsExistingFile(written.file))) {
         _errorPending = true;
         checkRenderScale(args.renderScale); // (the message of a scale that the writer never renders comes first)
         reducedInteractiveRenderError(*this, args.renderScale);
     }
     // A render at a render scale other than 1 without a Proxy File that it can write fails before anything is written:
     // File keeps the full-size images.
-    if (!writtenError.empty()) {
+    if (!written.error.empty()) {
         _errorPending = true;
         checkRenderScale(args.renderScale);
-        persistentErrorAndThrow(*this, writtenError);
+        persistentErrorAndThrow(*this, written.error);
     }
-    filename = written;
+    filename = written.file;
     const bool movie = !isImageFile(extension(filename));
     FileStamp before;
     if (movie) {
@@ -2134,8 +2125,22 @@ GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& arg
     try {
         checkRenderScale(args.renderScale);
 
+        // A NaN or an infinity is no frame: refused, with its message, before File is read at the first frame (in a
+        // debug build, the Support library refuses a NaN time with kOfxStatErrValue and no message, ofxsParams.cpp
+        // getValueAtTime). OFX::IsNaN() and OFX::IsInfinite() test the bits, which -ffinite-math-only keeps
+        // (ofxsCore.h).
+        if (OFX::IsNaN(args.frameRange.min) || OFX::IsInfinite(args.frameRange.min) || OFX::IsNaN(args.frameRange.max) ||
+            OFX::IsInfinite(args.frameRange.max)) {
+            stringstream ss;
+            ss << "The frame range " << args.frameRange.min << " to " << args.frameRange.max << " is out of the range of frame numbers";
+            persistentErrorAndThrow(*this, ss.str());
+        }
+
+        // File at the first frame, as Proxy File below (outputFileOrFail()) and the renders read them (at their time:
+        // the host gives each frame's file name, with its frame number), so that the two names compared are those of
+        // one frame
         string filename;
-        _fileParam->getValue(filename);
+        _fileParam->getValueAtTime(args.frameRange.min, filename);
         const string ext = extension(filename);
         if (!checkExtension(ext)) {
             persistentErrorAndThrow(*this, string("Unsupported file extension: ") + ext);
@@ -2292,103 +2297,6 @@ GenericWriterPlugin::setEndOfSequenceWarning(const string& warning)
     }
 }
 
-////////////////////////////////////////////////////////////////////////////////
-/** @brief render for the filter */
-
-////////////////////////////////////////////////////////////////////////////////
-// basic plugin render function, just a skelington to instantiate templates from
-
-static void
-setupAndProcess(PixelProcessorFilterBase& processor,
-                int premultChannel,
-                const OfxRectI& renderWindow,
-                const OfxPointD& renderScale,
-                const void* srcPixelData,
-                const OfxRectI& srcBounds,
-                PixelComponentEnum srcPixelComponents,
-                int srcPixelComponentCount,
-                BitDepthEnum srcPixelDepth,
-                int srcRowBytes,
-                void* dstPixelData,
-                const OfxRectI& dstBounds,
-                PixelComponentEnum dstPixelComponents,
-                int dstPixelComponentCount,
-                BitDepthEnum dstPixelDepth,
-                int dstRowBytes)
-{
-    assert(srcPixelData && dstPixelData);
-
-    // unPremultPixelData() and premultPixelData() checked that the bit depths and components are the same
-    assert((srcPixelDepth == dstPixelDepth) && (srcPixelComponents == dstPixelComponents));
-
-    // set the images
-    processor.setDstImg(dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstPixelDepth, dstRowBytes);
-    processor.setSrcImg(srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, 0);
-
-    // set the render window
-    processor.setRenderWindow(renderWindow, renderScale);
-
-    // The Reference rule (ofxsMaskMix.h, PremultRuleEnum), as the reference host's Read and Write do around their
-    // colour conversion (black box, SupportExt#414): the colour is divided by every alpha 0 < a < 1 (no FLT_EPSILON
-    // threshold), left as it is where a >= 1, +inf or NaN, and black after the premult where a <= 0; the alpha is
-    // kept bit for bit. The premult multiplies by the alpha of its source: after an unpremult and the colour
-    // conversion, which leaves alpha as it is, the alpha that the unpremult divided by, so that the colour comes back
-    // within rounding. The reference host converts no straight file to premultiplied or back: for the premult alone
-    // (a straight file or input) and the unpremult alone (a straight format), the rule is the inverse of the measured
-    // unpremult, so that a straight image round-trips at every a > 0, and the premult is openfx-misc's Premult with
-    // Clamp Alpha, its default (no multiply at a >= 1).
-    processor.setPremultMaskMix(true, premultChannel, 1., /*premultInvert=*/false, PremultRuleEnum::ePremultRuleReference);
-
-    // Call the base class process member, this will call the derived templated process code
-    processor.process();
-}
-
-void
-GenericWriterPlugin::unPremultPixelData(const OfxRectI& renderWindow,
-                                        const OfxPointD& renderScale,
-                                        const void* srcPixelData,
-                                        const OfxRectI& srcBounds,
-                                        PixelComponentEnum srcPixelComponents,
-                                        int srcPixelComponentCount,
-                                        BitDepthEnum srcPixelDepth,
-                                        int srcRowBytes,
-                                        void* dstPixelData,
-                                        const OfxRectI& dstBounds,
-                                        PixelComponentEnum dstPixelComponents,
-                                        int dstPixelComponentCount,
-                                        BitDepthEnum dstBitDepth,
-                                        int dstRowBytes)
-{
-    assert(srcPixelData && dstPixelData);
-
-    checkPremultImages(*this, "Unpremultiplying", /*rgbaSupported=*/true, srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth);
-    PixelCopierUnPremult<float, 4, 1, float, 4, 1> fred(*this);
-    setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-}
-
-void
-GenericWriterPlugin::premultPixelData(const OfxRectI& renderWindow,
-                                      const OfxPointD& renderScale,
-                                      const void* srcPixelData,
-                                      const OfxRectI& srcBounds,
-                                      PixelComponentEnum srcPixelComponents,
-                                      int srcPixelComponentCount,
-                                      BitDepthEnum srcPixelDepth,
-                                      int srcRowBytes,
-                                      void* dstPixelData,
-                                      const OfxRectI& dstBounds,
-                                      PixelComponentEnum dstPixelComponents,
-                                      int dstPixelComponentCount,
-                                      BitDepthEnum dstBitDepth,
-                                      int dstRowBytes)
-{
-    assert(srcPixelData && dstPixelData);
-
-    checkPremultImages(*this, "Premultiplying", /*rgbaSupported=*/true, srcPixelComponents, srcPixelDepth, dstPixelComponents, dstBitDepth);
-    PixelCopierPremult<float, 4, 1, float, 4, 1> fred(*this);
-    setupAndProcess(fred, 3, renderWindow, renderScale, srcPixelData, srcBounds, srcPixelComponents, srcPixelComponentCount, srcPixelDepth, srcRowBytes, dstPixelData, dstBounds, dstPixelComponents, dstPixelComponentCount, dstBitDepth, dstRowBytes);
-}
-
 void
 GenericWriterPlugin::getSelectedOutputFormat(OfxTime time,
                                              int view,
@@ -2531,8 +2439,8 @@ GenericWriterPlugin::getRegionsOfInterest(const OFX::RegionsOfInterestArguments&
     // image). A movie: beginSequenceRender failed instead (#470).
     string filename;
     _fileParam->getValueAtTime(time, filename);
-    string written; // (none if the render will fail, outputFile())
-    if (!outputFile(filename, time, args.renderScale, &written).empty() || !keepsExistingFile(written)) { // as in render()
+    const OutputFile written = outputFile(filename, time, args.renderScale); // (no file if the render will fail)
+    if (!written.error.empty() || !keepsExistingFile(written.file)) { // as in render()
         // set the RoI, since the default is the full input RoD
         OfxRectD roi = args.regionOfInterest;
         if (gHostIsMultiView && (getViewToRender() == kGenericWriterViewAll) && (args.view == 0)) {

@@ -107,7 +107,7 @@ or the prefixes of the groups above):
 ```sh
 test-ffmpeg-read # FFmpeg reader-core: frame-accuracy + seek validation (test-ffmpeg-read-PART: one test per part of run_ffmpeg_read_test.sh)
 test-ffmpeg-leaks-asan # the reader core frees what it allocates: LeakSanitizer on one clip (#519; Linux, IO_TESTS_SANITIZERS)
-test-ofx      # OFX entry-point + action tests (plugin code linked directly)
+test-ofx-entrypoints # the OFX C entry points: plug-in count, identifiers, versions (the actions: test-ofx14)
 test-render   # full WriteFFmpeg encode -> ReadFFmpeg decode round-trip
 test-dnxhr444-noise # WriteFFmpeg DNxHR 444 on binary RGB noise: FFmpeg's encoder must not abort (#267)
 test-writeffmpeg-encoder-corrections # WriteFFmpeg: Codec Options that FFmpeg's encoders mishandle are corrected with a warning (bf without AV_CODEC_CAP_DELAY #389, dnxhd qmax #330 and 10-bit mbd=rd #269); the wrong timecode track rate of FFmpeg 9.1 (12.5 fps) and 8.0.4, 8.1.4, 9.0.3 (119.88 fps) is warned about (#255)
@@ -153,7 +153,7 @@ test-readffmpeg-info # ReadFFmpeg: the File Info and Frame Info buttons (#520)
 test-readffmpeg-film-grain-h274 # ReadFFmpeg: H.274 film grain in H.264 (also with B-frames) and HEVC: File Info and Probe Film Grain say whether it is applied (#706), and every frame that Apply Film Grain changes; H.264 with B-frames and model 1 (also from a later picture on) unchanged, decoded with one thread from its first frame with grain on the FFmpeg versions whose frame threads break it, and H.264 without grain kept on frame threads (#748)
 test-readffmpeg-destroy-closes-file # ReadFFmpeg: DestroyInstance closes the movie, before Unload (#290)
 test-pfm-read-errors # ReadPFM's RoD fails on a header with an invalid size (#296)
-test-writer-render-scale # the writers (Writer context) at a render scale equal to Proxy Scale (0.5, 0.75) write the output RoD at that scale to Proxy File and keep File; another scale, an empty Proxy File, or Proxy File equal to File fails; an interactive render at that scale that would write a file fails; the General context and non-uniform scales fail; WriteOIIO's EXR proxy holds its proxy scale, which ReadOIIO reads back (Natron#2413)
+test-writer-render-scale # the writers (Writer context) at a render scale equal to Proxy Scale (0.5, 0.75) write the output RoD at that scale to Proxy File and keep File; another scale, an empty Proxy File, or Proxy File equal to File fails; an interactive render at that scale that would write a file fails; the General context and non-uniform scales fail; WriteOIIO's and WriteEXR's EXR proxy holds its proxy scale, which ReadOIIO and ReadEXR read back (Natron#2413)
 test-writer-no-overwrite # WriteFFmpeg, Overwrite unchecked: a new movie is written; an existing one fails the render and is kept (#470)
 test-writer-overlapping-begin-end # WriteFFmpeg: the end of a rejected begin (or none) doesn't end the active movie render (#507)
 test-display-time-offset # ReadFFmpeg and WriteFFmpeg: the frames in their messages include the display time offset (#237)
@@ -166,7 +166,7 @@ test-writer-int-ranges # GenericWriter and WriteFFmpeg with host values out of t
 test-readffmpeg-views-concurrent # ReadFFmpeg: concurrent renders of the views of a stereo movie get their own view (#291)
 test-readffmpeg-views-concurrent-tsan # the same with ThreadSanitizer
 test-layers   # ReadOIIO EXR channel names -> views/layers (multi-view EXRs); a multiView attribute that is not an array of strings is ignored (#557); which subimages are layers, and their indexes in the file (#563); which MIP levels ReadOIIO reads at scales below 1, on synthetic specs (decoded levels rounded up, a JPEG 2000 image offset on and off the level grid, stored levels exact only, odd heights; #73)
-test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getFrameBoundsAndMipmapLevel() hooks (#96, #163, #232, #73); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568)
+test-reader-hooks # GenericReader's isOutputFrameVarying()/getRenderTime()/refreshFrameBounds()/clipToFile()/getFrameBoundsAndMipmapLevel() hooks (#96, #163, #232, #73); a render window not in the output image fails (#545); tile rounding (#564), empty render windows (#568); IOUtility's proxyScaleFromFloat() and isAtProxyScale() (the proxy scale of a file)
 test-ocio-cdl # OCIOCDLTransform's Export writes a .cc file that OCIO reads back; the premult checkbox and the input (#457); the mask weight clamped in version 2, not in version 1; OCIOFileTransform's CCC Id param, and an empty File (the identity: a render copies the source, RGBA and RGB); with AddressSanitizer
 test-ocio-cdl-gl # the same in a host with OpenGL render: the OpenGL render support follows Mix and the Mask
 test-ocio-gl-render-glctx # the OCIO plug-ins' OpenGL render, in an offscreen OpenGL context, matches their CPU render: OCIOFileTransform's alpha-kept and alpha-processed shaders on a matrix that changes alpha, OCIOCDLTransform (a changed grade, bounds off the origin), OCIOFileTransform (1D and 3D LUTs), OCIONamedTransform, OCIODisplay's saturation, inverse direction and Matte overlay, and the working space (#753, #789, #766; macOS, and Linux with OpenGL::EGL)
@@ -1098,12 +1098,22 @@ directions. In the General context, the writers keep #438's refusal (getRegionOf
 begin and render with one), and a non-uniform scale (0.5 x 1) fails the begin and render with an error message. Proxy
 File and Proxy Scale (WritePFM, at scale 0.5): a Proxy Scale of 0.25, an empty Proxy File, Proxy File equal to File (the
 same name, and through `/./`) and a Proxy File with another extension than File's each fail the render with their
-message, and change neither file; at scale 1, File is written and Proxy File is not used. WriteFFmpeg at scale 0.5: a
-Proxy Scale of 0.25 and an empty Proxy File fail the begin, which creates no file. WriteOIIO's EXR at a Proxy Scale of
-0.33, rendered at 0.33 (1 + 1e-9) (a render scale that a host computes may differ in its last bits; it is within the
-tolerance): the 3x2 proxy holds the float attribute `proxyScale` 0.33, and the full-size file none; ReadOIIO, with File
-and Proxy File set to them, sets its proxy threshold and original proxy scale to exactly 0.33 (not the ratio of the
-sizes, 3/8 x 1/2), and its render at that render scale reads the proxy.
+message, and change neither file. So do a Proxy File that is a hard link to File (skipped, with a SKIP line, where the
+file system makes no hard links) and File's name in another case, on a case-insensitive file system only (a SKIP line on
+the others, e.g. on Linux); a case variant of a File that does not exist yet fails and writes nothing on MS Windows and
+macOS, and is written as Proxy File on the others (as `sameFileUtf8()`, IOUtility.h, decides). For an image sequence
+rendered from frame 1 to 3 while the host's current time is frame 5, the begin compares the two names at frame 1: it
+fails when Proxy File is File's pattern, and succeeds when Proxy File is File's name at frame 5. At scale 1, File is
+written and Proxy File is not used. WriteFFmpeg at scale 0.5: a Proxy Scale of 0.25 and an empty Proxy File fail the
+begin, which creates no file. WriteOIIO's and WriteEXR's EXR at a Proxy Scale of 0.33, rendered at 0.33 (1 + 1e-9) (a
+render scale that a host computes may differ in its last bits; it is within the tolerance): the 3x2 proxy holds the
+float attribute `proxyScale` 0.33, and the full-size file none; ReadOIIO and ReadEXR, with File and Proxy File set to
+them, set their proxy threshold and original proxy scale to exactly 0.33 (not the ratio of the formats: 3/8 x 1/4 for
+WriteOIIO's proxy, whose format is the format at the scale, 3 x 1, and 3/8 x 1/2 for WriteEXR's), and their render at
+that render scale reads the proxy. For a proxy of other software, with no proxy scale, whose data window (1 x 1) is a
+crop of its display window (4 x 2, for an 8 x 4 File), ReadOIIO and ReadEXR set the original proxy scale to the ratio of
+the formats, 0.5 x 0.5 (they took that of the data windows, which a file crops to its content). Without OpenEXR,
+ofx_render_test has no WriteEXR and ReadEXR, and prints a SKIP line for each of their cases.
 
 `test-runscript` checks that RunScript's render at a render scale other than 1 fails with an error message
 (`runscript_render_test`, POSIX only), which also checks that a short write of the script file (RLIMIT_FSIZE of 64
@@ -1199,9 +1209,11 @@ MinGW has no UBSan runtime, `ofx_render_test` itself). Values from the host that
 and that the plug-ins converted to int (undefined behaviour):
 * GenericWriter's Project format (WritePFM) of a 1e10 x 1e10 project, of a 3e10 x 3e10 one at -2e10, or with a PAR
   of 1e-300: the RoD is the format clamped to `INT_MIN`/`INT_MAX` (times the PAR); an 8x4 project is unchanged.
+* GenericWriter (WritePFM, an image writer): a NaN frame range, frames 1 to +inf and -inf to 1: `beginSequenceRender`
+  fails with "... is out of the range of frame numbers", before it reads File at the first frame.
 * WriteFFmpeg: frames `INT_MAX - 2` to `INT_MAX` (the last frame plus the step overflowed an int, and gave the value
   that means "failed") and `INT_MIN + 1` to `INT_MIN + 3` write 3 frames; frames 3e9 to 3e9 + 2, `INT_MIN` to
-  `INT_MIN + 2`, and a NaN frame range and step: `beginSequenceRender` fails with "... is out of the range of frame
+  `INT_MIN + 2`, 1 to +inf, -inf to 1, and a NaN frame range and step: `beginSequenceRender` fails with "... is out of the range of frame
   numbers"; fielded renders (a frame step of 0.5, rendered at 1, 1.5, ..., 3 and at -3, -2.5, ..., -1; the step was 0,
   and the second frame waited forever: the test fails after 5 minutes) write the 3 images rendered at the whole frames
   (grey levels 0.2, 0.5 and 0.8; the half frames are white), checked on the luma of the movie; an fps of 1e12.

@@ -45,6 +45,8 @@
 #include <climits> // INT_MIN, INT_MAX
 #include <cmath>
 #include <cstdint>
+#include <cstdio> // std::snprintf (proxyScaleFromFloat())
+#include <cstdlib> // std::strtod (proxyScaleFromFloat())
 #include <filesystem> // canonicalPathUtf8()
 #include <functional>
 #include <locale>
@@ -493,14 +495,15 @@ removeWritePermissionOfAllFromNewFile(int fd)
 }
 #endif
 
-// The proxy scale (a float, the same in x and y) of a proxy file, which a writer wrote at its Proxy Scale (GenericWriter),
-// an attribute that WriteOIIO writes, and that ReadOIIO reads to detect the scale of a proxy file (GenericReader's
-// detectProxyScale()). It is named after the reference host's proxy scale (its Root knob proxy_scale), but is our own:
-// the reference host writes no proxy scale in its proxy files (in a black-box run, its EXR proxy differs from the
-// full-size file only in its data and display windows and its node hash), so it is not written or read for
-// compatibility with it, and ReadOIIO falls back to the ratio of the sizes for the proxy files of other software. Not an
-// "oiio:" name: those are hints to OpenImageIO, which its writers do not store (OpenImageIO's Metadata conventions).
-// The formats that can hold an arbitrary attribute store it (OpenEXR: a float), the others drop it (e.g. TIFF, PNG).
+// The proxy scale (a float, the same in x and y) of a proxy file, which a writer wrote at its Proxy Scale
+// (GenericWriter), an attribute that WriteOIIO and WriteEXR write, and that ReadOIIO and ReadEXR read to detect the
+// scale of a proxy file (GenericReader's detectProxyScale(), proxyScaleFromFloat()). It is named after the reference
+// host's proxy scale (its Root knob proxy_scale), but is our own: the reference host writes no proxy scale in its proxy
+// files (in a black-box run, its EXR proxy differs from the full-size file only in its data and display windows and its
+// node hash), so it is not written or read for compatibility with it, and the readers fall back to the ratio of the
+// formats for the proxy files of other software. Not an "oiio:" name: those are hints to OpenImageIO, which its writers
+// do not store (OpenImageIO's Metadata conventions). The formats that can hold an arbitrary attribute store it
+// (OpenEXR: a float), the others drop it (e.g. TIFF, PNG).
 // (a macro, so that hints can name it)
 #define kIOProxyScaleAttribute "proxyScale"
 
@@ -509,7 +512,38 @@ removeWritePermissionOfAllFromNewFile(int fd)
 // proxy setting (e.g. a ratio of format sizes, or a scale typed in its project), which may differ from the value of the
 // param in the last bits, and a file holds its proxy scale as a float (kIOProxyScaleAttribute, a relative error of
 // 6e-8). 1e-6 is above both, and below any scale that differs by a pixel in an image less than a million pixels wide.
-#define kIOProxyScaleRelativeTolerance 1e-6
+constexpr double kIOProxyScaleRelativeTolerance = 1e-6;
+
+// Whether the render scale scale (one axis) is the proxy scale proxyScale, within kIOProxyScaleRelativeTolerance
+inline bool
+isAtProxyScale(double scale,
+               double proxyScale)
+{
+    return std::fabs(scale - proxyScale) <= std::fabs(proxyScale) * kIOProxyScaleRelativeTolerance;
+}
+
+// The proxy scale that a file holds as a float (kIOProxyScaleAttribute), as the shortest decimal that it is the float
+// of (e.g. 0.33 for 0.33f, which is 0.33000001311...), so that a Proxy Scale typed as a decimal is detected exactly; at
+// most 9 digits give every float. None if it is not in (0, 1].
+inline std::optional<double>
+proxyScaleFromFloat(float v)
+{
+    if (!((0.f < v) && (v <= 1.f))) {
+        return std::nullopt;
+    }
+    double d = v;
+    for (int digits = 1; digits <= 9; ++digits) {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%.*g", digits, d);
+        const double shortest = std::strtod(text, nullptr); // (in the same locale as snprintf())
+        if (static_cast<float>(shortest) == v) {
+            d = shortest;
+            break;
+        }
+    }
+
+    return d;
+}
 
 // The canonical form of a path given in UTF-8 (as are OFX strings), for WriteFFmpeg's movie paths and for
 // GenericWriter's comparison of Proxy File with File: absolute, with the symbolic links, "." and ".." resolved, even if
