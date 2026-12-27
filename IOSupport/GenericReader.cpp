@@ -2982,7 +2982,8 @@ GenericReaderPlugin::detectProxyScale(const string& originalFileName,
                                       const string& proxyFileName,
                                       OfxTime sequenceTime)
 {
-    OfxRectI originalBounds, proxyBounds, originalFormat, proxyFormat;
+    OfxRectI originalBounds, proxyBounds;
+    OfxRectI originalFormat { 0, 0, 0, 0 }, proxyFormat { 0, 0, 0, 0 }; // (empty if the reader sets none)
     string error;
     double originalPAR = 1., proxyPAR = 1.;
     int tile_width, tile_height;
@@ -3002,8 +3003,8 @@ GenericReaderPlugin::detectProxyScale(const string& originalFileName,
         return ret;
     }
     // The proxy scale that the proxy file holds, relative to the full-resolution file's (1 if it holds none), is
-    // exact: the ratio of the sizes is not, since a writer rounds the image at its render scale up to whole pixels
-    // (e.g. 3 x 2 pixels for 8 x 4 at 0.33)
+    // exact: the ratio of the formats is not, since a writer rounds the image at its render scale to whole pixels
+    // (e.g. a format of 3 x 1 pixels for 8 x 4 at 0.33)
     OfxPointD proxyScale, originalScale;
     if (getFileProxyScale(proxyFileName, sequenceTime, &proxyScale)) {
         if (!getFileProxyScale(originalFileName, sequenceTime, &originalScale)) {
@@ -3014,10 +3015,17 @@ GenericReaderPlugin::detectProxyScale(const string& originalFileName,
 
         return ret;
     }
-    assert(originalBounds.x2 - originalBounds.x1);
-    assert(originalBounds.y2 - originalBounds.y1);
-    ret.x = ((proxyBounds.x2 - proxyBounds.x1) * proxyPAR) / ((originalBounds.x2 - originalBounds.x1) * originalPAR);
-    ret.y = (proxyBounds.y2 - proxyBounds.y1) / (double)(originalBounds.y2 - originalBounds.y1);
+    // Else the ratio of the formats (the display windows), which a proxy scales: not that of the bounds (the data
+    // windows), which a file may crop to its content (e.g. an EXR proxy whose data window is not its display window)
+    // or which a reader grows by a black pixel (ReadEXR, ReadOIIO's Edge Pixels). The bounds are used if a format is
+    // empty.
+    const bool formats = !Coords::rectIsEmpty(originalFormat) && !Coords::rectIsEmpty(proxyFormat);
+    const OfxRectI& original = formats ? originalFormat : originalBounds;
+    const OfxRectI& proxy = formats ? proxyFormat : proxyBounds;
+    assert(original.x2 - original.x1);
+    assert(original.y2 - original.y1);
+    ret.x = ((proxy.x2 - proxy.x1) * proxyPAR) / ((original.x2 - original.x1) * originalPAR);
+    ret.y = (proxy.y2 - proxy.y1) / (double)(original.y2 - original.y1);
 
     return ret;
 }

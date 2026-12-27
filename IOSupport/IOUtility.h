@@ -501,7 +501,7 @@ removeWritePermissionOfAllFromNewFile(int fd)
 // host's proxy scale (its Root knob proxy_scale), but is our own: the reference host writes no proxy scale in its proxy
 // files (in a black-box run, its EXR proxy differs from the full-size file only in its data and display windows and its
 // node hash), so it is not written or read for compatibility with it, and the readers fall back to the ratio of the
-// sizes for the proxy files of other software. Not an "oiio:" name: those are hints to OpenImageIO, which its writers
+// formats for the proxy files of other software. Not an "oiio:" name: those are hints to OpenImageIO, which its writers
 // do not store (OpenImageIO's Metadata conventions). The formats that can hold an arbitrary attribute store it
 // (OpenEXR: a float), the others drop it (e.g. TIFF, PNG).
 // (a macro, so that hints can name it)

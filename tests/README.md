@@ -1108,10 +1108,12 @@ written and Proxy File is not used. WriteFFmpeg at scale 0.5: a Proxy Scale of 0
 begin, which creates no file. WriteOIIO's and WriteEXR's EXR at a Proxy Scale of 0.33, rendered at 0.33 (1 + 1e-9) (a
 render scale that a host computes may differ in its last bits; it is within the tolerance): the 3x2 proxy holds the
 float attribute `proxyScale` 0.33, and the full-size file none; ReadOIIO and ReadEXR, with File and Proxy File set to
-them, set their proxy threshold and original proxy scale to exactly 0.33 (not the ratio of the sizes: 3/8 x 1/2 for
-ReadOIIO, and 5/8 x 1 for ReadEXR on WriteOIIO's proxy, whose data window, which ReadEXR grows by a pixel, differs from
-its display window), and their render at that render scale reads the proxy. Without OpenEXR, ofx_render_test has no
-WriteEXR and ReadEXR, and prints a SKIP line for each of their cases.
+them, set their proxy threshold and original proxy scale to exactly 0.33 (not the ratio of the formats: 3/8 x 1/4 for
+WriteOIIO's proxy, whose format is the format at the scale, 3 x 1, and 3/8 x 1/2 for WriteEXR's), and their render at
+that render scale reads the proxy. For a proxy of other software, with no proxy scale, whose data window (1 x 1) is a
+crop of its display window (4 x 2, for an 8 x 4 File), ReadOIIO and ReadEXR set the original proxy scale to the ratio of
+the formats, 0.5 x 0.5 (they took that of the data windows, which a file crops to its content). Without OpenEXR,
+ofx_render_test has no WriteEXR and ReadEXR, and prints a SKIP line for each of their cases.
 
 `test-runscript` checks that RunScript's render at a render scale other than 1 fails with an error message
 (`runscript_render_test`, POSIX only), which also checks that a short write of the script file (RLIMIT_FSIZE of 64

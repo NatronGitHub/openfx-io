@@ -7683,6 +7683,57 @@ std::string fileBytes(const std::string& file)
 const char* const kKeptBytes = "the full-size images, which a render at a proxy scale keeps";
 void plantKeptFile(const std::string& file) { std::ofstream(file, std::ios::binary | std::ios::trunc) << kKeptBytes; }
 
+// Whether id is that of an EXR plug-in (WriteEXR, ReadEXR), which ofx_render_test links only when OpenEXR is found
+// (tests/CMakeLists.txt): the only plug-ins whose tests may be skipped here
+static bool
+isExrPlugin(const char* id)
+{
+    return std::strstr(id, "EXR") != nullptr;
+}
+
+// A reader (Reader context) with File full and then Proxy File proxy, set as a user sets them, so that it detects the
+// scale of the proxy (proxyThreshold, originalProxyScale), for testWriterRenderScale()
+class ProxyReader {
+public:
+    ProxyReader() = default;
+    ProxyReader(const ProxyReader&) = delete;
+    ProxyReader& operator=(const ProxyReader&) = delete;
+
+    // 0 if the instance was created; -1 if readerId is an EXR plug-in that is not built (a SKIP line is printed); 1 on
+    // a failure (a FAIL line is printed). W and H: the size of the full-size image; tag: the case, for the messages.
+    int open(const char* readerId, const std::string& full, const std::string& proxy, int W, int H, const std::string& tag)
+    {
+        _p = findPlugin(readerId);
+        if (!_p && isExrPlugin(readerId)) {
+            std::printf("  SKIP: %s: %s is not built (no OpenEXR)\n", tag.c_str(), readerId);
+            return -1;
+        }
+        if (!_p) { std::printf("  FAIL: %s not found\n", readerId); return 1; }
+        if (loadAndDescribe(_p, _ctx, _ctx, kOfxImageEffectContextReader) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+        _loaded = std::make_unique<LoadedPlugin>(_p);
+        setOverrideString(&_ctx, kOfxImageEffectFileParamName, full);
+        _inst.delegate = &_ctx;
+        setInstanceProps(_inst, W, H, 1, kOfxImageEffectContextReader);
+        if (!ok(_p->mainEntry(kOfxActionCreateInstance, EH(_inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); return 1; }
+        _loaded->created(&_inst);
+        instanceChanged(_p, _inst, kOfxImageEffectFileParamName);
+        setOverrideString(&_ctx, kOfxImageEffectProxyParamName, proxy);
+        instanceChanged(_p, _inst, kOfxImageEffectProxyParamName);
+        return 0;
+    }
+
+    OfxPlugin* plugin() const { return _p; }
+    // the params and clips of the instance
+    Effect& context() { return _ctx; }
+    Effect& instance() { return _inst; }
+
+private:
+    OfxPlugin* _p = nullptr;
+    Effect _ctx;
+    Effect _inst;
+    std::unique_ptr<LoadedPlugin> _loaded; // (destroyed before _inst)
+};
+
 // Natron#2413: in the Writer context, the writers render at their Proxy Scale (they refused any scale other than 1,
 // #438), for a render to disk at a proxy scale, into Proxy File, at scales 0.5 and 0.75 (not a power of two, #194); File
 // is not changed (an existing File is kept byte for byte):
@@ -7711,8 +7762,10 @@ void plantKeptFile(const std::string& file) { std::ofstream(file, std::ios::bina
 //    or with another extension, fail with an error message, and change neither file (WritePFM; WriteFFmpeg's begin
 //    for the first two); at scale 1, Proxy File is not used;
 //  - WriteOIIO's and WriteEXR's EXR proxy at a Proxy Scale of 0.33 holds its proxy scale (the attribute "proxyScale",
-//    kIOProxyScaleAttribute), which ReadOIIO and ReadEXR read back exactly (not the ratio of the sizes), and their
+//    kIOProxyScaleAttribute), which ReadOIIO and ReadEXR read back exactly (not the ratio of the formats), and their
 //    render at that scale reads the proxy; the render scales are 0.33 (1 + 1e-9), within the tolerance.
+//  - a proxy of other software (no proxy scale) whose data window is a crop of its display window: ReadOIIO and
+//    ReadEXR take the scale from the ratio of the formats.
 int testWriterRenderScale(const std::string& outFile)
 {
     int failures = 0;
@@ -8250,11 +8303,9 @@ int testWriterRenderScale(const std::string& outFile)
     // the proxy scale in an EXR proxy file (WriteOIIO's and WriteEXR's), which ReadOIIO and ReadEXR read back: File (8
     // x 4, a constant 0.25) at scale 1, and Proxy File (3 x 2, a constant 0.75) at a Proxy Scale of 0.33, rendered at a
     // render scale within the tolerance of it (as a host may compute it), but not 0.33. Without the attribute, the
-    // readers would take the ratio of the sizes, which is not 0.33: 3/8 x 1/2 (ReadOIIO), and 5/8 x 1 for ReadEXR on
-    // WriteOIIO's proxy, whose data window differs from its display window (ReadEXR then grows it by a pixel).
+    // readers would take the ratio of the formats, which is not 0.33: 3/8 x 1/4 for WriteOIIO's proxy (its format is
+    // the format at the scale, 3 x 1), 3/8 x 1/2 for WriteEXR's.
     for (const char* writerId : { "fr.inria.openfx.WriteOIIO", "fr.inria.openfx.WriteEXR" }) {
-        // (WriteEXR and ReadEXR are linked when OpenEXR is found, tests/CMakeLists.txt: only they may be missing)
-        const auto isExrPlugin = [](const char* id) { return std::strstr(id, "EXR") != nullptr; };
         if (!findPlugin(writerId) && isExrPlugin(writerId)) {
             std::printf("  SKIP: %s EXR at a Proxy Scale of 0.33: %s is not built (no OpenEXR)\n", shortName(writerId).c_str(), writerId);
             continue;
@@ -8302,24 +8353,13 @@ int testWriterRenderScale(const std::string& outFile)
         // the render scale reads Proxy File
         for (const char* readerId : { "fr.inria.openfx.ReadOIIO", "fr.inria.openfx.ReadEXR" }) {
             const std::string rtag = tag + ", read by " + shortName(readerId);
-            OfxPlugin* p = findPlugin(readerId);
-            if (!p && isExrPlugin(readerId)) {
-                std::printf("  SKIP: %s: %s is not built (no OpenEXR)\n", rtag.c_str(), readerId);
-                continue;
-            }
-            if (!p) { std::printf("  FAIL: %s not found\n", readerId); return failures + 1; }
-            Effect ctx;
-            if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextReader) != 0) { std::printf("  FAIL: load/describe\n"); return failures + 1; }
-            Effect inst;
-            LoadedPlugin loaded(p); // (destroyed before inst)
-            setOverrideString(&ctx, kOfxImageEffectFileParamName, full);
-            inst.delegate = &ctx;
-            setInstanceProps(inst, W, H, 1, kOfxImageEffectContextReader);
-            if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); return failures + 1; }
-            loaded.created(&inst);
-            instanceChanged(p, inst, kOfxImageEffectFileParamName);
-            setOverrideString(&ctx, kOfxImageEffectProxyParamName, proxy);
-            instanceChanged(p, inst, kOfxImageEffectProxyParamName);
+            ProxyReader reader;
+            const int opened = reader.open(readerId, full, proxy, W, H, rtag);
+            if (opened < 0) continue;
+            if (opened > 0) return failures + 1;
+            OfxPlugin* p = reader.plugin();
+            Effect& ctx = reader.context();
+            Effect& inst = reader.instance();
             for (const char* name : { "proxyThreshold", "originalProxyScale" }) {
                 ParamRec& v = ctx.params[name];
                 expect((paramDouble(&v, 0) == proxyScale) && (paramDouble(&v, 1) == proxyScale),
@@ -8339,6 +8379,41 @@ int testWriterRenderScale(const std::string& outFile)
             const float v = reinterpret_cast<const float*>(clipRow(out, 0))[0];
             expect(ok(st) && (v == 0.75f), rtag + ": a render at the render scale reads Proxy File: " + std::to_string(v) + " (0.75; File: 0.25), status "
                                                + std::to_string(st) + " (error: \"" + persistentError() + "\")");
+        }
+    }
+    {
+        // a proxy of other software (no proxyScale attribute): File (8 x 4) and an EXR proxy whose display window is 4 x
+        // 2 and whose data window is a crop of it (1 x 1 at x = 1). The readers take the scale from the ratio of the
+        // formats, 0.5 x 0.5, not from that of the data windows, which a file crops to its content (3/8 x 3/4: the
+        // readers grow the cropped data window by a pixel on each side).
+        const std::string full = outFile + ".i2413.crop.exr";
+        const std::string proxy = outFile + ".i2413.crop.proxy.exr";
+        const ScopedRemove removeFiles({ full, proxy });
+        auto writeExr = [](const std::string& file, int x, int y, int w, int h, int fullW, int fullH) {
+            OIIO::ImageSpec spec(w, h, 4, OIIO::TypeDesc::FLOAT);
+            spec.x = x;
+            spec.y = y;
+            spec.full_x = spec.full_y = 0;
+            spec.full_width = fullW;
+            spec.full_height = fullH;
+            const std::vector<float> pixels((size_t)w * h * 4, 0.5f);
+            std::unique_ptr<OIIO::ImageOutput> out(OIIO::ImageOutput::create(file));
+            const bool written = out && out->open(file, spec) && out->write_image(OIIO::TypeDesc::FLOAT, pixels.data()) && out->close();
+            (void)OIIO::geterror();
+            return written;
+        };
+        const bool written = writeExr(full, 0, 0, W, H, W, H) && writeExr(proxy, 1, 0, 1, 1, W / 2, H / 2);
+        expect(written, "the 8 x 4 file and the cropped 4 x 2 proxy are written");
+        for (const char* readerId : { "fr.inria.openfx.ReadOIIO", "fr.inria.openfx.ReadEXR" }) {
+            const std::string tag = shortName(readerId) + ", a proxy whose data window is a crop of its display window";
+            std::printf("==== %s: the proxy scale is the ratio of the formats (Natron#2413) ====\n", tag.c_str());
+            ProxyReader reader;
+            const int opened = reader.open(readerId, full, proxy, W, H, tag);
+            if (opened < 0) continue;
+            if (opened > 0) return failures + 1;
+            ParamRec& v = reader.context().params["originalProxyScale"];
+            expect((paramDouble(&v, 0) == 0.5) && (paramDouble(&v, 1) == 0.5),
+                   tag + ": originalProxyScale is " + std::to_string(paramDouble(&v, 0)) + " x " + std::to_string(paramDouble(&v, 1)) + ", expected 0.5 x 0.5");
         }
     }
     if (!failures) std::printf("  PASS\n");

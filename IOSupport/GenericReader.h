@@ -420,7 +420,7 @@ private:
     /**
      * @brief The proxy scale that the file filename holds (kIOProxyScaleAttribute, IOUtility.h), which a writer wrote
      * at its Proxy Scale (Natron#2413), in (0, 1], the same in x and y: detectProxyScale() then uses it, rather than
-     * the ratio of the sizes of the files. The default reads none.
+     * the ratio of the formats of the files. The default reads none.
      **/
     virtual bool getFileProxyScale(const std::string& /*filename*/,
                                    OfxTime /*time*/,
