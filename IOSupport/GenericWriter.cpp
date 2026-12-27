@@ -2134,8 +2134,22 @@ GenericWriterPlugin::beginSequenceRender(const BeginSequenceRenderArguments& arg
     try {
         checkRenderScale(args.renderScale);
 
+        // A NaN or an infinity is no frame: refused, with its message, before File is read at the first frame (in a
+        // debug build, the Support library refuses a NaN time with kOfxStatErrValue and no message, ofxsParams.cpp
+        // getValueAtTime). OFX::IsNaN() and OFX::IsInfinite() test the bits, which -ffinite-math-only keeps
+        // (ofxsCore.h).
+        if (OFX::IsNaN(args.frameRange.min) || OFX::IsInfinite(args.frameRange.min) || OFX::IsNaN(args.frameRange.max) ||
+            OFX::IsInfinite(args.frameRange.max)) {
+            stringstream ss;
+            ss << "The frame range " << args.frameRange.min << " to " << args.frameRange.max << " is out of the range of frame numbers";
+            persistentErrorAndThrow(*this, ss.str());
+        }
+
+        // File at the first frame, as Proxy File below (outputFileOrFail()) and the renders read them (at their time:
+        // the host gives each frame's file name, with its frame number), so that the two names compared are those of
+        // one frame
         string filename;
-        _fileParam->getValue(filename);
+        _fileParam->getValueAtTime(args.frameRange.min, filename);
         const string ext = extension(filename);
         if (!checkExtension(ext)) {
             persistentErrorAndThrow(*this, string("Unsupported file extension: ") + ext);

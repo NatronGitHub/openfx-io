@@ -3432,8 +3432,8 @@ public:
     OfxStatus begin(int nFrames, double renderScale = 1.) { return sequenceAction(kOfxImageEffectActionBeginSequenceRender, 1., nFrames, 1., renderScale); }
     OfxStatus end(int nFrames, double renderScale = 1.) { return sequenceAction(kOfxImageEffectActionEndSequenceRender, 1., nFrames, 1., renderScale); }
     // the same with the host's frame range and frame step
-    OfxStatus begin(double first, double last, double step) { return sequenceAction(kOfxImageEffectActionBeginSequenceRender, first, last, step); }
-    OfxStatus end(double first, double last, double step) { return sequenceAction(kOfxImageEffectActionEndSequenceRender, first, last, step); }
+    OfxStatus begin(double first, double last, double step, double renderScale = 1.) { return sequenceAction(kOfxImageEffectActionBeginSequenceRender, first, last, step, renderScale); }
+    OfxStatus end(double first, double last, double step, double renderScale = 1.) { return sequenceAction(kOfxImageEffectActionEndSequenceRender, first, last, step, renderScale); }
 
     // the project size, offset and pixel aspect ratio (kOfxImageEffectPropProjectSize, ...), in canonical coordinates
     void setProject(const OfxPointD& size, const OfxPointD& offset, double par)
@@ -8178,6 +8178,40 @@ int testWriterRenderScale(const std::string& outFile)
             std::remove(variant.c_str());
         }
         {
+            // an image sequence (File x.####.pfm) rendered from frame 1 to 3 while the host's current time is frame 5
+            // (getValue() gives File and Proxy File with frame 5's number, getValueAtTime() each frame's): the begin
+            // compares Proxy File with File at the first frame
+            auto frameFile = [&outFile](double t) {
+                char n[16];
+                std::snprintf(n, sizeof(n), "%04d", (int)t);
+                return outFile + ".i2413.seq." + n + ".pfm";
+            };
+            const ScopedRemove removeFrames({ frameFile(1.), frameFile(2.), frameFile(3.), frameFile(5.) });
+            for (int fixedProxy = 0; fixedProxy < 2; ++fixedProxy) {
+                const std::string tag = std::string("WritePFM at scale 0.5, frames 1 to 3 at the current time 5, ")
+                    + (fixedProxy ? "Proxy File is File's name at frame 5" : "Proxy File is File's pattern");
+                std::printf("==== %s: the begin %s (Natron#2413) ====\n", tag.c_str(), fixedProxy ? "succeeds" : "fails, and writes nothing");
+                WriterSession s;
+                if (s.create(frameFile(5.), W, H, 3, WriterParams(), "fr.inria.openfx.WritePFM")) return failures + 1;
+                s.setProxyFile(frameFile(5.), 0.5);
+                s.context().params[kOfxImageEffectFileParamName].stringAtTime = frameFile;
+                if (!fixedProxy) {
+                    s.context().params[kOfxImageEffectProxyParamName].stringAtTime = frameFile;
+                }
+                setScaledSource(s, W, H, 0.5);
+                msgClear(nullptr);
+                const OfxStatus st = s.begin(1., 3., 1., 0.5);
+                const std::string error = persistentError();
+                (void)s.end(1., 3., 1., 0.5);
+                if (fixedProxy) {
+                    expect(ok(st), tag + ": the begin succeeds (" + std::to_string(st) + ", error: \"" + error + "\")");
+                } else {
+                    expect(!ok(st) && (error.find("is File") != std::string::npos) && (fileSize(frameFile(1.)) < 0) && (fileSize(frameFile(5.)) < 0),
+                           tag + ": the begin fails (" + std::to_string(st) + ") with a message, and writes nothing: \"" + error + "\"");
+                }
+            }
+        }
+        {
             const std::string tag = "WritePFM at scale 1, with a Proxy File";
             std::printf("==== %s: File is written, Proxy File is not used (Natron#2413) ====\n", tag.c_str());
             std::remove(full.c_str());
@@ -8301,7 +8335,8 @@ int testWriterRenderScale(const std::string& outFile)
 //  - the Project format of a huge project, or of a tiny pixel aspect ratio (GenericWriter::getSelectedOutputFormat()):
 //    the RoD is clamped to the range of int
 //  - WriteFFmpeg, frames up to INT_MAX (the last frame plus the step overflowed an int, which gave the "failed" value);
-//    frames beyond the range of int, and a NaN frame range and step: beginSequenceRender fails with an error; fielded
+//    frames beyond the range of int, an infinite frame range, and a NaN frame range and step: beginSequenceRender fails
+//    with an error (GenericWriter's for a NaN or infinite range, also for an image writer, WritePFM); fielded
 //    renders (a frame step of 0.5, which was 0: the second frame waited forever), for positive and negative frames: the
 //    movie has the images of the whole frames; an fps of 1e12 (from the input clip)
 int testWriterIntRanges(const std::string& outFile)
@@ -8343,8 +8378,35 @@ int testWriterIntRanges(const std::string& outFile)
         std::remove(file.c_str());
     }
 
+    std::printf("==== GenericWriter (WritePFM), a NaN or infinite frame range: beginSequenceRender fails with an error ====\n");
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        const struct {
+            const char* what;
+            double first, last;
+        } cases[] = {
+            { "a NaN frame range", nan, nan },
+            { "frames 1 to +inf", 1., inf },
+            { "frames -inf to 1", -inf, 1. },
+        };
+        for (const auto& c : cases) {
+            const std::string file = outFile + ".i184r.pfm";
+            WriterSession s;
+            if (s.create(file, 8, 4, 1, WriterParams(), "fr.inria.openfx.WritePFM")) return failures + 1;
+            msgClear(nullptr);
+            const OfxStatus beginStatus = s.begin(c.first, c.last, 1.);
+            const std::string error = persistentError();
+            expect(!ok(beginStatus) && (error.find("is out of the range of frame numbers") != std::string::npos),
+                   std::string("WritePFM, ") + c.what + ": beginSequenceRender = " + std::to_string(beginStatus) + ", error: \"" + error + "\"");
+            s.end(c.first, c.last, 1.);
+            std::remove(file.c_str());
+        }
+    }
+
     std::printf("==== WriteFFmpeg, frames near and out of the range of int, a frame step of 0.5, a NaN frame range (issue #184) ====\n");
     const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
     const char* const kOutOfRange = "is out of the range of frame numbers";
     // fielded renders: the images rendered at the whole frames are grey levels 0.2, 0.5 and 0.8, at the half frames white
     const std::vector<float> fieldGreys = { 0.2f, 1.f, 0.5f, 1.f, 0.8f };
@@ -8368,6 +8430,8 @@ int testWriterIntRanges(const std::string& outFile)
 #else
         { "a NaN frame range and step", nan, nan, nan, {}, 0, kOutOfRange, {}, 0. },
 #endif
+        { "frames 1 to +inf", 1., inf, 1., {}, 0, kOutOfRange, {}, 0. },
+        { "frames -inf to 1", -inf, 1., 1., {}, 0, kOutOfRange, {}, 0. },
         { "a fielded render, frames 1 to 3 at a step of 0.5", 1., 3., 0.5, { 1., 1.5, 2., 2.5, 3. }, 3, nullptr, fieldGreys, 0. },
         { "a fielded render, frames -3 to -1 at a step of 0.5", -3., -1., 0.5, { -3., -2.5, -2., -1.5, -1. }, 3, nullptr, fieldGreys, 0. },
         { "an fps of 1e12", 1., 2., 1., { 1., 2. }, 0, nullptr, {}, 1e12 },

@@ -1098,7 +1098,9 @@ directions. In the General context, the writers keep #438's refusal (getRegionOf
 begin and render with one), and a non-uniform scale (0.5 x 1) fails the begin and render with an error message. Proxy
 File and Proxy Scale (WritePFM, at scale 0.5): a Proxy Scale of 0.25, an empty Proxy File, Proxy File equal to File (the
 same name, and through `/./`) and a Proxy File with another extension than File's each fail the render with their
-message, and change neither file; at scale 1, File is written and Proxy File is not used. WriteFFmpeg at scale 0.5: a
+message, and change neither file. For an image sequence rendered from frame 1 to 3 while the host's current time is
+frame 5, the begin compares the two names at frame 1: it fails when Proxy File is File's pattern, and succeeds when
+Proxy File is File's name at frame 5. At scale 1, File is written and Proxy File is not used. WriteFFmpeg at scale 0.5: a
 Proxy Scale of 0.25 and an empty Proxy File fail the begin, which creates no file. WriteOIIO's EXR at a Proxy Scale of
 0.33, rendered at 0.33 (1 + 1e-9) (a render scale that a host computes may differ in its last bits; it is within the
 tolerance): the 3x2 proxy holds the float attribute `proxyScale` 0.33, and the full-size file none; ReadOIIO, with File
@@ -1199,9 +1201,11 @@ MinGW has no UBSan runtime, `ofx_render_test` itself). Values from the host that
 and that the plug-ins converted to int (undefined behaviour):
 * GenericWriter's Project format (WritePFM) of a 1e10 x 1e10 project, of a 3e10 x 3e10 one at -2e10, or with a PAR
   of 1e-300: the RoD is the format clamped to `INT_MIN`/`INT_MAX` (times the PAR); an 8x4 project is unchanged.
+* GenericWriter (WritePFM, an image writer): a NaN frame range, frames 1 to +inf and -inf to 1: `beginSequenceRender`
+  fails with "... is out of the range of frame numbers", before it reads File at the first frame.
 * WriteFFmpeg: frames `INT_MAX - 2` to `INT_MAX` (the last frame plus the step overflowed an int, and gave the value
   that means "failed") and `INT_MIN + 1` to `INT_MIN + 3` write 3 frames; frames 3e9 to 3e9 + 2, `INT_MIN` to
-  `INT_MIN + 2`, and a NaN frame range and step: `beginSequenceRender` fails with "... is out of the range of frame
+  `INT_MIN + 2`, 1 to +inf, -inf to 1, and a NaN frame range and step: `beginSequenceRender` fails with "... is out of the range of frame
   numbers"; fielded renders (a frame step of 0.5, rendered at 1, 1.5, ..., 3 and at -3, -2.5, ..., -1; the step was 0,
   and the second frame waited forever: the test fails after 5 minutes) write the 3 images rendered at the whole frames
   (grey levels 0.2, 0.5 and 0.8; the half frames are white), checked on the luma of the movie; an fps of 1e12.
