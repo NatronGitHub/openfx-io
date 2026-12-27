@@ -119,9 +119,20 @@ REC709 = (0.2126, 0.7152, 0.0722)
 
 
 def distinct_offsets(seeds, frame=1.):
-    """Whether every channel's z offsets, frame + (channel + 1) seed, are
-    distinct modulo REFERENCE_Z_PERIOD over seeds (else two seeds render
-    the same grain in that channel at irregularity 0)."""
+    """Returns whether every channel's z offsets are distinct over seeds.
+
+    A channel's z offset is frame + (channel + 1) seed, modulo
+    REFERENCE_Z_PERIOD. Two seeds with the same offset render the same
+    grain in that channel at irregularity 0.
+
+    Args:
+        seeds: the seeds of the presets.
+        frame: the frame at which the offsets are compared.
+
+    Returns:
+        True if, in each of the three channels, no two seeds have the same
+        z offset.
+    """
     for k in (1, 2, 3):
         offsets = {(frame + k * seed) % REFERENCE_Z_PERIOD for seed in seeds}
         if len(offsets) != len(seeds):
@@ -130,10 +141,20 @@ def distinct_offsets(seeds, frame=1.):
 
 
 def correlation_factor(correlation, channel):
-    """The standard deviation of a channel's grain at a Correlation, in that
-    of its own noise: SeGrain mixes the channel's noise n_c with the
-    Rec. 709 luminance of the three, (1 - k) n_c + k sum(w_i n_i), whose
-    noises are independent and, in a preset, of about the same strength.
+    """Returns the standard deviation of a channel's grain at a Correlation.
+
+    It is in units of the channel's own noise. SeGrain mixes the channel's
+    noise n_c with the Rec. 709 luminance of the three,
+    (1 - k) n_c + k sum(w_i n_i), whose noises are independent and, in a
+    preset, of about the same strength.
+
+    Args:
+        correlation: SeGrain's Correlation, k, from 0 to 1.
+        channel: the channel, 0 (red), 1 (green) or 2 (blue).
+
+    Returns:
+        The standard deviation of the mix, for noises of standard
+        deviation 1.
     """
     own = 1. - correlation + correlation * REC709[channel]
     others = sum((correlation * w) ** 2
