@@ -2661,7 +2661,12 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             // (the other layers in alphanumeric order, as the reference host writes them, ignoring case as the match
             // above does; the parts of a layer keep the order of the views)
             std::stable_sort(others.begin(), others.end(), [&](int a, int b) { return Strutil::iless(layerName(a), layerName(b)); });
-            first.insert(first.end(), others.begin(), others.end());
+            // (appended one by one: GCC 14 warns, -Wstringop-overflow, about the memmove of a range insert() here,
+            // which it can't prove copies within the new storage, although the two vectors are distinct)
+            first.reserve(first.size() + others.size());
+            for (int i : others) {
+                first.push_back(i);
+            }
             if (!std::is_sorted(first.begin(), first.end())) {
                 data->fileOrder = first;
             }
