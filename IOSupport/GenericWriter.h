@@ -421,11 +421,17 @@ namespace IO {
         // context than the Writer context, or a non-uniform scale (GenericWriter.cpp)
         void checkRenderScale(const OfxPointD& renderScale);
 
+        // The file that a render writes (file), or why it writes none (error, the message of the render's failure).
+        // The render fails if and only if error is not empty: test error, not file (file is File's value, which may be
+        // empty at a render scale of 1).
+        struct OutputFile {
+            std::string file; // (empty if error is not)
+            std::string error; // the render's failure message, empty if it writes file
+        };
         // The file that a render at renderScale writes at time, if File is filename (its value at time): filename at a
         // render scale of 1, else the value of Proxy File (Natron#2413), if renderScale is Proxy Scale; Proxy File
-        // must not be empty, must have the extension of File, and must not be File. Returns an empty string, or the error message if there is no such
-        // file (*file is then not set).
-        std::string outputFile(const std::string& filename, double time, const OfxPointD& renderScale, std::string* file) const;
+        // must not be empty, must have the extension of File, and must not be File.
+        OutputFile outputFile(const std::string& filename, double time, const OfxPointD& renderScale) const;
         // outputFile(), or fails with its error message (a persistent message)
         std::string outputFileOrFail(const std::string& filename, double time, const OfxPointD& renderScale);
 

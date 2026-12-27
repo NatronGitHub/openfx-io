@@ -1033,16 +1033,13 @@ GenericWriterPlugin::checkRenderScale(const OfxPointD& renderScale)
     }
 }
 
-string
+GenericWriterPlugin::OutputFile
 GenericWriterPlugin::outputFile(const string& filename,
                                 double time,
-                                const OfxPointD& renderScale,
-                                string* file) const
+                                const OfxPointD& renderScale) const
 {
     if ((renderScale.x == 1.) && (renderScale.y == 1.)) {
-        *file = filename;
-
-        return string();
+        return { filename, string() };
     }
     // Proxy File is written at Proxy Scale only (kParamProxyScaleHint)
     const double proxyScale = _proxyScaleParam->getValueAtTime(time);
@@ -1050,14 +1047,14 @@ GenericWriterPlugin::outputFile(const string& filename,
         stringstream ss;
         ss << "Proxy Scale is " << proxyScale << ": set it between 0 and 1 (excluded) to render at a reduced scale.";
 
-        return ss.str();
+        return { string(), ss.str() };
     }
     if (!isAtProxyScale(renderScale.x, proxyScale) || !isAtProxyScale(renderScale.y, proxyScale)) {
         stringstream ss;
         ss << "The host asked for a render scale of " << renderScale.x << " x " << renderScale.y << ", but Proxy Scale is "
            << proxyScale << ": render at the Proxy Scale, or change it. Nothing was written.";
 
-        return ss.str();
+        return { string(), ss.str() };
     }
     // (the host gives Proxy File with its frame number and view patterns replaced, as File)
     string proxy;
@@ -1069,20 +1066,18 @@ GenericWriterPlugin::outputFile(const string& filename,
            << "for a render scale of " << renderScale.x << " x " << renderScale.y << "). File holds the full-size images, "
            << "and was not changed.";
 
-        return ss.str();
+        return { string(), ss.str() };
     }
     // The format comes from File (its extension, or the params that the plug-in guessed from it, e.g. WriteFFmpeg's
     // Format and Codec), and so does the choice between an image file and a movie (isImageFile()): the proxy must be
     // a file of the same kind.
     if (extension(proxy) != extension(filename)) {
-        return string("Proxy File \"") + proxy + "\" must have the extension of File \"" + filename + "\", which gives the format of both.";
+        return { string(), string("Proxy File \"") + proxy + "\" must have the extension of File \"" + filename + "\", which gives the format of both." };
     }
     if (sameFileUtf8(proxy, filename)) {
-        return string("Proxy File \"") + proxy + "\" is File: set Proxy File to another file, so that the renders at a reduced scale do not write over the full-size images.";
+        return { string(), string("Proxy File \"") + proxy + "\" is File: set Proxy File to another file, so that the renders at a reduced scale do not write over the full-size images." };
     }
-    *file = proxy;
-
-    return string();
+    return { proxy, string() };
 }
 
 string
@@ -1090,13 +1085,12 @@ GenericWriterPlugin::outputFileOrFail(const string& filename,
                                       double time,
                                       const OfxPointD& renderScale)
 {
-    string file;
-    const string error = outputFile(filename, time, renderScale, &file);
-    if (!error.empty()) {
-        persistentErrorAndThrow(*this, error);
+    OutputFile output = outputFile(filename, time, renderScale);
+    if (!output.error.empty()) {
+        persistentErrorAndThrow(*this, output.error);
     }
 
-    return file;
+    return std::move(output.file);
 }
 
 namespace {
@@ -1151,14 +1145,13 @@ GenericWriterPlugin::render(const RenderArguments& args)
     string filename;
     _fileParam->getValueAtTime(args.time, filename);
     // The file that this render writes: File, or Proxy File at a render scale other than 1 (Natron#2413)
-    string written;
-    const string writtenError = outputFile(filename, args.time, args.renderScale, &written);
+    const OutputFile written = outputFile(filename, args.time, args.renderScale);
     // A render that writes no file (it passes an input view through, renderFile()) leaves the file as it is: it does
     // not remove it after a failure or an abort, nor change its mode, since the render of the view that writes it may
     // run at the same time, with the same file name (#757).
     if (passThroughView(args.renderView)) {
         try {
-            renderFile(args, writtenError.empty() ? written : filename);
+            renderFile(args, written.error.empty() ? written.file : filename);
         } catch (const OFX::Exception::Suite& e) {
             if (hasPersistentError(e.status())) {
                 _errorPending = true;
@@ -1172,19 +1165,19 @@ GenericWriterPlugin::render(const RenderArguments& args)
     // written: it leaves the file as it is, and does not mark an active movie render as failed. The renders that write
     // no file at any scale do not fail: a view that is passed through (above), and an existing image file that
     // "Overwrite" unchecked keeps (renderFile()), since a host can't take a file for one that this render wrote.
-    if (isReducedInteractiveRender(args.interactiveRenderStatus, args.renderScale) && !(writtenError.empty() && keepsExistingFile(written))) {
+    if (isReducedInteractiveRender(args.interactiveRenderStatus, args.renderScale) && !(written.error.empty() && keepsExistingFile(written.file))) {
         _errorPending = true;
         checkRenderScale(args.renderScale); // (the message of a scale that the writer never renders comes first)
         reducedInteractiveRenderError(*this, args.renderScale);
     }
     // A render at a render scale other than 1 without a Proxy File that it can write fails before anything is written:
     // File keeps the full-size images.
-    if (!writtenError.empty()) {
+    if (!written.error.empty()) {
         _errorPending = true;
         checkRenderScale(args.renderScale);
-        persistentErrorAndThrow(*this, writtenError);
+        persistentErrorAndThrow(*this, written.error);
     }
-    filename = written;
+    filename = written.file;
     const bool movie = !isImageFile(extension(filename));
     FileStamp before;
     if (movie) {
@@ -2446,8 +2439,8 @@ GenericWriterPlugin::getRegionsOfInterest(const OFX::RegionsOfInterestArguments&
     // image). A movie: beginSequenceRender failed instead (#470).
     string filename;
     _fileParam->getValueAtTime(time, filename);
-    string written; // (none if the render will fail, outputFile())
-    if (!outputFile(filename, time, args.renderScale, &written).empty() || !keepsExistingFile(written)) { // as in render()
+    const OutputFile written = outputFile(filename, time, args.renderScale); // (no file if the render will fail)
+    if (!written.error.empty() || !keepsExistingFile(written.file)) { // as in render()
         // set the RoI, since the default is the full input RoD
         OfxRectD roi = args.regionOfInterest;
         if (gHostIsMultiView && (getViewToRender() == kGenericWriterViewAll) && (args.view == 0)) {
