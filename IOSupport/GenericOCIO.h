@@ -195,7 +195,12 @@ enum class OCIOColorspaceMenu {
 // GenericOCIO constructor and to describeInContextInput() and describeInContextOutput(); the readers and writers give
 // it only to these, with inParam, since their GenericOCIO is built by GenericReaderPlugin and GenericWriterPlugin.
 struct OCIONewColorspace {
-    const char* name = nullptr; //< a role, a colorspace or a name of colorSpaceName() (e.g. rec709); NULL: none
+    // a role, a colorspace or a usual name (e.g. rec709); NULL: none. The usual names are mapped first, then the exact
+    // name (newColorspaceName() in GenericOCIO.cpp): "Linear" or "linear" always gives the role scene_linear, and
+    // "KodakLog" the config's Cineon curve (else the role compositing_log), as the declared defaults of the released
+    // versions resolved them, so that their projects load as before (a project doesn't save a param at its default).
+    // colorspaceNameInConfig(), for a file's metadata, tries the exact name first.
+    const char* name = nullptr;
     bool fallback = false; //< if the config has no name: its default role, else its first colorspace; else name, kept
     // describeInContextInput() and describeInContextOutput() record name (without fallback) in a secret param that is
     // not saved (kOCIOParamInputSpaceNew, kOCIOParamOutputSpaceNew), which the GenericOCIO constructor reads
@@ -303,6 +308,10 @@ public:
     // that a menu edit saves: its own name (not an alias), or its role's name (scene_linear, ...). A pick is a
     // reasonable default, not always the same transform (in an ACES config, "sRGB" gives an output transform). Without
     // OpenColorIO or a config: name (a null name: an empty string). Thread-safe.
+    // The exact name comes first, so that a file's metadata gets the config's own colorspace of that name. The
+    // colorspace of a new instance (OCIONewColorspace::name) is looked up in the other order, the usual names first,
+    // which differs for Linear and KodakLog only: in a config whose colorspace "Linear" is not scene_linear's, a file's
+    // "Linear" gives that colorspace, and a new instance's "linear" the role scene_linear.
     std::string colorspaceNameInConfig(const char* name) const;
     // The own name of the colorspace that a saved colorspace param value stands for in the config (getConfig()): a
     // role or an alias gives the name of its colorspace (e.g. compositing_log gives "Cineon Log Curve" in Natron's

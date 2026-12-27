@@ -539,6 +539,51 @@ testUsualNames(const std::string& path)
         }
     }
     check(OFX::IO::GenericOCIO::colorspaceNameInConfig(config, nullptr).empty(), "a null name gives an empty string");
+    // the exact name first: in a config whose colorspaces "Linear" and "KodakLog" are not those of the usual picks
+    // (scene_linear's, and the Cineon curve), a file's Linear or KodakLog gives the config's own colorspace of that
+    // name. (The colorspace of a new instance maps the usual names first, OCIONewColorspace::name in GenericOCIO.h:
+    // "linear" gives scene_linear there; no plug-in declares Linear or KodakLog as the colorspace of a new instance.)
+    {
+        std::istringstream text("ocio_profile_version: 2\n"
+                                "roles:\n"
+                                "  scene_linear: lin\n"
+                                "  default: lin\n"
+                                "  compositing_log: Cineon\n"
+                                "colorspaces:\n"
+                                "  - !<ColorSpace>\n"
+                                "    name: lin\n"
+                                "  - !<ColorSpace>\n"
+                                "    name: Linear\n"
+                                "    to_scene_reference: !<MatrixTransform> {matrix: [0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1]}\n"
+                                "  - !<ColorSpace>\n"
+                                "    name: Cineon\n"
+                                "    to_scene_reference: !<MatrixTransform> {matrix: [0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 1]}\n"
+                                "  - !<ColorSpace>\n"
+                                "    name: KodakLog\n"
+                                "    to_scene_reference: !<MatrixTransform> {matrix: [0.75, 0, 0, 0, 0, 0.75, 0, 0, 0, 0, 0.75, 0, 0, 0, 0, 1]}\n");
+        OCIO::ConstConfigRcPtr own;
+        try {
+            own = OCIO::Config::CreateFromStream(text);
+        } catch (const OCIO::Exception& e) {
+            check(false, "the config with its own Linear and KodakLog: %s", e.what());
+        }
+        if (own) {
+            const struct {
+                const char* name;
+                const char* expected;
+            } ownCases[] = {
+                { "Linear", "Linear" },
+                { "linear", "Linear" }, // (OCIO's names are case-insensitive)
+                { "KodakLog", "KodakLog" },
+                { "scene_linear", "scene_linear" },
+            };
+            for (const auto& c : ownCases) {
+                const std::string got = OFX::IO::GenericOCIO::colorspaceNameInConfig(own, c.name);
+                check(got == c.expected, "a config with its own Linear and KodakLog: \"%s\" is its colorspace \"%s\" (got \"%s\")", c.name, c.expected,
+                      got.c_str());
+            }
+        }
+    }
 }
 
 // OCIOLookTransform's Look (#783, with d.ocio, whose looks are Half and Same): a string param without a declared
