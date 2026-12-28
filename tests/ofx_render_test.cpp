@@ -12144,10 +12144,16 @@ int testUsualColorspaces(const std::string& outFile)
 // color_picking (sRGB Curve), which their tables lacked: WritePNG's sRGB chunk and WriteOIIO's sRGB in an EXR file;
 // and WritePNG's gAMA chunk of 1/1.8 (55556) for "Gamma 1.8 Encoded Rec.709" by its alias g18_rec709 (OCIO's studio
 // configs), where it wrote the invalid gAMA value 0xFFFFFFFE for any gamma 1.8 colorspace.
-// The EXR case needs OpenImageIO 3.1.9 or later, the first that stores the colorspace in an OpenEXR file, as its
-// colorInteropID attribute (v3.1.9.0 src/openexr.imageio/exroutput.cpp:1030-1037, read back by exrinput.cpp:708-711);
-// older ones drop oiio:ColorSpace when writing and read every OpenEXR file as "Linear" (v2.5.19.1
-// exroutput.cpp:975-986, exrinput.cpp:360-361), so it is skipped there.
+// The EXR case needs an OpenImageIO that stores the sRGB colorspace in an OpenEXR file, as its colorInteropID
+// attribute (v3.1.9.0 src/openexr.imageio/exroutput.cpp:1030-1037, read back by exrinput.cpp:708-711), so it is skipped
+// when OpenImageIO itself writes the file without it: before 3.1.9, which drops oiio:ColorSpace when writing and reads
+// every OpenEXR file as "Linear" (v2.5.19.1 exroutput.cpp:975-986, exrinput.cpp:360-361), and in 3.1.x built with
+// OpenColorIO 2.5 or later (v3.1.17.0 src/libOpenImageIO/color_ocio.cpp:2332) when $OCIO's config (test.ocio, as
+// nuke-default) has an sRGB colorspace without a Color Interop ID: 3.1 looks the name, and the ID srgb_rec709_scene
+// too, up in that config and writes no ID (v3.1.17.0 color_ocio.cpp:1530-1533, 2333-2347; still in v3.1.20.0), where
+// 3.2 falls back to its own table (OpenImageIO commit e1f6300e, part of OpenImageIO#5396; v3.2.3.0
+// color_ocio.cpp:2818-2834).
+// The .png case of the same names checks WriteOIIO's sRGB Curve where the EXR case is skipped.
 // A file pick in nuke-default saves the roles of the usual names (8-bit WritePNG: color_picking, 10-bit WriteOIIO DPX:
 // compositing_log), and the files have the sRGB chunk and KodakLog.
 // WriteFFmpeg tags its video with the primaries and transfer function of the role's colorspace (natron_names.ocio:
@@ -12186,6 +12192,7 @@ int testWritersResolveRoles(const std::string& outFile)
         { &nuke, "fr.inria.openfx.WriteOIIO", ".png", "8i", "color_picking", "sRGB", false, "sRGB", "srgb_rec709_scene" },
         { &nuke, "fr.inria.openfx.WritePNG", ".png", nullptr, "color_picking", "sRGB", true, "sRGB", nullptr },
         { &natron, "fr.inria.openfx.WritePNG", ".png", nullptr, "color_picking", "sRGB Curve", true, "sRGB", nullptr },
+        { &natron, "fr.inria.openfx.WriteOIIO", ".png", "8i", "color_picking", "sRGB Curve", false, "sRGB", "srgb_rec709_scene" },
         { &natron, "fr.inria.openfx.WriteOIIO", ".exr", nullptr, "color_picking", "sRGB Curve", false, "sRGB", "srgb_rec709_scene" },
         { &natron, "fr.inria.openfx.WritePNG", ".png", nullptr, "Gamma2.2", "Gamma 2.2 Encoded Rec.709", true, "gAMA 45455", nullptr },
         { &natron, "fr.inria.openfx.WriteOIIO", ".png", "8i", "Gamma2.2", "Gamma 2.2 Encoded Rec.709", true, "gAMA 45455", nullptr },
@@ -12266,12 +12273,48 @@ int testWritersResolveRoles(const std::string& outFile)
             ++failures;
         }
     }
+    // the oiio:ColorSpace that OpenImageIO reads back from an OpenEXR file that it writes with oiio:ColorSpace sRGB,
+    // without the plug-ins, and OpenImageIO's error if it can't write or read it
+    struct ProbeResult {
+        std::string colorSpace;
+        std::string error;
+    };
+    const ProbeResult exrSRGB = [&]() {
+        const std::string file = outFile + ".roles-oiio.exr";
+        const ScopedRemove removeFile { file };
+        OIIO::ImageSpec spec(2, 2, 3, OIIO::TypeDesc::HALF);
+        spec.attribute("oiio:ColorSpace", "sRGB");
+        const float pixels[12] = {};
+        auto out = OIIO::ImageOutput::create(file);
+        if (!out) {
+            return ProbeResult { std::string(), "create: " + OIIO::geterror() };
+        }
+        if (!out->open(file, spec) || !out->write_image(OIIO::TypeDesc::FLOAT, pixels) || !out->close()) {
+            return ProbeResult { std::string(), "write: " + out->geterror() };
+        }
+        auto in = OIIO::ImageInput::open(file);
+        if (!in) {
+            return ProbeResult { std::string(), "read: " + OIIO::geterror() };
+        }
+        ProbeResult result { in->spec().get_string_attribute("oiio:ColorSpace"), std::string() };
+        in->close();
+        return result;
+    }();
+    if (!exrSRGB.error.empty()) {
+        std::printf("  FAIL: OpenImageIO alone does not write and read an OpenEXR file: %s\n", exrSRGB.error.c_str());
+        ++failures;
+    }
     int i = 0;
     for (const auto& c : cases) {
         const std::string configName = c.config->substr(c.config->find_last_of("/\\") + 1);
-        if (!std::strcmp(c.ext, ".exr") && (OIIO::openimageio_version() < 30109)) {
-            std::printf("  SKIP: %s, %s, %s: OpenImageIO %d stores no colorspace in an OpenEXR file (3.1.9 does)\n",
-                        configName.c_str(), c.plugin, c.ext, OIIO::openimageio_version());
+        if (!std::strcmp(c.ext, ".exr") && !exrSRGB.error.empty()) {
+            i += 2; // (the FAIL above)
+            continue;
+        }
+        if (!std::strcmp(c.ext, ".exr") && (exrSRGB.colorSpace != "srgb_rec709_scene") && (exrSRGB.colorSpace != "sRGB")) {
+            std::printf("  SKIP: %s, %s, %s: this OpenImageIO (%d) and $OCIO store no sRGB colorspace in an OpenEXR file"
+                        " (an OpenEXR file that it writes with oiio:ColorSpace sRGB reads back as \"%s\")\n",
+                        configName.c_str(), c.plugin, c.ext, OIIO::openimageio_version(), exrSRGB.colorSpace.c_str());
             i += 2;
             continue;
         }
