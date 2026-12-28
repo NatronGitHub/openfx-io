@@ -370,6 +370,16 @@ const char* const kNonVideoExtensions[] = {
     "xvag", // xvag (Sony PS3 XVAG)
 };
 
+// The image file extensions that ReadFFmpeg and WriteFFmpeg do not list: the OIIO and PFM plug-ins handle them
+const char* const kOIIOAndPFMExtensions[] = {
+    "bmp", "cin", "dds", "dpx", "f3d", "fits", "hdr", "ico",
+    "iff", "jpg", "jpe", "jpeg", "jif", "jfif", "jfi", "jp2", "j2k", "jxl", "exr", "png",
+    "pbm", "pgm", "ppm",
+    "pfm",
+    "psd", "pdd", "psb", "ptex", "rla", "sgi", "rgb", "rgba", "bw", "int", "inta", "pic", "tga", "tpic", "tif", "tiff",
+    "tx", "env", "sm", "vsm", "zfile",
+};
+
 // The usual extensions of the files of the video demuxers that declare no extension (AVInputFormat::extensions is
 // NULL: the demuxer probes the contents of the file), with the demuxer and its file in FFmpeg n9.0.2 libavformat.
 // Most are the name of their demuxer; the others are those of the muxer of the same format, which WriteFFmpeg writes,

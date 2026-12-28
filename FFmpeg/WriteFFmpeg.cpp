@@ -47,6 +47,7 @@
 #include <cstdio>
 #include <cstring> // strncpy
 #include <filesystem> // std::filesystem::weakly_canonical
+#include <initializer_list>
 #include <iterator> // std::size
 #include <map>
 #include <mutex>
@@ -82,6 +83,7 @@
 extern "C" {
 #include <errno.h>
 #include <libavcodec/avcodec.h>
+#include <libavcodec/version.h> // LIBAVCODEC_IDENT
 #include <libavformat/avformat.h>
 #include <libavformat/avio.h>
 #include <libavutil/avstring.h> // av_match_name
@@ -3239,7 +3241,7 @@ WriteFFmpegPlugin::setColorTags(AVCodecContext* avCodecContext,
     const bool isHD = isRec709Format(avCodecContext->codec_id, avCodecContext->height); // false for JPEG
 
     if (isYUV && (avCodecContext->color_trc == AVCOL_TRC_UNSPECIFIED)) {
-        // getColorInfo() sets the transfer function of every colorspace it knows
+        // getColorInfo() sets the transfer function of every colorspace it knows, except gamma 1.8
         if (avCodecContext->color_primaries == AVCOL_PRI_UNSPECIFIED) {
             const AVRational displayRatio = { avCodecContext->width, avCodecContext->height };
             if (isHD) {
@@ -3346,7 +3348,7 @@ WriteFFmpegPlugin::getColorInfo(AVColorPrimaries* color_primaries,
     string saved;
     assert(_ocio.get());
     _ocio->getOutputColorspace(saved);
-    // the primaries and transfer function of the colorspace named selection
+    // the primaries and transfer function of the colorspace named selection; false if no test below matches its name
     auto colorInfoOfName = [&](const string& selection) {
         // The linear colorspaces first: their names often contain the name of their primaries ("Linear sRGB / REC.709
         // D65" in natron, "Linear Rec.709 (sRGB)" and lin_rec709_srgb in the OCIO 2 configs), which the other tests below
@@ -3373,16 +3375,34 @@ WriteFFmpegPlugin::getColorInfo(AVColorPrimaries* color_primaries,
                 // reference of nuke-default and blender: Rec.709 primaries, like their sRGB/rec709
                 *color_primaries = AVCOL_PRI_BT709;
             }
+        } else if ((selection == "Gamma1.8") || (selection.compare(0, 4, "g18_") == 0)) {
+            // Gamma1.8 in nuke-default, g18_rec709_tx in the OCIO 2 configs: ITU-T H.273 has no code for a gamma of
+            // 1.8, so getColorInfo() leaves the tags unspecified, and setColorTags() gives a Y'CbCr stream the usual
+            // video defaults (tested before Rec709: the alias names the primaries too)
+        } else if (selection.compare(0, 4, "g22_") == 0) {
+            // g22_rec709, g22_encoded_rec709, ... (aliases of "Gamma 2.2 Encoded Rec.709" in natron), g22_ap1_tx in the
+            // OCIO 2 configs (tested before Rec709, which the name of the primaries would match)
+            *color_primaries = (selection.find("rec709") != string::npos) ? AVCOL_PRI_BT709 : AVCOL_PRI_UNSPECIFIED;
+            *color_trc = AVCOL_TRC_GAMMA22; ///< also ITU-R BT470M / ITU-R BT1700 625 PAL & SECAM
         } else if ((selection.find("sRGB") != string::npos) || // sRGB in nuke-default and blender
             (selection.find("srgb") != string::npos) || (selection == "sRGB Curve") || // natron
             (selection == "sRGB D65") || // blender-cycles
             (selection == "sRGB (D60 sim.)") || // out_srgbd60sim or "sRGB (D60 sim.)" in aces 1.0.0
             (selection == "out_srgbd60sim") || (selection == "rrt_srgb") || // rrt_srgb in aces
             (selection == "srgb8")) { // srgb8 in spi-vfx
-            *color_primaries = isP3D65 ? AVCOL_PRI_SMPTE432 : AVCOL_PRI_BT709; // "sRGB Encoded P3-D65" (Display P3) in natron
+            // "sRGB Encoded P3-D65" (Display P3) in natron; "sRGB Encoded AP1" (srgb_encoded_ap1, ...) in OCIO's studio
+            // configs: ITU-T H.273 has no code for the ACES AP1 primaries, so they stay unspecified (this tests the
+            // colorspace's name, not a codec or container name)
+            const bool isAP1 = (selection.find("AP1") != string::npos) || (selection.find("ap1") != string::npos);
+            *color_primaries = isP3D65 ? AVCOL_PRI_SMPTE432 : isAP1 ? AVCOL_PRI_UNSPECIFIED : AVCOL_PRI_BT709;
             *color_trc = AVCOL_TRC_IEC61966_2_1; ///< IEC 61966-2-1 (sRGB or sYCC)
         } else if ((selection.find("Rec709") != string::npos) || // Rec709 in nuke-default
                    (selection.find("rec709") != string::npos) || (selection == "Rec 709 Curve") || // natron
+                   // BT.1886, the EOTF of BT.709 displays, has no code in ITU-T H.273, and BT.709 is the usual tag
+                   // for it (as for natron's "Gamma 2.4 Encoded Rec.709", by its alias g24_encoded_rec709)
+                   (selection == "Rec 1886 Curve") || // natron
+                   (selection == "BT1886") || (selection == "Gamma2.4") || // nuke-default
+                   (selection == "Rec.1886 - Curve") || // OCIO's built-in studio configs
                    (selection == "nuke_rec709") || // nuke_rec709 in blender
                    (selection == "Rec.709 - Full") || // aces 1.0.0
                    (selection == "out_rec709full") || // aces 1.0.0
@@ -3405,30 +3425,54 @@ WriteFFmpegPlugin::getColorInfo(AVColorPrimaries* color_primaries,
         } else if ((selection.find("Rec2020") != string::npos) || (selection == "Rec 2020 12 Bit Curve")) { // natron
             *color_primaries = AVCOL_PRI_BT2020;
             *color_trc = AVCOL_TRC_BT2020_12;
+        } else {
+            return false;
         }
+
+        return true;
     };
-    // the tags of the name of the colorspace of the param's value (a role, as a menu edit saves it, an alias or a
-    // colorspace) in the config (GenericOCIO::colorspaceOwnName(): the names above are colorspace names, e.g.
-    // compositing_log is Cineon Log Curve in Natron's natron config), else those of the value itself (e.g. the
-    // alias g24_rec709, whose colorspace is "Gamma 2.4 Encoded Rec.709" in Natron's natron config), as WriteOIIO and
-    // WritePNG match either
-    const string ownName = _ocio->colorspaceOwnName(saved);
-    colorInfoOfName(ownName);
-    if ((*color_trc == AVCOL_TRC_UNSPECIFIED) && (ownName != saved)) {
-        colorInfoOfName(saved);
+    // the tags of the first of the names of the param's value (a role, as a menu edit saves it, an alias or a
+    // colorspace) that the tests above match (GenericOCIO::colorspaceNamesToMatch(): its colorspace's own name, e.g.
+    // compositing_log is Cineon Log Curve in Natron's natron config, then its aliases, e.g. g24_encoded_rec709 for
+    // "Gamma 2.4 Encoded Rec.709" and g22_encoded_rec709 for "Gamma 2.2 Encoded Rec.709" in Natron's natron config,
+    // then the value), the names that WriteOIIO and WritePNG match too
+    for (const string& name : _ocio->colorspaceNamesToMatch(saved)) {
+        if (colorInfoOfName(name)) {
+            break;
+        }
     }
 #endif // ifdef OFX_IO_USING_OCIO
 } // WriteFFmpegPlugin::getColorInfo
 
+// Is fmt one of the named muxers of libavformat/movenc.c? The muxers of movenc.c are those with a write_tmcd option
+// (#344: their AVClass has it, FFmpeg n9.1 movenc.c:130, rather than a list of their names). mov_init() sets the mode
+// of each from its name (n9.1 movenc.c:8343-8354), and the modes change what the muxer writes (the tmcd track, the
+// compressor name). FFmpeg has no flag or option that tells the modes apart, so the names that select a mode are
+// tested here, as movenc does (an exception to the format-agnostic rule).
+static bool
+isMovencMuxerNamed(const AVOutputFormat* fmt,
+                   std::initializer_list<const char*> names)
+{
+    if (!muxerHasOption(fmt, "write_tmcd")) {
+        return false;
+    }
+    for (const char* name : names) {
+        if (!std::strcmp(fmt->name, name)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // Does the output format write the start timecode as a timecode (tmcd) track?
-// The muxers that can are those with a write_tmcd option (#344: the muxers of libavformat/movenc.c, whose AVClass
-// has it, FFmpeg n9.0.2 movenc.c:129, rather than a list of their names).
+// The muxers that can are those of libavformat/movenc.c (isMovencMuxerNamed()).
 // In mov_init() (n8.0 movenc.c:7999-8000, n9.0.2 movenc.c:8341-8342), the write_tmcd muxer
 // option is -1 (auto) by default, which writes a tmcd track only in the mov and mp4 formats ("mov->write_tmcd == -1
 // && (mov->mode == MODE_MOV || mov->mode == MODE_MP4) || mov->write_tmcd == 1"), and the user may set
 // it in the Format Options: write_tmcd=0 writes no tmcd track, and write_tmcd=1 writes one in every
 // format of the mov family (e.g. 3gp). That default is resolved by the muxer's init, which needs an output file, so the
-// names of the two formats are tested here, as movenc does.
+// names of the two formats are tested here, as movenc does (isMovencMuxerNamed()).
 bool
 WriteFFmpegPlugin::writesTimecodeTrack(const AVOutputFormat* fmt) const
 {
@@ -3453,7 +3497,7 @@ WriteFFmpegPlugin::writesTimecodeTrack(const AVOutputFormat* fmt) const
         }
     }
 
-    return (writeTmcd == 1) || ((writeTmcd == -1) && (!std::strcmp(fmt->name, "mov") || !std::strcmp(fmt->name, "mp4")));
+    return (writeTmcd == 1) || ((writeTmcd == -1) && isMovencMuxerNamed(fmt, { "mov", "mp4" }));
 }
 
 // The validated and normalized Start Timecode, or an empty string if it is empty.
@@ -5167,16 +5211,11 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     avStream->time_base = av_add_q(time_base, zero);
     // The requested frame rate, even if the codec's time base is reduced (MPEG-4 part 2, see clipFrameRate()):
     // the mov muxer initializes the timecode from it (libavformat/movenc.c: mov_check_timecode_track() calls
-    // av_timecode_init_from_string() with src_st->avg_frame_rate), and since FFmpeg 9.1 (commit 30359442a7,
-    // "avformat/movenc: always derive timecode timescale from timecode rate") the tmcd track's timescale
-    // is fps * 1000 for drop-frame, rate.num if rate.den is 1001, else fps (mov_create_timecode_track()),
-    // and its frame duration is that timescale divided by avg_frame_rate, rounded (mov_write_tmcd_tag()).
-    // With the reduced 40999/342, a 119.88 fps non-drop-frame timecode would be written at 120/1 fps. The other
-    // non-integer rates that are not x/1001 (e.g. 12.5, 25/2) are written at the rounded rate (13) whatever the
-    // codec, and FFmpeg 8.0.4, 8.1.4 and 9.0.3 do the same above a video track timescale of 100000 (e.g. 120 for
-    // 119.88): beginEncode() warns about it where the FFmpeg in use does that (probeTimecodeTrack(), #255).
-    // The earlier releases copy the video track's timescale, which gives the video frame rate (40999/342) in both
-    // cases.
+    // av_timecode_init_from_string() with src_st->avg_frame_rate), and the tmcd track's frame duration is its
+    // timescale divided by avg_frame_rate, rounded (mov_write_tmcd_tag()). With the reduced 40999/342, whose
+    // denominator is neither 1 nor 1001, the releases that derive the timescale from the rate would write a 119.88 fps
+    // timecode at 120 fps. How that timescale depends on the FFmpeg release, and the warning of beginEncode() where
+    // the FFmpeg in use writes the track at a rounded rate: see the #255 block before probeTimecodeTrack().
     // set before avformat_write_header(), as the ffmpeg CLI does (n8.0 fftools/ffmpeg_mux.c:623)
     avStream->avg_frame_rate = frame_rate;
 
@@ -6961,14 +7000,26 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     }
     const bool hasFormatOptions = av_dict_count(formatOptions.get()) > 0;
 
-    // The QuickTime compressor names of ProRes, DNxHD/DNxHR, and others: the mov muxer writes the 'encoder' metadata of
-    // the video stream as the compressor name of its sample description, or else nothing (or an XDCAM name for MPEG-2)
-    // (find_compressor(), n9.0.2 libavformat/movenc.c:2737-2749, called at :2846), when it writes the 'moov' atom: at
-    // the end, or in avformat_write_header() for a fragmented movie (movflags empty_moov, implied by frag_keyframe,
-    // movenc.c:8155-8186, 8895-8897), so it is set before. The mov demuxer reads it back as the 'encoder' metadata of
-    // the stream (mov.c:2853-2858). The ffmpeg CLI also sets it on the stream, to the encoder name, when it creates the
-    // stream (set_encoder_id(), fftools/ffmpeg_mux_init.c:1112-1129, called at :1403); the matroska muxer then writes
-    // it as the ENCODER tag of the track, as for the CLI. FFmpeg has none of these names. The ProRes and H.264 names are
+    // The 'encoder' metadata of the video stream (all citations are FFmpeg n9.1). Every muxer gets what the ffmpeg CLI
+    // sets when it creates the stream: "Lavc<version> <encoder>", or "Lavc <encoder>" when the encoder or the muxer is
+    // bitexact (flags or fflags +bitexact) (set_encoder_id(), fftools/ffmpeg_mux_init.c:1209-1229, called at :1513,
+    // with the bitexact tests at :1506-1510, :3699-3705 and check_opt_bitexact(), :54-68). For instance, the matroska
+    // muxer writes it as the ENCODER tag of the track (every stream tag but a few, mkv_check_tag_name(),
+    // libavformat/matroskaenc.c:2292-2303, called at :2318).
+    // The one exception: the mov, mp4 and avif muxers write it as the compressor name of the sample description
+    // (find_compressor(), libavformat/movenc.c:2827-2838, called at :2938, the first 31 bytes; the other modes of
+    // movenc.c, such as 3gp, ignore it), and those get the QuickTime compressor name of ProRes, DNxHD/DNxHR, and the
+    // other codecs below, where it has one. Without the 'encoder' metadata, find_compressor() writes an XDCAM name for
+    // MPEG-2 at 1280x720, 1440x1080 and 1920x1080 (movenc.c:2830-2832, 2839-2854), which is the QuickTime name of
+    // those formats, so MPEG-2 at these sizes gets none; any other codec gets the CLI's string as its compressor name,
+    // as with the CLI. The muxer writes the 'moov' atom at the end, in avformat_write_header() for a movie with
+    // movflags empty_moov (movenc.c:9115-9121), or at the first fragment flush for a fragmented movie without it
+    // (mov_flush_fragment(), movenc.c:6895-6937), so the metadata is set before. The mov demuxer reads the compressor
+    // name back as the 'encoder' metadata of the stream (mov_parse_stsd_video(), libavformat/mov.c:2973-2981).
+    // FFmpeg has no flag or option that tells which muxer writes a sample description with this name, so the muxers
+    // are told by their names (isMovencMuxerNamed(), as find_compressor() tests the modes), and the XDCAM sizes are
+    // those of find_compressor(): exceptions to the format-agnostic rule.
+    // FFmpeg has none of the QuickTime names. The ProRes and H.264 names are
     // those that Apple's encoder writes (the AVFoundation AVAssetWriter of macOS 27, with each AVVideoCodecType).
     // The DNxHR 444 and HQX names are those of the sample files below, and the others follow them. The other names
     // are those of the QuickTime 7 codecs; they were not checked against a file of Apple's encoder.
@@ -7063,8 +7114,23 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     if (AV_CODEC_ID_QTRLE == videoCodec->id) {
         encoder = "Animation";
     }
-    if (encoder != nullptr) {
-        av_dict_set(&_streamVideo.stream->metadata, "encoder", encoder, 0);
+    // what the ffmpeg CLI sets: the Format Options reach the muxer only in avformat_init_output(), so their fflags are
+    // evaluated here, from 0, as check_opt_bitexact() does
+    bool bitexact = (_streamVideo.codecContext->flags & AV_CODEC_FLAG_BITEXACT) != 0;
+    const AVDictionaryEntry* fflags = av_dict_get(header_params.get(), "fflags", nullptr, 0);
+    const AVOption* fflagsOption = fflags ? av_opt_find(_formatContext, "fflags", nullptr, 0, 0) : nullptr;
+    int fflagsValue = 0;
+    if (fflagsOption && (av_opt_eval_flags(_formatContext, fflagsOption, fflags->value, &fflagsValue) >= 0) && (fflagsValue & AVFMT_FLAG_BITEXACT)) {
+        bitexact = true;
+    }
+    const string encoderId = string(bitexact ? "Lavc" : LIBAVCODEC_IDENT) + " " + videoCodec->name;
+    const bool quickTimeNames = isMovencMuxerNamed(avOutputFormat, { "mov", "mp4", "avif" });
+    const int codedWidth = _streamVideo.codecContext->width;
+    const int codedHeight = _streamVideo.codecContext->height;
+    const bool xdcamName = quickTimeNames && (AV_CODEC_ID_MPEG2VIDEO == videoCodec->id)
+        && (((codedWidth == 1280) && (codedHeight == 720)) || ((codedWidth == 1440) && (codedHeight == 1080)) || ((codedWidth == 1920) && (codedHeight == 1080)));
+    if (!xdcamName) {
+        av_dict_set(&_streamVideo.stream->metadata, "encoder", (quickTimeNames && encoder) ? encoder : encoderId.c_str(), 0);
     }
 
     // #255: the tmcd track that this muxer writes (see probeTimecodeTrack()), before the muxer is initialized, which

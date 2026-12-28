@@ -126,16 +126,6 @@ requireSupportedFFmpegRuntime(const char* pluginName)
     }
 }
 
-// The image file extensions that ReadFFmpeg and WriteFFmpeg do not list: the OIIO and PFM plug-ins handle them
-inline constexpr const char* kOIIOAndPFMExtensions[] = {
-    "bmp", "cin", "dds", "dpx", "f3d", "fits", "hdr", "ico",
-    "iff", "jpg", "jpe", "jpeg", "jif", "jfif", "jfi", "jp2", "j2k", "jxl", "exr", "png",
-    "pbm", "pgm", "ppm",
-    "pfm",
-    "psd", "pdd", "psb", "ptex", "rla", "sgi", "rgb", "rgba", "bw", "int", "inta", "pic", "tga", "tpic", "tif", "tiff",
-    "tx", "env", "sm", "vsm", "zfile",
-};
-
 // Used in ffmpeg metadata dicts to stash values written to and from nclc atom.
 #define kNCLCPrimariesKey "fn_primaries"
 #define kNCLCTransferKey "fn_transfer_function"

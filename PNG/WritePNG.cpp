@@ -237,19 +237,20 @@ enum PNGGammaEnum {
     ePNGGammaLinear,
 };
 
-// saved: the Output Colorspace param's value (a role, as a menu edit saves it, an alias or a colorspace); ownName:
-// the name of its colorspace in the config (GenericOCIO::colorspaceOwnName(), e.g. sRGB for color_picking in
-// nuke-default), which the names below are
+// names: the names of the Output Colorspace param's value (GenericOCIO::colorspaceNamesToMatch(): its colorspace's
+// own name, e.g. sRGB for color_picking in nuke-default, then its aliases, e.g. Gamma2.2 for "Gamma 2.2 Encoded
+// Rec.709" in natron, then the value), any of which may be one of the names below
 PNGGammaEnum
-pngGammaFromColorspace(const string& saved,
-                       const string& ownName)
+pngGammaFromColorspace(const std::vector<string>& names)
 {
-    auto is = [&](const char* name) { return (saved == name) || (ownName == name); };
-    if (is("sRGB") || is("sRGB D65") || is("sRGB (D60 sim.)") || is("out_srgbd60sim") || is("rrt_srgb") || is("srgb8")) {
+    auto is = [&](const char* name) { return std::find(names.begin(), names.end(), name) != names.end(); };
+    if (is("sRGB") || is("sRGB Curve") || is("sRGB D65") || is("sRGB (D60 sim.)") || is("out_srgbd60sim") || is("rrt_srgb") || is("srgb8")) {
+        // sRGB Curve (the color_picking role) in natron, as in WriteFFmpeg
         return ePNGGammasRGB;
-    } else if (is("Gamma1.8")) {
+    } else if (is("Gamma1.8") || is("g18_rec709")) {
+        // g18_rec709 and g22_rec709: aliases in OCIO's built-in studio configs, which have no Gamma1.8 or Gamma2.2
         return ePNGGamma18;
-    } else if (is("Gamma2.2") || is("vd8") || is("vd10") || is("vd16") || is("VD16")) {
+    } else if (is("Gamma2.2") || is("g22_rec709") || is("vd8") || is("vd10") || is("vd16") || is("VD16")) {
         return ePNGGamma22;
     } else if (
 #ifdef OFX_IO_USING_OCIO
@@ -309,14 +310,12 @@ writePNGHeader(png_structp sp,
         png_set_sRGB_gAMA_and_cHRM(sp, ip, PNG_sRGB_INTENT_ABSOLUTE);
         break;
     case ePNGGamma18:
-#ifdef PNG_GAMMA_MAC_18 // appeared in libpng 1.5.4
-        png_set_gAMA_fixed(sp, ip, PNG_GAMMA_MAC_18);
-#else
-        png_set_gAMA(sp, ip, 1.0f / 1.8);
-#endif
+        // (not PNG_GAMMA_MAC_18, -2 in libpng's png.h: a flag of png_set_gamma() and png_set_alpha_mode(), which set
+        // the gamma of the reading transforms, not a gAMA value; png_set_gAMA_fixed() wrote it as 0xFFFFFFFE)
+        png_set_gAMA(sp, ip, 1.0 / 1.8);
         break;
     case ePNGGamma22:
-        png_set_gAMA(sp, ip, 1.0f / 2.2);
+        png_set_gAMA(sp, ip, 1.0 / 2.2);
         break;
     case ePNGGammaLinear:
 #ifdef PNG_GAMMA_LINEAR // appeared in libpng 1.5.4
@@ -761,16 +760,15 @@ WritePNGPlugin::encode(const string& filename,
 
     // (checkChoiceParams() checked the value, read the same way)
     const PNGBitDepthEnum pngDepth = ofxsChoiceToEnum(_bitdepth->getValueAtTime(time), ePNGBitDepthUShort).value_or(ePNGBitDepthUByte);
-    string ocioColorspace;
+    std::vector<string> colorspaceNames; // GenericOCIO::colorspaceNamesToMatch(); none without OpenColorIO
 #ifdef OFX_IO_USING_OCIO
+    string ocioColorspace;
     _ocio->getOutputColorspace(ocioColorspace);
-    const string ocioColorspaceOwnName = _ocio->colorspaceOwnName(ocioColorspace);
-#else
-    const string ocioColorspaceOwnName = ocioColorspace;
+    colorspaceNames = _ocio->colorspaceNamesToMatch(ocioColorspace);
 #endif
     // #82: the ICC profile of an RGB or RGBA image (an RGB profile: libpng refuses it in a grey image)
     const ICCProfilePtr icc = (dstNComps >= 3) ? _icc.getProfile(time) : ICCProfilePtr();
-    if (!writePNGHeader(f.png, f.info, f.file, compressionLevel, compressionStrategy, color_type, bounds.x1, bounds.y1, bounds.x2 - bounds.x1, bounds.y2 - bounds.y1, pixelAspectRatio, pngGammaFromColorspace(ocioColorspace, ocioColorspaceOwnName), icc.get(), pngDepth)) {
+    if (!writePNGHeader(f.png, f.info, f.file, compressionLevel, compressionStrategy, color_type, bounds.x1, bounds.y1, bounds.x2 - bounds.x1, bounds.y2 - bounds.y1, pixelAspectRatio, pngGammaFromColorspace(colorspaceNames), icc.get(), pngDepth)) {
         persistentErrorAndThrow(*this, "WritePNG: cannot write " + filename + ": " + f.error.text());
     }
 

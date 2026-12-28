@@ -43,7 +43,9 @@
  *  - the Image Info of a tEXt and a zTXt chunk labels each with its own compression (#297);
  *  - the colorspaces from the usual names in the names of Natron 2.6's natron config ($IO_TEST_NATRON_NAMES_OCIO,
  *    tests/ocio_default/natron_names.ocio, the node's OCIO config file): ReadPNG reads a Rec709 file (16 bits, a cHRM
- *    chunk that is not sRGB's, no gAMA) as "Rec 709 Curve", and WritePNG gives an 8-bit file "sRGB D65";
+ *    chunk that is not sRGB's, no gAMA) as "Rec 709 Curve" and a gamma 2.2 file (a gAMA chunk, Adobe RGB's cHRM) as
+ *    "Gamma 2.2 Encoded Rec.709" (its own name, not its alias Gamma2.2), a gamma 1.8 file as "Gamma 1.8 Encoded
+ *    Rec.709" (by its alias g18_rec709), and WritePNG gives an 8-bit file "sRGB D65";
  *  - an interlaced 16-bit RGBA image of 1000000x1000000 pixels (libpng's limit), read whole: ReadPNG's buffer
  *    (8 TB) can't be allocated (the allocator of AddressSanitizer, with allocator_may_return_null, returns NULL for
  *    more than 1 TB, whatever the memory; MS Windows doesn't overcommit), and the render must fail with
@@ -647,11 +649,15 @@ testWrite(OfxPlugin* p,
     }
 }
 
-// A 16-bit RGB PNG file (kW x kH, grey) with a cHRM chunk and no gAMA, sRGB or iCCP chunk, which ReadPNG reads as
-// Rec709: it takes any cHRM that is not sRGB's (Rec. 709's primaries are sRGB's) without gAMA as Rec709, in a file of
-// more than 8 bits, so the primaries here are Rec. 2020's, only to differ from sRGB's; false if it can't be written
+// A 16-bit RGB PNG file (kW x kH, grey) with a cHRM chunk and no sRGB or iCCP chunk; false if it can't be written.
+// gamma 0: no gAMA, which ReadPNG reads as Rec709: it takes any cHRM that is not sRGB's (Rec. 709's primaries are
+// sRGB's) without gAMA as Rec709, in a file of more than 8 bits, so the primaries here are Rec. 2020's, only to differ
+// from sRGB's; else a gAMA chunk of 1/gamma and Adobe RGB's primaries, as an Adobe RGB export has, which ReadPNG reads
+// as that gamma: for 2.2, the cHRM only keeps it from reading the file as sRGB (as it does with sRGB's primaries or
+// without a cHRM), and ReadPNG picks the colorspace by the gamma alone, whatever the primaries
 bool
-writeRec709PNG(const std::string& path)
+writeTaggedPNG(const std::string& path,
+               double gamma)
 {
     std::FILE* file = std::fopen(path.c_str(), "wb");
     if (!file) {
@@ -672,7 +678,12 @@ writeRec709PNG(const std::string& path)
     }
     png_init_io(png, file);
     png_set_IHDR(png, info, kW, kH, 16, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-    png_set_cHRM(png, info, 0.3127, 0.3290, 0.708, 0.292, 0.170, 0.797, 0.131, 0.046);
+    if (gamma == 0.) {
+        png_set_cHRM(png, info, 0.3127, 0.3290, 0.708, 0.292, 0.170, 0.797, 0.131, 0.046); // Rec. 2020
+    } else {
+        png_set_cHRM(png, info, 0.3127, 0.3290, 0.64, 0.33, 0.21, 0.71, 0.15, 0.06); // Adobe RGB (1998)
+        png_set_gAMA(png, info, 1. / gamma);
+    }
     png_write_info(png, info);
     png_write_image(png, rows.data());
     png_write_end(png, nullptr);
@@ -683,7 +694,10 @@ writeRec709PNG(const std::string& path)
 
 // The colorspaces that ReadPNG and WritePNG pick from the usual names (GenericOCIO::colorspaceNameInConfig()) in
 // natronNames (tests/ocio_default/natron_names.ocio, the names of Natron 2.6's natron config), the node's OCIO config
-// file: a Rec709 file is read as "Rec 709 Curve" (before, the default sRGB), and an 8-bit output file gets "sRGB D65"
+// file: a Rec709 file is read as "Rec 709 Curve" (before, the default sRGB), a gamma 2.2 file as "Gamma 2.2 Encoded
+// Rec.709" (the colorspace's own name, which its menu lists; before, its alias Gamma2.2), a gamma 1.8 file as "Gamma
+// 1.8 Encoded Rec.709" (found by its alias g18_rec709, the name of OCIO's studio configs; the config has no Gamma1.8,
+// so before, it got none), and an 8-bit output file gets "sRGB D65"
 void
 testUsualColorspaces(OfxPlugin* read,
                      OfxPlugin* write,
@@ -692,8 +706,10 @@ testUsualColorspaces(OfxPlugin* read,
 {
     std::printf("== ReadPNG and WritePNG, the usual colorspaces in %s\n", natronNames.c_str());
     const std::string rec709 = dir + "/rec709.png";
-    if (!writeRec709PNG(rec709)) {
-        check(false, "write %s", rec709.c_str());
+    const std::string gamma22 = dir + "/gamma22.png";
+    const std::string gamma18 = dir + "/gamma18.png";
+    if (!writeTaggedPNG(rec709, 0.) || !writeTaggedPNG(gamma22, 2.2) || !writeTaggedPNG(gamma18, 1.8)) {
+        check(false, "write %s, %s and %s", rec709.c_str(), gamma22.c_str(), gamma18.c_str());
 
         return;
     }
@@ -704,6 +720,24 @@ testUsualColorspaces(OfxPlugin* read,
         const auto it = r.ctx.params.find("ocioInputSpace");
         const std::string inputSpace = (it != r.ctx.params.end()) ? paramString(&it->second) : "(no param)";
         check(created && (inputSpace == "Rec 709 Curve"), "ReadPNG: a Rec709 file (16 bits, cHRM of Rec. 2020, no gAMA) is read as Rec 709 Curve (got %s)",
+              inputSpace.c_str());
+    }
+    {
+        clearMessages();
+        Reader r;
+        const bool created = r.create(read, gamma22, natronNames);
+        const auto it = r.ctx.params.find("ocioInputSpace");
+        const std::string inputSpace = (it != r.ctx.params.end()) ? paramString(&it->second) : "(no param)";
+        check(created && (inputSpace == "Gamma 2.2 Encoded Rec.709"), "ReadPNG: a gamma 2.2 file (16 bits, gAMA, cHRM of Adobe RGB) is read as Gamma 2.2 Encoded Rec.709 (got %s)",
+              inputSpace.c_str());
+    }
+    {
+        clearMessages();
+        Reader r;
+        const bool created = r.create(read, gamma18, natronNames);
+        const auto it = r.ctx.params.find("ocioInputSpace");
+        const std::string inputSpace = (it != r.ctx.params.end()) ? paramString(&it->second) : "(no param)";
+        check(created && (inputSpace == "Gamma 1.8 Encoded Rec.709"), "ReadPNG: a gamma 1.8 file (16 bits, gAMA, cHRM of Adobe RGB) is read as Gamma 1.8 Encoded Rec.709 (got %s)",
               inputSpace.c_str());
     }
     {

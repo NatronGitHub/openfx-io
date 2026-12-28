@@ -3,10 +3,15 @@ ocio_profile_version: 2
 # the names of Natron 2.6's natron config (natron/config.ocio of OpenColorIO-Configs Natron-v2.6_r2) for the usual
 # names that GenericOCIO::colorspaceNameInConfig() looks up, without "sRGB", "Rec709", "KodakLog" or "AdobeRGB" (r2's
 # aliases sRGB and sRGBf of sRGB D65, Cineon of Cineon Log Curve, and nuke_rec709 and rec709 of Rec 709 Curve are left
-# out here, so that the lookup picks those colorspaces by their names; Linear and Display P3 are the only aliases kept),
-# and without Color Interop IDs or interchange roles; its roles compositing_log, color_timing and color_picking, which
-# the writers resolve to their colorspaces; and sRGB Encoded P3-D65, whose alias Display P3 WriteFFmpeg tags with the
-# Display P3 primaries; the transforms are scales, so that each colorspace differs from the others
+# out here, so that the lookup picks those colorspaces by their names; the only aliases kept are Linear, Display P3,
+# and some of those of the gamma-encoded colorspaces below), and without Color Interop IDs or interchange roles; its
+# roles compositing_log, color_timing and color_picking, which the writers resolve to their colorspaces; sRGB Encoded
+# P3-D65, whose alias Display P3 WriteFFmpeg tags with the Display P3 primaries; Gamma 2.2 Encoded Rec.709 and Gamma
+# 2.4 Encoded Rec.709, with some of r2's aliases in r2's order, and Rec 1886 Curve, which the writers tag by their
+# aliases or by name (GenericOCIO::colorspaceNamesToMatch()); and Gamma 1.8 Encoded Rec.709, which r2 lacks, with two
+# aliases of OCIO's built-in studio configs, for WriteFFmpeg's g18_ test; and sRGB Encoded AP1, which r2 lacks, with
+# two aliases of OCIO's studio configs, which WriteFFmpeg tags sRGB without primaries; the transforms are scales, so
+# that each colorspace differs from the others
 
 search_path: ""
 strictparsing: true
@@ -73,3 +78,37 @@ colorspaces:
     bitdepth: 32f
     isdata: false
     to_scene_reference: !<MatrixTransform> {matrix: [0.6, 0, 0, 0, 0, 0.6, 0, 0, 0, 0, 0.6, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: Gamma 2.2 Encoded Rec.709
+    aliases: [g22_encoded_rec709, g22_rec709, Gamma2.2]
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.4, 0, 0, 0, 0, 0.4, 0, 0, 0, 0, 0.4, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: Gamma 2.4 Encoded Rec.709
+    aliases: [g24_encoded_rec709, g24_rec709, Gamma2.4, BT1886]
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.35, 0, 0, 0, 0, 0.35, 0, 0, 0, 0, 0.35, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: Rec 1886 Curve
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.3, 0, 0, 0, 0, 0.3, 0, 0, 0, 0, 0.3, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: Gamma 1.8 Encoded Rec.709
+    aliases: [g18_encoded_rec709, g18_rec709]
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.45, 0, 0, 0, 0, 0.45, 0, 0, 0, 0, 0.45, 0, 0, 0, 0, 1]}
+
+  - !<ColorSpace>
+    name: sRGB Encoded AP1
+    aliases: [srgb_encoded_ap1, srgb_ap1]
+    bitdepth: 32f
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.55, 0, 0, 0, 0, 0.55, 0, 0, 0, 0, 0.55, 0, 0, 0, 0, 1]}

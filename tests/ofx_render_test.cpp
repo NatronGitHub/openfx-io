@@ -437,7 +437,9 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/version.h> // LIBAVCODEC_IDENT
 #include <libavformat/avformat.h>
+#include <libavutil/avstring.h> // av_strcasecmp
 #include <libavutil/dict.h>
 #include <libavutil/frame.h>
 #include <libavutil/imgutils.h>
@@ -6912,6 +6914,20 @@ static bool hasChunk(const std::vector<std::string>& chunks, const char* type)
     return std::find(chunks.begin(), chunks.end(), type) != chunks.end();
 }
 
+// the value of the gAMA chunk of a PNG file (the file gamma times 100000, e.g. 45455 for a gamma of 2.2), 0 if none
+static unsigned pngGAMA(const std::vector<unsigned char>& d)
+{
+    if (pngChunks(d).empty()) return 0; // (not a PNG file)
+    for (size_t i = 8; i + 12 <= d.size();) {
+        const size_t n = ((size_t)d[i] << 24) | ((size_t)d[i + 1] << 16) | ((size_t)d[i + 2] << 8) | (size_t)d[i + 3];
+        if ((n == 4) && (std::memcmp(&d[i + 4], "gAMA", 4) == 0) && (i + 12 + n <= d.size())) {
+            return ((unsigned)d[i + 8] << 24) | ((unsigned)d[i + 9] << 16) | ((unsigned)d[i + 10] << 8) | (unsigned)d[i + 11];
+        }
+        i += 12 + n;
+    }
+    return 0;
+}
+
 // the ICCProfile attribute of the file, read back with OpenImageIO (empty if none)
 static std::vector<unsigned char> oiioICCProfile(const std::string& file)
 {
@@ -12116,19 +12132,34 @@ int testUsualColorspaces(const std::string& outFile)
 
 // The writers' file metadata for an Output Colorspace saved as a role's name, as a menu edit saves it (GenericOCIO's
 // canonicalizeColorSpace()): WriteOIIO's oiio:ColorSpace and WritePNG's sRGB chunk come from tables of colorspace
-// names, which now resolve the role to its colorspace (GenericOCIO::colorspaceOwnName()); the role gave no metadata.
-// In $IO_TEST_NATRON_NAMES_OCIO (natron_names.ocio, Natron 2.6's natron config, compositing_log: Cineon Log Curve) and
-// nuke_names.ocio next to it (nuke-default, color_picking: sRGB, compositing_log: Cineon), each file written with the
-// role has the metadata of the file written with its colorspace's own name, and that metadata is not empty: a 10-bit
-// DPX file (WriteOIIO, KodakLog) and an 8-bit PNG file (WriteOIIO's oiio:ColorSpace, and WritePNG's sRGB chunk). A
-// file pick in nuke-default saves the roles of the usual names (8-bit WritePNG: color_picking, 10-bit WriteOIIO DPX:
+// names, which now resolve the role to its colorspace (GenericOCIO::colorspaceNamesToMatch()); the role gave no
+// metadata. In $IO_TEST_NATRON_NAMES_OCIO (natron_names.ocio, Natron 2.6's natron config, compositing_log: Cineon Log
+// Curve) and nuke_names.ocio next to it (nuke-default, color_picking: sRGB, compositing_log: Cineon), each file
+// written with the role has the metadata of the file written with its colorspace's own name, and that metadata is the
+// expected one: a 10-bit DPX file (WriteOIIO, KodakLog) and an 8-bit PNG file (WriteOIIO's oiio:ColorSpace, and
+// WritePNG's sRGB chunk). The same holds for an alias, whose colorspace's own name is in none of the writers' tables
+// (natron_names.ocio: Gamma2.2 for "Gamma 2.2 Encoded Rec.709", GenericOCIO::colorspaceNamesToMatch() gives the
+// aliases): WriteOIIO's and WritePNG's gAMA chunk of 2.2, and WriteOIIO's of 1.8 for "Gamma 1.8 Encoded Rec.709" by
+// its alias g18_rec709 (OCIO's studio configs), where the own name gave no metadata; and for natron's
+// color_picking (sRGB Curve), which their tables lacked: WritePNG's sRGB chunk and WriteOIIO's sRGB in an EXR file;
+// and WritePNG's gAMA chunk of 1/1.8 (55556) for "Gamma 1.8 Encoded Rec.709" by its alias g18_rec709 (OCIO's studio
+// configs), where it wrote the invalid gAMA value 0xFFFFFFFE for any gamma 1.8 colorspace.
+// The EXR case needs OpenImageIO 3.1.9 or later, the first that stores the colorspace in an OpenEXR file, as its
+// colorInteropID attribute (v3.1.9.0 src/openexr.imageio/exroutput.cpp:1030-1037, read back by exrinput.cpp:708-711);
+// older ones drop oiio:ColorSpace when writing and read every OpenEXR file as "Linear" (v2.5.19.1
+// exroutput.cpp:975-986, exrinput.cpp:360-361), so it is skipped there.
+// A file pick in nuke-default saves the roles of the usual names (8-bit WritePNG: color_picking, 10-bit WriteOIIO DPX:
 // compositing_log), and the files have the sRGB chunk and KodakLog.
 // WriteFFmpeg tags its video with the primaries and transfer function of the role's colorspace (natron_names.ocio:
 // BT.709 primaries, and the transfer functions linear for scene_linear, log for compositing_log and sRGB for
 // color_picking), where scene_linear gave unspecified primaries, and compositing_log and color_picking the SD defaults
 // (SMPTE 170M primaries and the BT.709 transfer function); the alias Display P3 (sRGB Encoded P3-D65) gets the Display
-// P3 primaries (SMPTE 432) and the sRGB transfer function, where it had the SD defaults too. The file's colorspace
-// metadata is the saved name.
+// P3 primaries (SMPTE 432) and the sRGB transfer function, where it had the SD defaults too; "Gamma 2.2 Encoded
+// Rec.709" gets the BT.709 primaries and the gamma 2.2 transfer function by its aliases, "Gamma 2.4 Encoded Rec.709"
+// (by its alias g24_encoded_rec709) and "Rec 1886 Curve" the BT.709 primaries and transfer function, where each had
+// the SD defaults; "Gamma 1.8 Encoded Rec.709" keeps the SD defaults (ITU-T H.273 has no gamma 1.8), although its
+// alias g18_rec709 names the Rec. 709 primaries; "sRGB Encoded AP1" gets the sRGB transfer function and no primaries
+// (it had BT.709's). The file's colorspace metadata is the saved name.
 int testWritersResolveRoles(const std::string& outFile)
 {
     std::printf("==== WriteOIIO, WritePNG and WriteFFmpeg: the file metadata of an Output Colorspace saved as a role ====\n");
@@ -12144,18 +12175,28 @@ int testWritersResolveRoles(const std::string& outFile)
         const char* plugin;
         const char* ext;
         const char* bitDepth; // WriteOIIO's Bit Depth (WritePNG: its default, 8 bits)
-        const char* role;
+        const char* role; // a role, or an alias
         const char* own; // the role's colorspace
+        bool chunks; // the metadata are the PNG file's sRGB or gAMA chunk, else the oiio:ColorSpace read back
+        const char* expected; // the metadata
+        const char* expectedID; // else (or nullptr): the Color Interop ID that OpenImageIO 3 reads back for it
     } cases[] = {
-        { &natron, "fr.inria.openfx.WriteOIIO", ".dpx", "10i", "compositing_log", "Cineon Log Curve" },
-        { &nuke, "fr.inria.openfx.WriteOIIO", ".dpx", "10i", "compositing_log", "Cineon" },
-        { &nuke, "fr.inria.openfx.WriteOIIO", ".png", "8i", "color_picking", "sRGB" },
-        { &nuke, "fr.inria.openfx.WritePNG", ".png", nullptr, "color_picking", "sRGB" },
+        { &natron, "fr.inria.openfx.WriteOIIO", ".dpx", "10i", "compositing_log", "Cineon Log Curve", false, "KodakLog", nullptr },
+        { &nuke, "fr.inria.openfx.WriteOIIO", ".dpx", "10i", "compositing_log", "Cineon", false, "KodakLog", nullptr },
+        { &nuke, "fr.inria.openfx.WriteOIIO", ".png", "8i", "color_picking", "sRGB", false, "sRGB", "srgb_rec709_scene" },
+        { &nuke, "fr.inria.openfx.WritePNG", ".png", nullptr, "color_picking", "sRGB", true, "sRGB", nullptr },
+        { &natron, "fr.inria.openfx.WritePNG", ".png", nullptr, "color_picking", "sRGB Curve", true, "sRGB", nullptr },
+        { &natron, "fr.inria.openfx.WriteOIIO", ".exr", nullptr, "color_picking", "sRGB Curve", false, "sRGB", "srgb_rec709_scene" },
+        { &natron, "fr.inria.openfx.WritePNG", ".png", nullptr, "Gamma2.2", "Gamma 2.2 Encoded Rec.709", true, "gAMA 45455", nullptr },
+        { &natron, "fr.inria.openfx.WriteOIIO", ".png", "8i", "Gamma2.2", "Gamma 2.2 Encoded Rec.709", true, "gAMA 45455", nullptr },
+        { &natron, "fr.inria.openfx.WriteOIIO", ".png", "8i", "g18_rec709", "Gamma 1.8 Encoded Rec.709", true, "gAMA 55556", nullptr },
+        { &natron, "fr.inria.openfx.WritePNG", ".png", nullptr, "g18_rec709", "Gamma 1.8 Encoded Rec.709", true, "gAMA 55556", nullptr },
     };
     int failures = 0;
-    // the metadata of the file written with the Output Colorspace space: WriteOIIO's oiio:ColorSpace read back with
-    // OpenImageIO, WritePNG's sRGB chunk ("sRGB" or ""); "(failed)" if the file was not written
-    auto metadata = [&](const std::string& config, const char* plugin, const char* ext, const char* bitDepth, const char* space, int i) {
+    // the metadata of the file written with the Output Colorspace space: with chunks, the PNG file's sRGB chunk
+    // ("sRGB") or gAMA chunk ("gAMA 45455" for a gamma of 2.2), else ""; else the oiio:ColorSpace read back with
+    // OpenImageIO; "(failed)" if the file was not written
+    auto metadata = [&](const std::string& config, const char* plugin, const char* ext, const char* bitDepth, const char* space, bool chunks, int i) {
         const std::string file = outFile + ".roles" + std::to_string(i) + "-" + space + ext;
         const ScopedRemove removeFile { file };
         std::remove(file.c_str());
@@ -12167,8 +12208,11 @@ int testWritersResolveRoles(const std::string& outFile)
         s.setString("ocioInputSpace", "scene_linear");
         s.setString("ocioOutputSpace", space);
         if (s.renderAll(1)) { std::printf("  render: \"%s\"\n", persistentError().c_str()); return std::string("(failed)"); }
-        if (!std::strcmp(plugin, "fr.inria.openfx.WritePNG")) {
-            return std::string(hasChunk(pngChunks(readFileBytes(file)), "sRGB") ? "sRGB" : "");
+        if (chunks) {
+            const std::vector<unsigned char> bytes = readFileBytes(file);
+            if (hasChunk(pngChunks(bytes), "sRGB")) return std::string("sRGB");
+            const unsigned gAMA = pngGAMA(bytes);
+            return gAMA ? "gAMA " + std::to_string(gAMA) : std::string();
         }
         auto in = OIIO::ImageInput::open(file);
         if (!in) { (void)OIIO::geterror(); return std::string("(failed)"); }
@@ -12225,11 +12269,18 @@ int testWritersResolveRoles(const std::string& outFile)
     int i = 0;
     for (const auto& c : cases) {
         const std::string configName = c.config->substr(c.config->find_last_of("/\\") + 1);
-        const std::string withRole = metadata(*c.config, c.plugin, c.ext, c.bitDepth, c.role, i++);
-        const std::string withOwn = metadata(*c.config, c.plugin, c.ext, c.bitDepth, c.own, i++);
+        if (!std::strcmp(c.ext, ".exr") && (OIIO::openimageio_version() < 30109)) {
+            std::printf("  SKIP: %s, %s, %s: OpenImageIO %d stores no colorspace in an OpenEXR file (3.1.9 does)\n",
+                        configName.c_str(), c.plugin, c.ext, OIIO::openimageio_version());
+            i += 2;
+            continue;
+        }
+        const std::string withRole = metadata(*c.config, c.plugin, c.ext, c.bitDepth, c.role, c.chunks, i++);
+        const std::string withOwn = metadata(*c.config, c.plugin, c.ext, c.bitDepth, c.own, c.chunks, i++);
         std::printf("  %s, %s, %s: %s \"%s\", %s \"%s\"\n", configName.c_str(), c.plugin, c.ext, c.role, withRole.c_str(), c.own, withOwn.c_str());
-        if (withOwn.empty() || (withOwn == "(failed)") || (withRole != withOwn)) {
-            std::printf("  FAIL: the file written with %s has the metadata of %s's\n", c.role, c.own);
+        if (((withOwn != c.expected) && (!c.expectedID || (withOwn != c.expectedID))) || (withRole != withOwn)) {
+            std::printf("  FAIL: the files written with %s and %s have the metadata \"%s\"%s%s\n", c.role, c.own, c.expected,
+                        c.expectedID ? " or " : "", c.expectedID ? c.expectedID : "");
             ++failures;
         }
     }
@@ -12245,6 +12296,13 @@ int testWritersResolveRoles(const std::string& outFile)
         { "compositing_log", AVCOL_PRI_BT709, AVCOL_TRC_LOG }, // (Cineon Log Curve)
         { "color_picking", AVCOL_PRI_BT709, AVCOL_TRC_IEC61966_2_1 }, // (sRGB Curve)
         { "Display P3", AVCOL_PRI_SMPTE432, AVCOL_TRC_IEC61966_2_1 }, // (sRGB Encoded P3-D65)
+        { "Gamma 2.2 Encoded Rec.709", AVCOL_PRI_BT709, AVCOL_TRC_GAMMA22 }, // (by its alias g22_encoded_rec709)
+        { "Gamma 2.4 Encoded Rec.709", AVCOL_PRI_BT709, AVCOL_TRC_BT709 }, // (by its alias g24_encoded_rec709)
+        { "Rec 1886 Curve", AVCOL_PRI_BT709, AVCOL_TRC_BT709 },
+        // (by its alias g18_encoded_rec709: unspecified, then setColorTags()'s SD defaults, not the Rec709 test's tags)
+        { "Gamma 1.8 Encoded Rec.709", AVCOL_PRI_SMPTE170M, AVCOL_TRC_BT709 },
+        // (OCIO's studio configs: no H.273 code for the AP1 primaries; setColorTags() keeps them, the transfer is set)
+        { "sRGB Encoded AP1", AVCOL_PRI_UNSPECIFIED, AVCOL_TRC_IEC61966_2_1 },
     };
     for (const auto& v : videos) {
         std::string movieName = v.role;
@@ -15205,6 +15263,8 @@ int64_t videoPacketBytes(const std::string& file)
 // - prores_videotoolbox gets the name of its profile (Codec Options profile=..., or auto), where it opens.
 // - DNxHD has no alpha: with Alpha checked, the depth of the sample description is 24 (it was 32, movenc.c:2852-2856,
 //   read back by mov.c:2871).
+// - A muxer that writes no sample description (Matroska), and a codec that has no QuickTime name, get the encoder's
+//   name, as with the ffmpeg CLI; MPEG-2 at an XDCAM size keeps the XDCAM name of the mov muxer.
 int testWriteFFmpegQuickTime(const std::string& outFile)
 {
     int failures = 0;
@@ -15251,6 +15311,51 @@ int testWriteFFmpegQuickTime(const std::string& outFile)
             const int depth = c.alpha ? 32 : 24;
             expect(v.containerDepth == depth, "the depth of the sample description is " + std::to_string(v.containerDepth) + ", expected " + std::to_string(depth));
         }
+        std::remove(file.c_str());
+    }
+
+    // Every other case gets the 'encoder' metadata that the ffmpeg CLI sets on the stream (set_encoder_id(), FFmpeg
+    // n9.1 fftools/ffmpeg_mux_init.c:1209-1229): "Lavc<version> <encoder>", or "Lavc <encoder>" with fflags or flags
+    // +bitexact. The matroska muxer writes it as the ENCODER tag of the track (matroskaenc.c:2292-2303), and the mov
+    // muxer as the compressor name of a codec that has no QuickTime name (find_compressor(), movenc.c:2827-2838),
+    // which the demuxers read back. WriteFFmpeg wrote the QuickTime name in Matroska, and nothing for another codec.
+    // MPEG-2 at an XDCAM size keeps the XDCAM compressor name that the mov muxer writes (movenc.c:2839-2854).
+    struct OtherCase {
+        const char* label;
+        const char* encoder; // the FFmpeg encoder
+        const char* shortName; // codecShortName
+        const char* suffix; // of the output file
+        int width, height;
+        const char* formatOptions; // Format Options
+        const char* codecOptions; // Codec Options
+        std::string expected; // the 'encoder' metadata of the stream; "XDCAM...": its prefix
+    };
+    const OtherCase others[] = {
+        { "Matroska, ProRes 422 HQ", "prores_ks", "prores_ksapch", ".mkv", 256, 120, "", "", LIBAVCODEC_IDENT " prores_ks" },
+        { "Matroska, ProRes 422 HQ, fflags +bitexact", "prores_ks", "prores_ksapch", ".mkv", 256, 120, "fflags=+bitexact", "", "Lavc prores_ks" },
+        { "Matroska, ProRes 422 HQ, flags +bitexact", "prores_ks", "prores_ksapch", ".mkv", 256, 120, "", "flags=+bitexact", "Lavc prores_ks" },
+        { "MOV, MPEG-4 (no QuickTime name)", "mpeg4", "mpeg4", ".mov", 256, 120, "", "", LIBAVCODEC_IDENT " mpeg4" },
+        { "MOV, MPEG-2 1920x1080 (XDCAM name)", "mpeg2video", "mpeg2video", ".mov", 1920, 1080, "", "", "XDCAM" },
+    };
+    for (const OtherCase& c : others) {
+        if (!avcodec_find_encoder_by_name(c.encoder)) {
+            std::printf("SKIP: no %s encoder: %s\n", c.encoder, c.label);
+            continue;
+        }
+        std::printf("  -- %s\n", c.label);
+        const std::string file = outFile + ".i335" + c.suffix;
+        WriterParams wp;
+        wp.strings = { { "codecShortName", c.shortName }, { "formatOptions", c.formatOptions }, { "codecOptions", c.codecOptions } };
+        wp.pattern = WriterParams::Pattern::eColor;
+        if (testWriteFFmpeg(file, c.width, c.height, 1, wp)) { ++failures; continue; }
+        StreamInfo v;
+        if (probeStream(file, &v)) { ++failures; continue; }
+        std::string name; // the tag names of Matroska are upper case
+        for (const auto& [key, value] : v.metadata) {
+            if (!av_strcasecmp(key.c_str(), "encoder")) name = value;
+        }
+        const bool ok = c.expected == "XDCAM" ? name.rfind("XDCAM", 0) == 0 : name == c.expected;
+        expect(ok, std::string("the encoder of the stream is \"") + name + "\", expected \"" + c.expected + (c.expected == "XDCAM" ? "...\"" : "\""));
         std::remove(file.c_str());
     }
 
