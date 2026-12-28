@@ -161,9 +161,10 @@ def statistics(outputs, level):
     Raises:
         harness.CaseError: a render has a NaN or an infinite value (it
             would make every statistic NaN, and a NaN never compares as
-            larger than a tolerance). grainstats.grain_statistics()
-            refuses one too, but pair_correlation() doesn't, and the
-            later frames only go through it.
+            larger than a tolerance). grainstats.grain_statistics() and
+            pair_correlation() refuse one too, with a ValueError; this
+            check makes it the case's error, with the count of such
+            values, before either runs.
     """
     grains = []
     for output in outputs:
