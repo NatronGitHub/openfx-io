@@ -628,7 +628,11 @@ public:
                     // would round differently, and change version 1's output
                     unpPix[c] = (weight == 1.) ? (float)grained : (float)(unpPix[c] + weight * (grained - unpPix[c]));
                 }
-                ofxsMaskMixPix<PIX, nComponents, maxValue, true>(unpPix, x, y, srcPix, _doMasking, _maskImg, (float)_mix, _maskInvert, dstPix, /*maskFringe=*/false, _maskClamp);
+                // in the Output's layout and range, which ofxsMaskMixPix() takes: the alpha (unchanged) first for an
+                // Alpha Output, and [0, maxValue] (exact in float, where maxValue is 1)
+                float tmpPix[4];
+                ofxsPremult<PIX, nComponents, maxValue>(unpPix, tmpPix, /*premult=*/false, /*premultChannel=*/3);
+                ofxsMaskMixPix<PIX, nComponents, maxValue, true>(tmpPix, x, y, srcPix, _doMasking, _maskImg, (float)_mix, _maskInvert, dstPix, /*maskFringe=*/false, _maskClamp);
                 dstPix += nComponents;
             }
         }
@@ -748,7 +752,8 @@ public:
         , _sampleFrameRange(nullptr)
     {
 
-        // (the components that describeInContext() lists, XY included, and Alpha, which render() handles too)
+        // (the components that describeInContext() lists, XY included, and Alpha, which render() handles too: the
+        // Output keeps the Source's alpha)
         _dstClip = fetchClip(kOfxImageEffectOutputClipName);
         assert(_dstClip && (!_dstClip->isConnected() || _dstClip->getPixelComponents() == ePixelComponentRGB || _dstClip->getPixelComponents() == ePixelComponentRGBA || _dstClip->getPixelComponents() == ePixelComponentXY || _dstClip->getPixelComponents() == ePixelComponentAlpha));
         _srcClip = getContext() == eContextGenerator ? NULL : fetchClip(kOfxImageEffectSimpleSourceClipName);

@@ -71,8 +71,9 @@
  *    frame range, whatever the current frame (for a Sample longer than the 65536 frames that Analyze Sample measures,
  *    65536 frames from the current one, ending at the Sample's last frame at most), and centres the sample rectangle;
  *    a render needs no region of the Sample inputs.
- *  - SeNoise and SeGrain on an XY Source and Output, and SeNoise on Alpha: the instance is created, and the render
- *    changes every channel with finite values.
+ *  - SeNoise and SeGrain on XY and Alpha (float) and on 8-bit and 16-bit RGBA: the Output is the Source at Mix 0 and
+ *    (SeNoise) with Process off, SeNoise's processed channels follow its noise, SeGrain's X and Y vary and its Alpha is
+ *    the Source's, and the integer renders match the float render to the depth's rounding.
  *  - SeGrain's clip preferences: version 2 supports multiple clip depths and PARs, and the Output has the Source's
  *    components (general context), depth, PAR and premultiplication whatever the Sample inputs are, which keep their
  *    own depth (float for half) and PAR, the Mask getting the Output's; on a host without multiple depths and PARs
@@ -462,7 +463,8 @@ testParamsAtTime(OfxPlugin* p,
 
 // Render SeNoise (or, if size < 0, SeGrain with its default params) with the given noise size and render scale, and
 // the other params that params sets (if any), into *pixels, in the filter context. The Source and the Output have the
-// components comps, and every value of the Source is level. Returns the render status.
+// components comps and the depth depth, and every value of the Source is level (rounded to the depth); *pixels gets
+// the Output's values divided by the depth's largest value (255 or 65535; 1 in float). Returns the render status.
 OfxStatus
 renderSeNoise(OfxPlugin* p,
               double size,
@@ -470,7 +472,8 @@ renderSeNoise(OfxPlugin* p,
               std::vector<float>* pixels,
               const std::function<void(Effect&)>& params = {},
               const char* comps = kOfxImageComponentRGBA,
-              float level = 0.f)
+              float level = 0.f,
+              const char* depth = kOfxBitDepthFloat)
 {
     Effect describeEffect, ctx;
     PropSet inArgs;
@@ -495,10 +498,19 @@ renderSeNoise(OfxPlugin* p,
     Clip* out = ctx.clips[kOfxImageEffectOutputClipName];
     src->connected = true;
     out->connected = true;
-    setupClipImage(src, W, H8, comps, kOfxBitDepthFloat, false);
-    setupClipImage(out, W, H8, comps, kOfxBitDepthFloat, false);
+    setupClipImage(src, W, H8, comps, depth, false);
+    setupClipImage(out, W, H8, comps, depth, false);
     const size_t count = (size_t)W * H8 * componentCount(comps);
-    std::fill_n(reinterpret_cast<float*>(src->buffer.data()), count, level);
+    const bool bytes = !std::strcmp(depth, kOfxBitDepthByte);
+    const bool shorts = !std::strcmp(depth, kOfxBitDepthShort);
+    const float maxValue = bytes ? 255.f : shorts ? 65535.f : 1.f;
+    if (bytes) {
+        std::fill_n(src->buffer.data(), count, (uint8_t)std::lround(level * maxValue));
+    } else if (shorts) {
+        std::fill_n(reinterpret_cast<uint16_t*>(src->buffer.data()), count, (uint16_t)std::lround(level * maxValue));
+    } else {
+        std::fill_n(reinterpret_cast<float*>(src->buffer.data()), count, level);
+    }
     Effect inst;
     inst.delegate = &ctx;
     setInstanceProps(inst, W, H8, 100, kOfxImageEffectContextFilter);
@@ -511,8 +523,12 @@ renderSeNoise(OfxPlugin* p,
     pSetDoubleN(PH(&out->image), kOfxImageEffectPropRenderScale, 2, rs);
     pSetDoubleN(PH(&src->image), kOfxImageEffectPropRenderScale, 2, rs);
     OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
-    const float* px = reinterpret_cast<const float*>(out->buffer.data());
-    pixels->assign(px, px + count);
+    pixels->resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        (*pixels)[i] = bytes ? out->buffer[i] / maxValue
+                       : shorts ? reinterpret_cast<const uint16_t*>(out->buffer.data())[i] / maxValue
+                                : reinterpret_cast<const float*>(out->buffer.data())[i];
+    }
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
 
     return st;
@@ -960,9 +976,15 @@ testSeNoise()
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 }
 
-// SeNoise and SeGrain on the components they describe beyond RGB and RGBA: XY for both, and Alpha for SeNoise. The
-// instance is created, and a render of a flat Source of 0.5 succeeds, with finite values, and changes every channel
-// (the noise, or the grain added to the Source)
+// SeNoise and SeGrain on the layouts and depths that they describe, on a flat Source (8x8 pixels, the filter context):
+// - XY and Alpha (SeGrain describes no Alpha, but renders it if a host gives it), in float: the render succeeds with
+//   finite values; at Mix 0, and with the Process checkboxes of SeNoise off, the Output is the Source (SeNoise's
+//   Alpha was 0 everywhere: the alpha went to the fourth component, and the mix wrote the first); at Mix 1, SeNoise's
+//   processed channels follow its noise, 0.5 (1 - n) + n towards its default colour 1 (Replace off): they vary over the
+//   image, and stay in [0.5, 1]; SeGrain's X and Y vary, and its Alpha is the Source's;
+// - 8 and 16 bits, RGBA, at Mix 1 and 0.5, and SeNoise's Alpha at 8 bits: the Output is the float render of the same
+//   Source, to the depth's rounding (both rendered 0 or 1 out of 255 or 65535 at Mix 1, and mixed that normalized value
+//   with the Source's below it: the processors gave the mix normalized values where it takes the depth's)
 void
 testSeNoiseSeGrainComponents()
 {
@@ -979,28 +1001,89 @@ testSeNoiseSeGrainComponents()
             continue;
         }
         const bool grain = !std::strcmp(id, kPluginIdentifierSeGrain);
-        std::vector<const char*> comps = { kNatronOfxImageComponentXY };
-        if (!grain) {
-            comps.push_back(kOfxImageComponentAlpha);
-        }
-        for (const char* c : comps) {
+        // (SeGrain: its default params; SeNoise: a noise size of 2 pixels, for a noise that varies over 8x8 pixels)
+        const double size = grain ? -1. : 2.;
+        const auto setMix = [](double mix) {
+            return [mix](Effect& ctx) {
+                ctx.params["mix"].hasOv = true;
+                ctx.params["mix"].ov.d = { mix };
+            };
+        };
+        const auto processOff = [](Effect& ctx) {
+            for (const char* name : { kNatronOfxParamProcessR, kNatronOfxParamProcessG, kNatronOfxParamProcessB, kNatronOfxParamProcessA }) {
+                setOverrideInt(&ctx, name, 0);
+            }
+        };
+        for (const char* c : { kNatronOfxImageComponentXY, kOfxImageComponentAlpha }) {
             std::printf("==== %s: Source and Output %s ====\n", id, c);
             const int n = componentCount(c);
+            const size_t count = (size_t)8 * 8 * n;
             std::vector<float> pixels;
-            // (SeGrain: its default params; SeNoise: a noise size of 2 pixels, for a noise that varies over 8x8 pixels)
-            const OfxStatus st = renderSeNoise(p, grain ? -1. : 2., 1., &pixels, {}, c, 0.5f);
-            const int notFinite = countNotFinite(pixels);
-            int unchanged = 0; // the channels in which no value changed
+            OfxStatus st = renderSeNoise(p, size, 1., &pixels, {}, c, 0.5f);
+            int notFinite = countNotFinite(pixels);
+            // each channel: its smallest and largest values
+            int flat = 0, outside = 0;
             for (int k = 0; k < n; ++k) {
-                bool changed = false;
+                float lo = INFINITY, hi = -INFINITY;
                 for (size_t i = k; i < pixels.size(); i += n) {
-                    changed = changed || (pixels[i] != 0.5f);
+                    lo = (std::min)(lo, pixels[i]);
+                    hi = (std::max)(hi, pixels[i]);
                 }
-                unchanged += changed ? 0 : 1;
+                flat += (hi - lo > 0.01f) ? 0 : 1;
+                outside += (!grain && ((lo < 0.5f) || (hi > 1.f))) ? 1 : 0;
             }
-            check(ok(st) && (pixels.size() == (size_t)8 * 8 * n) && (notFinite == 0) && (unchanged == 0),
-                  "%s, %s: render = %d, %d values (expected %d), %d not finite (expected 0), %d of %d channels unchanged (expected 0)",
-                  id, c, st, (int)pixels.size(), 8 * 8 * n, notFinite, unchanged, n);
+            if (grain && (n == 1)) {
+                // the grain is in the colour, which an Alpha image lacks: the Source's alpha
+                const bool same = (pixels.size() == count) && std::all_of(pixels.begin(), pixels.end(), [](float v) { return v == 0.5f; });
+                check(ok(st) && same, "%s, %s, Mix 1: render = %d, the Output is the Source's alpha (%s)", id, c, st, same ? "yes" : "no");
+            } else {
+                check(ok(st) && (pixels.size() == count) && (notFinite == 0) && (flat == 0) && (outside == 0),
+                      "%s, %s, Mix 1: render = %d, %d values (expected %d), %d not finite, %d of %d channels constant, %d out of [0.5, 1] (expected 0)",
+                      id, c, st, (int)pixels.size(), (int)count, notFinite, flat, n, outside);
+            }
+            std::vector<std::pair<std::string, std::function<void(Effect&)>>> identities = { { "Mix 0", setMix(0.) } };
+            if (!grain) {
+                identities.push_back({ "the Process checkboxes off", processOff });
+            }
+            for (const auto& identity : identities) {
+                st = renderSeNoise(p, size, 1., &pixels, identity.second, c, 0.5f);
+                const int differ = (int)std::count_if(pixels.begin(), pixels.end(), [](float v) { return v != 0.5f; });
+                check(ok(st) && (pixels.size() == count) && (differ == 0), "%s, %s, %s: render = %d, %d values differ from the Source's 0.5 (expected 0)",
+                      id, c, identity.first.c_str(), st, differ);
+            }
+        }
+        struct IntCase
+        {
+            const char* depth;
+            const char* comps;
+            double mix;
+        };
+        std::vector<IntCase> intCases;
+        for (const char* depth : { kOfxBitDepthByte, kOfxBitDepthShort }) {
+            for (double mix : { 1., 0.5 }) {
+                intCases.push_back({ depth, kOfxImageComponentRGBA, mix });
+            }
+        }
+        if (!grain) {
+            intCases.push_back({ kOfxBitDepthByte, kOfxImageComponentAlpha, 1. });
+        }
+        for (const IntCase& ic : intCases) {
+            std::printf("==== %s: a %s Source and Output of depth %s, Mix %g ====\n", id, ic.comps, ic.depth, ic.mix);
+            const float maxValue = !std::strcmp(ic.depth, kOfxBitDepthByte) ? 255.f : 65535.f;
+            // the Source's level, as the depth gives it
+            const float level = std::round(0.5f * maxValue) / maxValue;
+            std::vector<float> ints, floats;
+            const OfxStatus st = renderSeNoise(p, size, 1., &ints, setMix(ic.mix), ic.comps, level, ic.depth);
+            const OfxStatus stf = renderSeNoise(p, size, 1., &floats, setMix(ic.mix), ic.comps, level);
+            double worst = ints.size() == floats.size() ? 0. : INFINITY;
+            for (size_t i = 0; i < ints.size() && i < floats.size(); ++i) {
+                const double expected = (std::max)(0.f, (std::min)(1.f, floats[i]));
+                worst = (std::max)(worst, std::fabs(ints[i] - expected));
+            }
+            // (the rounding to the depth: half a step, and the float rounding of the depth's computation)
+            const double bound = 0.5 / maxValue + 1e-6;
+            check(ok(st) && ok(stf) && (worst <= bound), "%s, %s %s, Mix %g: render = %d, the largest difference from the float render is %g (expected <= %g)",
+                  id, ic.comps, ic.depth, ic.mix, st, worst, bound);
         }
         p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     }

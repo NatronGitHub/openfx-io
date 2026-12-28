@@ -455,8 +455,8 @@ public:
         const bool processB = _processB && (nComponents >= 3);
         const bool processA = _processA && (nComponents == 1 || nComponents == 4);
 
-        // (every component count that describeInContext() lists: 1 Alpha, 2 XY, whose X and Y are processed as R
-        // and G, 3 RGB and 4 RGBA)
+        // (every component count that describeInContext() lists: 1 Alpha, processed as A, 2 XY, whose X and Y are
+        // processed as R and G, 3 RGB and 4 RGBA)
         assert(nComponents >= 1 && nComponents <= 4);
         float unpPix[4];
         float tmpPix[4];
@@ -601,14 +601,19 @@ public:
                     rampColor.b = _color0.b * (1 - t) + _color1.b * t;
                     rampColor.a = _color0.a * (1 - t) + _color1.a * t;
                 }
+                // the processed pixel, normalized, as RGBA
+                float resPix[4];
                 // coverity[dead_error_line]
-                tmpPix[0] = processR ? t_r * (1. - result.r) + rampColor.r * result.r : unpPix[0];
+                resPix[0] = processR ? t_r * (1. - result.r) + rampColor.r * result.r : unpPix[0];
                 // coverity[dead_error_line]
-                tmpPix[1] = processG ? t_g * (1. - result.g) + rampColor.g * result.g : unpPix[1];
+                resPix[1] = processG ? t_g * (1. - result.g) + rampColor.g * result.g : unpPix[1];
                 // coverity[dead_error_line]
-                tmpPix[2] = processB ? t_b * (1. - result.b) + rampColor.b * result.b : unpPix[2];
+                resPix[2] = processB ? t_b * (1. - result.b) + rampColor.b * result.b : unpPix[2];
                 // coverity[dead_error_line]
-                tmpPix[3] = processA ? t_a * (1. - result.a) + rampColor.a * result.a : unpPix[3];
+                resPix[3] = processA ? t_a * (1. - result.a) + rampColor.a * result.a : unpPix[3];
+                // in the Output's layout and range, which ofxsMaskMixPix() takes: the alpha first for an Alpha Output,
+                // and [0, maxValue] (exact in float, where maxValue is 1)
+                ofxsPremult<PIX, nComponents, maxValue>(resPix, tmpPix, /*premult=*/false, /*premultChannel=*/3);
 
                 ofxsMaskMixPix<PIX, nComponents, maxValue, true>(tmpPix, x, y, srcPix, _doMasking, _maskImg, (float)_mix, _maskInvert, dstPix, /*maskFringe=*/false, _maskClamp);
                 dstPix += nComponents;
