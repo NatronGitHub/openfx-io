@@ -2894,6 +2894,11 @@ frame 1, so that every third frame could not be decoded), and the movie duration
 from the `ffmpeg` CLI are skipped, each with a `SKIPPED: ` line (also printed by the harness when it exits with status 77),
 and the last line gives their number: `ALL READ-PATH TESTS PASSED (N sections not run)`, or
 `READ-PATH TESTS FAILED (N sections not run)`. `FFMPEG_READ_TEST_KEEP=dir` keeps the clips.
+Each run of `ffmpeg`, `ffprobe` or the harness may take at most `FFMPEG_READ_TEST_COMMAND_TIMEOUT` seconds (a whole
+number, 300 by default; 0: no limit; anything else is an error, exit status 2), with `timeout(1)`; one that takes
+longer is killed, named with its arguments in a `TIMEOUT: ` line, at once and again at the end, and fails the run.
+Without a `timeout(1)` that takes `--foreground`, `-k` and `-s` (GNU coreutils, as in MSYS2, and macOS's do), a
+`NOTE: ` line says so and the commands run without a limit.
 With `FFMPEG_READ_TEST_STRICT=1` (CI, #198), a skipped section fails the run, with a
 `FAIL: unexpected skip (FFMPEG_READ_TEST_STRICT=1): <reason>` line, unless its reason (the text after `SKIPPED: `)
 matches `FFMPEG_READ_TEST_EXPECTED_SKIPS`, a bash extended regular expression (each CI job lists the skips of its
@@ -2907,7 +2912,9 @@ through the harness's exit status 77): the run must pass by default with at leas
 line per skip), pass when every reason is expected, fail the others when only the harness's is, and stop on an
 invalid expression. It also runs each part: together, they must skip as many sections as the whole run (so a section
 that skips under the stubs, i.e. all but the checks that need no clip, is caught if it is outside the parts, where it
-would run in every part, or in a part whose name CMake does not read), and an unknown part is an error.
+would run in every part, or in a part whose name CMake does not read), and an unknown part, or a
+`FFMPEG_READ_TEST_COMMAND_TIMEOUT` that is not a number of seconds, is an error. Its runs set no time limit per
+command (`FFMPEG_READ_TEST_COMMAND_TIMEOUT=0`): the stubs can't hang.
 `test-ffmpeg-leaks-asan` ([`run_ffmpeg_leak_test.sh`](run_ffmpeg_leak_test.sh),
 [#519](https://github.com/NatronGitHub/openfx-io/issues/519); with `IO_TESTS_SANITIZERS`, on Linux only: Apple clang's
 AddressSanitizer has no LeakSanitizer, and MinGW has no sanitizer runtime) runs `ffmpeg_read_test_asan`, the harness

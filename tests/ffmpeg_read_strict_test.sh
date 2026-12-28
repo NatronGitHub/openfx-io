@@ -13,7 +13,8 @@
 #     them) passes (hevc-alpha, whose only check skips, exits with status 77, a ctest skip), and together they skip
 #     as many sections as the whole run: every section that skips here (all but the checks that need no clip) is in
 #     one part, and only one (outside the parts, it would run in each of them, and a part whose name CMake would not
-#     read would not run); an unknown part is an error (exit status 2);
+#     read would not run); an unknown part, or a FFMPEG_READ_TEST_COMMAND_TIMEOUT that is not a number of seconds,
+#     is an error (exit status 2);
 #   - hevc-alpha with FFMPEG_READ_TEST_STRICT=1 fails (exit status 1, not 77) unless FFMPEG_READ_TEST_EXPECTED_SKIPS
 #     matches its reason, and then exits with status 77 (#642).
 # FFMPEG_READ_TEST_BIN is a stub: it exits with status 77 on the AV1 clip, and passes the checks that need no clip
@@ -67,7 +68,8 @@ chmod +x "$work/bin/ffmpeg" "$work/bin/ffprobe" "$work/bin/harness"
 
 rc=0
 # run NAME EXPECTED_STATUS [VAR=VALUE...] [-- PART]: runs run_ffmpeg_read_test.sh [PART] with the stubs and VAR=VALUE;
-# its output is in $work/NAME.log
+# its output is in $work/NAME.log. Without a time limit per command (FFMPEG_READ_TEST_COMMAND_TIMEOUT=0): the stubs
+# can't hang, and a timeout(1) for each of their many runs would make this test about 1.5 times slower.
 run() {
     local name="$1" expected="$2" status=0 vars=()
     shift 2
@@ -77,7 +79,7 @@ run() {
     done
     [ $# -eq 0 ] || shift
     env -u FFMPEG_READ_TEST_STRICT -u FFMPEG_READ_TEST_EXPECTED_SKIPS -u FFMPEG_READ_TEST_EXPECTED_XFAILS -u FFMPEG_READ_TEST_KEEP -u STUB_DNXHR_STATUS \
-        PATH="$work/bin:$PATH" FFMPEG_READ_TEST_BIN="$work/bin/harness" ${vars[@]+"${vars[@]}"} \
+        FFMPEG_READ_TEST_COMMAND_TIMEOUT=0 PATH="$work/bin:$PATH" FFMPEG_READ_TEST_BIN="$work/bin/harness" ${vars[@]+"${vars[@]}"} \
         bash "$here/run_ffmpeg_read_test.sh" "$@" > "$work/$name.log" 2>&1 || status=$?
     if [ "$status" -ne "$expected" ]; then
         echo "FAIL: $name: exit status $status, expected $expected; its last lines:"
@@ -202,6 +204,14 @@ if run unknown-part 2 -- no-such-part; then
         rc=1
     else
         echo "PASS: unknown-part: an unknown part is an error (exit status 2)"
+    fi
+fi
+if run bad-timeout 2 FFMPEG_READ_TEST_COMMAND_TIMEOUT=5m; then
+    if [ "$(count '^error: FFMPEG_READ_TEST_COMMAND_TIMEOUT=' bad-timeout)" -ne 1 ]; then
+        echo "FAIL: bad-timeout: no error line"
+        rc=1
+    else
+        echo "PASS: bad-timeout: a time limit that is not a number of seconds is an error (exit status 2)"
     fi
 fi
 exit "$rc"
