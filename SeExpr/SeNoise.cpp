@@ -455,9 +455,9 @@ public:
         const bool processB = _processB && (nComponents >= 3);
         const bool processA = _processA && (nComponents == 1 || nComponents == 4);
 
-        assert((!processR && !processG && !processB) || (nComponents == 3 || nComponents == 4));
-        assert(!processA || (nComponents == 1 || nComponents == 4));
-        assert(nComponents == 3 || nComponents == 4);
+        // (every component count that describeInContext() lists: 1 Alpha, 2 XY, whose X and Y are processed as R
+        // and G, 3 RGB and 4 RGBA)
+        assert(nComponents >= 1 && nComponents <= 4);
         float unpPix[4];
         float tmpPix[4];
 #ifdef SENOISE_VORONOI
@@ -679,10 +679,11 @@ public:
         , _rampInteractive(NULL)
     {
 
+        // (the components that describeInContext() lists, XY included)
         _dstClip = fetchClip(kOfxImageEffectOutputClipName);
-        assert(_dstClip && (!_dstClip->isConnected() || _dstClip->getPixelComponents() == ePixelComponentRGB || _dstClip->getPixelComponents() == ePixelComponentRGBA || _dstClip->getPixelComponents() == ePixelComponentAlpha));
+        assert(_dstClip && (!_dstClip->isConnected() || _dstClip->getPixelComponents() == ePixelComponentRGB || _dstClip->getPixelComponents() == ePixelComponentRGBA || _dstClip->getPixelComponents() == ePixelComponentXY || _dstClip->getPixelComponents() == ePixelComponentAlpha));
         _srcClip = getContext() == eContextGenerator ? NULL : fetchClip(kOfxImageEffectSimpleSourceClipName);
-        assert((!_srcClip && getContext() == eContextGenerator) || (_srcClip && (!_srcClip->isConnected() || _srcClip->getPixelComponents() == ePixelComponentRGB || _srcClip->getPixelComponents() == ePixelComponentRGBA || _srcClip->getPixelComponents() == ePixelComponentAlpha)));
+        assert((!_srcClip && getContext() == eContextGenerator) || (_srcClip && (!_srcClip->isConnected() || _srcClip->getPixelComponents() == ePixelComponentRGB || _srcClip->getPixelComponents() == ePixelComponentRGBA || _srcClip->getPixelComponents() == ePixelComponentXY || _srcClip->getPixelComponents() == ePixelComponentAlpha)));
         _maskClip = fetchClip(getContext() == eContextPaint ? "Brush" : "Mask");
         assert(!_maskClip || !_maskClip->isConnected() || _maskClip->getPixelComponents() == ePixelComponentAlpha);
 
