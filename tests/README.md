@@ -2900,6 +2900,12 @@ and the last line gives their number: `ALL READ-PATH TESTS PASSED (N sections no
 Each run of `ffmpeg`, `ffprobe` or the harness may take at most `FFMPEG_READ_TEST_COMMAND_TIMEOUT` seconds (a whole
 number, 300 by default; 0: no limit; anything else is an error, exit status 2), with `timeout(1)`; one that takes
 longer is killed, named with its arguments in a `TIMEOUT: ` line, at once and again at the end, and fails the run.
+A watchdog also ends the hangs that `timeout(1)` doesn't end, and those of the script itself: when no command has
+started or ended for 60 s more than the limit, it prints a `TIMEOUT: ` line that names the last command. If that
+command is still running, the watchdog kills it with its processes (`taskkill /T` on MS Windows, elsewhere through
+`pgrep -P`), which also gives the ordinary `TIMEOUT` line, and the run goes on; if nothing changes in the next 60 s,
+the watchdog kills the script and its processes. If the command had exited, or none was running, it kills the script
+and its processes at once.
 Without a `timeout(1)` that takes `--foreground`, `-k` and `-s` (GNU coreutils, as in MSYS2, and macOS's do), a
 `NOTE: ` line says so and the commands run without a limit.
 With `FFMPEG_READ_TEST_STRICT=1` (CI, #198), a skipped section fails the run, with a
