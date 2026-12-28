@@ -4316,6 +4316,54 @@ int testWriteOIIOParamVisibility(const std::string& outFile)
     return failures;
 }
 
+// WriteOIIO's Compression menu lists the EXR options before the TIFF ones through kOfxParamPropChoiceOrder (OFX 1.5),
+// and keeps the index of every option: "the project still stores the index of the selected option as always. Plugins
+// should never reorder existing options if they desire backward compatibility" (OFX 1.5.1 ofxParam.h,
+// kOfxParamPropChoiceOrder). Indices 0-14 are those of Natron 2.5.0 (lzw 11, ccittrle 12, jpeg 13, packbits 14), the
+// later options are appended after them, and every option has its menu position.
+int testWriteOIIOCompressionMenuOrder()
+{
+    std::printf("==== WriteOIIO, the Compression menu: the indices of Natron 2.5.0, the EXR options before the TIFF ones ====\n");
+    OfxPlugin* p = findPlugin("fr.inria.openfx.WriteOIIO");
+    if (!p) { std::printf("  FAIL: WriteOIIO not found\n"); return 1; }
+    Effect desc;
+    Effect ctx;
+    if (loadAndDescribe(p, desc, ctx, kOfxImageEffectContextWriter) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
+    int failures = 0;
+    const Expect expect { failures };
+    // index order: { option ID, menu position }
+    const struct { const char* id; int order; } expected[] = {
+        { "default", 0 }, { "none", 1 }, { "zip", 2 }, { "zips", 3 }, { "rle", 4 }, { "piz", 5 }, { "pxr24", 6 },
+        { "b44", 7 }, { "b44a", 8 }, { "dwaa", 9 }, { "dwab", 10 },
+        { "lzw", 15 }, { "ccittrle", 16 }, { "jpeg", 17 }, { "packbits", 18 }, // the last options of Natron 2.5.0
+        { "htj2k256", 11 }, { "htj2k32", 12 }, { "zstd", 14 }, { "lj2k", 13 },
+    };
+    const size_t n = sizeof(expected) / sizeof(expected[0]);
+    const auto param = ctx.params.find("compression");
+    if (param == ctx.params.end()) {
+        expect(false, "WriteOIIO has a compression param");
+    } else {
+        const auto& props = param->second.props->props;
+        const auto ids = props.find(kOfxParamPropChoiceEnum);
+        const auto orders = props.find(kOfxParamPropChoiceOrder);
+        const size_t nIds = (ids == props.end()) ? 0 : ids->second.s.size();
+        const size_t nOrders = (orders == props.end()) ? 0 : orders->second.i.size();
+        expect(nIds == n, "Compression has " + std::to_string(n) + " option IDs (" + std::to_string(nIds) + ")");
+        expect(nOrders == n, "Compression has a menu position for each of its " + std::to_string(n) + " options (" + std::to_string(nOrders) + ")");
+        for (size_t i = 0; (i < n) && (i < nIds); ++i) {
+            expect(ids->second.s[i] == expected[i].id, "option " + std::to_string(i) + " is " + expected[i].id + " (" + ids->second.s[i] + ")");
+        }
+        for (size_t i = 0; (i < n) && (i < nOrders); ++i) {
+            expect(orders->second.i[i] == expected[i].order,
+                   std::string("option ") + expected[i].id + " is at position " + std::to_string(expected[i].order) + " in the menu ("
+                       + std::to_string(orders->second.i[i]) + ")");
+        }
+    }
+    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
 // #378: WriteOIIO writes the rows of tiles itself (writeTileRows()). A tiled file must have the same windows and pixels
 // as the scan-line file of the same render: a 2-view EXR with Split Views (two parts), each view 100x70 at another
 // offset, with Clip To RoD in a 128x96 project, and a TIFF file of 100x70 (Format Input: its RoD at (3,-4) is
@@ -16396,7 +16444,7 @@ main(int argc, char** argv)
             failures = testWriteOIIOViewsRoD(outFile) + testWriteOIIOViewsAllOutput(outFile) + testWriteOIIOSingleViewOutput(outFile)
                 + testWriterClipToRoDVisibility(outFile);
         } else if (mode == "--writeoiio-files") {
-            failures = testWriteOIIOFiles(outFile) + testWriteOIIOParamVisibility(outFile) + testWriteOIIOTiledPixels(outFile)
+            failures = testWriteOIIOFiles(outFile) + testWriteOIIOParamVisibility(outFile) + testWriteOIIOCompressionMenuOrder() + testWriteOIIOTiledPixels(outFile)
                 + testWriteOIIOEXRZipFallback(outFile, "zstd") + testWriteOIIOEXRZipFallback(outFile, "lj2k") + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
                 + testWriteOIIOTextures(outFile) + testWriteOIIOInteropColorSpace(outFile);
         } else if (mode == "--icc-profile") {

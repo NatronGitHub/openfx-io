@@ -270,11 +270,14 @@ enum EParamCompression {
     eParamCompressionCCITTRLE,
     eParamCompressionJPEG,
     eParamCompressionPACKBITS,
-    // new options must be appended at the end, to keep the index of existing ones
+    // New options must be appended at the end, to keep the index of existing ones, which projects and scripts store
+    // (OFX: "Plugins should never reorder existing options"). Where they appear in the menu is set by the order
+    // argument of appendOption() (kOfxParamPropChoiceOrder), e.g. to list the EXR options before the TIFF ones.
     eParamCompressionHTJ2K256,
     eParamCompressionHTJ2K32,
     eParamCompressionZSTD,
     eParamCompressionLJ2K,
+    eParamCompressionLast = eParamCompressionLJ2K, // the last option: update it when appending one
 };
 
 #define kParamTileSize "tileSize"
@@ -1733,7 +1736,7 @@ WriteOIIOPlugin::refreshParamsVisibility(const string& filename,
         bool isTIFF = strcmp(output->format_name(), "tiff") == 0;
         if (isEXR || isTIFF) {
             // (the default, for a value out of range)
-            const EParamCompression compression = ofxsChoiceToEnum(_compression->getValue(), eParamCompressionLJ2K).value_or(eParamCompressionAuto);
+            const EParamCompression compression = ofxsChoiceToEnum(_compression->getValue(), eParamCompressionLast).value_or(eParamCompressionAuto);
             // (JPEG compression is a TIFF option: OpenEXR has none, and no quality)
             hasQuality = isTIFF && (compression == eParamCompressionJPEG);
             hasZIP = (compression == eParamCompressionZip);
@@ -2263,7 +2266,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         _lj2kQuality->getValue(lj2kQuality);
     }
     const EOutputOrientation orientation = ofxsChoiceToEnum(_orientation->getValue(), eOutputOrientationR90CounterClockwise).value_or(eOutputOrientationNormal);
-    const EParamCompression compressionE = ofxsChoiceToEnum(_compression->getValue(), eParamCompressionLJ2K).value_or(eParamCompressionAuto);
+    const EParamCompression compressionE = ofxsChoiceToEnum(_compression->getValue(), eParamCompressionLast).value_or(eParamCompressionAuto);
     string compression;
     const EParamLineOrder lineOrderE = ofxsChoiceToEnum(_lineOrder->getValue(), eParamLineOrderRandomY).value_or(eParamLineOrderIncreasingY);
     string lineOrder;
@@ -3542,44 +3545,47 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
         ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamOutputCompression);
         param->setLabel(kParamOutputCompressionLabel);
         param->setHint(kParamOutputCompressionHint);
+        // The second argument is the option's position in the menu (kOfxParamPropChoiceOrder, OFX 1.5; hosts without it
+        // list the options in their index order): the EXR options first, then the TIFF ones.
         assert(param->getNOptions() == eParamCompressionAuto);
-        param->appendOption(kParamOutputCompressionOptionAuto);
+        param->appendOption(kParamOutputCompressionOptionAuto, 0);
         assert(param->getNOptions() == eParamCompressionNone);
-        param->appendOption(kParamOutputCompressionOptionNone);
+        param->appendOption(kParamOutputCompressionOptionNone, 1);
         assert(param->getNOptions() == eParamCompressionZip);
-        param->appendOption(kParamOutputCompressionOptionZip);
+        param->appendOption(kParamOutputCompressionOptionZip, 2);
         assert(param->getNOptions() == eParamCompressionZips);
-        param->appendOption(kParamOutputCompressionOptionZips);
+        param->appendOption(kParamOutputCompressionOptionZips, 3);
         assert(param->getNOptions() == eParamCompressionRle);
-        param->appendOption(kParamOutputCompressionOptionRle);
+        param->appendOption(kParamOutputCompressionOptionRle, 4);
         assert(param->getNOptions() == eParamCompressionPiz);
-        param->appendOption(kParamOutputCompressionOptionPiz);
+        param->appendOption(kParamOutputCompressionOptionPiz, 5);
         assert(param->getNOptions() == eParamCompressionPxr24);
-        param->appendOption(kParamOutputCompressionOptionPxr24);
+        param->appendOption(kParamOutputCompressionOptionPxr24, 6);
         assert(param->getNOptions() == eParamCompressionB44);
-        param->appendOption(kParamOutputCompressionOptionB44);
+        param->appendOption(kParamOutputCompressionOptionB44, 7);
         assert(param->getNOptions() == eParamCompressionB44a);
-        param->appendOption(kParamOutputCompressionOptionB44a);
+        param->appendOption(kParamOutputCompressionOptionB44a, 8);
         assert(param->getNOptions() == eParamCompressionDWAa);
-        param->appendOption(kParamOutputCompressionOptionDWAa);
+        param->appendOption(kParamOutputCompressionOptionDWAa, 9);
         assert(param->getNOptions() == eParamCompressionDWAb);
-        param->appendOption(kParamOutputCompressionOptionDWAb);
+        param->appendOption(kParamOutputCompressionOptionDWAb, 10);
         assert(param->getNOptions() == eParamCompressionLZW);
-        param->appendOption(kParamOutputCompressionOptionLZW);
+        param->appendOption(kParamOutputCompressionOptionLZW, 15);
         assert(param->getNOptions() == eParamCompressionCCITTRLE);
-        param->appendOption(kParamOutputCompressionOptionCCITTRLE);
+        param->appendOption(kParamOutputCompressionOptionCCITTRLE, 16);
         assert(param->getNOptions() == eParamCompressionJPEG);
-        param->appendOption(kParamOutputCompressionOptionJPEG);
+        param->appendOption(kParamOutputCompressionOptionJPEG, 17);
         assert(param->getNOptions() == eParamCompressionPACKBITS);
-        param->appendOption(kParamOutputCompressionOptionPACKBITS);
+        param->appendOption(kParamOutputCompressionOptionPACKBITS, 18);
         assert(param->getNOptions() == eParamCompressionHTJ2K256);
-        param->appendOption(kParamOutputCompressionOptionHTJ2K256);
+        param->appendOption(kParamOutputCompressionOptionHTJ2K256, 11);
         assert(param->getNOptions() == eParamCompressionHTJ2K32);
-        param->appendOption(kParamOutputCompressionOptionHTJ2K32);
+        param->appendOption(kParamOutputCompressionOptionHTJ2K32, 12);
         assert(param->getNOptions() == eParamCompressionZSTD);
-        param->appendOption(kParamOutputCompressionOptionZSTD);
+        param->appendOption(kParamOutputCompressionOptionZSTD, 14);
         assert(param->getNOptions() == eParamCompressionLJ2K);
-        param->appendOption(kParamOutputCompressionOptionLJ2K);
+        param->appendOption(kParamOutputCompressionOptionLJ2K, 13);
+        assert(param->getNOptions() == eParamCompressionLast + 1);
         param->setDefault(eParamCompressionAuto);
         if (page) {
             page->addChild(*param);
