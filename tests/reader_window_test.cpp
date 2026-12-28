@@ -81,7 +81,8 @@
  *        $READER_WINDOW_MULTIPLANE=1: only the 2-part EXR tests, in a Natron-like host (dynamic choices, plane suite):
  *        a part smaller than the other, and (with OpenEXR, HAVE_OPENEXR) MIP-mapped parts at render scales 1 to 1/8
  *        $READER_WINDOW_REQUIRE_REDUCED=1: fail if OpenImageIO decodes no reduced resolution of a JPEG, JPEG 2000 or
- *        RAW file (with Natron's OpenImageIO patches)
+ *        RAW file, or one of an odd-size RAW file, whose half-size image doesn't halve exactly (with Natron's
+ *        OpenImageIO patches)
  *        $READER_WINDOW_DUMP: a directory where the render of the whole RoD of each test is written (raw RGBA float)
  * Exit status: 0 = all checks passed.
  */
@@ -2619,6 +2620,10 @@ testReducedResolutions(OfxPlugin* p,
         bool decoded = true; // the levels are decoded with the hint (not stored)
         int autoBright = 0; // ReadOIIO's Auto Bright param (RAW)
         bool flat = false; // a flat image (DNG): the mean brightness, without siting
+        // a RAW file whose half-size image doesn't halve exactly (an odd size): an OpenImageIO with Natron's current
+        // patches gives it no reduced resolution (Natron 7a5377d2, "+rawcfa": level 1 only when it is exactly half),
+        // one with older patches gives level 1, which ReadOIIO doesn't use (mipmapLevelOfSpecs() in OIIO/ReadOIIO.cpp)
+        bool inexactRaw = false;
     };
     std::vector<Case> cases = {
         { "jpeg", ".jpg", 64, 48, Writer::eOIIO, "jpeg:100" },
@@ -2641,9 +2646,12 @@ testReducedResolutions(OfxPlugin* p,
             cases.push_back({ names[autoBright][flat ? 1 : 0], ".dng", 64, 48, Writer::eDNG, nullptr, Siting::eCFA, true, autoBright, flat });
         }
     }
-    // an odd width: LibRaw's half size is rounded up, with the cut 2x2 blocks missing colours, and a flip would move
-    // them to the left edge: ReadOIIO uses RAW levels only if they halve exactly, level 0 halved
-    cases.push_back({ "dng-63x48", ".dng", 63, 48, Writer::eDNG, nullptr, Siting::eCFA });
+    // an odd width: LibRaw 0.22.3 drops the last column of this Bayer image when half_size is set before open_file()
+    // (src/utils/open.cpp:1369-1373), as an OpenImageIO with Natron's patch opens level 1 (31x24), and rounds the half
+    // size up when it is set after open_file() (src/preprocessing/raw2image.cpp:55-56: 32x24, the cut 2x2 blocks
+    // missing colours, which a flip would move to the left edge). Neither halves exactly: Natron's patch gives no
+    // level, and ReadOIIO uses RAW levels only if they halve exactly, level 0 halved
+    cases.push_back({ "dng-63x48", ".dng", 63, 48, Writer::eDNG, nullptr, Siting::eCFA, true, 0, false, true });
 #else
     std::printf("  SKIP: dng: ReadOIIO is built without LibRaw\n");
 #endif
@@ -2727,7 +2735,19 @@ testReducedResolutions(OfxPlugin* p,
         }
         const size_t nReduced = levels.size() - 1;
         std::printf("  %s: OpenImageIO gives %zu reduced resolution%s with the hint\n", c.name, nReduced, (nReduced == 1) ? "" : "s");
-        if (c.decoded && (nReduced == 0)) {
+        if (c.inexactRaw) {
+            // Natron's patched OpenImageIO advertises no level that doesn't halve exactly; an older patch or another
+            // OpenImageIO may, and ReadOIIO must not use it (the pixel checks below: level 0 halved)
+            if (nReduced > 0) {
+                std::printf("  NOTE: %s: this OpenImageIO gives a RAW level that doesn't halve exactly (%dx%d), which ReadOIIO "
+                            "must not use\n",
+                            c.name, sizes[1].first, sizes[1].second);
+            }
+            if (requireReduced) {
+                check(nReduced == 0, "%s: no reduced resolution that doesn't halve exactly ($READER_WINDOW_REQUIRE_REDUCED=1)",
+                      c.name);
+            }
+        } else if (c.decoded && (nReduced == 0)) {
             // (an OpenImageIO without Natron's patches: the level path is not tested)
             std::printf("  NOTE: %s: this OpenImageIO decodes no reduced resolution: level 0 is downscaled\n", c.name);
             if (requireReduced) {

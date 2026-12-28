@@ -85,11 +85,12 @@ cmake_build() {
     cmake --install "$1/build"
 }
 
-# FFmpeg 9.1 with the SDK's two patches (the 10-bit simple IDCT saturation, and the dnxhd encoder's 16-bit
-# mb_qscale), a GPL build as the SDK's ffmpeg-gpl2, with the SDK's nv-codec-headers 13.0.19.0 and AMF headers 1.5.3
-# (header-only: NVENC and AMF load the driver at run time) in a private prefix
+# FFmpeg 9.1 with the SDK's patches (the 10-bit simple IDCT saturation, the dnxhd encoder's 16-bit mb_qscale, the
+# prores_ks alpha series of #815 and the mov muxer's timecode track rate of #255), a GPL build as the SDK's
+# ffmpeg-gpl2, with the SDK's nv-codec-headers 13.0.19.1 and AMF headers 1.5.3 (header-only: NVENC and AMF load the
+# driver at run time) in a private prefix
 ext="$work/ffmpeg-ext"
-fetch nvcodec https://github.com/FFmpeg/nv-codec-headers/archive/n13.0.19.0.tar.gz 86d15d1a7c0ac73a0eafdfc57bebfeba7da8264595bf531cf4d8db1c22940116
+fetch nvcodec https://github.com/FFmpeg/nv-codec-headers/archive/n13.0.19.1.tar.gz c293161bd92dac53f2f8fab08abcd4f96773c3644a57b23c2260b4be2311ab2f
 make -C "$src" PREFIX="$ext" LIBDIR=lib install
 nvcodec=$src
 fetch amf https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/v1.5.3/AMF-headers-v1.5.3.tar.gz 0f521ad98041f8001147cded4a660127f18b1c27a801a5cd691bda1fa48381be
@@ -101,6 +102,12 @@ fetch ffmpeg https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz 1a4d394ae63d190a526cd
     cd "$src"
     patch -p0 -i "$patches/FFmpeg/patch-libavcodec-simple_idct10-saturate.diff"
     patch -p0 -i "$patches/FFmpeg/patch-libavcodec-dnxhdenc-mb_qscale.diff"
+    # (in order, as the SDK's ffmpeg.sh; the prores_ks_vulkan fixes among them are compiled out: no Vulkan here)
+    for p in 1-vulkan-overquant-align 2-vulkan-gather-size 3-vulkan-field-alpha 4-fate-alpha-tests 5-alpha-budget \
+        6-alpha-estimate-runflag; do
+        patch -p0 -i "$patches/FFmpeg/patch-libavcodec-prores-815-$p.diff"
+    done
+    patch -p0 -i "$patches/FFmpeg/patch-libavformat-movenc-tmcd-rate-255.diff"
     # (the SDK's options, without --enable-librsvg and --enable-libtheora, see above)
     PKG_CONFIG_PATH="$ext/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" ./configure --prefix="$root/FFmpeg" \
         --libdir="$root/FFmpeg/lib" --enable-shared --disable-static --disable-programs --disable-doc \
