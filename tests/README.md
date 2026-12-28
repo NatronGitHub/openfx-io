@@ -2139,12 +2139,15 @@ buffer, which it then premultiplies (UnPreMultiplied files):
   patches decodes the reduced resolutions of JPEG, JPEG 2000 and RAW files as MIP levels; others ignore it. At scale
   1/2^L the pixels are those of the level m that OpenImageIO gives with the hint and ReadOIIO's open config (the largest
   m <= L whose size is level 0's divided by 2^m, rounded up for the decoded levels, exactly for DDS's stored ones and
-  for RAW's (LibRaw's rounded-up half size has cut 2x2 blocks, which a flip moves to the left or top edge), and
+  for RAW's (for an odd size, LibRaw drops a Bayer image's last column or row, or rounds the half size up with cut
+  2x2 blocks, which a flip moves to the left or top edge), and
   whose top edge, y = height in OFX's coordinates, is on the 2^m grid: levels 1 to 3 of the 64x48 files and of the
   61x48 JPEG, levels 1 and 2 of the 60x44 and 61x44 ones, none of the 64x45 one and of the 63x48 DNG), halved L - m times; the last pixel of
   a rounded-up row or column covers the rest of the image; with an OpenImageIO without the patch, m = 0 except for the DDS file,
   and the log has a `NOTE:` line for each file (`READER_WINDOW_REQUIRE_REDUCED=1` makes it a failure, as in the
-  linux-natron job, whose SDK has the patches). The samples of a JPEG 2000 level are on the full-resolution pixels 2^m
+  linux-natron job, whose SDK has the patches). The 63x48 DNG is the exception: Natron's patches give it no level (its
+  half-size image doesn't halve exactly), older ones give level 1, which ReadOIIO doesn't use, and
+  `READER_WINDOW_REQUIRE_REDUCED=1` fails if OpenImageIO gives it a level. The samples of a JPEG 2000 level are on the full-resolution pixels 2^m
   k, the top-left pixel of each box ([#647](https://github.com/NatronGitHub/openfx-io/issues/647)): the expected level
   is interpolated bilinearly at the middle of each box (its sample is (1 - 2^-m) / 2 level pixels left and up of it; the
   nearest sample at the edges), as ReadOIIO does. RAW's half-size level is read too; with a stock LibRaw, its R and B

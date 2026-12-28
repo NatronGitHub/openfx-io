@@ -3366,10 +3366,13 @@ mipmapLevelOfSpecs(const string& filename,
     (void)img.geterror(); // (the levels that don't exist)
     if ((m > 0) && !std::strcmp(img.format_name(), "raw")) {
         // RAW (a format-specific case, #335, as rawFileHasBayerOrXTransCfa()): the half-size level only if it halves
-        // exactly. LibRaw rounds an odd half size up (LibRaw 0.22.3 raw2image.cpp:55-56), with the cut 2x2 block missing
-        // colours (copy_bayer(), raw2image.cpp:144-145, fills only those it has), and a flip moves that block to the
-        // left or top edge, where the grid of the level no longer starts on GenericReader's. Then only a Bayer or
-        // X-Trans CFA: else (no CFA, or another one) level 0, downscaled.
+        // exactly. For an odd size, LibRaw 0.22.3 drops the last column or row of a Bayer image when half_size is set
+        // before open_file() (src/utils/open.cpp:1369-1373), as an OpenImageIO with Natron's patch opens level 1;
+        // otherwise (half_size set after open_file(), and always for X-Trans) it rounds the half size up
+        // (src/preprocessing/raw2image.cpp:55-56), with the cut 2x2 block missing colours (copy_bayer(),
+        // raw2image.cpp:141-145, fills only those it has), and a flip moves that block to the left or top edge, where
+        // the grid of the level no longer starts on GenericReader's. Either way the level doesn't halve. Then only a
+        // Bayer or X-Trans CFA: else (no CFA, or another one) level 0, downscaled.
         const ImageSpec levelSpec = img.spec_dimensions(fileSubimages[0], (int)m);
         (void)img.geterror();
         if ((((std::int64_t)levelSpec.width << m) != (std::int64_t)frameBounds.x2 - frameBounds.x1)

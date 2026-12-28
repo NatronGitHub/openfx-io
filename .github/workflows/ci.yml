@@ -146,8 +146,13 @@ env:
   # https://github.com/NatronGitHub/Natron/pull/2645) bundle; install_natron_pacman_repo.sh checks the package
   # repository zip against its .sha256 (https://github.com/NatronGitHub/Natron/pull/2669). It pins the SDKs with
   # LibRaw's half-size centring patch (https://github.com/NatronGitHub/Natron/pull/2968), and its package repository
-  # has it too. The SDKs, the package repository and the licence lists all move together, when this pin is bumped.
-  NATRON_CI_COMMIT: 6b5d127f2c4a2ba71fd087a40520823c80f462ba
+  # has it too. It pins the SDKs and the package repository of the SDK round of 2026-12-24
+  # (https://github.com/NatronGitHub/Natron/pull/3266: their FFmpeg has the ProRes alpha and timecode track rate
+  # patches of openfx-io #815 and #255, their OpenImageIO writes .jph files, except the macOS x86_64 SDK's, an
+  # earlier build of that round), and the licence rule of opencore-amr, whose DLLs the windows job bundles
+  # (https://github.com/NatronGitHub/Natron/pull/3311). The SDKs, the package repository and the licence lists all
+  # move together, when this pin is bumped.
+  NATRON_CI_COMMIT: 21e42613afa0c841322efcfbaa22ef45496d4bf9
 
   # SeExpr 2.11 is built (by seexpr211_build.sh) with the patches of Natron's SDKs, at this Natron commit, in this
   # order: those of the MacPorts seexpr211 port (tools/MacPorts/graphics/seexpr211/Portfile) on macOS, and the same ones
@@ -1435,9 +1440,13 @@ jobs:
           # hostDemo (not built by default: openfx is EXCLUDE_FROM_ALL), and io_verify_plugin_loads, for the checks
           # below. The tests are built too (with FFmpeg 9), but only the load checks of ctest run here, the reduced
           # resolutions of test-reader-window, test-reader-window-raw-fringes, and test-oiio-colorspace.
+          # OFX_IO_OIIO_JPH_OUTPUT=ON: the SDK's OpenImageIO writes .jph files (Natron's
+          # oiio-3.2.3-jpeg2000-jph-output.patch; Natron's Linux packages, built with this SDK, pass the check), so a
+          # failed check is a configure error, not a bundle without .jph.
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON -DSEEXPR_HOME="$SDK_HOME" \
             -DFFMPEG_PKG_CONFIG_PATH="$FFMPEG_PATH/lib/pkgconfig" -DCMAKE_PREFIX_PATH="$LIBRAW_PATH;$FFMPEG_PATH;$SDK_HOME" \
-            -DCMAKE_INSTALL_PREFIX="$PWD" -DPLUGIN_INSTALLDIR=Bundle -DBUILD_EXAMPLE_HOSTS=ON -DOFX_IO_SDK_RPATH=ON
+            -DCMAKE_INSTALL_PREFIX="$PWD" -DPLUGIN_INSTALLDIR=Bundle -DBUILD_EXAMPLE_HOSTS=ON -DOFX_IO_SDK_RPATH=ON \
+            -DOFX_IO_OIIO_JPH_OUTPUT=ON
           cmake --build build -j"$(nproc)"
           cmake --build build -j"$(nproc)" --target hostDemo
           # installs Bundle/IO.ofx.bundle
@@ -2041,15 +2050,19 @@ jobs:
           export PATH="$ffmpeg/bin:$libraw/bin:$PATH"
           # (msys2 {0} has no pipefail: without it, tee would hide a failed configure)
           set -o pipefail
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON \
+          # OFX_IO_OIIO_JPH_OUTPUT=ON: Natron's OpenImageIO writes JPH files in the package repositories of 2026-12-24
+          # (oiio-3.2.3-jpeg2000-jph-output.patch), and this job passed the check with 20261224-5, so a check that
+          # fails, or can't build or run, is a configure error (naming the check), not a bundle without .jph; its logs
+          # are printed then.
+          if ! cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOFX_CXX_STANDARD=17 -DOFX_IO_REQUIRE_ALL=ON \
             -DSEEXPR_HOME="$(cygpath -m "$MINGW_PREFIX")" -DFFMPEG_PKG_CONFIG_PATH="$(cygpath -m "$ffmpeg/lib/pkgconfig")" \
             -DCMAKE_PREFIX_PATH="$(cygpath -m "$libraw");$(cygpath -m "$ffmpeg");$(cygpath -m "$MINGW_PREFIX")" \
-            -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD")" -DPLUGIN_INSTALLDIR=Bundle | tee configure.log
-          # The .jph check must build and run here (its result may be a failure, as with OpenImageIO 3.2.3): otherwise,
-          # once Natron's OpenImageIO writes JPH files, this bundle would still leave .jph out, with only a STATUS line
-          if grep -E 'OpenImageIO \.jph output: OFF.*the check program did not (build|run)' configure.log; then
-            cat build/CMakeFiles/io_oiio_jph_check/*.log || true
-            echo "::error::the configure-time .jph output check of OpenImageIO could not build or run"
+            -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD")" -DPLUGIN_INSTALLDIR=Bundle -DOFX_IO_OIIO_JPH_OUTPUT=ON \
+            2>&1 | tee configure.log; then
+            if grep -q 'OFX_IO_OIIO_JPH_OUTPUT=ON, but' configure.log; then
+              cat build/CMakeFiles/io_oiio_jph_check/*.log || true
+            fi
+            echo "::error::the configure failed (see above)"
             exit 1
           fi
           # x86-64 builds require SSE4.2 (OFX_X86_64_V2, ON in CMakeLists.txt: -march=x86-64-v2 on x86-64)
@@ -2378,9 +2391,9 @@ jobs:
   weekly-key:
     name: Weekly build key
     needs: weekly-inputs
-    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@6b5d127f2c4a2ba71fd087a40520823c80f462ba
+    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@21e42613afa0c841322efcfbaa22ef45496d4bf9
     with:
-      script_ref: 6b5d127f2c4a2ba71fd087a40520823c80f462ba
+      script_ref: 21e42613afa0c841322efcfbaa22ef45496d4bf9
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-inputs.outputs.inputs }}
@@ -2410,9 +2423,9 @@ jobs:
        needs.windows-natron.result == 'success' || needs.macos-natron.result == 'success')
     permissions:
       contents: write
-    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@6b5d127f2c4a2ba71fd087a40520823c80f462ba
+    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@21e42613afa0c841322efcfbaa22ef45496d4bf9
     with:
-      script_ref: 6b5d127f2c4a2ba71fd087a40520823c80f462ba
+      script_ref: 21e42613afa0c841322efcfbaa22ef45496d4bf9
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-key.outputs.inputs }}
