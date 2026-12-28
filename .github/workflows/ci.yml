@@ -2289,11 +2289,33 @@ jobs:
             "compatible with the GPL 3.0 but not the GPL 2.0 (e.g. OpenImageIO: Apache 2.0; libheif: LGPL 3.0;" \
             "a LibRaw with the AMaZE demosaic pack: GPL 3.0), so it is distributed under the GPL 3.0 as a whole." \
             > TestingBundle/README.txt
-          # The licences of the bundled libraries (their ports' licence files, found by name below the SDK's
-          # /opt/local, and Natron's texts), in Contents/Resources/Licenses (Natron's collect_bundled_licenses.sh;
-          # -s: a missing licence fails), checked; then the bundle is signed again (ad hoc, as at install), since its
-          # signature seals Contents/Resources, and loaded once more
-          bash natron-licences/.github/workflows/collect_bundled_licenses.sh -s macos TestingBundle/IO.ofx.bundle /opt/local
+          # The paths that osxDeploy.sh copied the bundled libraries from: as its external_libs, the /opt/local
+          # install names that the build-tree IO.ofx references, then theirs, until no new one. The SDK holds two
+          # copies of some libraries (giflib5's and giflib6's libgif.7.dylib, in libexec), which the licence lookup
+          # by name can't tell apart. Two paths with one file name would be bundled as one file: an error.
+          b=$(find build -path '*/IO.ofx.bundle/Contents/MacOS/IO.ofx' -type f)
+          [ -n "$b" ] && [ "$(wc -l <<< "$b")" -eq 1 ] || { echo "error: not one build-tree IO.ofx: $b"; exit 1; }
+          libs=$b
+          while :; do
+            new=$(tr '\n' '\0' <<< "$libs" | xargs -0 otool -L | grep -F compatibility | cut -d\( -f1 |
+              sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -E '^/opt/local/' | sort -u |
+              comm -23 - <(sort -u <<< "$libs") || true)
+            [ -n "$new" ] || break
+            libs=$(printf '%s\n%s\n' "$libs" "$new")
+          done
+          [ "$libs" != "$b" ] || { echo "error: $b references no /opt/local library"; exit 1; }
+          grep -v -x -F "$b" <<< "$libs" | while IFS= read -r l; do printf '%s %s\n' "$(basename "$l")" "$l"; done |
+            sort > bundle-sources.txt
+          if [ -n "$(cut -d' ' -f1 bundle-sources.txt | uniq -d)" ]; then
+            awk 'NR == FNR {c[$1]++; next} c[$1] > 1' bundle-sources.txt bundle-sources.txt
+            echo "error: several libraries with one file name, above (bundle-sources.txt)"; exit 1
+          fi
+          # The licences of the bundled libraries (their ports' licence files, found from those paths, and Natron's
+          # texts), in Contents/Resources/Licenses (Natron's collect_bundled_licenses.sh; -s: a missing licence
+          # fails), checked; then the bundle is signed again (ad hoc, as at install), since its signature seals
+          # Contents/Resources, and loaded once more
+          bash natron-licences/.github/workflows/collect_bundled_licenses.sh -s -f bundle-sources.txt macos \
+            TestingBundle/IO.ofx.bundle /opt/local
           bash .github/workflows/check_bundled_licenses.sh TestingBundle/IO.ofx.bundle/Contents/Libraries \
             TestingBundle/IO.ofx.bundle/Contents/Resources/Licenses
           codesign -f -s - TestingBundle/IO.ofx.bundle
