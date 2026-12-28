@@ -201,8 +201,11 @@ if [ -n "${FFMPEG_READ_TEST_KEEP:-}" ]; then
     mkdir -p "$tmp"
 else
     tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
+    removeTmp=1
 fi
+# (watchdogPid: the watchdog of the time limits, below)
+watchdogPid=""
+trap '[ -z "$watchdogPid" ] || kill "$watchdogPid" 2>/dev/null || true; [ -z "${removeTmp:-}" ] || rm -rf "$tmp"' EXIT
 
 # Each run of the ffmpeg and ffprobe CLIs and of the harness ends within FFMPEG_READ_TEST_COMMAND_TIMEOUT seconds
 # (default 300; 0: no limit): a command takes a few seconds, a part at most a few minutes, and ctest stops a part at
@@ -212,6 +215,17 @@ fi
 # (the command and its arguments, with the file it read) is printed at once, on the script's own stderr (fd 9: the
 # sections send the commands' output to files), and again at the end, where it fails the run. Without a timeout(1)
 # that takes these options, the commands run unbounded.
+# On MS Windows, a hang once reached ctest's limit with no TIMEOUT line (CI run 52279833104: test-ffmpeg-read-formats,
+# in the check_alpha section "Palette: raw pal8 (DIB) in AVI", all of whose commands are bounded): timeout(1) did not
+# end the command, or the shell itself hung (between two commands, or in the wait for one that had exited). So bounded
+# records each command, with the pid of its timeout(1), in $progressFile when it starts and when it ends, and a
+# watchdog (a background loop of this script) checks that file every 10 s. When it hasn't changed for 60 s more than
+# the limit (timeout(1) sends TERM at the limit and KILL 30 s later), the watchdog prints a "TIMEOUT: " line that names
+# the command and records it. If the command's timeout(1) is still there, the watchdog kills it with its processes
+# (taskkill /T on MS Windows, where they are native processes; elsewhere through pgrep -P), and the script goes on; if
+# nothing changes in the next 60 s, it kills the script and its processes. If the command had exited, or none was
+# running (the line then names the last one that ended), it kills the script and its processes at once (the script
+# then prints nothing more): each child of the script but the watchdog with its processes, then the script.
 commandTimeout="${FFMPEG_READ_TEST_COMMAND_TIMEOUT:-300}"
 if ! [[ "$commandTimeout" =~ ^[0-9]+$ ]]; then
     echo "error: FFMPEG_READ_TEST_COMMAND_TIMEOUT='$commandTimeout' is not a number of seconds (0: no limit)." >&2
@@ -221,20 +235,30 @@ exec 9>&2
 timeoutsFile="$tmp/timeouts.txt"
 : > "$timeoutsFile"
 # bounded NAME PROGRAM ARGS...: runs PROGRAM ARGS under the timeout; on a timeout, prints and records NAME ARGS
+# (in the background, so that its pid is known: its standard input is then /dev/null, so a command that must read
+# its standard input can't use bounded; and bash ignores SIGINT and SIGQUIT there, so they are reset for a ^C of a run
+# by hand to stop it)
 bounded() {
-    local name="$1" program="$2" start=$SECONDS status=0 arg line
+    local name="$1" program="$2" start=$SECONDS status=0 arg line pid
     shift 2
-    "$timeoutBin" --foreground -k 30 -s TERM "$commandTimeout" "$program" "$@" || status=$?
+    line="$name"
+    for arg in "$@"; do
+        if [ -n "$arg" ] && [[ "$arg" != *[!A-Za-z0-9_./:=,+@%-]* ]]; then
+            line="$line $arg"
+        else
+            line="$line '${arg//\'/\'\\\'\'}'"
+        fi
+    done
+    (
+        trap - INT QUIT
+        exec "$timeoutBin" --foreground -k 30 -s TERM "$commandTimeout" "$program" "$@"
+    ) &
+    pid=$!
+    echo "$pid $SECONDS running: $line" > "$progressFile"
+    wait "$pid" || status=$?
+    echo "$pid $SECONDS ended: $line" > "$progressFile"
     # (124: timed out; 137: killed by timeout's -k with GNU timeout, or by anything else, hence the elapsed time)
     if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
-        line="$name"
-        for arg in "$@"; do
-            if [ -n "$arg" ] && [[ "$arg" != *[!A-Za-z0-9_./:=,+@%-]* ]]; then
-                line="$line $arg"
-            else
-                line="$line '${arg//\'/\'\\\'\'}'"
-            fi
-        done
         if [ "$status" -eq 124 ] || [ $((SECONDS - start)) -ge "$commandTimeout" ]; then
             line="TIMEOUT: $name did not finish in $commandTimeout s and was killed: $line"
             echo "$line" >> "$timeoutsFile"
@@ -244,6 +268,94 @@ bounded() {
         { echo "$line" >&9; } 2>/dev/null || echo "$line" >&2
     fi
     return "$status"
+}
+progressFile="$tmp/progress.txt"
+: > "$progressFile"
+# children PID: the pids of the processes that PID started (on MS Windows, through MSYS2's /proc, which has no pgrep)
+children() {
+    local proc ppid
+    if [ -r "/proc/$1/winpid" ]; then
+        for proc in /proc/[0-9]*; do
+            { IFS= read -r ppid < "$proc/ppid"; } 2>/dev/null || continue
+            [ "$ppid" != "$1" ] || echo "${proc#/proc/}"
+        done
+    else
+        pgrep -P "$1" || true
+    fi
+}
+# kill_tree PID [EXCEPT]: kills the process PID and the processes it started, except the process EXCEPT and those it
+# started (not stopped first: a stopped process makes the kernel send SIGHUP to its process group when it is orphaned).
+# On MS Windows, the native processes are not MSYS2's children of their MSYS2 parent's pid, so a tree without EXCEPT
+# is killed with taskkill /T.
+kill_tree() {
+    local winpid child
+    if [ -z "${2:-}" ] && [ -r "/proc/$1/winpid" ] && command -v taskkill >/dev/null 2>&1; then
+        IFS= read -r winpid < "/proc/$1/winpid" || true
+        taskkill //F //T //PID "$winpid" >/dev/null 2>&1 || true
+    else
+        # (the children first: once PID is gone, they are no longer its children)
+        for child in $(children "$1"); do
+            [ "$child" = "${2:-}" ] || kill_tree "$child"
+        done
+        kill -KILL "$1" 2>/dev/null || true
+    fi
+}
+# watchdog: the background loop that ends the hangs that timeout(1) does not end (see above); its output is on fd 9
+watchdog() {
+    local seen="" changed=$SECONDS killedAt="" state cmd pid limit=$((commandTimeout + 60)) line self
+    # (this loop's pid: bash 3.2, macOS's /bin/bash, has no BASHPID; the sh that the substitution execs is its child)
+    self="${BASHPID:-$(exec sh -c 'echo "$PPID"')}"
+    while sleep 10 9>&-; do
+        kill -0 "$scriptPid" 2>/dev/null || return 0
+        state=""
+        IFS= read -r state < "$progressFile" || true
+        if [ "$state" != "$seen" ]; then
+            seen="$state"
+            changed=$SECONDS
+            killedAt=""
+            continue
+        fi
+        # ($seen: "PID SECONDS running: COMMAND" or "PID SECONDS ended: COMMAND", or empty before the first command)
+        pid="${seen%% *}"
+        state="${seen#* * }"
+        cmd="${state#*: }"
+        if [ -n "$killedAt" ]; then
+            [ $((SECONDS - killedAt)) -ge 60 ] || continue
+            line="TIMEOUT: nothing changed in 60 s after ${cmd%% *} was killed: the script was killed with its"
+            line="$line processes"
+        elif [ $((SECONDS - changed)) -lt "$limit" ]; then
+            continue
+        else
+            case "$state" in
+            "running: "*)
+                if kill -0 "$pid" 2>/dev/null; then
+                    line="TIMEOUT: ${cmd%% *} was still running $limit s after it started (timeout(1) did not end it in"
+                    line="$line $commandTimeout s) and was killed with its processes: $cmd"
+                    echo "$line" >> "$timeoutsFile"
+                    { echo "$line" >&9; } 2>/dev/null || true
+                    kill_tree "$pid"
+                    killedAt=$SECONDS
+                    continue
+                fi
+                line="TIMEOUT: the script did not go on in $limit s after the start of ${cmd%% *}, which has"
+                line="$line exited, and was killed with its processes: $cmd"
+                ;;
+            "ended: "*)
+                line="TIMEOUT: the script did nothing for $limit s after ${cmd%% *} ended, and was killed with its"
+                line="$line processes: $cmd"
+                ;;
+            *)
+                line="TIMEOUT: the script did nothing for $limit s before its first command, and was killed with"
+                line="$line its processes"
+                ;;
+            esac
+        fi
+        echo "$line" >> "$timeoutsFile"
+        { echo "$line" >&9; } 2>/dev/null || true
+        # (except this loop, which then ends)
+        kill_tree "$scriptPid" "$self"
+        return 0
+    done
 }
 timeoutBin=""
 if [ "$commandTimeout" -gt 0 ]; then
@@ -256,12 +368,15 @@ if [ "$commandTimeout" -gt 0 ]; then
         boundedHarness="$tmp/bounded_harness.sh"
         {
             echo '#!/usr/bin/env bash'
-            declare -p commandTimeout timeoutsFile timeoutBin
+            declare -p commandTimeout timeoutsFile timeoutBin progressFile
             declare -f bounded
             printf 'bounded ffmpeg_read_test %q "$@"\n' "$bin"
         } > "$boundedHarness"
         chmod +x "$boundedHarness"
         bin="$boundedHarness"
+        scriptPid=$$
+        watchdog </dev/null >/dev/null 2>&1 &
+        watchdogPid=$!
     else
         echo "NOTE: no timeout(1) that takes --foreground, -k and -s: the commands run without a time limit"
         timeoutBin=""
