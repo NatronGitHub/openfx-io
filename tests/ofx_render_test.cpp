@@ -184,7 +184,8 @@
  *       file, with the pixels of the increasingY file, and the texture's MIP-map levels rounded down
  *     - Tile Size Custom (64x32 tiles in EXR and TIFF), ACES Compliant (the container's header; a texture refused),
  *       Autocrop (EXR, TIFF, the parts of a 2-view EXR, an image of zeros), and the channel names of a 2-view EXR
- *       with a depth layer (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer)
+ *       with a depth layer (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer), and its parts
+ *       with Split Views,Layers when the host gives the colour plane last (the colour part of each view first)
  *
  *   WriteOIIO, views of different sizes (issue #593), with the option --writeoiio-views-rod (only this test):
  *     - a 2-view EXR, Views "All", view 0 16x8 at (0,0) and view 1 24x12 at (5,-2) (each with a 1-pixel border), Parts
@@ -5426,6 +5427,35 @@ int testWriteOIIOEXRFeatures(const std::string& outFile)
             std::string got;
             for (int n = 0; in && in->seek_subimage(n, 0); ++n) got += (n ? " | " : "") + std::string(in->spec().get_string_attribute("view")) + ":" + in->spec().channelnames[0];
             check(got == "left:R | right:R | left:albedo.Y | right:albedo.Y | left:depth.Z | right:depth.Z", "First Part Layer rgba, then albedo and depth: " + (in ? got : error));
+        } else {
+            ++failures;
+        }
+    }
+    {
+        // Split Views,Layers, the host gives the colour plane after the depth plane: the colour part of each view comes
+        // first, then the other layers in the order of the host (OpenEXR MultiViewOpenEXR.rst: the first part "usually"
+        // holds R, G, B; it came after depth)
+        const std::string file = outFile + ".colourfirst.exr";
+        const ScopedRemove removeFile { file };
+        const ViewCountGuard twoViews(2);
+        WriterParams wp;
+        wp.ints.emplace_back("partSplitting", 2);
+        WriterSession s;
+        if (!s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO")) {
+            setupClipImage(&s.source(), W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+            s.source().views[1] = &view1;
+            for (int v = 0; v < 2; ++v) {
+                Clip& d = depth[v];
+                setupClipImage(&d, W, H, kOfxImageComponentAlpha, kOfxBitDepthFloat, false);
+                for (PropSet* p : { &d.image, &d.props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, depthPlane.c_str());
+                (v ? view1 : s.source()).planes = { { depthPlane, &d } };
+            }
+            (void)s.clipPreferences();
+            const std::string error = render(s, { depthPlane, kFnOfxImagePlaneColour }, 2);
+            auto in = error.empty() ? OIIO::ImageInput::open(file) : nullptr;
+            std::string got;
+            for (int n = 0; in && in->seek_subimage(n, 0); ++n) got += (n ? " | " : "") + std::string(in->spec().get_string_attribute("view")) + ":" + in->spec().channelnames[0];
+            check(got == "left:R | left:depth.Z | right:R | right:depth.Z", "Split Views,Layers, the colour plane last in the render: the colour parts first: " + (in ? got : error));
         } else {
             ++failures;
         }

@@ -37,7 +37,9 @@
  * dynamic choices and the plane suite), also the first option of the Output Layer menu, a layer picked in that menu
  * (depth.Z of an RGBA and Z file: RGB, grey), and a Read restored from a Natron 2.5.0 project (Output Layer
  * "Color.Alpha" and Output Components Alpha: RGB for a Y file, unchanged for an alpha file or after a file change),
- * and a layer of two channels without alpha (uv) read into Alpha: 1, as every layer without alpha (#741).
+ * and a layer of two channels without alpha (uv) read into Alpha: 1, as every layer without alpha (#741). And a 2-part
+ * OpenEXR file whose colour is in the second part reads its Color layer, components and pixels, in both hosts (a host
+ * without the menu read the components of Color and the channels of the first part).
  *
  * Usage: oiio_one_channel_test <scratch dir> [--multiplane]   (needs $OCIO, see tests/CMakeLists.txt)
  * Exit status: 0 = all checks passed.
@@ -423,6 +425,66 @@ testCase(OfxPlugin* p, const std::string& dir, const Case& c, bool multiplane)
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
 }
 
+// A 2-part OpenEXR file whose colour is in the second part, as WriteOIIO's Split Views,Layers wrote it when the host gave
+// the colour plane last (parts subimage00: Extra.A, Extra.U, Extra.V, all kOther; subimage01: R, G, B, A = kColor,
+// kOther, kOther, kAlpha): in both hosts, the output components and the pixels are those of the Color layer, RGBA and
+// (kColor, kOther, kOther, kAlpha); and with the menu, Color.RGBA is its first option. (A host without the menu got the
+// components of Color and the channels of the first part, Extra's.)
+void
+testColourPartSecond(OfxPlugin* p, const std::string& dir, bool multiplane)
+{
+    std::printf("==== a 2-part OpenEXR file, the colour in the second part (parts2.exr) ====\n");
+    const std::string path = dir + "/parts2.exr";
+    const ScopedRemove remove({ path });
+    OIIO::ImageSpec specs[2] = { OIIO::ImageSpec(kW, kH, 3, OIIO::TypeDesc::HALF), OIIO::ImageSpec(kW, kH, 4, OIIO::TypeDesc::HALF) };
+    specs[0].channelnames = { "Extra.A", "Extra.U", "Extra.V" };
+    specs[0].attribute("oiio:subimagename", "subimage00");
+    specs[1].channelnames = { "R", "G", "B", "A" };
+    specs[1].alpha_channel = 3;
+    specs[1].attribute("oiio:subimagename", "subimage01");
+    const float values[2][4] = { { kOther, kOther, kOther, 0.f }, { kColor, kOther, kOther, kAlpha } };
+    auto out = OIIO::ImageOutput::create(path);
+    bool written = out && out->open(path, 2, specs);
+    for (int i = 0; written && (i < 2); ++i) {
+        std::vector<float> pix;
+        for (int k = 0; k < kW * kH; ++k) {
+            pix.insert(pix.end(), values[i], values[i] + specs[i].nchannels);
+        }
+        written = ((i == 0) || out->open(path, specs[i], OIIO::ImageOutput::AppendSubimage)) && out->write_image(OIIO::TypeDesc::FLOAT, pix.data());
+    }
+    if (!out || !out->close() || !written) {
+        check(false, "write the file: %s", out ? out->geterror().c_str() : OIIO::geterror().c_str());
+
+        return;
+    }
+    Effect ctx, inst;
+    if (!describeReader(p, ctx) || !createReader(p, path, ctx, inst)) {
+        return;
+    }
+    Clip* outClip = ctx.clips.count(kOfxImageEffectOutputClipName) ? ctx.clips[kOfxImageEffectOutputClipName] : nullptr;
+    if (outClip && ok(instanceChanged(p, inst, kOfxImageEffectFileParamName))) {
+        outClip->connected = true;
+        setupClipImage(outClip, kW, kH, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+        setOverrideInt(&ctx, "filePremult", 1);
+        setOverrideInt(&ctx, "outputPremult", 1);
+        const std::string guessed = clipPreferences(p, inst);
+        check(guessed == kOfxImageComponentRGBA, "output components %s (expected RGBA)", compsName(guessed));
+        const float want[4] = { kColor, kOther, kOther, kAlpha };
+        float px[4] = { 0.f, 0.f, 0.f, 0.f };
+        const bool rendered = renderPixel(p, inst, outClip, kOfxImageComponentRGBA, px);
+        check(rendered && samePixel(px, want, 1e-3f), "RGBA render: (%g, %g, %g, %g) (expected (%g, %g, %g, %g))", px[0], px[1], px[2], px[3], want[0], want[1], want[2],
+              want[3]);
+        if (multiplane) {
+            const char* option = "";
+            const bool hasMenu = ctx.params.count("outputLayer") && ok(pGetString(PH(ctx.params.at("outputLayer").props), kOfxParamPropChoiceOption, 0, &option));
+            check(hasMenu && !std::strcmp(option, "Color.RGBA"), "Output Layer: %s (expected Color.RGBA)", hasMenu ? option : "(no menu)");
+        }
+    } else {
+        check(false, "set the file: %s", persistentError().c_str());
+    }
+    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+}
+
 // --multiplane: a file of R, G, B, A and Z (depth.Z): the user picks depth.Z in the Output Layer menu, which sets the
 // Output Components to RGB, and the render is Z in R, G and B
 void
@@ -787,6 +849,7 @@ main(int argc,
         testCase(p, dir, c, multiplane);
     }
     testMinIsWhiteJpeg(p, dir);
+    testColourPartSecond(p, dir, multiplane);
     if (multiplane) {
         testLayerPick(p, dir);
         testTwoChannelLayerAlpha(p, dir);

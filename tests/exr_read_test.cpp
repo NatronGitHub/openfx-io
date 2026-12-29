@@ -7,6 +7,8 @@
  *  - UINT channels are normalized by 2^32-1, as in ReadOIIO
  *  - luminance/chroma files (Y, RY, BY): converted to RGB as OpenEXR's RgbaInputFile does, and luminance alone (Y) grey
  *    (#641); ReadOIIO: deep files read flattened (#641)
+ *  - a single part named beauty (R, G, B, A, U), in a multi-planar host: R, G, B, A are the color plane, and U the
+ *    plane beauty, in ReadEXR and ReadOIIO (the part name was the layer of all its channels)
  *  - render scales 0.75 and 1/2: the image, scaled (the area-weighted mean of the pixels at scale 1, #194)
  *  - a render window narrower than the data window (in blocks of lines), render scale 1/2, and a file rewritten
  *    with other windows (the header cache is updated by the next render, or emptied by the purge caches action),
@@ -1248,15 +1250,18 @@ channelValue(int x, int y, int k)
 
 const int kLayersW = 24, kLayersH = 16;
 
-// A kLayersW x kLayersH FLOAT file with these channels (the k-th one is channelValue(x, y, k)), and the multiView
-// attribute if views is not empty
+// A kLayersW x kLayersH FLOAT file with these channels (the k-th one is channelValue(x, y, k)), the multiView
+// attribute if views is not empty, and the name attribute if name is not empty
 bool
-writeChannels(const std::string& path, const std::vector<std::string>& channels, const std::vector<std::string>& views)
+writeChannels(const std::string& path, const std::vector<std::string>& channels, const std::vector<std::string>& views, const std::string& name = std::string())
 {
     try {
         Imf::Header header(kLayersW, kLayersH);
         if (!views.empty()) {
             Imf::addMultiView(header, views);
+        }
+        if (!name.empty()) {
+            header.setName(name);
         }
         std::vector<std::vector<float>> data(channels.size(), std::vector<float>((size_t)kLayersW * kLayersH));
         Imf::FrameBuffer fb;
@@ -1904,6 +1909,46 @@ testWideLayer(OfxPlugin* p, OfxPlugin* oiio, const std::string& dir)
     }
 }
 
+// A single-part file named beauty (OpenEXR's name attribute, which ReadEXR and OpenImageIO read) with the channels R, G,
+// B, A and U, in a multi-planar host: R, G, B, A are the color plane, whatever the name of the part, and U, which has
+// no layer, is the plane beauty (getImageLayers()), in ReadEXR and in ReadOIIO. Before, the part name was the layer of
+// all five channels: the planes beauty (R, G, B, A) and beauty.2 (U), and no colour.
+void
+testNamedPart(OfxPlugin* p, OfxPlugin* oiio, const std::string& dir)
+{
+    std::printf("==== a single part named beauty (R, G, B, A, U) ====\n");
+    const std::string path = dir + "/named-part.exr";
+    const std::vector<std::string> channels = { "R", "G", "B", "A", "U" };
+    if (!writeChannels(path, channels, { }, "beauty")) {
+        ++gFailures;
+
+        return;
+    }
+    const std::string beauty = planeString("beauty", { "U" });
+    const std::vector<std::string> expectedPlanes = { beauty, kFnOfxImagePlaneColour };
+    for (OfxPlugin* plugin : { p, oiio }) {
+        if (!plugin) {
+            check(false, "ReadOIIO, loaded");
+            continue;
+        }
+        const char* name = plugin == p ? "ReadEXR" : "ReadOIIO";
+        Reader r;
+        if (!r.create(plugin, path) || !ok(r.prepare())) {
+            check(false, "%s: getRegionOfDefinition", name);
+            continue;
+        }
+        const std::vector<std::string> planes = r.planes();
+        check(planes == expectedPlanes, "%s: planes %s (expected %s)", name, joined(planes).c_str(), joined(expectedPlanes).c_str());
+        gPersistentError.clear();
+        OfxStatus st = r.renderPlane(kFnOfxImagePlaneColour, kOfxImageComponentRGBA, 4, 0);
+        int bad = ok(st) ? wrongPlaneValues(r, channels, { "R", "G", "B", "A" }) : -1;
+        check(ok(st) && bad == 0, "%s: the color plane is R, G, B, A (render = %d, %d wrong values)", name, st, bad);
+        st = r.renderPlane(beauty, beauty, 1, 0);
+        bad = ok(st) ? wrongPlaneValues(r, channels, { "U" }) : -1;
+        check(ok(st) && bad == 0, "%s: the plane beauty is U (render = %d, %d wrong values)", name, st, bad);
+    }
+}
+
 // ------------------------------------------------------------------ luminance/chroma layers and views (#641)
 
 // Writes a scanline OpenEXR file (32x20, FLOAT) of these channels: the ones whose name ends with RY or BY subsampled
@@ -2540,6 +2585,7 @@ main(int argc, char** argv)
         testDeepMultiPart(oiio, dir, true);
         testDeepMultiPart(oiio, dir, false);
         testWideLayer(p, oiio, dir);
+        testNamedPart(p, oiio, dir);
         testPlanesWhileFileChanges(p, dir);
         testThreads(p, dir);
         if (oiio) {

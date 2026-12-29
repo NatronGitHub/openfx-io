@@ -363,7 +363,7 @@ enum EParamTileSize {
 #define kParamFirstPartHint                                                                                         \
     "With Parts Split Views,Layers, the layer whose parts come first in the file (e.g. depth; rgba for the colour " \
     "layer), followed by the other layers in alphanumeric order, as the reference host writes them. Empty: the "    \
-    "usual order. A layer that is not written fails the render."
+    "colour layer first, then the others in the order of the input. A layer that is not written fails the render."
 
 #define kParamOutputTextureformat "textureFormat"
 #define kParamOutputTextureformatLabel "Texture Format"
