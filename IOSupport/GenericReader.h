@@ -191,6 +191,8 @@ public:
      * Called from createInstance() and changedParam() (via changedFilename()), must restore the
      * state of the Reader, such as Choice param options, data members and non-persistent param values.
      * We don't do this in the ctor of the plug-in since we can't call virtuals yet.
+     * Its first call (from createInstance()) also guesses the params from the file if the file could not be read when
+     * the user set it, e.g. footage that was not there yet when the project was saved (see _guessPending).
      * Any derived implementation must call GenericReaderPlugin::restoreStateFromParams() first
      **/
     virtual void restoreStateFromParams();
@@ -231,7 +233,8 @@ protected:
     /**
      * @brief Called from changedParam() when kParamFilename is changed for any reason other than eChangeTime.
      * Calls restoreStateFromParams() to update any non-persistent params that may depend on the filename.
-     * If reason is eChangeUserEdit and the params where never guessed (see _guessedParams) also sets these from the file contents.
+     * If reason is eChangeUserEdit and the params where never guessed (see _guessedParams) also sets these from the file contents,
+     * or, if the file can't be read, marks them to be guessed when a project loads (see _guessPending).
      * Any derived implementation must call GenericReaderPlugin::changedFilename() first
      **/
     virtual void changedFilename(const OFX::InstanceChangedArgs& args);
@@ -614,6 +617,13 @@ protected:
      */
     GetSequenceTimeRetEnum getSequenceTime(double t, double* sequenceTime) const WARN_UNUSED_RETURN;
 
+    /**
+     * @brief Whether restoreStateFromParams() was called: its first call is the one from createInstance(), with the
+     * values of a project that loads. A derived restoreStateFromParams() reads it before calling
+     * GenericReaderPlugin::restoreStateFromParams(), which sets it.
+     **/
+    bool stateRestored() const { return _stateRestoredOnce; }
+
 private:
     // GetSequenceTimeRetEnum getSequenceTimeHold(double t, double *sequenceTime) const WARN_UNUSED_RETURN;
     GetSequenceTimeRetEnum getSequenceTimeBefore(const OfxRangeI& sequenceTimeDomain, BeforeAfterEnum beforeChoice, double* sequenceTime) const;
@@ -680,6 +690,15 @@ private:
 
     void refreshSubLabel(OfxTime time);
 
+    enum GuessParamsEnum {
+        eGuessParamsAll, // a user edit of the file name: set every guessed param
+        eGuessParamsKeepChanged, // a late guess: keep the params that are no longer at their default
+    };
+
+    bool guessParamsFromFirstFile(double refreshTime, double warningTime, GuessParamsEnum mode);
+
+    void guessParamsLate();
+
     bool checkExtension(const std::string& ext);
 
 protected:
@@ -724,6 +743,8 @@ private:
 
     OFX::StringParam* _sublabel;
     OFX::BooleanParam* _guessedParams; //!< was guessParamsFromFilename already successfully called once on this instance
+    OFX::BooleanParam* _guessPending; //!< the file could not be read when the user set it: guess when a project loads
+    bool _stateRestoredOnce = false; //!< see stateRestored()
 
     const std::vector<std::string>& _extensions;
 
