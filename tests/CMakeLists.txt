@@ -474,7 +474,8 @@ if(TARGET io_tests_ofx)
   # (OpenJPH), which OpenImageIO writes by name, are written and read back, also with Tile Size 64 (#378: the JPEG 2000
   # writer wrote only the headers of a tiled file); tiled EXR and TIFF files have the pixels of their scan-line files,
   # and an IFF file (tiled by its writer) is written (#378); zstd and lj2k EXRs must warn if the file does not have
-  # that compression, and LJ2K Quality is shown only for EXR + lj2k; a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
+  # that compression, and LJ2K Quality is shown only for EXR + lj2k; the Compression menu keeps the option indices of
+  # Natron 2.5.0 and lists the EXR options before the TIFF ones (kOfxParamPropChoiceOrder, #846); a PFM file of more than 64 MiB has its rows in order; JPEG XL (Natron#980) has a Quality, and 100 is
   # lossless; EXR and TIFF textures with their Wrap Mode S and T (#81, #835); a Display P3 PNG has its cICP chunk (#82)
   io_render_test(test-writeoiio-files --writeoiio-files OUT "${B}/.render_out.i362")
   # test-writeoiio-exr-features (#619, #682, #799): WriteOIIO, Line Order randomY (a tiled file and a texture; increasingY
