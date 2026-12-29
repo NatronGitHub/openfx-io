@@ -10,6 +10,9 @@
  * application or a hand-edited header can write in an EXR file (OpenEXR's floatvector). getLayers() must ignore it,
  * as for a file without views: it read the floats as ustrings, and crashed.
  *
+ * And the layers of a multi-part file: the colour channels without a layer name are the Color layer, whatever the name
+ * of their part (OpenImageIO names the parts of a multi-part EXR that WriteOIIO writes subimage00, subimage01...).
+ *
  * And which subimages of a file ReadOIIO reads (getSpecsFromImageInput(), #563), from an ImageInput whose subimages have
  * given names and views: the first, and a later one only if it has an oiio:subimagename or a view (a repeated name too),
  * with each one's index in the file.
@@ -23,9 +26,9 @@
 
 namespace { // ReadOIIOPlugin is in ReadOIIO.cpp's anonymous namespace
 struct ReadOIIOTestAccess {
-    static void getLayers(const vector<ImageSpec>& subimages, ViewsLayersMap* layersMap)
+    static void getLayers(const vector<ImageSpec>& subimages, ViewsLayersMap* layersMap, LayersUnionVect* layersUnion = nullptr)
     {
-        ReadOIIOPlugin::getLayers(subimages, layersMap, nullptr);
+        ReadOIIOPlugin::getLayers(subimages, layersMap, layersUnion);
     }
 };
 } // anon namespace
@@ -67,6 +70,56 @@ check(const char* name, const vector<string>& channels, const vector<string>& vi
     ViewsLayersMap m;
     ReadOIIOTestAccess::getLayers(vector<ImageSpec>(1, makeSpec(channels, views)), &m);
     const string got = describe(m);
+    if (got == expected) {
+        std::printf("  ok   %s\n", name);
+    } else {
+        std::printf("  FAIL %s\n    expected: %s\n    got:      %s\n", name, expected.c_str(), got.c_str());
+        ++failures;
+    }
+}
+
+// A part of a multi-part file: its name (oiio:subimagename, OpenEXR's name attribute), its view ("" for none) and its
+// channels
+struct TestPart {
+    string name;
+    string view;
+    vector<string> channels;
+};
+
+// The layers of a multi-part file, "view/layer:part.channelIndexes" per view, in the order of the file, then the
+// layers of the union (the Output Layer menu), "| layer layer..."
+static void
+checkParts(const char* name, const vector<TestPart>& parts, const string& expected)
+{
+    vector<ImageSpec> specs;
+    for (const TestPart& p : parts) {
+        ImageSpec spec(8, 8, (int)p.channels.size(), TypeDesc::HALF);
+        spec.channelnames = p.channels;
+        if (!p.name.empty()) {
+            spec.attribute("oiio:subimagename", p.name);
+        }
+        if (!p.view.empty()) {
+            spec.attribute("view", p.view);
+        }
+        specs.push_back(spec);
+    }
+    ViewsLayersMap m;
+    LayersUnionVect u;
+    ReadOIIOTestAccess::getLayers(specs, &m, &u);
+    string got;
+    for (const auto& v : m) {
+        for (const auto& l : v.second) {
+            got += v.first + "/" + l.first + ":" + std::to_string(l.second.subImageIdx) + ".";
+            for (size_t k = 0; k < l.second.channelIndexes.size(); ++k) {
+                got += (k ? "," : "") + std::to_string(l.second.channelIndexes[k]);
+            }
+            got += " ";
+        }
+    }
+    got += "|";
+    for (const auto& l : u) {
+        got += " " + l.first;
+    }
     if (got == expected) {
         std::printf("  ok   %s\n", name);
     } else {
@@ -273,6 +326,42 @@ main()
           { "R", "G", "B", "right.depth.Z" }, {},
           "Main/Color:0,1,2 Main/right.depth:3 ");
     checkMultiViewNotStrings();
+    // Multi-part files: the layer of a channel comes from its name, not from the name of its part (OpenEXR
+    // MultiViewOpenEXR.rst, Part Naming). The R, G, B, A of the first part of a view that has them are the Color layer,
+    // whatever the part's name. The part name is the layer of the other channels without a layer, and of the colour
+    // channels of a later part.
+    // WriteOIIO's Split Views,Layers with the colour plane after the other one: unnamed parts, which OpenImageIO names
+    // subimage00, subimage01 (Color was subimage01)
+    checkParts("multi-part, the colour part second, parts named by OpenImageIO",
+               { { "subimage00", "", { "Extra.A", "Extra.U", "Extra.V" } }, { "subimage01", "", { "R", "G", "B", "A" } } },
+               "Main/Extra:0.0,1,2 Main/Color:1.0,1,2,3 | Extra Color");
+    // the parts as the reference host names them, rgba and depth (Color was rgba)
+    checkParts("multi-part, parts named rgba and depth",
+               { { "rgba", "", { "R", "G", "B", "A" } }, { "depth", "", { "depth.Z" } } },
+               "Main/Color:0.0,1,2,3 Main/depth:1.0 | Color depth");
+    // two parts with R, G, B: the second keeps its name
+    checkParts("multi-part, colour channels in two parts",
+               { { "beauty", "", { "R", "G", "B", "A" } }, { "diffuse", "", { "R", "G", "B" } } },
+               "Main/Color:0.0,1,2,3 Main/diffuse:1.0,1,2 | Color diffuse");
+    // channels without a layer that are not colour channels: the part name is their layer, as before
+    checkParts("multi-part, unnamed X, Y, Z and U, V in named parts",
+               { { "rgba", "", { "R", "G", "B", "A" } }, { "P", "", { "X", "Y", "Z" } }, { "motion", "", { "U", "V" } } },
+               "Main/Color:0.0,1,2,3 Main/P:1.0,1,2 Main/motion:2.0,1 | Color P motion");
+    // a named single part (OpenEXR's name attribute, which a file written with the multi-part API has): its R, G, B, A
+    // are Color, and U is the layer beauty (it was beauty, R, G, B, A, then beauty.2, U)
+    checkParts("single part named beauty, R, G, B, A and U",
+               { { "beauty", "", { "R", "G", "B", "A", "U" } } },
+               "Main/Color:0.0,1,2,3 Main/beauty:0.4 | Color beauty");
+    // a PSD-like file: an unnamed composite, then named layers of R, G, B, A: the composite is Color, the others keep
+    // their names
+    checkParts("unnamed composite, then named layers (PSD)",
+               { { "", "", { "R", "G", "B", "A" } }, { "bg", "", { "R", "G", "B", "A" } }, { "fg", "", { "R", "G", "B", "A" } } },
+               "Main/Color:0.0,1,2,3 Main/bg:1.0,1,2,3 Main/fg:2.0,1,2,3 | Color bg fg");
+    // a part per view (OpenEXR MultiViewOpenEXR.rst's "Simple stereo EXR"), the colour after another layer
+    checkParts("multi-part, two views",
+               { { "depthleft", "left", { "depth.Z" } }, { "rgbleft", "left", { "R", "G", "B" } }, { "rgbright", "right", { "R", "G", "B" } },
+                 { "depthright", "right", { "depth.Z" } } },
+               "left/depth:0.0 left/Color:1.0,1,2 right/Color:2.0,1,2 right/depth:3.0 | depth Color");
     checkLayerSubimages("pages without names (a pyramid or multi-page TIFF, an ICO file)", { { "", "" }, { "", "" }, { "", "" } }, { 0 });
     checkLayerSubimages("named parts (OpenEXR)", { { "rgba", "" }, { "aov", "" }, { "depth", "" } }, { 0, 1, 2 });
     checkLayerSubimages("an unnamed first subimage, then named layers (PSD)", { { "", "" }, { "bg", "" }, { "fg", "" } }, { 0, 1, 2 });

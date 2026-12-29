@@ -868,7 +868,7 @@ ReadOIIOPlugin::getLayers(const vector<ImageSpec>& subimages,
             }
         }
         // the "name" attribute of an OpenEXR 2 file (converted to oiio:subimagename by OIIO), the layer of its
-        // channels that have none
+        // channels that have none, but the colour channels of the first colour part of a view (getImageLayers())
         const ParamValue* nameValue = spec.find_attribute("oiio:subimagename", TypeDesc::STRING);
         if (nameValue) {
             part.name = string(*(const char**)nameValue->data());

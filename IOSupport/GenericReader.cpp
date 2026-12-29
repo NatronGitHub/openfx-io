@@ -31,6 +31,7 @@
 #include <cstddef> // std::ptrdiff_t
 #include <cstring> // memset
 #include <iterator> // std::advance, std::size()
+#include <map>
 #include <memory>
 #include <sstream>
 #include <vector>
@@ -4095,6 +4096,8 @@ getImageLayers(const vector<ImagePartChannels>& parts,
 
     /// Layers are considered to be named as view.layer.channels. If no view prefix then it is considered to be part of the "main" view
     /// that is, the first view declared.
+    // the first part of each view (by name) that has colour channels without a layer name: their layer is Color
+    std::map<string, std::size_t> colourParts;
 
     for (std::size_t i = 0; i < parts.size(); ++i) {
         for (int j = 0; j < (int)parts[i].channelNames.size(); ++j) {
@@ -4148,15 +4151,11 @@ getImageLayers(const vector<ImagePartChannels>& parts,
                 foundView = layersMap->begin();
             }
 
-            if (layer.empty()) {
-                // The layer name is empty, for OpenEXR 2 files, check for the "name" attribute (converted to oiio:subimagename by OIIO) which may contain the layer name.
-                layer = parts[i].name;
-            }
-
             assert(foundView != layersMap->end());
 
             // If the layer name is empty, try to map it to something known
-            if (layer.empty()) {
+            const bool unprefixed = layer.empty();
+            if (unprefixed) {
                 // channel  has already been remapped to our formatting of channels, i.e: 1 upper-case letter
                 if ((channel == "R") || (channel == "G") || (channel == "B") || (channel == "A") || (channel == "I")) {
                     layer = kReaderColorLayer;
@@ -4192,6 +4191,27 @@ getImageLayers(const vector<ImagePartChannels>& parts,
                     } else {
                         layer = kReaderDepthLayer;
                     }
+                }
+            }
+
+            // The name of the part (OpenEXR's name attribute, oiio:subimagename in OpenImageIO) is the layer of its
+            // channels that have none, except the colour channels of the first colour part of the view: in a
+            // multi-part file, the layer of a channel is derived from the channel name, and readers make no assumption
+            // about part names, which are only unique (OpenEXR v3.4.4 website/MultiViewOpenEXR.rst:84-89; the R, G, B
+            // of the examples, :108-153, are in parts named rgbleft, rgb-right...; OpenImageIO names the parts that
+            // have no name subimage00, subimage01..., v3.2.3.0 src/openexr.imageio/exroutput.cpp:1196-1199). The
+            // first colour part of a view is the first part, in the order of the file, with a channel mapped to Color
+            // above (R, G, B, A or I, or a Y without X and Z or R, G, B, I), even if that is only an alpha or a
+            // luminance: a matte part of one A before the part of R, G, B is the Color layer. The colour channels of a
+            // later part of that view, which would duplicate them, keep its name.
+            if (unprefixed) {
+                bool firstColourPart = false;
+                if (layer == kReaderColorLayer) {
+                    const std::size_t colourPart = colourParts.emplace(foundView->first, i).first->second;
+                    firstColourPart = (colourPart == i);
+                }
+                if (!firstColourPart && !parts[i].name.empty()) {
+                    layer = parts[i].name;
                 }
             }
 

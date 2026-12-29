@@ -67,7 +67,8 @@ struct ImagePartChannels {
     std::vector<std::string> channelNames; // in the order of the channels of the part
     std::vector<std::string> multiView; // the views of a single-part file (OpenEXR's multiView attribute)
     std::string view; // the view of this part of a multi-part file (OpenEXR's view attribute)
-    std::string name; // the name of this part: the layer of its channels that have none (OpenEXR's name attribute)
+    std::string name; // the name of this part (OpenEXR's name attribute): the layer of its channels that have none, but
+                      // the colour channels of the first part of a view that has them (see getImageLayers())
 };
 
 struct LayerChannelIndexes {
