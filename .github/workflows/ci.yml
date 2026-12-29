@@ -119,8 +119,10 @@ concurrency:
   # Runs of draft pull requests (which skip every job) have their own group too: otherwise a late run of a push made
   # while the PR was a draft cancels the ready_for_review run, then skips itself, and no CI runs at all.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.event_name || 'ci' }}${{ github.event.pull_request.draft && '-draft' || '' }}
-  # Not for tags, nor for the weekly and manual runs: a run cancelled while weekly-publish replaces a stable asset
-  # (sdk_release.sh upload deletes it first) would leave it missing until the next publication. Nor for merge groups:
+  # Not for tags, nor for the weekly and manual runs: a run cancelled while weekly-publish publishes would leave the
+  # week half-published until the next publication: some of its builds up and others not, and, if cancelled between
+  # the renames of sdk_release.sh upload (which keeps each old asset until its new one is up, then swaps their names),
+  # a stable name missing. Nor for merge groups:
   # each has its own ref (gh-readonly-queue/master/pr-N-<sha>), so its own group, and is never cancelled by another run.
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && github.event_name != 'merge_group' }}
 
