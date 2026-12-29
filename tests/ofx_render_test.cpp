@@ -4122,7 +4122,8 @@ int testWriteOIIODiskFull(const std::string& outFile)
         // #378: tiles of 64x64; OpenEXR waited forever for the tile buffer of the failed write when OpenImageIO wrote
         // the next row of tiles
         { "tiled EXR (Tile Size 64)", "exr", 1, { 4 }, 1 },
-        // #378: OpenJPH, which writes the file by name, throws on a write error (skipped without OpenJPH)
+        // #378: OpenJPH, which writes the file by name, throws on some write errors and loses others (skipped
+        // without OpenJPH): WriteOIIO reads such a file back
         { "JPEG 2000, compression htj2k256 (OpenJPH)", "jp2", 1, { 4 }, 0, "htj2k256" },
         // multi-part, through the proxy: OpenEXR writes the offset tables when the file is closed, after seeking back
         { "2-view EXR, Parts Split Views", "exr", 2, { 4, 4 } },

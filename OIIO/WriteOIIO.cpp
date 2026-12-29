@@ -1902,6 +1902,8 @@ public:
 
     // The first error (empty if none). Call it after close().
     const string& failure() const { return _failure; }
+    // false if the writer never wrote through this proxy (it wrote the file by name)
+    bool used() const { return _created; }
 
 private:
     // true if the file is open (created on the first call)
@@ -3232,6 +3234,56 @@ WriteOIIOPlugin::writePart(WriteOIIOEncodePlanesData& data,
     }
 }
 
+// The error that reading the file back gives (empty if it reads, or if OpenImageIO has no reader for its format): a
+// writer that ignores the proxy writes the file by name, and its write errors may be lost. OpenJPH (JPEG 2000 with a
+// htj2k compression, OpenImageIO 3.2.3 jpeg2000output.cpp:227-237, :829-830) ignores the result of the writes of the
+// coded data (OpenJPH 0.33.0 ojph_precinct.cpp:289, :311, :322) and of fclose() (ojph_file.cpp:92-97), and
+// OpenImageIO's close() then returns true (jpeg2000output.cpp:371-378): on a full disk, the file was truncated and the
+// render succeeded. Every subimage is read (not deep ones), by rows of tiles or strips of scan lines into one buffer, so
+// that the memory read back stays small.
+static string
+readBackError(const string& filename)
+{
+    std::unique_ptr<ImageInput> in = ImageInput::create(filename);
+    if (!in) { // (no reader for the format)
+        (void)OIIO::geterror();
+        return string();
+    }
+    const string readError = "the file can not be read back";
+    ImageSpec spec;
+    if (!in->open(filename, spec)) {
+        const string error = in->geterror();
+        return readError + (error.empty() ? string() : ": " + error);
+    }
+    vector<unsigned char> rows;
+    for (int subimage = 0; in->seek_subimage(subimage, 0); ++subimage) {
+        spec = in->spec();
+        if (spec.deep) {
+            continue;
+        }
+        // (tiles of a positive size only, so that a malformed spec can't loop forever)
+        const bool tiled = (spec.tile_width > 0) && (spec.tile_height > 0);
+        const int strip = tiled ? spec.tile_height : 64;
+        const int depth = (std::max)(spec.depth, 1);
+        rows.resize(spec.pixel_bytes(/*native=*/true) * (std::size_t)spec.width * (std::size_t)strip
+                    * (std::size_t)depth);
+        for (int y = spec.y; y < spec.y + spec.height; y += strip) {
+            const int yend = (std::min)(y + strip, spec.y + spec.height);
+            const bool read = tiled
+                ? in->read_tiles(subimage, 0, spec.x, spec.x + spec.width, y, yend, spec.z, spec.z + depth, 0,
+                                 spec.nchannels, TypeDesc::UNKNOWN, rows.data())
+                : in->read_scanlines(subimage, 0, y, yend, spec.z, 0, spec.nchannels, TypeDesc::UNKNOWN, rows.data());
+            if (!read) {
+                const string error = in->geterror();
+                return readError + (error.empty() ? string() : ": " + error);
+            }
+        }
+    }
+    (void)in->geterror(); // (seek_subimage() past the last one sets an error)
+
+    return string();
+}
+
 void
 WriteOIIOPlugin::endEncodeParts(void* user_data)
 {
@@ -3255,6 +3307,14 @@ WriteOIIOPlugin::endEncodeParts(void* user_data)
             data->file->close();
             if (!data->file->failure().empty()) {
                 reportWriteError(data->filename, data->file->failure());
+            }
+            // the writer wrote the file by name, so its write errors were not checked: the file must read back
+            if (!data->file->used()) {
+                string error;
+                (void)callOIIO(data->filename, [&] { error = readBackError(data->filename); return true; });
+                if (!error.empty()) {
+                    reportWriteError(data->filename, error);
+                }
             }
         }
     }
