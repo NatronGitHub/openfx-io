@@ -625,6 +625,7 @@ private:
     // Sets the error of the last failed call on data.output (and the write error of data.file, if any) as the
     // persistent message, and fails the render.
     [[noreturn]] void reportOutputError(const WriteOIIOEncodePlanesData& data);
+    static string outputError(const WriteOIIOEncodePlanesData& data);
     // Sets "Cannot write filename: error" as the persistent message, and fails the render.
     [[noreturn]] void reportWriteError(const string& filename, const string& error);
     // #378: returns call(), a call to OpenImageIO that writes filename; if it throws a std::exception, sets its message
@@ -1972,6 +1973,9 @@ struct WriteOIIOEncodePlanesData {
     // in another order): encodePart() keeps a copy of each part until the last, then writes them all
     bool deferred = false;
     bool opened = false; // output is open (openOutput())
+    // the number of channels of each part (indices in specs) of 1 or 2 channels that openOutput() padded to 3, for a
+    // writer that refuses them (0: not padded): writePart() writes them from a copy of 3 channels
+    vector<int> padded;
     struct Pixels {
         vector<float> copy; // (empty for the last part, which is written from the host's buffer)
         const char* firstRow = nullptr; // the top row of the image of the part
@@ -2806,37 +2810,104 @@ WriteOIIOPlugin::openOutput(WriteOIIOEncodePlanesData& data)
 {
     assert(!data.opened);
     removeExistingFile(data.filename);
-    if (data.output->supports("ioproxy")) {
-        data.file = std::make_unique<CheckedFile>(data.filename);
-        // set_ioproxy(), not the oiio:ioproxy attribute, which the multi-part EXR writer ignores (OpenImageIO 3.1.17
-        // exroutput.cpp:765-790); true, since the output supports ioproxy
-        (void)data.output->set_ioproxy(data.file.get());
-    }
-    vector<ImageSpec> specs;
-    if (data.fileOrder.empty()) {
-        specs = data.specs;
-    } else {
-        for (int i : data.fileOrder) {
-            specs.push_back(data.specs[i]);
+    // opens data.output with every part of data.specs (in the order of the file); false, or an exception, on failure
+    auto openParts = [&]() {
+        if (data.output->supports("ioproxy")) {
+            data.file = std::make_unique<CheckedFile>(data.filename);
+            // set_ioproxy(), not the oiio:ioproxy attribute, which the multi-part EXR writer ignores (OpenImageIO
+            // 3.1.17 exroutput.cpp:765-790); true, since the output supports ioproxy
+            (void)data.output->set_ioproxy(data.file.get());
         }
-    }
-    // Some formats only support opening all subimages at once.
-    // See https://openimageio.readthedocs.io/en/stable/imageoutput.html
-    if (!callOIIO(data.filename, [&] { return data.output->open(data.filename, specs.size(), &specs.front()); })) {
-        reportOutputError(data);
+        vector<ImageSpec> specs;
+        if (data.fileOrder.empty()) {
+            specs = data.specs;
+        } else {
+            for (int i : data.fileOrder) {
+                specs.push_back(data.specs[i]);
+            }
+        }
+        // Some formats only support opening all subimages at once.
+        // See https://openimageio.readthedocs.io/en/stable/imageoutput.html
+        return data.output->open(data.filename, specs.size(), &specs.front());
+    };
+    if (!callOIIO(data.filename, openParts)) {
+        // A writer may refuse 1 or 2 channels, which GenericWriter gives for an Alpha image, an XY plane (motion
+        // vectors, disparity) or one or two checked channels. In OpenImageIO 3.2.3, the writers of PFM and PPM (pnm),
+        // BMP, HEIF and AVIF, and JPEG 2000 refuse 2 channels, and those of Radiance HDR, GIF, WebP and IFF 1 and 2
+        // (e.g. pnmoutput.cpp:219-220, hdroutput.cpp:203-204, iffoutput.cpp:161-165), while others write them
+        // (OpenEXR, TIFF, PNG as gray and alpha, JPEG as gray or as the first 2 channels of RGB,
+        // jpegoutput.cpp:214-228). OpenImageIO has no query for the numbers of channels that a writer takes, so a
+        // failed open() with a part of 1 or 2 channels is taken to be about that number: the parts of 1 or 2 channels
+        // (all of them, in a file of several parts) are opened again, once, as 3 channels, as WritePFM writes them
+        // (copyLine()): a single channel replicated in R, G and B (gray), 2 channels with a third of zeros. If that
+        // fails too, both errors are reported (the second, once the number of channels is accepted, may be the
+        // cause, e.g. a directory that doesn't exist). Only a writer that wrote nothing through the proxy is opened
+        // again (the proxy creates the file at the first write); the writers that open 1 or 2 channels are unchanged.
+        // ACES Compliant is never retried: its strict policy refuses the channels of an Alpha or 2-channel image
+        // (OpenImageIO 3.2.3 exroutput.cpp:364-392), and gray or a zero B would make a container of other data.
+        const bool fewChannels = std::any_of(data.specs.begin(), data.specs.end(), [](const ImageSpec& s) { return (s.nchannels == 1) || (s.nchannels == 2); });
+        const string error = outputError(data);
+        if (!fewChannels || writesACESContainer() || (data.file && data.file->used())) {
+            reportWriteError(data.filename, error);
+        }
+        data.output.reset(); // (before the file, which its destructor may still use)
+        data.file.reset();
+        data.output = ImageOutput::create(data.filename);
+        if (!data.output) {
+            (void)OIIO::geterror();
+            reportWriteError(data.filename, error);
+        }
+        data.padded.assign(data.specs.size(), 0);
+        for (std::size_t part = 0; part < data.specs.size(); ++part) {
+            ImageSpec& spec = data.specs[part];
+            if (spec.nchannels == 1) {
+                spec.channelnames = { "R", "G", "B" };
+                spec.alpha_channel = -1; // (gray, not alpha)
+            } else if (spec.nchannels == 2) {
+                // (OpenImageIO's default name of the third channel, ImageSpec::default_channel_names(), unless the
+                // part has it)
+                const bool hasB = std::find(spec.channelnames.begin(), spec.channelnames.end(), "B") != spec.channelnames.end();
+                spec.channelnames.push_back(hasB ? "channel2" : "B");
+            } else {
+                continue;
+            }
+            data.padded[part] = spec.nchannels;
+            spec.nchannels = 3;
+        }
+        bool reopened = false;
+        string retryError;
+        try {
+            reopened = openParts();
+            if (!reopened) {
+                retryError = outputError(data);
+            }
+        } catch (const std::exception& e) {
+            retryError = e.what();
+        }
+        if (!reopened) {
+            reportWriteError(data.filename, error + "; as 3 channels: " + (retryError.empty() ? string("failed") : retryError));
+        }
     }
     data.opened = true;
 }
 
-void
-WriteOIIOPlugin::reportOutputError(const WriteOIIOEncodePlanesData& data)
+// The error of data.output (which it clears), with the failure of its file
+string
+WriteOIIOPlugin::outputError(const WriteOIIOEncodePlanesData& data)
 {
     string error = data.output->geterror();
     // e.g. "File too large", which the error of OpenImageIO may not say ("Failed OpenEXR write: ... File output failed.")
     if (data.file && !data.file->failure().empty() && (error.find(data.file->failure()) == string::npos)) {
         error += (error.empty() ? "" : " (") + data.file->failure() + (error.empty() ? "" : ")");
     }
-    reportWriteError(data.filename, error);
+
+    return error;
+}
+
+void
+WriteOIIOPlugin::reportOutputError(const WriteOIIOEncodePlanesData& data)
+{
+    reportWriteError(data.filename, outputError(data));
 }
 
 void
@@ -3202,6 +3273,33 @@ WriteOIIOPlugin::writePart(WriteOIIOEncodePlanesData& data,
         return;
     }
     const string& filename = data.filename;
+    // a part of 1 or 2 channels that openOutput() padded to 3: a copy of its pixels, the single channel replicated,
+    // or the 2 channels and a third of zeros
+    vector<float> paddedPixels;
+    const int part = data.fileOrder.empty() ? fileIndex : data.fileOrder[fileIndex];
+    const int sourceChannels = data.padded.empty() ? 0 : data.padded[part];
+    if (sourceChannels) {
+        assert(spec.nchannels == 3);
+        const std::size_t width = (std::size_t)spec.width;
+        paddedPixels.assign(width * (std::size_t)spec.height * 3, 0.f);
+        for (int y = 0; y < spec.height; ++y) {
+            const char* row = firstRow + (ptrdiff_t)y * yStride;
+            float* dst = &paddedPixels[width * 3 * (std::size_t)y];
+            for (std::size_t x = 0; x < width; ++x, dst += 3) {
+                const char* pix = row + (ptrdiff_t)x * xStride;
+                if (sourceChannels == 1) {
+                    float gray;
+                    std::memcpy(&gray, pix, sizeof(float));
+                    dst[0] = dst[1] = dst[2] = gray;
+                } else {
+                    std::memcpy(dst, pix, 2 * sizeof(float));
+                }
+            }
+        }
+        firstRow = (const char*)paddedPixels.data();
+        xStride = 3 * sizeof(float);
+        yStride = (stride_t)(width * 3 * sizeof(float));
+    }
     if (fileIndex != 0) {
         if (!callOIIO(filename, [&] { return data.output->open(filename, spec, ImageOutput::AppendSubimage); })) {
             reportOutputError(data);

@@ -124,7 +124,7 @@ test-writeffmpeg-alpha-follow-ups # WriteFFmpeg: alpha-dropped warning, persiste
 test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while other threads wait (#288)
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writer-disk-full # WriteOIIO and WritePFM: a write that runs out of space fails the render (#292, #362, #294; not on MS Windows)
-test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); JPH files, when OpenImageIO passed the .jph check (#732, #733); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); RGBA source or layer to PFM, PPM and HDR, written as RGB, with a warning that the alpha is dropped; JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode S and T (#81, #835); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
+test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); JPH files, when OpenImageIO passed the .jph check (#732, #733); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); PFM of Alpha and RGB inputs, raw values bit for bit; 2 channels to PFM and HDR, written with a zero third, and Alpha to HDR and IFF, written as gray (not with ACES Compliant); RGBA source or layer to PFM, PPM and HDR, written as RGB, with a warning that the alpha is dropped; JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode S and T (#81, #835); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
 test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; the output of each view is its input view (#742), converted when its components differ (#758); with one view selected, another view outputs it and writes nothing (#757); Clip To RoD shown in a format with a display window, any Format Type (#593)
 test-writeoiio-exr-features # WriteOIIO: Tile Size Custom (#682), ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619); a layer that a view lacks, with each Parts option (#680)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the PixelAspectRatio of the output format (Input, Project, Fixed) in EXR, TIFF and DPX, and with Clip To RoD the display window in the source's pixels; the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81); wrapmodes in plain EXR and TIFF files, refused in a texture (#835)
@@ -681,6 +681,15 @@ Then it writes a 4096x1500 RGB float PFM file (73.7 MB, issue #476) whose rows h
 and reads it back as bytes: row k of the file (PFM is stored bottom row first) must hold row k of the image. With
 OpenImageIO < 3.2.1, `write_image()` wrote the file in chunks of about 64 MiB, each stored bottom row first on its
 own, and the rows of the file were rotated: WriteOIIO now writes scanline files with one `write_scanlines()` call.
+Two PFM files of an Alpha and of an RGB input, with the defaults (32-bit float, the `scene_linear` output colorspace),
+must be a 1-channel (`Pf`) and a 3-channel (`PF`) file holding the input's values bit for bit, below 0 and above 1
+included: the raw values, as WritePFM writes them. Two checked channels of an RGB input (R and B to PFM, R and G to
+HDR, whose OpenImageIO writers refuse 2 channels) must give a 3-channel file holding those 2 channels (bit for bit in
+the PFM, within the 8-bit mantissa of RGBE in the HDR) and a third channel of zeros, and an Alpha input to HDR and to
+IFF (a tiled file), whose writers also refuse 1 channel, a 3-channel gray file (the channel in R, G and B), as WritePFM
+writes them. Then 2 channels to a PFM file in a directory that doesn't exist must fail with the file-system error, and
+an Alpha input with ACES Compliant (OpenImageIO 3.1.7 and later, else a `SKIPPED:` line) must stay refused with
+OpenImageIO's ACES reason, not be written as gray.
 Last, it writes JPEG XL files ([Natron#980](https://github.com/NatronGitHub/Natron/issues/980)), if OpenImageIO
 has a jpegxl plug-in (else a `SKIPPED:` line): the Quality param must be visible for a .jxl file; the default
 quality, 100, must be lossless (the same pixels as a 16-bit TIFF file of the same image); quality 50 must be lossy,
