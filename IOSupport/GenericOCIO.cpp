@@ -50,6 +50,7 @@
 #else
 #define DBG(x) (void)0
 #endif
+#include "ofxsFileOpen.h"
 #include "ofxsMacros.h"
 #include <ofxNatron.h>
 #include <ofxsImageEffect.h>
@@ -72,13 +73,26 @@ NAMESPACE_OFX_IO_ENTER
 #ifdef OFX_IO_USING_OCIO
 static bool gHostIsNatron = false;
 
-// the file of the current config (OCIO::GetCurrentConfig()): $OCIO, "" if it is not set
+// the file of the current config (OCIO::GetCurrentConfig()): $OCIO in UTF-8, "" if it is not set or empty. On Windows, it
+// is read as OpenColorIO does: getenv() would give it in the ANSI code page, which can't hold every character of a path.
 static string
 currentConfigFileName()
 {
+#ifdef _WIN32
+    std::wstring value;
+    const DWORD size = GetEnvironmentVariableW(L"OCIO", NULL, 0); // with the terminating null, 0 if it is not set
+    if (size > 0) {
+        value.resize(size);
+        const DWORD length = GetEnvironmentVariableW(L"OCIO", &value[0], size); // without it
+        value.resize( (length < size) ? length : 0 ); // (length >= size: it was changed in between)
+    }
+
+    return OFX::utf16_to_utf8(value);
+#else
     const char* file = std::getenv("OCIO");
 
     return file ? string(file) : string();
+#endif
 }
 #endif
 
@@ -2168,9 +2182,9 @@ defineNewColorspaceParam(ImageEffectDescriptor& desc,
 #ifdef OFX_IO_USING_OCIO
 // The config of $OCIO, which gives the default of the OCIO Config File param (describeInContextConfigFile()) and the
 // colorspace menus of describeInContextInput(), describeInContextOutput() and describeInContextWorkingSpace() their
-// entries (NULL if $OCIO is not set or doesn't load), and its file name (NULL if $OCIO is not set)
+// entries (NULL if $OCIO is not set or doesn't load), and its file name ("" if $OCIO is not set or empty)
 struct EnvConfig {
-    const char* file = NULL;
+    string file;
     OCIO::ConstConfigRcPtr config;
 };
 
@@ -2178,11 +2192,11 @@ static EnvConfig
 envConfig()
 {
     EnvConfig env;
-    env.file = std::getenv("OCIO");
+    env.file = currentConfigFileName();
     AutoSetAndRestoreThreadLocale locale;
-    if (env.file != NULL) {
+    if ( !env.file.empty() ) {
         try {
-            env.config = OCIO::Config::CreateFromFile(env.file);
+            env.config = OCIO::Config::CreateFromFile( env.file.c_str() );
         } catch (OCIO::Exception& e) {
         }
     }
@@ -2262,7 +2276,7 @@ GenericOCIO::describeInContextConfigFile(ImageEffectDescriptor& desc,
     // the OCIO config can only be set in a portable fashion using the environment variable (OFX has no project
     // config): its default is $OCIO. Nuke, for example, doesn't support changing the entries in a ChoiceParam outside
     // of describeInContext.
-    if (env.file == NULL) {
+    if ( env.file.empty() ) {
         param->setDefault("WARNING: Open an OCIO config file, or set the OCIO environment variable");
     } else if (env.config) {
         param->setDefault(env.file);

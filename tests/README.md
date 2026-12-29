@@ -189,6 +189,7 @@ test-ocio-default-c2 # the same with c2.ocio, without scene_linear, reference or
 test-ocio-default-d # the same with d.ocio, without the role reference but with default: version 1's menu reset gives default (#783); OCIOLookTransform's Look, a saved string param, filled with the first look, version 1's saved menu index, a menu with an expression and an index past the looks; the Look menu, Append and Single Look shown once a config that loads is set (#783); the Look menu rebuilt on a config-file change by the user or by a script
 test-ocio-default-d-not-natron # OCIOLookTransform in a host that is not Natron: the Look menu, Append and Single Look are hidden with the node's own config file, and shown again with that of $OCIO (#783)
 test-ocio-default-builtin # the same with OCIO's built-in cg config, without the role reference (OpenColorIO 2.4 and later, else skipped)
+test-ocio-default-nonascii # a.ocio in a folder whose name is not ASCII, set in $OCIO (on Windows, in the wide environment): the config file param's default is that path, in UTF-8, and the config loads (Natron#1081)
 test-ocio-static-params # the OCIO colorspace params and the like don't animate: descriptors, keys of an old project, menus, Swap (#544)
 test-runscript # RunScript: stderr line splitting (all systems); on MS Windows, quoting, program/batch/shebang launch, abort, a sorted environment block, WSL's bash.exe skipped or rejected, also through an alias of the system directory, which a Unix-style name skips in the PATH too, stderr that is not UTF-8 read in the OEM code page, the private directory removed with what the script wrote in it (not a junction's target), stale private directories of dead processes removed (only those), and the Windows PowerShell 5.1 option allowlist checked with the real powershell.exe (#131); on POSIX, an aborted render kills the script and its process group (#287), a render at scale 0.5 fails with an error message (#438), InstanceChanged and getRegionsOfInterest at scales 0.75 and 0.5 succeed (#194), and a script that can only be written in part (RLIMIT_FSIZE of 64 bytes) fails the render instead of running
 test-oiio-threads # OIIO's thread pool is stopped by the last OIIO instance's destruction and the last OIIO plug-in's unload
@@ -1631,6 +1632,11 @@ shows them again.
 
 `test-ocio-default-builtin` needs OpenColorIO 2.4 (else exit status 77, a ctest skip).
 
+`test-ocio-default-nonascii` copies `a.ocio` into a folder named `ocio é日本`, in a new folder of the temporary
+directory, and sets `$OCIO` to it: the default of the config file param is that path in UTF-8, and the config loads.
+Plug-ins that read `$OCIO` with `getenv()` fail it only on Windows, where that gives the path in the ANSI code page
+(https://github.com/NatronGitHub/Natron/issues/1081).
+
 ### 1d9. `test-ocio-features` — the reference host's features that the OCIO plug-ins follow (#766)
 
 `ocio_features_test.cpp` renders an 8x1 RGBA float image, with positive colours and alphas from 0 to 1, through the
@@ -1899,7 +1905,7 @@ overlays (and, on macOS and Linux, twice with an OpenGL context), and twice more
   (`param=value,...`, set in the main instance of each plug-in that has the param; the run fails if none has it), a
   colorspace menu index that doesn't match the colorspace string (as when a project with a non-default colorspace is
   loaded: the menus are not saved), so `GenericOCIO` sets the menu during `kOfxActionCreateInstance`;
-* no OCIO config (`test-ofx14-no-ocio`, the OFX 1.4-only host with `$OCIO` empty, a config that fails to load):
+* no OCIO config (`test-ofx14-no-ocio`, the OFX 1.4-only host with `$OCIO` empty, the same as unset):
   no action of any plug-in may crash, and the run must reach its `Result:` line; the OCIO plug-ins and the colour
   conversions of the readers and writers fail their renders with an error there, as they should, so the run's failures
   and exit status are not checked. OCIOLookTransform's Append dereferenced the NULL config (it now does nothing then);

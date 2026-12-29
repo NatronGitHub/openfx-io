@@ -43,19 +43,27 @@
  * their defaults and the colorspaces of files, OFX::IO::GenericOCIO::colorspaceNameInConfig(), in natron_names.ocio, which has
  * the names of Natron 2.6's natron config (testUsualNames()).
  *
- * Usage: ocio_default_test <a | b | c1 | c2 | d | builtin> [--not-natron]
+ *   nonascii: a.ocio, copied into a folder whose name is not ASCII ("ocio é日本"), which $OCIO then names (on
+ *     Windows, in the wide environment): the default of the OCIO config file param is that file, in UTF-8, and the
+ *     plug-ins load it (they read $OCIO as OpenColorIO does; on Windows, getenv() gives it in the ANSI code page):
+ *     scene_linear
+ *
+ * Usage: ocio_default_test <a | b | c1 | c2 | d | builtin | nonascii> [--not-natron]
  * Exit status: 0 = all checks passed.
  */
 #include "ofx_test_host.h"
 
 #include "GenericOCIO.h"
+#include "ofxsFileOpen.h"
 
 #include <OpenColorIO/OpenColorIO.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
 #include <string>
 
@@ -749,6 +757,73 @@ testLookNotNatron(const std::string& otherConfig)
 
 } // namespace
 
+// a folder removed, with what it contains, when this is destroyed
+struct ScratchDir {
+    ScratchDir() = default;
+    ScratchDir(const ScratchDir&) = delete;
+    ScratchDir& operator=(const ScratchDir&) = delete;
+    ~ScratchDir()
+    {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+
+    std::filesystem::path path;
+};
+
+// mode nonascii: copies the config of $OCIO into a folder whose name is not ASCII, in a new folder of the temporary
+// directory, *scratch, and sets $OCIO to the copy (on Windows, in the wide environment). Returns the copy's path in UTF-8,
+// "" if it fails.
+static std::string
+setOcioInNonAsciiFolder(ScratchDir* scratch)
+{
+    const std::string name = "ocio \xc3\xa9\xe6\x97\xa5\xe6\x9c\xac"; // "ocio é日本" (not a u8 literal: char8_t in C++20)
+#ifdef _WIN32
+    const std::filesystem::path from(_wgetenv(L"OCIO"));
+    const std::filesystem::path folder(OFX::utf8_to_utf16(name));
+#else
+    const std::filesystem::path from(std::getenv("OCIO"));
+    const std::filesystem::path folder(name);
+#endif
+    std::error_code ec;
+    std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
+    if (!ec) {
+        dir /= "ocio_default_test." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        if (!std::filesystem::create_directory(dir, ec) || ec) {
+            std::printf("FAIL: cannot create a new folder in the temporary directory\n");
+
+            return std::string();
+        }
+        scratch->path = dir;
+        std::filesystem::create_directory(dir / folder, ec);
+    }
+    const std::filesystem::path to = dir / folder / "a.ocio";
+    if (!ec) {
+        std::filesystem::copy_file(from, to, ec);
+    }
+    if (ec) {
+        std::printf("FAIL: copy the config of $OCIO into a folder whose name is not ASCII: %s\n", ec.message().c_str());
+
+        return std::string();
+    }
+#ifdef _WIN32
+    const std::string file = OFX::utf16_to_utf8(to.wstring());
+    const bool set = (_wputenv_s(L"OCIO", to.c_str()) == 0);
+#else
+    const std::string file = to.string();
+    const bool set = (setenv("OCIO", file.c_str(), 1) == 0);
+#endif
+    if (!set) {
+        std::printf("FAIL: set $OCIO to %s\n", file.c_str());
+
+        return std::string();
+    }
+
+    return file;
+}
+
 int
 main(int argc,
      char** argv)
@@ -756,11 +831,20 @@ main(int argc,
     const std::string mode = (argc >= 2) ? argv[1] : "";
     const bool notNatron = (argc == 3) && (std::string(argv[2]) == "--not-natron");
     const char* colorspace = (mode == "c1") ? "default" : ((mode == "c2") ? "First" : "scene_linear");
-    if (!((mode == "a") || (mode == "b") || (mode == "c1") || (mode == "c2") || (mode == "d") || (mode == "builtin")) || ((argc == 3) && !notNatron)
-        || (argc > 3) || !std::getenv("OCIO")) {
-        std::printf("FAIL: usage: ocio_default_test <a | b | c1 | c2 | d | builtin> [--not-natron], with $OCIO set (see tests/CMakeLists.txt)\n");
+    if (!((mode == "a") || (mode == "b") || (mode == "c1") || (mode == "c2") || (mode == "d") || (mode == "builtin") || (mode == "nonascii"))
+        || ((argc == 3) && !notNatron) || (argc > 3) || !std::getenv("OCIO")) {
+        std::printf("FAIL: usage: ocio_default_test <a | b | c1 | c2 | d | builtin | nonascii> [--not-natron], with $OCIO set (see "
+                    "tests/CMakeLists.txt)\n");
 
         return 1;
+    }
+    static ScratchDir scratch; // (static: also removed by std::exit())
+    std::string nonAsciiConfig;
+    if (mode == "nonascii") {
+        nonAsciiConfig = setOcioInNonAsciiFolder(&scratch);
+        if (nonAsciiConfig.empty()) {
+            return 1;
+        }
     }
     OCIO::ConstConfigRcPtr config;
     try {
@@ -793,6 +877,13 @@ main(int argc,
     }
     testReaderWriter(kReadPFM, kOfxImageEffectContextReader, config);
     testReaderWriter(kWritePFM, kOfxImageEffectContextWriter, config);
+    if (mode == "nonascii") {
+        Instance in(kColorSpace, 2);
+        if (in.p) {
+            check(declaredDefault(in.ctx, kConfigFile) == nonAsciiConfig, "%s: the default of %s is $OCIO, %s (got %s)", in.what.c_str(),
+                  kConfigFile, nonAsciiConfig.c_str(), declaredDefault(in.ctx, kConfigFile).c_str());
+        }
+    }
     if ((mode == "a") && !notNatron) {
         // (c1.ocio, next to a.ocio)
         const std::string ocio = std::getenv("OCIO");

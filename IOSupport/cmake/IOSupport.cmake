@@ -8,9 +8,9 @@
 # include directory. Components (dependencies are added automatically):
 #   SequenceParsing  SequenceParsing/SequenceParsing.cpp
 #   GenericOCIO      GenericOCIO.cpp. With the target OpenColorIO::OpenColorIO (and without NO_OCIO): also its
-#                    OpenGL rendering, GenericOCIOOpenGL.cpp glsl.cpp (+ SupportExt OPENGL), and <target> is linked
-#                    with OpenColorIO::OpenColorIO and gets OFX_IO_USING_OCIO. Without OpenColorIO, GenericOCIO only
-#                    passes images through.
+#                    OpenGL rendering, GenericOCIOOpenGL.cpp glsl.cpp (+ SupportExt OPENGL FILEOPEN), and <target> is
+#                    linked with OpenColorIO::OpenColorIO and gets OFX_IO_USING_OCIO. Without OpenColorIO, GenericOCIO
+#                    only passes images through.
 #   GenericReader    GenericReader.cpp (+ SequenceParsing GenericOCIO, SupportExt THREADS FILEOPEN MULTIPLANE)
 #   GenericWriter    GenericWriter.cpp (+ SequenceParsing GenericOCIO, SupportExt FILEOPEN MULTIPLANE)
 #   ALL              all of them
@@ -28,7 +28,7 @@ set(_IOSUPPORT_SequenceParsing_SOURCES SequenceParsing/SequenceParsing.cpp)
 set(_IOSUPPORT_GenericOCIO_SOURCES     GenericOCIO.cpp)
 # with OpenColorIO
 set(_IOSUPPORT_GenericOCIO_OCIO_SOURCES    GenericOCIOOpenGL.cpp glsl.cpp)
-set(_IOSUPPORT_GenericOCIO_OCIO_SUPPORTEXT OPENGL)
+set(_IOSUPPORT_GenericOCIO_OCIO_SUPPORTEXT OPENGL FILEOPEN)
 set(_IOSUPPORT_GenericReader_SOURCES   GenericReader.cpp)
 set(_IOSUPPORT_GenericReader_DEPENDS   SequenceParsing GenericOCIO)
 set(_IOSUPPORT_GenericReader_SUPPORTEXT THREADS FILEOPEN MULTIPLANE)
