@@ -896,6 +896,22 @@ planeLayouts(const vector<ImageData>& datas)
     return layouts;
 }
 
+// The planes of a multi-plane write, in the order of the file: the colour plane first, then the others in the order
+// of the host. In a multi-part file the colour part comes first, and in a single part the colour channels: in an
+// OpenEXR file, the part of the R, G, B channels is "usually" the first, which software that reads only the first part
+// reads (OpenEXR v3.4.4 website/MultiViewOpenEXR.rst:80-82). (The colour plane of a render is kFnOfxImagePlaneColour,
+// next to the other planes of the multi-plane extensions: kOfxImageEffectPropRenderPlanes, fnOfxExtensions.h.)
+static std::list<string>
+colourPlaneFirst(std::list<string> planes)
+{
+    const std::list<string>::iterator colour = std::find(planes.begin(), planes.end(), string(kFnOfxImagePlaneColour));
+    if (colour != planes.end()) {
+        planes.splice(planes.begin(), planes, colour);
+    }
+
+    return planes;
+}
+
 static std::list<string>
 planeNames(const vector<PlaneLayout>& layouts)
 {
@@ -1521,8 +1537,9 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
         assert(gHostIsMultiPlanar);
         EncodePlanesLocalData_RAII encodeData(this);
 
-        // The planes of a view (in the multi-part paths). For the first view (firstViewLayouts null), those of args.planes
-        // that the host gives: beginEncodeParts() declares the parts and channels of the file from them
+        // The planes of a view (in the multi-plane paths: Single Part, Split Views and Split Views,Layers). For the
+        // first view (firstViewLayouts null), those of args.planes that the host gives, the colour plane first
+        // (colourPlaneFirst()): beginEncodeParts() declares the parts and channels of the file from them
         // (planeLayouts()). A later view fetches the same planes (firstViewLayouts): one that it lacks (the host gives no
         // image of it) is black, with the components it had in the first view, so that the planes after it keep
         // their parts and channels (#680: it was skipped, and the next plane was written into its part, past the end
@@ -1532,7 +1549,7 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
         // abort().
         const auto fetchViewPlanes = [&](int view, const OfxRectI& viewWindow, InputImagesHolder* dataHolder, const vector<PlaneLayout>* firstViewLayouts) {
             vector<ImageData> datas;
-            const std::list<string> planesToFetch = firstViewLayouts ? planeNames(*firstViewLayouts) : args.planes;
+            const std::list<string> planesToFetch = firstViewLayouts ? planeNames(*firstViewLayouts) : colourPlaneFirst(args.planes);
             for (std::list<string>::const_iterator plane = planesToFetch.begin(); plane != planesToFetch.end(); ++plane) {
                 const Image* srcImg = nullptr; // owned by dataHolder, no need to delete
                 ImageData data {};
