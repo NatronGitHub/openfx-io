@@ -30,6 +30,11 @@
  * name, next to other numbered files) gets the range that an edit of its name gives, in a Natron-like host
  * (originalFrameRange, which Natron sets from the file name when a project loads: one file) and in another host; and a
  * video also gets its frame rate and (ReadFFmpeg) its Start Timecode.
+ * The proxy scale is detected late in the same way (proxyScalePending): a proxy file that is missing when the user sets
+ * it (or whose file is missing then) gets its Original Proxy Scale and Proxy threshold when a project loads with the
+ * files there, but a Proxy threshold that the user set is kept, a project saved without proxyScalePending keeps its
+ * scale, a proxy file still missing or that can't be read changes nothing and posts no message (the File Colorspace
+ * warning of a late guess stays), and clearing the Proxy File clears proxyScalePending.
  *
  * Each case sets the missing file on a new instance (kOfxActionInstanceChanged, kOfxChangeUserEdited), "saves" the
  * persistent params that are not at their default, makes the file, and creates an instance with those values: ReadOIIO
@@ -41,6 +46,11 @@
  */
 #include "ofx_test_host.h"
 
+#ifdef HAVE_OPENEXR
+#include <ImfHeader.h>
+#include <ImfRgbaFile.h>
+#include <ImfStringAttribute.h>
+#endif
 #include <OpenImageIO/imageio.h>
 
 #include <climits>
@@ -49,6 +59,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -58,16 +69,16 @@ namespace {
 const int kW = 8;
 const int kH = 8;
 
-// writes an 8x8 image to path with OpenImageIO: channels 3 (RGB) or 4 (RGBA), of type type, with the oiio:ColorSpace
-// colorspace (if not empty); false if it can't be written
+// writes a w x h image (8x8 by default) to path with OpenImageIO: channels 3 (RGB) or 4 (RGBA), of type type, with the
+// oiio:ColorSpace colorspace (if not empty); false if it can't be written
 bool
-writeImage(const std::string& path, int channels, OIIO::TypeDesc type, const char* colorspace)
+writeImage(const std::string& path, int channels, OIIO::TypeDesc type, const char* colorspace, int w = kW, int h = kH)
 {
-    OIIO::ImageSpec spec(kW, kH, channels, type);
+    OIIO::ImageSpec spec(w, h, channels, type);
     if (colorspace && *colorspace) {
         spec.attribute("oiio:ColorSpace", colorspace);
     }
-    std::vector<float> px((size_t)kW * kH * channels, 0.5f);
+    std::vector<float> px((size_t)w * h * channels, 0.5f);
     auto out = OIIO::ImageOutput::create(path);
     const bool written = out && out->open(path, spec) && out->write_image(OIIO::TypeDesc::FLOAT, px.data());
     if (!out || !out->close() || !written) {
@@ -97,6 +108,49 @@ optionIndex(Effect& ctx, const char* name, const char* option)
     }
 
     return -1;
+}
+
+// writes a w x h RGB half float OpenEXR file to path with OpenEXR, with the colorspace colorspace in the attributes
+// that OpenImageIO 3 (colorInteropID) and 2.5 (oiio:ColorSpace) read it from: OpenImageIO 2.5's writer doesn't keep
+// oiio:ColorSpace in an OpenEXR file, and its reader gives "Linear" (see writeEXR() in oiio_colorspace_test.cpp).
+// Without OpenEXR (HAVE_OPENEXR), with OpenImageIO. False if it can't be written
+bool
+writeEXRWithColorspace(const std::string& path, const char* colorspace, int w, int h)
+{
+#ifndef HAVE_OPENEXR
+    return writeImage(path, 3, OIIO::TypeDesc::HALF, colorspace, w, h);
+#else
+    const std::vector<Imf::Rgba> rgba((size_t)w * h, Imf::Rgba(0.5f, 0.5f, 0.5f, 1.f));
+    try {
+        Imf::Header header(w, h);
+        header.insert("colorInteropID", Imf::StringAttribute(colorspace));
+        header.insert("oiio:ColorSpace", Imf::StringAttribute(colorspace));
+        Imf::RgbaOutputFile file(path.c_str(), header, Imf::WRITE_RGB);
+        file.setFrameBuffer(rgba.data(), 1, w);
+        file.writePixels(h);
+    } catch (const std::exception& e) {
+        std::printf("  cannot write %s: %s\n", path.c_str(), e.what());
+
+        return false;
+    }
+
+    return true;
+#endif
+}
+
+// the oiio:ColorSpace that OpenImageIO reads from path; false if it can't open it
+bool
+readColorspace(const std::string& path, std::string* colorspace)
+{
+    auto in = OIIO::ImageInput::open(path);
+    if (!in) {
+        std::printf("  cannot read %s: %s\n", path.c_str(), OIIO::geterror().c_str());
+
+        return false;
+    }
+    *colorspace = in->spec().get_string_attribute("oiio:ColorSpace");
+
+    return true;
 }
 
 // the value of the integer, boolean or choice param name of ctx (-1 if there is no such param)
@@ -513,6 +567,178 @@ testVideo(const Reader& r, const std::string& dir)
              ctx.params["originalFrameRange"].ov.i = { INT_MIN, INT_MAX }; }, checks);
 }
 
+// the value of the Double2D param name of ctx, as "x y"
+std::string
+double2DValue(Effect& ctx, const char* name)
+{
+    if (!ctx.params.count(name)) {
+        return "(none)";
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%g %g", paramDouble(&ctx.params.at(name), 0), paramDouble(&ctx.params.at(name), 1));
+
+    return buf;
+}
+
+void
+checkDouble2D(Effect& ctx, const char* name, const std::string& want)
+{
+    const std::string v = double2DValue(ctx, name);
+    check(v == want, "%s: %s (expected %s)", name, v.c_str(), want.c_str());
+}
+
+// checks the Original Proxy Scale and the Proxy threshold of ctx ("x y"), and proxyScalePending
+void
+checkProxy(Effect& ctx, const char* wantScale, const char* wantThreshold, int wantPending)
+{
+    checkDouble2D(ctx, "originalProxyScale", wantScale);
+    checkDouble2D(ctx, "proxyThreshold", wantThreshold);
+    checkInts(ctx, { { "proxyScalePending", wantPending } });
+}
+
+// the persistent warning that the plug-in set (none: empty)
+std::string
+persistentWarning()
+{
+    std::lock_guard<std::mutex> lock(gMessagesMutex);
+
+    return gPersistentWarning;
+}
+
+// ReadOIIO, a 16x16 JPEG file with an 8x8 JPEG proxy file (scale 1/2) that is missing when the user sets it (also one
+// that can't be read at load, and a Proxy File cleared); then the file and its proxy, both missing when they are set:
+// the params are guessed, then the proxy scale is detected; and an OpenEXR file whose colorspace the config lacks,
+// with its proxy still missing at load: the File Colorspace warning of the late guess stays
+void
+testProxy(const Reader& r, const std::string& dir)
+{
+    std::printf("==== ReadOIIO: a proxy file that is missing when the user sets it ====\n");
+    const std::string full = dir + "/late_proxy_full.jpg";
+    const std::string proxy = dir + "/late_proxy_half.jpg";
+    const ScopedRemove remove({ full, proxy });
+    std::remove(proxy.c_str());
+    if (!writeImage(full, 3, OIIO::TypeDesc::UINT8, "srgb_rec709_scene", 2 * kW, 2 * kH)) {
+        check(false, "write %s", full.c_str());
+
+        return;
+    }
+    // the user sets the file file (there if fileThere), then the proxy file proxyFile (missing): returns what the
+    // project saves
+    const auto setProxy = [&](const std::string& file, const std::string& proxyFile, bool fileThere) {
+        Effect ctx, inst;
+        if (!describeInContext(r, ctx) || !createInstance(r, ctx, inst)) {
+            return Saved();
+        }
+        setOverrideString(&ctx, kOfxImageEffectFileParamName, file);
+        check(ok(instanceChanged(r.p, inst, kOfxImageEffectFileParamName)), "set the file");
+        checkInts(ctx, { { "ParamExistingInstance", fileThere ? 1 : 0 }, { "guessParamsPending", fileThere ? 0 : 1 } });
+        setOverrideString(&ctx, kOfxImageEffectProxyParamName, proxyFile);
+        check(ok(instanceChanged(r.p, inst, kOfxImageEffectProxyParamName)), "set the missing proxy file");
+        checkProxy(ctx, "1 1", "1 1", 1);
+        const Saved saved = savedValues(ctx);
+        r.p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+
+        return saved;
+    };
+    const Saved saved = setProxy(full, proxy, true);
+    load(r, "the proxy file is still missing", saved, {}, {}, nullptr, nullptr, [&](Effect& ctx) {
+        checkProxy(ctx, "1 1", "1 1", 1);
+        check(persistentError().empty(), "no persistent error: '%s'", persistentError().c_str());
+    });
+    if (!writeImage(proxy, 3, OIIO::TypeDesc::UINT8, "srgb_rec709_scene")) {
+        check(false, "write %s", proxy.c_str());
+
+        return;
+    }
+    load(r, "the proxy scale is detected", saved, {}, {}, nullptr, nullptr, [&](Effect& ctx) { checkProxy(ctx, "0.5 0.5", "0.5 0.5", 0); });
+    load(r, "a project saved without proxyScalePending keeps its scale", saved, { { "proxyScalePending", -1 } }, {}, nullptr, nullptr,
+         [&](Effect& ctx) { checkProxy(ctx, "1 1", "1 1", 0); });
+    const auto threshold = [](Effect& ctx) {
+        ctx.params["proxyThreshold"].hasOv = true;
+        ctx.params["proxyThreshold"].ov.d = { 0.25, 0.25 };
+    };
+    load(r, "the Proxy threshold set by the user is kept", saved, { { "customProxyScale", 1 } }, {}, nullptr, threshold,
+         [&](Effect& ctx) { checkProxy(ctx, "0.5 0.5", "0.25 0.25", 0); });
+    load(r, "a Proxy threshold set by a script is kept", saved, {}, {}, nullptr, threshold,
+         [&](Effect& ctx) { checkProxy(ctx, "0.5 0.5", "0.25 0.25", 0); });
+    // a proxy file that is there but can't be read: no message at load, and the detection stays pending
+    {
+        std::FILE* f = std::fopen(proxy.c_str(), "wb");
+        const bool written = f && (std::fputs("not an image", f) >= 0);
+        if (!f || (std::fclose(f) != 0) || !written) {
+            check(false, "write %s", proxy.c_str());
+
+            return;
+        }
+    }
+    load(r, "a proxy file that can't be read", saved, {}, {}, nullptr, nullptr, [&](Effect& ctx) {
+        checkProxy(ctx, "1 1", "1 1", 1);
+        check(persistentError().empty(), "no persistent error: '%s'", persistentError().c_str());
+    });
+    // the user clears the Proxy File: nothing is pending
+    {
+        std::remove(proxy.c_str());
+        Effect ctx, inst;
+        if (describeInContext(r, ctx) && createInstance(r, ctx, inst)) {
+            std::printf("== the user sets a missing proxy file, then clears it ==\n");
+            setOverrideString(&ctx, kOfxImageEffectFileParamName, full);
+            check(ok(instanceChanged(r.p, inst, kOfxImageEffectFileParamName)), "set the file");
+            setOverrideString(&ctx, kOfxImageEffectProxyParamName, proxy);
+            check(ok(instanceChanged(r.p, inst, kOfxImageEffectProxyParamName)), "set the missing proxy file");
+            checkInts(ctx, { { "proxyScalePending", 1 } });
+            setOverrideString(&ctx, kOfxImageEffectProxyParamName, "");
+            check(ok(instanceChanged(r.p, inst, kOfxImageEffectProxyParamName)), "clear the proxy file");
+            checkInts(ctx, { { "proxyScalePending", 0 } });
+            r.p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+        }
+    }
+
+    std::printf("==== ReadOIIO: a file and its proxy file, both missing when the user sets them ====\n");
+    std::remove(full.c_str());
+    std::remove(proxy.c_str());
+    const Saved savedBoth = setProxy(full, proxy, false);
+    if (!writeImage(full, 3, OIIO::TypeDesc::UINT8, "srgb_rec709_scene", 2 * kW, 2 * kH) || !writeImage(proxy, 3, OIIO::TypeDesc::UINT8, "srgb_rec709_scene")) {
+        check(false, "write the files");
+
+        return;
+    }
+    load(r, "the params are guessed and the proxy scale is detected", savedBoth, {}, {}, nullptr, nullptr, [&](Effect& ctx) {
+        checkString(ctx, "ocioInputSpace", "sRGB");
+        checkInts(ctx, { { "ParamExistingInstance", 1 }, { "guessParamsPending", 0 } });
+        checkProxy(ctx, "0.5 0.5", "0.5 0.5", 0);
+    });
+
+    // (a gamma 2.4 OpenEXR file: tests/test.ocio has no such colorspace, so the guess warns, see oiio_colorspace_test)
+    std::printf("==== ReadOIIO: a file and its proxy file, both missing when they are set; the file's colorspace is not in the config ====\n");
+    const std::string warned = dir + "/late_proxy_g24.exr";
+    const std::string warnedProxy = dir + "/late_proxy_g24_half.exr";
+    const ScopedRemove removeWarned({ warned, warnedProxy });
+    std::remove(warned.c_str());
+    std::remove(warnedProxy.c_str());
+    const Saved savedWarned = setProxy(warned, warnedProxy, false);
+    std::string readBack;
+    if (!writeEXRWithColorspace(warned, "g24_rec709_scene", 2 * kW, 2 * kH) || !readColorspace(warned, &readBack)) {
+        check(false, "write and read %s", warned.c_str());
+
+        return;
+    }
+    // (the warning needs OpenImageIO to read the colorspace back: else the check of the warning is skipped)
+    const bool warns = (readBack == "g24_rec709_scene");
+    if (!warns) {
+        std::printf("SKIP: the File Colorspace warning: OpenImageIO %s reads the file with oiio:ColorSpace \"%s\", not g24_rec709_scene\n",
+                    OIIO_VERSION_STRING, readBack.c_str());
+    }
+    load(r, "the file is there, the proxy file still missing: the File Colorspace warning stays", savedWarned, {}, {}, nullptr, nullptr,
+         [&](Effect& ctx) {
+             checkInts(ctx, { { "ParamExistingInstance", 1 }, { "guessParamsPending", 0 } });
+             checkProxy(ctx, "1 1", "1 1", 1);
+             const std::string warning = persistentWarning();
+             if (warns) {
+                 check(!warning.empty(), "the File Colorspace warning: '%s'", warning.c_str());
+             }
+         });
+}
+
 } // namespace
 
 int
@@ -546,6 +772,7 @@ main(int argc,
         testJPEG(oiio, dir);
         testSequence(oiio, dir);
         testNumberedStill(oiio, dir);
+        testProxy(oiio, dir);
     }
     Reader ffmpeg;
     if (reader("fr.inria.openfx.ReadFFmpeg", 64, 48, 5, &ffmpeg)) {

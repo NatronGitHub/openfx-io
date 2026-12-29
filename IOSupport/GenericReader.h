@@ -28,6 +28,7 @@
 #include "IOUtility.h"
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -192,7 +193,8 @@ public:
      * state of the Reader, such as Choice param options, data members and non-persistent param values.
      * We don't do this in the ctor of the plug-in since we can't call virtuals yet.
      * Its first call (from createInstance()) also guesses the params from the file if the file could not be read when
-     * the user set it, e.g. footage that was not there yet when the project was saved (see _guessPending).
+     * the user set it, e.g. footage that was not there yet when the project was saved (see _guessPending), and
+     * detects the proxy scale if the proxy file could not be read when the user set it (see _proxyScalePending).
      * Any derived implementation must call GenericReaderPlugin::restoreStateFromParams() first
      **/
     virtual void restoreStateFromParams();
@@ -690,8 +692,18 @@ private:
                         const OfxRectI& dstBounds,
                         int dstRowBytes);
 
-    // sequenceTime is the sequence (file) time, passed to getFrameBounds()
-    OfxPointD detectProxyScale(const std::string& originalFileName, const std::string& proxyFileName, OfxTime sequenceTime);
+    // sequenceTime is the sequence (file) time, passed to getFrameBounds(); nothing if a file can't be read (and, if
+    // reportError, the persistent error "Cannot read the proxy file.")
+    std::optional<OfxPointD> detectProxyScale(const std::string& originalFileName, const std::string& proxyFileName, OfxTime sequenceTime, bool reportError);
+
+    enum ProxyScaleEnum {
+        eProxyScaleEdit, // a user edit of the proxy file
+        eProxyScaleLate, // a late detection: keep the Proxy threshold that the user set, change nothing (no message) on failure
+    };
+
+    bool refreshProxyScale(double time, ProxyScaleEnum mode);
+
+    void detectProxyScaleLate();
 
     void setSequenceFromFile(const std::string& filename);
 
@@ -753,6 +765,7 @@ private:
     OFX::StringParam* _sublabel;
     OFX::BooleanParam* _guessedParams; //!< was guessParamsFromFilename already successfully called once on this instance
     OFX::BooleanParam* _guessPending; //!< the file could not be read when the user set it: guess when a project loads
+    OFX::BooleanParam* _proxyScalePending; //!< the same for the proxy scale, when the user set the proxy file
     bool _stateRestoredOnce = false; //!< see stateRestored()
 
     const std::vector<std::string>& _extensions;

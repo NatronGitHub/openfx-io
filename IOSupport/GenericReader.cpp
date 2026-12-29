@@ -265,6 +265,10 @@ declaredPremultiplication(PixelComponentEnum comps,
 // value is created (a project loads), see restoreStateFromParams(). Default false: the instances of projects saved
 // before it existed (Natron 2.5) keep their saved params.
 #define kParamGuessPending "guessParamsPending"
+// the same for the proxy scale: the proxy file (or the file) could not be read when the user set the proxy file, and
+// the proxy scale is detected when an instance with this value is created, see restoreStateFromParams(). (Not
+// guessParamsPending: the two are pending and done independently, e.g. a proxy file that appears after the file.)
+#define kParamProxyScalePending "proxyScalePending"
 
 #ifdef OFX_IO_USING_OCIO
 #define kParamInputSpaceSet "ocioInputSpaceSet" // was the input colorspace set by user?
@@ -336,6 +340,7 @@ GenericReaderPlugin::GenericReaderPlugin(OfxImageEffectHandle handle,
     , _sublabel(NULL)
     , _guessedParams(NULL)
     , _guessPending(NULL)
+    , _proxyScalePending(NULL)
     , _extensions(extensions)
     , _supportsRGBA(supportsRGBA)
     , _supportsRGB(supportsRGB)
@@ -373,6 +378,7 @@ GenericReaderPlugin::GenericReaderPlugin(OfxImageEffectHandle handle,
     }
     _guessedParams = fetchBooleanParam(kParamGuessedParams);
     _guessPending = fetchBooleanParam(kParamGuessPending);
+    _proxyScalePending = fetchBooleanParam(kParamProxyScalePending);
 
 #ifdef OFX_IO_USING_OCIO
     _inputSpaceSet = fetchBooleanParam(kParamInputSpaceSet);
@@ -473,6 +479,10 @@ GenericReaderPlugin::restoreStateFromParams()
         if (_guessPending->getValue() && !_guessedParams->getValue()) {
             guessParamsLate();
         }
+        // (after the late guess, which may find the frame range: the proxy scale is read at the first frame)
+        if (_proxyScalePending->getValue()) {
+            detectProxyScaleLate();
+        }
     }
 
     if (gHostIsNatron) {
@@ -515,6 +525,26 @@ GenericReaderPlugin::guessParamsLate()
     } catch (const std::exception&) {
         // (createInstance() must not fail for this: the guess stays pending)
         clearPersistentMessage();
+    }
+}
+
+/**
+ * @brief Detects the proxy scale when the proxy file (or the file) could not be read when the user set the proxy file
+ * (_proxyScalePending), when a project that has it loads, as that edit would have, but keeping a Proxy threshold that
+ * the user set. If the files still can't be read, nothing changes and the detection stays pending.
+ **/
+void
+GenericReaderPlugin::detectProxyScaleLate()
+{
+    // (no message of its own, and none cleared, so that the File Colorspace warning of the late guess stays: a file
+    // that is still missing or can't be read is reported by the render)
+    try {
+        // (at the first frame: the edit used the time of the edit, but any frame of the file gives its scale)
+        if (refreshProxyScale(_startingTime->getValue(), eProxyScaleLate)) {
+            _proxyScalePending->setValue(false);
+        }
+    } catch (const std::exception&) {
+        // (createInstance() must not fail for this: the detection stays pending)
     }
 }
 
@@ -2719,36 +2749,11 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
             // (first: detectProxyScale() below may set its own error, which the refresh at the end would clear)
             refreshPersistentMessage(time);
         }
-        /// Detect the scale of the proxy.
-        string proxyFile, originalFileName;
-        double sequenceTime;
-        GetSequenceTimeRetEnum getSequenceTimeRet = getSequenceTime(args.time, &sequenceTime);
-        switch (getSequenceTimeRet) {
-        case eGetSequenceTimeBlack:
-        case eGetSequenceTimeError:
-            break;
-
-        case eGetSequenceTimeBeforeSequence:
-        case eGetSequenceTimeWithinSequence:
-        case eGetSequenceTimeAfterSequence: {
-            GetFilenameRetCodeEnum getFilenameAtSequenceTimeRet = getFilenameAtSequenceTime(args.time, sequenceTime, true, &originalFileName, &proxyFile);
-
-            if ((getFilenameAtSequenceTimeRet == eGetFileNameReturnedProxy) && (proxyFile != originalFileName)) {
-                assert(!proxyFile.empty());
-                /// show the scale param
-                _proxyThreshold->setIsSecretAndDisabled(false);
-                _enableCustomScale->setIsSecretAndDisabled(false);
-
-                // getFrameBounds() takes the sequence time
-                OfxPointD scale = detectProxyScale(originalFileName, proxyFile, sequenceTime);
-                _proxyThreshold->setValue(scale.x, scale.y);
-                _originalProxyScale->setValue(scale.x, scale.y);
-            } else {
-                _proxyThreshold->setIsSecretAndDisabled(true);
-                _enableCustomScale->setIsSecretAndDisabled(true);
-            }
-            break;
-        }
+        // (a proxy file or a file that can't be read yet, e.g. footage not downloaded yet: the proxy scale is detected
+        // when a project that has it loads, see restoreStateFromParams())
+        const bool pending = !refreshProxyScale(args.time, eProxyScaleEdit);
+        if (_proxyScalePending->getValue() != pending) {
+            _proxyScalePending->setValue(pending);
         }
     } else if (paramName == kParamCustomProxyScale) {
         bool enabled = _enableCustomScale->getValueAtTime(time);
@@ -3107,10 +3112,80 @@ GenericReaderPlugin::isIdentity(const IsIdentityArguments& args,
     return false;
 } // GenericReaderPlugin::isIdentity
 
-OfxPointD
+/**
+ * @brief Sets the proxy scale (Original Proxy Scale and Proxy threshold) from the file and the proxy file at the output
+ * time time, and shows the Proxy threshold if there is a proxy file. eProxyScaleLate: the Proxy threshold is only set if
+ * the user did not set it (Custom Proxy Scale off, and the threshold at its default), and nothing changes if the files
+ * can't be read, not even the persistent message (a late detection, see detectProxyScaleLate()).
+ * @return false if there is a proxy file and the scale could not be read (the proxy file or the file is missing or
+ * can't be read, or time is out of the sequence)
+ **/
+bool
+GenericReaderPlugin::refreshProxyScale(double time,
+                                       ProxyScaleEnum mode)
+{
+    string proxyFile, originalFileName;
+    _proxyFileParam->getValue(proxyFile);
+    bool read = false;
+    double sequenceTime;
+    GetSequenceTimeRetEnum getSequenceTimeRet = getSequenceTime(time, &sequenceTime);
+    switch (getSequenceTimeRet) {
+    case eGetSequenceTimeBlack:
+    case eGetSequenceTimeError:
+        break;
+
+    case eGetSequenceTimeBeforeSequence:
+    case eGetSequenceTimeWithinSequence:
+    case eGetSequenceTimeAfterSequence: {
+        GetFilenameRetCodeEnum getFilenameAtSequenceTimeRet = getFilenameAtSequenceTime(time, sequenceTime, true, &originalFileName, &proxyFile);
+
+        if ((getFilenameAtSequenceTimeRet == eGetFileNameReturnedProxy) && (proxyFile != originalFileName)) {
+            assert(!proxyFile.empty());
+            // getFrameBounds() takes the sequence time
+            const std::optional<OfxPointD> detected = detectProxyScale(originalFileName, proxyFile, sequenceTime, /*reportError=*/mode == eProxyScaleEdit);
+            read = detected.has_value();
+            if ((mode == eProxyScaleLate) && !read) {
+                break;
+            }
+            /// show the scale param
+            _proxyThreshold->setIsSecretAndDisabled(false);
+            _enableCustomScale->setIsSecretAndDisabled(false);
+
+            const OfxPointD scale = detected.value_or(OfxPointD { 1., 1. });
+            if (mode == eProxyScaleEdit) {
+                _proxyThreshold->setValue(scale.x, scale.y);
+            } else {
+                double defaultX, defaultY;
+                _proxyThreshold->getDefault(defaultX, defaultY);
+                const OfxPointD threshold = _proxyThreshold->getValue();
+                const bool thresholdSet = _enableCustomScale->getValue() || (threshold.x != defaultX) || (threshold.y != defaultY);
+                if (!thresholdSet) {
+                    _proxyThreshold->setValue(scale.x, scale.y);
+                }
+            }
+            _originalProxyScale->setValue(scale.x, scale.y);
+        } else {
+            // (a proxy file that is the file: there is no scale to read)
+            read = (getFilenameAtSequenceTimeRet == eGetFileNameReturnedProxy);
+            if (mode == eProxyScaleEdit) {
+                _proxyThreshold->setIsSecretAndDisabled(true);
+                _enableCustomScale->setIsSecretAndDisabled(true);
+            }
+        }
+        break;
+    }
+    }
+
+    // (getFilenameAtSequenceTime() sets proxyFile only to a proxy file that exists, so proxyFile is still the param's
+    // value unless the proxy was found: empty means no proxy file, which has no scale to read, and is not pending)
+    return read || proxyFile.empty();
+} // GenericReaderPlugin::refreshProxyScale
+
+std::optional<OfxPointD>
 GenericReaderPlugin::detectProxyScale(const string& originalFileName,
                                       const string& proxyFileName,
-                                      OfxTime sequenceTime)
+                                      OfxTime sequenceTime,
+                                      bool reportError)
 {
     OfxRectI originalBounds, proxyBounds;
     OfxRectI originalFormat { 0, 0, 0, 0 }, proxyFormat { 0, 0, 0, 0 }; // (empty if the reader sets none)
@@ -3126,11 +3201,11 @@ GenericReaderPlugin::detectProxyScale(const string& originalFileName,
     originalPAR = validPixelAspectRatio(originalPAR);
     proxyPAR = validPixelAspectRatio(proxyPAR);
     if (!success || (originalBounds.x1 == originalBounds.x2) || (originalBounds.y1 == originalBounds.y2) || (proxyBounds.x1 == proxyBounds.x2) || (proxyBounds.y1 == proxyBounds.y2)) {
-        ret.x = 1.;
-        ret.y = 1.;
-        setPersistentMessage(Message::eMessageError, "", "Cannot read the proxy file.");
+        if (reportError) {
+            setPersistentMessage(Message::eMessageError, "", "Cannot read the proxy file.");
+        }
 
-        return ret;
+        return std::nullopt;
     }
     // The proxy scale that the proxy file holds, relative to the full-resolution file's (1 if it holds none), is
     // exact: the ratio of the formats is not, since a writer rounds the image at its render scale to whole pixels
@@ -3970,6 +4045,16 @@ GenericReaderDescribeInContextBegin(ImageEffectDescriptor& desc,
     }
     {
         BooleanParamDescriptor* param = desc.defineBooleanParam(kParamGuessPending);
+        param->setEvaluateOnChange(false);
+        param->setAnimates(false);
+        param->setIsSecretAndDisabled(true);
+        param->setDefault(false);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        BooleanParamDescriptor* param = desc.defineBooleanParam(kParamProxyScalePending);
         param->setEvaluateOnChange(false);
         param->setAnimates(false);
         param->setIsSecretAndDisabled(true);
