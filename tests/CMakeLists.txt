@@ -1005,6 +1005,23 @@ if(TARGET io_tests_ofx)
             COMMAND $<TARGET_FILE:oiio_colorspace_test> "${B}/.oiio_colorspace")
   endif()
 
+  # test-reader-late-guess: a file that is missing when the File is set (GenericReader can't guess its params then),
+  # there when the project loads: its params are guessed then (guessParamsPending), but not those the user set, nor
+  # those of a project saved without that param; the frame range of a sequence or a video, as an edit of the file name
+  # finds it (not that the user set), and a video's frame rate and Start Timecode; the proxy scale of a proxy file
+  # that was missing (proxyScalePending), but not a Proxy threshold that the user set; ReadOIIO (a JPEG file, a JPEG
+  # sequence, numbered stills) and ReadEXR (written with OpenImageIO), ReadFFmpeg (a MOV file, written by the ffmpeg CLI)
+  set(_io_late_guess_srcs ${T}/reader_late_guess_test.cpp ${S}/OIIO/ReadOIIO.cpp ${S}/OIIO/OIIOGlobal.cpp
+                          ${S}/FFmpeg/ReadFFmpeg.cpp ${S}/FFmpeg/FFmpegFile.cpp ${S}/FFmpeg/PixelFormat.cpp ${_io_reader_srcs})
+  set(_io_late_guess_defs)
+  if(_io_t_exr)
+    list(APPEND _io_late_guess_srcs ${S}/EXR/ReadEXR.cpp)
+    set(_io_late_guess_defs IO_TESTS_WITH_EXR)
+  endif()
+  io_test_program(reader_late_guess_test OFX THREADS SOURCES ${_io_late_guess_srcs} DEFINITIONS ${_io_late_guess_defs})
+  io_test(test-reader-late-guess DIR "${B}/.reader_late_guess" ENV "${_io_ocio_env}"
+          COMMAND $<TARGET_FILE:reader_late_guess_test> "${B}/.reader_late_guess")
+
   # test-png-corrupt: ReadPNG and WritePNG on libpng errors (#235): corrupt PNG files fail cleanly (no crash, no
   # AddressSanitizer report, no leak); an image offset out of range and a huge image (#276, #297). With
   # AddressSanitizer and UBSan's signed-integer-overflow check, which aborts (not on MS Windows); also the colorspaces

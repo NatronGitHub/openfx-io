@@ -580,9 +580,6 @@ private:
     // fails with a message, and the host aborts it and renders again (ofxThreadSafety.rst).
     IOMutex _outputLayerMenuMutex;
     LayersUnionVect _outputLayerMenu;
-
-    // restoreStateFromParams() was called: its first call is the one from createInstance, with the saved params
-    bool _stateRestored = false;
 };
 
 ReadOIIOPlugin::ReadOIIOPlugin(OfxImageEffectHandle handle,
@@ -1113,9 +1110,8 @@ ReadOIIOPlugin::checkChoiceParams(double time)
 void
 ReadOIIOPlugin::restoreStateFromParams()
 {
+    const bool fromCreateInstance = !stateRestored(); // (before GenericReaderPlugin::restoreStateFromParams() sets it)
     GenericReaderPlugin::restoreStateFromParams();
-    const bool fromCreateInstance = !_stateRestored;
-    _stateRestored = true;
 
     /// http://openfx.sourceforge.net/Documentation/1.3/ofxProgrammingReference.html#SettingParams
     /// The Create instance action is in the list of actions where you can set param values

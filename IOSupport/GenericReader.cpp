@@ -262,6 +262,14 @@ declaredPremultiplication(PixelComponentEnum comps,
                             "downstream to the graph, no retime will actually take place."
 
 #define kParamGuessedParams "ParamExistingInstance" // was guessParamsFromFilename already successfully called once on this instance
+// the file could not be read when the user set it (not there yet): its params are guessed when an instance with this
+// value is created (a project loads), see restoreStateFromParams(). Default false: the instances of projects saved
+// before it existed (Natron 2.5) keep their saved params.
+#define kParamGuessPending "guessParamsPending"
+// the same for the proxy scale: the proxy file (or the file) could not be read when the user set the proxy file, and
+// the proxy scale is detected when an instance with this value is created, see restoreStateFromParams(). (Not
+// guessParamsPending: the two are pending and done independently, e.g. a proxy file that appears after the file.)
+#define kParamProxyScalePending "proxyScalePending"
 
 #ifdef OFX_IO_USING_OCIO
 #define kParamInputSpaceSet "ocioInputSpaceSet" // was the input colorspace set by user?
@@ -332,6 +340,8 @@ GenericReaderPlugin::GenericReaderPlugin(OfxImageEffectHandle handle,
     , _fps(NULL)
     , _sublabel(NULL)
     , _guessedParams(NULL)
+    , _guessPending(NULL)
+    , _proxyScalePending(NULL)
     , _extensions(extensions)
     , _supportsRGBA(supportsRGBA)
     , _supportsRGB(supportsRGB)
@@ -368,6 +378,8 @@ GenericReaderPlugin::GenericReaderPlugin(OfxImageEffectHandle handle,
         assert(_sublabel);
     }
     _guessedParams = fetchBooleanParam(kParamGuessedParams);
+    _guessPending = fetchBooleanParam(kParamGuessPending);
+    _proxyScalePending = fetchBooleanParam(kParamProxyScalePending);
 
 #ifdef OFX_IO_USING_OCIO
     _inputSpaceSet = fetchBooleanParam(kParamInputSpaceSet);
@@ -459,8 +471,81 @@ GenericReaderPlugin::restoreStateFromParams()
     bool customFps = _customFPS->getValue();
     _fps->setEnabled(customFps);
 
+    if (!_stateRestoredOnce) {
+        // the first call, from createInstance(), with the values of a project that loads (they are set before
+        // kOfxActionCreateInstance: "if the values are being loaded from an old setup, that load should have taken
+        // place before the create instance action is called", ofxCore.h; and the action may set params, "Setting
+        // Parameters", ofxParameter.rst). A file that could not be read when the user set it may be there now.
+        _stateRestoredOnce = true;
+        if (_guessPending->getValue() && !_guessedParams->getValue()) {
+            guessParamsLate();
+        }
+        // (after the late guess, which may find the frame range: the proxy scale is read at the first frame)
+        if (_proxyScalePending->getValue()) {
+            detectProxyScaleLate();
+        }
+    }
+
     if (gHostIsNatron) {
+        // (after the late guess, which may change the file of the first frame)
         refreshSubLabel(timeLineGetTime());
+    }
+}
+
+/**
+ * @brief Guesses the params of a file that could not be read when the user set it (_guessPending), when a project
+ * that has it loads (the first restoreStateFromParams()): as a user edit of the file name would have, but keeping the
+ * params that were changed since. If the file still can't be read, nothing changes and the guess stays pending.
+ **/
+void
+GenericReaderPlugin::guessParamsLate()
+{
+    try {
+        // the frame range first: the params are guessed from the file of the first frame
+        refreshFrameRangeFromFiles();
+        // The output time of the first frame. changedFilename() uses the first file frame, which is the same time for a new
+        // instance; only the OCIO menus use it, and they don't animate.
+        const double refreshTime = _startingTime->getValue();
+        const double warningTime = timeLineGetTime();
+        if (guessParamsFromFirstFile(refreshTime, warningTime, eGuessParamsKeepChanged)) {
+            _guessPending->setValue(false);
+            // the frame rate of a video, as changedFilename() sets it
+            if (!_customFPS->getValue()) {
+                string filename;
+                _fileParam->getValue(filename);
+                double fps;
+                if (getFrameRate(filename, &fps) && (_fps->getValue() != fps)) {
+                    _fps->setValue(fps);
+                }
+            }
+            changedFilenameLate();
+        } else {
+            // (no message at load for a file that is still missing: the render reports it)
+            clearPersistentMessage();
+        }
+    } catch (const std::exception&) {
+        // (createInstance() must not fail for this: the guess stays pending)
+        clearPersistentMessage();
+    }
+}
+
+/**
+ * @brief Detects the proxy scale when the proxy file (or the file) could not be read when the user set the proxy file
+ * (_proxyScalePending), when a project that has it loads, as that edit would have, but keeping a Proxy threshold that
+ * the user set. If the files still can't be read, nothing changes and the detection stays pending.
+ **/
+void
+GenericReaderPlugin::detectProxyScaleLate()
+{
+    // (no message of its own, and none cleared, so that the File Colorspace warning of the late guess stays: a file
+    // that is still missing or can't be read is reported by the render)
+    try {
+        // (at the first frame: the edit used the time of the edit, but any frame of the file gives its scale)
+        if (refreshProxyScale(_startingTime->getValue(), eProxyScaleLate)) {
+            _proxyScalePending->setValue(false);
+        }
+    } catch (const std::exception&) {
+        // (createInstance() must not fail for this: the detection stays pending)
     }
 }
 
@@ -2377,7 +2462,8 @@ GenericReaderPlugin::refreshPersistentMessage(double time)
 /**
  * @brief Called from changedParam() when kParamFilename is changed for any reason other than eChangeTime.
  * Calls restoreStateFromParams() to update any non-persistent params that may depend on the filename.
- * If reason is eChangeUserEdit and the params where never guessed (see _guessedParams) also sets these from the file contents.
+ * If reason is eChangeUserEdit and the params where never guessed (see _guessedParams) also sets these from the file contents,
+ * or, if the file can't be read, marks them to be guessed when a project loads (see _guessPending).
  * Any derived implementation must call GenericReaderPlugin::changedFilename() first
  **/
 void
@@ -2400,6 +2486,9 @@ GenericReaderPlugin::changedFilename(const InstanceChangedArgs& args)
         // from createInstance, where a new instance has the default value already)
         if (_guessedParams->getValue()) {
             _guessedParams->setValue(false);
+        }
+        if (_guessPending->getValue()) {
+            _guessPending->setValue(false);
         }
 
         return;
@@ -2447,95 +2536,164 @@ GenericReaderPlugin::changedFilename(const InstanceChangedArgs& args)
 
     // should we guess some parameters? only if it's user-set and it's the first time
     if ((args.reason == eChangeUserEdit) && !_guessedParams->getValue()) {
-        /// We call guessParamsFromFilename with the first frame of the sequence so we're almost sure it will work
-        /// unless the user did a mistake. We are also safe to assume that images specs are the same for
-        /// all the sequence
-        _fileParam->getValueAtTime(_firstFrame->getValue(), filename); // the time in _fileParam is the *file* time
-        if (filename.empty()) {
-            // no need to trigger a useless error or a persistent message
-
-            return;
+        // (a file that can't be read yet, e.g. footage not downloaded yet, is guessed when a project that has it
+        // loads, see restoreStateFromParams())
+        const bool pending = !guessParamsFromFirstFile(/*refreshTime=*/timeDomain.min, /*warningTime=*/args.time, eGuessParamsAll);
+        if (_guessPending->getValue() != pending) {
+            _guessPending->setValue(pending);
         }
+    }
+} // GenericReaderPlugin::changedFilename
 
-        string colorspace;
+/**
+ * @brief For a late guess (see guessParamsLate()): sets the frame range params (First Frame, Last Frame, and the
+ * Starting Time) from the files that are there now, as a user edit of the file name of a new instance does (see
+ * changedFilename()), if they still have the range that that edit gave while the files were missing (1..1, in Natron
+ * too: Node::computeFrameRangeForReader()); a range that the user set is kept. The range is the one that the edit of
+ * the file name would give now: in Natron, kParamOriginalFrameRange, which Natron computes from the file name when the
+ * project loads (a plain name, such as that of a numbered still, is one file); else that of the files that match it.
+ * The Starting Time is set to the first frame, unless the user set it (_timeDomainUserSet) in Starting Time mode; in
+ * Time Offset mode, the offset is kept and the Starting Time follows (as kParamOriginalFrameRange does, #260).
+ **/
+void
+GenericReaderPlugin::refreshFrameRangeFromFiles()
+{
+    if ((_firstFrame->getValue() != 1) || (_lastFrame->getValue() != 1)) {
+        return;
+    }
+    OfxRangeI range;
+    if (!getSequenceTimeDomainInternal(range, true) || ((range.min == 1) && (range.max == 1))) {
+        return;
+    }
+    _firstFrame->setDisplayRange(range.min, range.max);
+    _lastFrame->setDisplayRange(range.min, range.max);
+    _firstFrame->setValue(range.min);
+    _firstFrame->setDefault(range.min);
+    _lastFrame->setValue(range.max);
+    _lastFrame->setDefault(range.max);
+    _startingTime->setDefault(range.min);
+    if ((frameModeOption(_frameMode->getValue()) != eFrameModeTimeOffset) && !_timeDomainUserSet->getValue()) {
+        _startingTime->setValue(range.min);
+    }
+    syncTimeParams();
+}
+
+/**
+ * @brief Sets the params that describe the file from the file of the first frame (guessParamsFromFilename()): the
+ * Input Colorspace (unless the user set it), the file premultiplication, the output components and premultiplication,
+ * and marks them as guessed (_guessedParams). eGuessParamsKeepChanged: those but the Input Colorspace are only set if
+ * they still have their default value (a late guess, see guessParamsLate(): the user may have set them since).
+ * refreshTime: the time of the refresh of the OCIO menus; warningTime: that of the persistent warning.
+ * Returns false if the file can't be read, and then sets nothing.
+ **/
+bool
+GenericReaderPlugin::guessParamsFromFirstFile(double refreshTime,
+                                              double warningTime,
+                                              GuessParamsEnum mode)
+{
+    /// We call guessParamsFromFilename with the first frame of the sequence so we're almost sure it will work
+    /// unless the user did a mistake. We are also safe to assume that images specs are the same for
+    /// all the sequence
+    string filename;
+    _fileParam->getValueAtTime(_firstFrame->getValue(), filename); // the time in _fileParam is the *file* time
+    if (filename.empty()) {
+        // no need to trigger a useless error or a persistent message
+
+        return false;
+    }
+
+    string colorspace;
 
 #ifdef OFX_IO_USING_OCIO
-        _ocio->getNewInputColorspace(colorspace);
+    _ocio->getNewInputColorspace(colorspace);
 #else
-        colorspace = "default";
+    colorspace = "default";
 #endif
-        PixelComponentEnum components = ePixelComponentNone;
-        int componentCount = 0;
-        PreMultiplicationEnum filePremult = eImageOpaque;
+    PixelComponentEnum components = ePixelComponentNone;
+    int componentCount = 0;
+    PreMultiplicationEnum filePremult = eImageOpaque;
 
-        assert(!_guessedParams->getValue());
-        bool success = guessParamsFromFilename(filename, &colorspace, &filePremult, &components, &componentCount);
-        if (!success) {
-            return;
-        }
+    assert(!_guessedParams->getValue());
+    bool success = guessParamsFromFilename(filename, &colorspace, &filePremult, &components, &componentCount);
+    if (!success) {
+        return false;
+    }
 
-        bool setColorSpace = true;
+    bool setColorSpace = true;
 #ifdef OFX_IO_USING_OCIO
-        // if inputSpaceSet == true (input space was manually set by user) then setColorSpace = false
-        if (_inputSpaceSet->getValue()) {
+    // if inputSpaceSet == true (input space was manually set by user) then setColorSpace = false
+    if (_inputSpaceSet->getValue()) {
+        setColorSpace = false;
+    }
+    // Colorspace parsed from filename overrides the file colorspace,
+    // following recommendations from http://opencolorio.org/configurations/spi_pipeline.html
+    // (OCIO Config::getColorSpaceFromFilepath(), then only if that colorspace name is right before the extension,
+    // see below)
+    AutoSetAndRestoreThreadLocale locale;
+    OCIO::ConstConfigRcPtr ocioConfig = _ocio->getConfig();
+    if (setColorSpace && ocioConfig) {
+        string name = filename;
+        (void)SequenceParsing::removePath(name); // only use the file NAME
+        const char* colorSpaceStr = ocioConfig->getColorSpaceFromFilepath(name.c_str());
+        size_t colorSpaceStrLen = colorSpaceStr ? std::strlen(colorSpaceStr) : 0;
+        if (colorSpaceStrLen == 0) {
+            colorSpaceStr = NULL;
+        }
+        if (colorSpaceStr) {
+            // Only use this colorspace name if it is the last thing before the extension name,
+            // and it is preceded by '_' or '-' or ' ' or '.' (we exclude '/' and '\\'),
+            // as in http://opencolorio.org/configurations/spi_pipeline.html
+            // https://github.com/imageworks/OpenColorIO/pull/413
+            size_t pos = name.find_last_of('.');
+            if (pos == string::npos || pos < (colorSpaceStrLen + 1)) { // +1 for the delimiter
+                // no dot, or the colorspace name and the delimiter cannot hold before the dot
+                colorSpaceStr = NULL;
+                colorSpaceStrLen = 0;
+            } else if ((name.compare(pos - colorSpaceStrLen, colorSpaceStrLen, colorSpaceStr) != 0) || ((name[pos - colorSpaceStrLen - 1] != '_') && (name[pos - colorSpaceStrLen - 1] != '-') && (name[pos - colorSpaceStrLen - 1] != ' ') && (name[pos - colorSpaceStrLen - 1] != '.'))) {
+                // the colorspace name is not before the last dot or is not preceded by a valid delimiter
+                colorSpaceStr = NULL;
+                colorSpaceStrLen = 0;
+            }
+        }
+        if (colorSpaceStr && colorSpaceStrLen > 0) {
+            assert(_ocio->hasColorspace(colorSpaceStr)); // getColorSpaceFromFilepath() always returns an existing colorspace
+            // we're lucky
+            _ocio->setInputColorspace(colorSpaceStr);
             setColorSpace = false;
         }
-        // Colorspace parsed from filename overrides the file colorspace,
-        // following recommendations from http://opencolorio.org/configurations/spi_pipeline.html
-        // (OCIO Config::getColorSpaceFromFilepath(), then only if that colorspace name is right before the extension,
-        // see below)
-        AutoSetAndRestoreThreadLocale locale;
-        OCIO::ConstConfigRcPtr ocioConfig = _ocio->getConfig();
-        if (setColorSpace && ocioConfig) {
-            string name = filename;
-            (void)SequenceParsing::removePath(name); // only use the file NAME
-            const char* colorSpaceStr = ocioConfig->getColorSpaceFromFilepath(name.c_str());
-            size_t colorSpaceStrLen = colorSpaceStr ? std::strlen(colorSpaceStr) : 0;
-            if (colorSpaceStrLen == 0) {
-                colorSpaceStr = NULL;
-            }
-            if (colorSpaceStr) {
-                // Only use this colorspace name if it is the last thing before the extension name,
-                // and it is preceded by '_' or '-' or ' ' or '.' (we exclude '/' and '\\'),
-                // as in http://opencolorio.org/configurations/spi_pipeline.html
-                // https://github.com/imageworks/OpenColorIO/pull/413
-                size_t pos = name.find_last_of('.');
-                if (pos == string::npos || pos < (colorSpaceStrLen + 1)) { // +1 for the delimiter
-                    // no dot, or the colorspace name and the delimiter cannot hold before the dot
-                    colorSpaceStr = NULL;
-                    colorSpaceStrLen = 0;
-                } else if ((name.compare(pos - colorSpaceStrLen, colorSpaceStrLen, colorSpaceStr) != 0) || ((name[pos - colorSpaceStrLen - 1] != '_') && (name[pos - colorSpaceStrLen - 1] != '-') && (name[pos - colorSpaceStrLen - 1] != ' ') && (name[pos - colorSpaceStrLen - 1] != '.'))) {
-                    // the colorspace name is not before the last dot or is not preceded by a valid delimiter
-                    colorSpaceStr = NULL;
-                    colorSpaceStrLen = 0;
-                }
-            }
-            if (colorSpaceStr && colorSpaceStrLen > 0) {
-                assert(_ocio->hasColorspace(colorSpaceStr)); // getColorSpaceFromFilepath() always returns an existing colorspace
-                // we're lucky
-                _ocio->setInputColorspace(colorSpaceStr);
-                setColorSpace = false;
-            }
-            if (setColorSpace) {
-                _ocio->setInputColorspace(colorspace.c_str());
-            }
+        if (setColorSpace) {
+            _ocio->setInputColorspace(colorspace.c_str());
         }
+    }
 
-        // Refreshing the choice menus of ocio is required since the instanceChanged action
-        // may not be called recursively during the createInstance action
-        _ocio->refreshInputAndOutputState(timeDomain.min);
+    // Refreshing the choice menus of ocio is required since the instanceChanged action
+    // may not be called recursively during the createInstance action
+    _ocio->refreshInputAndOutputState(refreshTime);
 #endif
-        // RGB is always Opaque, Alpha is always PreMultiplied
-        if (components == ePixelComponentRGB) {
-            filePremult = eImageOpaque;
-        } else if (components == ePixelComponentAlpha) {
-            filePremult = eImagePreMultiplied;
+    // (a late guess keeps a param that is no longer at its default: the user set it while the file was missing)
+    auto maySet = [mode](const ChoiceParam* param) {
+        if (mode == eGuessParamsAll) {
+            return true;
         }
-        if (components != ePixelComponentNone) {
-            setOutputComponents(components);
-        }
-        _filePremult->setValue((int)filePremult);
+        int defaultValue = 0;
+        param->getDefault(defaultValue);
 
+        return param->getValue() == defaultValue;
+    };
+    // RGB is always Opaque, Alpha is always PreMultiplied
+    if (components == ePixelComponentRGB) {
+        filePremult = eImageOpaque;
+    } else if (components == ePixelComponentAlpha) {
+        filePremult = eImagePreMultiplied;
+    }
+    if ((components != ePixelComponentNone) && maySet(_outputComponents)) {
+        setOutputComponents(components);
+    }
+    if (maySet(_filePremult)) {
+        _filePremult->setValue((int)filePremult);
+    }
+
+    if (maySet(_outputPremult)) {
         if (components == ePixelComponentRGB) {
             // RGB is always opaque
             _outputPremult->setValue(eImageOpaque);
@@ -2543,12 +2701,14 @@ GenericReaderPlugin::changedFilename(const InstanceChangedArgs& args)
             // Alpha is always premultiplied
             _outputPremult->setValue(eImagePreMultiplied);
         }
+    }
 
-        _guessedParams->setValue(true); // do not try to guess params anymore on this instance
-        // (after the Input Colorspace was set)
-        setOrClearPersistentWarning(filename, args.time);
-    } // if ( args.reason == eChangeUserEdit && !_guessedParams->getValue() ) {
-} // GenericReaderPlugin::changedFilename
+    _guessedParams->setValue(true); // do not try to guess params anymore on this instance
+    // (after the Input Colorspace was set)
+    setOrClearPersistentWarning(filename, warningTime);
+
+    return true;
+} // GenericReaderPlugin::guessParamsFromFirstFile
 
 void
 GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
@@ -2590,36 +2750,11 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
             // (first: detectProxyScale() below may set its own error, which the refresh at the end would clear)
             refreshPersistentMessage(time);
         }
-        /// Detect the scale of the proxy.
-        string proxyFile, originalFileName;
-        double sequenceTime;
-        GetSequenceTimeRetEnum getSequenceTimeRet = getSequenceTime(args.time, &sequenceTime);
-        switch (getSequenceTimeRet) {
-        case eGetSequenceTimeBlack:
-        case eGetSequenceTimeError:
-            break;
-
-        case eGetSequenceTimeBeforeSequence:
-        case eGetSequenceTimeWithinSequence:
-        case eGetSequenceTimeAfterSequence: {
-            GetFilenameRetCodeEnum getFilenameAtSequenceTimeRet = getFilenameAtSequenceTime(args.time, sequenceTime, true, &originalFileName, &proxyFile);
-
-            if ((getFilenameAtSequenceTimeRet == eGetFileNameReturnedProxy) && (proxyFile != originalFileName)) {
-                assert(!proxyFile.empty());
-                /// show the scale param
-                _proxyThreshold->setIsSecretAndDisabled(false);
-                _enableCustomScale->setIsSecretAndDisabled(false);
-
-                // getFrameBounds() takes the sequence time
-                OfxPointD scale = detectProxyScale(originalFileName, proxyFile, sequenceTime);
-                _proxyThreshold->setValue(scale.x, scale.y);
-                _originalProxyScale->setValue(scale.x, scale.y);
-            } else {
-                _proxyThreshold->setIsSecretAndDisabled(true);
-                _enableCustomScale->setIsSecretAndDisabled(true);
-            }
-            break;
-        }
+        // (a proxy file or a file that can't be read yet, e.g. footage not downloaded yet: the proxy scale is detected
+        // when a project that has it loads, see restoreStateFromParams())
+        const bool pending = !refreshProxyScale(args.time, eProxyScaleEdit);
+        if (_proxyScalePending->getValue() != pending) {
+            _proxyScalePending->setValue(pending);
         }
     } else if (paramName == kParamCustomProxyScale) {
         bool enabled = _enableCustomScale->getValueAtTime(time);
@@ -2978,10 +3113,80 @@ GenericReaderPlugin::isIdentity(const IsIdentityArguments& args,
     return false;
 } // GenericReaderPlugin::isIdentity
 
-OfxPointD
+/**
+ * @brief Sets the proxy scale (Original Proxy Scale and Proxy threshold) from the file and the proxy file at the output
+ * time time, and shows the Proxy threshold if there is a proxy file. eProxyScaleLate: the Proxy threshold is only set if
+ * the user did not set it (Custom Proxy Scale off, and the threshold at its default), and nothing changes if the files
+ * can't be read, not even the persistent message (a late detection, see detectProxyScaleLate()).
+ * @return false if there is a proxy file and the scale could not be read (the proxy file or the file is missing or
+ * can't be read, or time is out of the sequence)
+ **/
+bool
+GenericReaderPlugin::refreshProxyScale(double time,
+                                       ProxyScaleEnum mode)
+{
+    string proxyFile, originalFileName;
+    _proxyFileParam->getValue(proxyFile);
+    bool read = false;
+    double sequenceTime;
+    GetSequenceTimeRetEnum getSequenceTimeRet = getSequenceTime(time, &sequenceTime);
+    switch (getSequenceTimeRet) {
+    case eGetSequenceTimeBlack:
+    case eGetSequenceTimeError:
+        break;
+
+    case eGetSequenceTimeBeforeSequence:
+    case eGetSequenceTimeWithinSequence:
+    case eGetSequenceTimeAfterSequence: {
+        GetFilenameRetCodeEnum getFilenameAtSequenceTimeRet = getFilenameAtSequenceTime(time, sequenceTime, true, &originalFileName, &proxyFile);
+
+        if ((getFilenameAtSequenceTimeRet == eGetFileNameReturnedProxy) && (proxyFile != originalFileName)) {
+            assert(!proxyFile.empty());
+            // getFrameBounds() takes the sequence time
+            const std::optional<OfxPointD> detected = detectProxyScale(originalFileName, proxyFile, sequenceTime, /*reportError=*/mode == eProxyScaleEdit);
+            read = detected.has_value();
+            if ((mode == eProxyScaleLate) && !read) {
+                break;
+            }
+            /// show the scale param
+            _proxyThreshold->setIsSecretAndDisabled(false);
+            _enableCustomScale->setIsSecretAndDisabled(false);
+
+            const OfxPointD scale = detected.value_or(OfxPointD { 1., 1. });
+            if (mode == eProxyScaleEdit) {
+                _proxyThreshold->setValue(scale.x, scale.y);
+            } else {
+                double defaultX, defaultY;
+                _proxyThreshold->getDefault(defaultX, defaultY);
+                const OfxPointD threshold = _proxyThreshold->getValue();
+                const bool thresholdSet = _enableCustomScale->getValue() || (threshold.x != defaultX) || (threshold.y != defaultY);
+                if (!thresholdSet) {
+                    _proxyThreshold->setValue(scale.x, scale.y);
+                }
+            }
+            _originalProxyScale->setValue(scale.x, scale.y);
+        } else {
+            // (a proxy file that is the file: there is no scale to read)
+            read = (getFilenameAtSequenceTimeRet == eGetFileNameReturnedProxy);
+            if (mode == eProxyScaleEdit) {
+                _proxyThreshold->setIsSecretAndDisabled(true);
+                _enableCustomScale->setIsSecretAndDisabled(true);
+            }
+        }
+        break;
+    }
+    }
+
+    // (getFilenameAtSequenceTime() sets proxyFile only to a proxy file that exists, so proxyFile is still the param's
+    // value unless the proxy was found: empty means no proxy file, which has no scale to read, and is not pending)
+    return read || proxyFile.empty();
+} // GenericReaderPlugin::refreshProxyScale
+
+std::optional<OfxPointD>
 GenericReaderPlugin::detectProxyScale(const string& originalFileName,
                                       const string& proxyFileName,
-                                      OfxTime sequenceTime)
+                                      OfxTime sequenceTime,
+                                      bool reportError)
 {
     OfxRectI originalBounds, proxyBounds;
     OfxRectI originalFormat { 0, 0, 0, 0 }, proxyFormat { 0, 0, 0, 0 }; // (empty if the reader sets none)
@@ -2997,11 +3202,11 @@ GenericReaderPlugin::detectProxyScale(const string& originalFileName,
     originalPAR = validPixelAspectRatio(originalPAR);
     proxyPAR = validPixelAspectRatio(proxyPAR);
     if (!success || (originalBounds.x1 == originalBounds.x2) || (originalBounds.y1 == originalBounds.y2) || (proxyBounds.x1 == proxyBounds.x2) || (proxyBounds.y1 == proxyBounds.y2)) {
-        ret.x = 1.;
-        ret.y = 1.;
-        setPersistentMessage(Message::eMessageError, "", "Cannot read the proxy file.");
+        if (reportError) {
+            setPersistentMessage(Message::eMessageError, "", "Cannot read the proxy file.");
+        }
 
-        return ret;
+        return std::nullopt;
     }
     // The proxy scale that the proxy file holds, relative to the full-resolution file's (1 if it holds none), is
     // exact: the ratio of the formats is not, since a writer rounds the image at its render scale to whole pixels
@@ -3831,6 +4036,26 @@ GenericReaderDescribeInContextBegin(ImageEffectDescriptor& desc,
 
     {
         BooleanParamDescriptor* param = desc.defineBooleanParam(kParamGuessedParams);
+        param->setEvaluateOnChange(false);
+        param->setAnimates(false);
+        param->setIsSecretAndDisabled(true);
+        param->setDefault(false);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        BooleanParamDescriptor* param = desc.defineBooleanParam(kParamGuessPending);
+        param->setEvaluateOnChange(false);
+        param->setAnimates(false);
+        param->setIsSecretAndDisabled(true);
+        param->setDefault(false);
+        if (page) {
+            page->addChild(*param);
+        }
+    }
+    {
+        BooleanParamDescriptor* param = desc.defineBooleanParam(kParamProxyScalePending);
         param->setEvaluateOnChange(false);
         param->setAnimates(false);
         param->setIsSecretAndDisabled(true);
