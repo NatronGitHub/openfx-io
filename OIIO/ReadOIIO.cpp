@@ -875,6 +875,13 @@ ReadOIIOPlugin::getLayers(const vector<ImageSpec>& subimages,
         }
     }
     getImageLayers(parts, layersMap, layersUnion);
+    // The Color layer first: the first option of the Output Layer menu is the default, and it gives the components
+    // of the output (guessParamsFromFilename()). The layers are in the order of the file, and the colour channels
+    // of a multi-part file may be in any part (OpenEXR v3.4.4 website/MultiViewOpenEXR.rst:80-82: "usually" the
+    // first). (A layer chosen in the menu is matched by the name of its option, not by its index.)
+    if (layersUnion) {
+        std::stable_partition(layersUnion->begin(), layersUnion->end(), [](const LayersUnionVect::value_type& l) { return l.first == kReaderColorLayer; });
+    }
 }
 
 bool
@@ -2662,23 +2669,24 @@ ReadOIIOPlugin::decodePlane(const string& filename,
 
     int subImageIndex = 0;
     if (pixelComponents != ePixelComponentCustom) {
-        // A host without the Output Layer menu reads the first layer, whose components guessParamsFromFilename()
-        // guessed. If its color is one channel (one channel, or one channel and alpha), it is decoded by that layer's
-        // mapping, as in a host with the menu: the other channels of the subimage are other layers (Y and Z, R and Z).
-        string firstSingleChannelLayer;
+        // A host without the Output Layer menu reads the first layer of the menu (getLayers()), whose components
+        // guessParamsFromFilename() guessed. It is decoded by that layer's mapping, as in a host with the menu, if it
+        // is the Color layer, which may be in any part of a multi-part file, or if its color is one channel (one
+        // channel, or one channel and alpha): the other channels of the subimage are other layers (Y and Z, R and Z).
+        string firstLayerByName;
         if (!_outputLayer) {
             ViewsLayersMap layersMap;
             LayersUnionVect layersUnion;
             getLayers(subimages, &layersMap, &layersUnion);
             if (!layersUnion.empty()) {
                 const LayerChannelIndexes& first = layersUnion[0].second.layer;
-                if ((first.channelNames.size() == 1) || (colorAndAlphaIndex(first, &subimages) >= 0)) {
-                    firstSingleChannelLayer = layersUnion[0].first;
+                if ((layersUnion[0].first == kReaderColorLayer) || (first.channelNames.size() == 1) || (colorAndAlphaIndex(first, &subimages) >= 0)) {
+                    firstLayerByName = layersUnion[0].first;
                 }
             }
         }
-        if (!firstSingleChannelLayer.empty()) {
-            getOIIOChannelIndexesFromLayerName(filename, view, firstSingleChannelLayer, pixelComponents, subimages, channels, numChannels, subImageIndex);
+        if (!firstLayerByName.empty()) {
+            getOIIOChannelIndexesFromLayerName(filename, view, firstLayerByName, pixelComponents, subimages, channels, numChannels, subImageIndex);
         } else if (!_outputLayer) { // host is not multilayer nor anything, just use basic indexes
             // The indexes in channels are those of the file's channels + kXChannelFirst, or 0 and 1 for the
             // constants 0 and 1: the first channels of the first subimage are R, G, B, and alpha is the file's alpha

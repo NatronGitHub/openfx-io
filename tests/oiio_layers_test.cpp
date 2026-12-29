@@ -11,7 +11,8 @@
  * as for a file without views: it read the floats as ustrings, and crashed.
  *
  * And the layers of a multi-part file: the colour channels without a layer name are the Color layer, whatever the name
- * of their part (OpenImageIO names the parts of a multi-part EXR that WriteOIIO writes subimage00, subimage01...).
+ * of their part (OpenImageIO names the parts of a multi-part EXR that WriteOIIO writes subimage00, subimage01...), and
+ * Color comes first in the Output Layer menu.
  *
  * And which subimages of a file ReadOIIO reads (getSpecsFromImageInput(), #563), from an ImageInput whose subimages have
  * given names and views: the first, and a later one only if it has an oiio:subimagename or a view (a repeated name too),
@@ -328,13 +329,13 @@ main()
     checkMultiViewNotStrings();
     // Multi-part files: the layer of a channel comes from its name, not from the name of its part (OpenEXR
     // MultiViewOpenEXR.rst, Part Naming). The R, G, B, A of the first part of a view that has them are the Color layer,
-    // whatever the part's name. The part name is the layer of the other channels without a layer, and of the colour
-    // channels of a later part.
+    // whatever the part's name, and Color is the first layer of the menu, wherever its part is in the file. The part
+    // name is the layer of the other channels without a layer, and of the colour channels of a later part.
     // WriteOIIO's Split Views,Layers with the colour plane after the other one: unnamed parts, which OpenImageIO names
-    // subimage00, subimage01 (Color was subimage01)
+    // subimage00, subimage01 (Color was subimage01, after Extra in the menu)
     checkParts("multi-part, the colour part second, parts named by OpenImageIO",
                { { "subimage00", "", { "Extra.A", "Extra.U", "Extra.V" } }, { "subimage01", "", { "R", "G", "B", "A" } } },
-               "Main/Extra:0.0,1,2 Main/Color:1.0,1,2,3 | Extra Color");
+               "Main/Extra:0.0,1,2 Main/Color:1.0,1,2,3 | Color Extra");
     // the parts as the reference host names them, rgba and depth (Color was rgba)
     checkParts("multi-part, parts named rgba and depth",
                { { "rgba", "", { "R", "G", "B", "A" } }, { "depth", "", { "depth.Z" } } },
@@ -361,7 +362,7 @@ main()
     checkParts("multi-part, two views",
                { { "depthleft", "left", { "depth.Z" } }, { "rgbleft", "left", { "R", "G", "B" } }, { "rgbright", "right", { "R", "G", "B" } },
                  { "depthright", "right", { "depth.Z" } } },
-               "left/depth:0.0 left/Color:1.0,1,2 right/Color:2.0,1,2 right/depth:3.0 | depth Color");
+               "left/depth:0.0 left/Color:1.0,1,2 right/Color:2.0,1,2 right/depth:3.0 | Color depth");
     checkLayerSubimages("pages without names (a pyramid or multi-page TIFF, an ICO file)", { { "", "" }, { "", "" }, { "", "" } }, { 0 });
     checkLayerSubimages("named parts (OpenEXR)", { { "rgba", "" }, { "aov", "" }, { "depth", "" } }, { 0, 1, 2 });
     checkLayerSubimages("an unnamed first subimage, then named layers (PSD)", { { "", "" }, { "bg", "" }, { "fg", "" } }, { 0, 1, 2 });

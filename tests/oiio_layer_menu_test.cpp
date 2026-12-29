@@ -33,7 +33,8 @@
  * And which subimages are layers (#563): a subimage after the first is a layer only if it has an oiio:subimagename or
  * a view. A pyramid TIFF (4 pages that halve) and a multi-page TIFF (3 pages of the same size), whose pages have no
  * names, have one layer, their first page (tests/nuke); each page was a layer (Part1.Color...). A 2-part OpenEXR file
- * with named parts has both.
+ * with named parts has both, and its R, G, B without a layer name are the first option, Color.RGB, whatever the name of
+ * their part and wherever it is in the file (they were rgba.RGB, or subimage01.RGB after the other layer).
  *
  * Usage: oiio_layer_menu_test <scratch dir>   (needs $OCIO, see tests/CMakeLists.txt)
  * Exit status: 0 = all checks passed.
@@ -113,16 +114,29 @@ nLayerOptions(Effect& ctx)
     return n;
 }
 
-// a file of RGB subimages of the given sizes, named by names (if not empty); false if it can't be written
+// the name of option i of the output-layer menu ("" if there is none)
+std::string
+layerOption(Effect& ctx, int i)
+{
+    const char* v = nullptr;
+    if ((pGetString(PH(ctx.params.at("outputLayer").props), kOfxParamPropChoiceOption, i, &v) != kOfxStatOK) || !v) {
+        return std::string();
+    }
+
+    return v;
+}
+
+// a file of RGB subimages of the given sizes, named by names (if not empty), whose channels are R, G, B in the subimage
+// colourPart and name.R, name.G, name.B in the others; false if it can't be written
 bool
-writeSubimages(const std::string& path, const std::vector<std::pair<int, int>>& sizes, const std::vector<std::string>& names = { })
+writeSubimages(const std::string& path, const std::vector<std::pair<int, int>>& sizes, const std::vector<std::string>& names = { }, int colourPart = 0)
 {
     std::vector<OIIO::ImageSpec> specs;
     for (std::size_t i = 0; i < sizes.size(); ++i) {
         OIIO::ImageSpec spec(sizes[i].first, sizes[i].second, 3, OIIO::TypeDesc::FLOAT);
         if (!names.empty()) {
             spec.attribute("oiio:subimagename", names[i]);
-            if (i > 0) {
+            if ((int)i != colourPart) {
                 spec.channelnames = { names[i] + ".R", names[i] + ".G", names[i] + ".B" };
             }
         }
@@ -327,14 +341,19 @@ main(int argc,
                 std::string path;
                 std::vector<std::pair<int, int>> sizes;
                 std::vector<std::string> names;
+                int colourPart;
                 int layers;
             } files[] = {
-                { "a pyramid TIFF (4 pages that halve, no names)", dir + "/pyramid.tif", { { 64, 48 }, { 32, 24 }, { 16, 12 }, { 8, 6 } }, { }, 1 },
-                { "a multi-page TIFF (3 pages of the same size, no names)", dir + "/pages.tif", { { 32, 32 }, { 32, 32 }, { 32, 32 } }, { }, 1 },
-                { "a 2-part OpenEXR file (parts rgba and aov)", dir + "/parts.exr", { { 32, 32 }, { 32, 32 } }, { "rgba", "aov" }, 2 },
+                { "a pyramid TIFF (4 pages that halve, no names)", dir + "/pyramid.tif", { { 64, 48 }, { 32, 24 }, { 16, 12 }, { 8, 6 } }, { }, 0, 1 },
+                { "a multi-page TIFF (3 pages of the same size, no names)", dir + "/pages.tif", { { 32, 32 }, { 32, 32 }, { 32, 32 } }, { }, 0, 1 },
+                { "a 2-part OpenEXR file (parts rgba and aov)", dir + "/parts.exr", { { 32, 32 }, { 32, 32 } }, { "rgba", "aov" }, 0, 2 },
+                // (as WriteOIIO's Split Views,Layers wrote it when the host gave the colour plane last: OpenImageIO
+                // names the parts)
+                { "a 2-part OpenEXR file, the colour in the second part (parts subimage00 and subimage01)", dir + "/parts2.exr", { { 32, 32 }, { 32, 32 } },
+                  { "subimage00", "subimage01" }, 1, 2 },
             };
             for (const auto& f : files) {
-                if (!writeSubimages(f.path, f.sizes, f.names)) {
+                if (!writeSubimages(f.path, f.sizes, f.names, f.colourPart)) {
                     check(false, "%s: write it", f.what);
                     continue;
                 }
@@ -344,6 +363,10 @@ main(int argc,
                 }
                 const bool changed = ok(instanceChanged(p, inst, kOfxImageEffectFileParamName));
                 check(changed && (nLayerOptions(ctx) == f.layers), "%s: %d layer(s) in the menu (expected %d)", f.what, nLayerOptions(ctx), f.layers);
+                // (the R, G, B without a layer are the Color layer, whatever the name of their part, and it is the
+                // first option, the default)
+                const std::string first = layerOption(ctx, 0);
+                check(first == "Color.RGB", "%s: the first option is %s (expected Color.RGB)", f.what, first.c_str());
             }
         }
         if (created) {
