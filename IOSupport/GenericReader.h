@@ -618,6 +618,13 @@ protected:
     GetSequenceTimeRetEnum getSequenceTime(double t, double* sequenceTime) const WARN_UNUSED_RETURN;
 
     /**
+     * @brief Called after the late guess of the params of a file that was missing when its file name was set (when a
+     * project that has it loads, from the first restoreStateFromParams()): a derived class sets the params that it
+     * sets from the file on a user edit of the file name (e.g. ReadFFmpeg's Start Timecode).
+     **/
+    virtual void changedFilenameLate() { }
+
+    /**
      * @brief Whether restoreStateFromParams() was called: its first call is the one from createInstance(), with the
      * values of a project that loads. A derived restoreStateFromParams() reads it before calling
      * GenericReaderPlugin::restoreStateFromParams(), which sets it.
@@ -698,6 +705,8 @@ private:
     bool guessParamsFromFirstFile(double refreshTime, double warningTime, GuessParamsEnum mode);
 
     void guessParamsLate();
+
+    void refreshFrameRangeFromFiles();
 
     bool checkExtension(const std::string& ext);
 

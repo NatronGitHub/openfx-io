@@ -24,10 +24,17 @@
  * there (the host sets the saved values before kOfxActionCreateInstance), the params are guessed, as a user edit of the
  * file name would have, but the File Colorspace that the user set and the params that the user changed are kept; a
  * project saved without guessParamsPending (Natron 2.5) keeps its params, and a file still missing changes nothing.
+ * The frame range of an image sequence or a video (1..1 while the files were missing) is found then too, as a user
+ * edit of the file name would find it now, with the Starting Time at the first frame (unless the user set it; in Time
+ * Offset mode, the offset is kept), but a First or Last Frame that the user set is kept; a numbered still (a plain file
+ * name, next to other numbered files) gets the range that an edit of its name gives, in a Natron-like host
+ * (originalFrameRange, which Natron sets from the file name when a project loads: one file) and in another host; and a
+ * video also gets its frame rate and (ReadFFmpeg) its Start Timecode.
  *
  * Each case sets the missing file on a new instance (kOfxActionInstanceChanged, kOfxChangeUserEdited), "saves" the
  * persistent params that are not at their default, makes the file, and creates an instance with those values: ReadOIIO
- * with a JPEG file, ReadEXR with an RGB OpenEXR file (both written by OpenImageIO).
+ * with a JPEG file, a JPEG sequence and numbered JPEG stills, ReadEXR with an RGB OpenEXR file (all written by
+ * OpenImageIO), and ReadFFmpeg with a MOV file (written by the ffmpeg CLI).
  *
  * Usage: reader_late_guess_test <scratch dir>   (needs $OCIO, tests/test.ocio, see tests/CMakeLists.txt)
  * Exit status: 0 = all checks passed.
@@ -36,6 +43,8 @@
 
 #include <OpenImageIO/imageio.h>
 
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -333,6 +342,177 @@ testEXR(const Reader& r, const std::string& dir)
 }
 #endif
 
+// the frame range and placement of ctx: First Frame, Last Frame, Starting Time and Time Offset (which follows: Starting
+// Time - First Frame)
+void
+checkRange(Effect& ctx, int wantFirst, int wantLast, int wantStart)
+{
+    checkInts(ctx, { { "firstFrame", wantFirst }, { "lastFrame", wantLast }, { "startingTime", wantStart }, { "timeOffset", wantStart - wantFirst } });
+}
+
+// ReadOIIO, a JPEG sequence, frames 1001 to 1003 (the file param's value is the file of time 1, and getValueAtTime()
+// gives the file of each file time, as Natron gives it)
+void
+testSequence(const Reader& r, const std::string& dir)
+{
+    std::printf("==== ReadOIIO: a JPEG sequence that is missing when the user sets it ====\n");
+    const std::string prefix = dir + "/late_seq.";
+    const auto fileAt = [prefix](double t) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%04d", (int)std::floor(t + 0.5));
+
+        return prefix + buf + ".jpg";
+    };
+    const std::vector<std::string> files = { fileAt(1001), fileAt(1002), fileAt(1003) };
+    const ScopedRemove remove(files);
+    for (const std::string& f : files) {
+        std::remove(f.c_str());
+    }
+    const Saved saved = setMissingFile(r, fileAt(1), fileAt);
+    for (const std::string& f : files) {
+        if (!writeImage(f, 3, OIIO::TypeDesc::UINT8, "srgb_rec709_scene")) {
+            check(false, "write %s", f.c_str());
+
+            return;
+        }
+    }
+    Effect desc;
+    if (!describeInContext(r, desc)) {
+        return;
+    }
+    const int timeOffsetMode = optionIndex(desc, "frameMode", "Time Offset");
+    check(timeOffsetMode >= 0, "the Time Offset option of frameMode");
+    load(r, "guessed", saved, {}, {}, fileAt, nullptr, [&](Effect& ctx) {
+        checkRange(ctx, 1001, 1003, 1001);
+        checkString(ctx, "ocioInputSpace", "sRGB");
+        checkInts(ctx, { { "guessParamsPending", 0 } });
+    });
+    // (Natron sets originalFrameRange from the file name when the project loads, before kOfxActionCreateInstance)
+    load(r, "guessed, in a Natron-like host", saved, {}, {}, fileAt, [](Effect& ctx) {
+             ctx.params["originalFrameRange"].hasOv = true;
+             ctx.params["originalFrameRange"].ov.i = { 1001, 1003 }; }, [&](Effect& ctx) {
+             checkRange(ctx, 1001, 1003, 1001);
+             checkString(ctx, "ocioInputSpace", "sRGB"); });
+    load(r, "a project saved without guessParamsPending keeps its range", saved, { { "guessParamsPending", -1 } }, {}, fileAt, nullptr,
+         [&](Effect& ctx) { checkRange(ctx, 1, 1, 1); });
+    // the user set the range (to frames that are not there: nothing can be guessed from them either)
+    load(r, "the frame range set by the user is kept", saved, { { "lastFrame", 50 }, { "timeDomainUserEdited", 1 } }, {}, fileAt, nullptr,
+         [&](Effect& ctx) {
+             checkRange(ctx, 1, 50, 1);
+             checkString(ctx, "ocioInputSpace", "scene_linear");
+             checkInts(ctx, { { "ParamExistingInstance", 0 }, { "guessParamsPending", 1 } });
+         });
+    // the user moved the sequence in time: the range is found, the placement is kept, and the params are guessed
+    load(r, "the Starting Time set by the user is kept", saved, { { "startingTime", 100 }, { "timeOffset", 99 }, { "timeDomainUserEdited", 1 } }, {},
+         fileAt, nullptr, [&](Effect& ctx) {
+             checkRange(ctx, 1001, 1003, 100);
+             checkString(ctx, "ocioInputSpace", "sRGB");
+             checkInts(ctx, { { "guessParamsPending", 0 } });
+         });
+    load(r, "Time Offset mode: the time offset is kept", saved,
+         { { "frameMode", timeOffsetMode }, { "startingTime", 11 }, { "timeOffset", 10 }, { "timeDomainUserEdited", 1 } }, {}, fileAt, nullptr,
+         [&](Effect& ctx) {
+             checkRange(ctx, 1001, 1003, 1011);
+             checkString(ctx, "ocioInputSpace", "sRGB");
+         });
+}
+
+// the First and Last Frame that a user edit of the file name of a new instance gives, with the host's originalFrameRange
+// hostRange (Natron's, from the file name; none: {})
+std::pair<int, int>
+editRange(const Reader& r, const std::string& file, const std::vector<int>& hostRange)
+{
+    Effect ctx, inst;
+    if (!describeInContext(r, ctx) || !createInstance(r, ctx, inst)) {
+        return { -1, -1 };
+    }
+    setOverrideString(&ctx, kOfxImageEffectFileParamName, file);
+    if (!hostRange.empty()) {
+        ctx.params["originalFrameRange"].hasOv = true;
+        ctx.params["originalFrameRange"].ov.i = hostRange;
+    }
+    check(ok(instanceChanged(r.p, inst, kOfxImageEffectFileParamName)), "set the file");
+    const std::pair<int, int> range(intValue(ctx, "firstFrame"), intValue(ctx, "lastFrame"));
+    r.p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+
+    return range;
+}
+
+// ReadOIIO, a numbered still (comp_v002.jpg, missing when it is set, next to comp_v001.jpg): the late range is that of
+// an edit of the file name with both files there: one file in a Natron-like host, whose originalFrameRange is 1..1 (a
+// plain file name), and the files that match the name with its last number as the frame number in another host
+void
+testNumberedStill(const Reader& r, const std::string& dir)
+{
+    std::printf("==== ReadOIIO: a numbered still that is missing when the user sets it, next to another one ====\n");
+    const std::string v1 = dir + "/comp_v001.jpg";
+    const std::string v2 = dir + "/comp_v002.jpg";
+    const ScopedRemove remove({ v1, v2 });
+    std::remove(v2.c_str());
+    if (!writeImage(v1, 3, OIIO::TypeDesc::UINT8, "srgb_rec709_scene")) {
+        check(false, "write %s", v1.c_str());
+
+        return;
+    }
+    const Saved saved = setMissingFile(r, v2);
+    if (!writeImage(v2, 3, OIIO::TypeDesc::UINT8, "srgb_rec709_scene")) {
+        check(false, "write %s", v2.c_str());
+
+        return;
+    }
+    for (const bool natron : { true, false }) {
+        const std::vector<int> hostRange = natron ? std::vector<int> { 1, 1 } : std::vector<int>();
+        const std::pair<int, int> edit = editRange(r, v2, hostRange);
+        std::printf("  an edit of the file name gives %d..%d%s\n", edit.first, edit.second, natron ? " (a Natron-like host)" : "");
+        if (natron) {
+            check((edit.first == 1) && (edit.second == 1), "the edit's range in a Natron-like host: %d..%d (expected 1..1)", edit.first, edit.second);
+        }
+        load(r, natron ? "the range of an edit of the file name, in a Natron-like host" : "the range of an edit of the file name", saved, {}, {}, nullptr, [&](Effect& ctx) {
+                 if (natron) {
+                     ctx.params["originalFrameRange"].hasOv = true;
+                     ctx.params["originalFrameRange"].ov.i = hostRange;
+                 } }, [&](Effect& ctx) {
+                 checkRange(ctx, edit.first, edit.second, edit.first);
+                 checkString(ctx, "ocioInputSpace", "sRGB"); });
+    }
+}
+
+// ReadFFmpeg, a MOV file of 5 frames at 25 fps with the timecode 01:02:03:04: its frame range, frame rate and Start
+// Timecode (the ffmpeg CLI writes it)
+void
+testVideo(const Reader& r, const std::string& dir)
+{
+    std::printf("==== ReadFFmpeg: a video that is missing when the user sets it ====\n");
+    const std::string path = dir + "/late_video.mov";
+    const ScopedRemove remove({ path });
+    std::remove(path.c_str());
+    const Saved saved = setMissingFile(r, path);
+    const auto savedFps = saved.find("frameRate");
+    const auto savedTimecode = saved.find("timecode");
+    std::printf("  saved: frame rate %s, Start Timecode '%s'\n",
+                (savedFps != saved.end() && !savedFps->second.d.empty()) ? std::to_string(savedFps->second.d[0]).c_str() : "(default)",
+                (savedTimecode != saved.end() && !savedTimecode->second.s.empty()) ? savedTimecode->second.s[0].c_str() : "");
+    // (double quotes: also for cmd.exe, which std::system() uses on MS Windows)
+    const std::string cmd = "ffmpeg -y -loglevel error -f lavfi -i \"testsrc2=s=64x48:r=25\" -frames:v 5 -c:v mpeg4 -q:v 2 -timecode 01:02:03:04 \"" + path + "\"";
+    if (std::system(cmd.c_str()) != 0) {
+        check(false, "%s", cmd.c_str());
+
+        return;
+    }
+    const auto checks = [&](Effect& ctx) {
+        checkRange(ctx, 1, 5, 1);
+        const double fps = ctx.params.count("frameRate") ? paramDouble(&ctx.params.at("frameRate"), 0) : -1.;
+        check(fps == 25., "frame rate %g (expected 25)", fps);
+        checkString(ctx, "timecode", "01:02:03:04");
+        checkInts(ctx, { { "ParamExistingInstance", 1 }, { "guessParamsPending", 0 } });
+    };
+    load(r, "guessed", saved, {}, {}, nullptr, nullptr, checks);
+    // (Natron sets a video's originalFrameRange to INT_MIN..INT_MAX: only the reader knows its frames)
+    load(r, "guessed, in a Natron-like host", saved, {}, {}, nullptr, [](Effect& ctx) {
+             ctx.params["originalFrameRange"].hasOv = true;
+             ctx.params["originalFrameRange"].ov.i = { INT_MIN, INT_MAX }; }, checks);
+}
+
 } // namespace
 
 int
@@ -364,6 +544,12 @@ main(int argc,
     Reader oiio;
     if (reader("fr.inria.openfx.ReadOIIO", kW, kH, 1, &oiio)) {
         testJPEG(oiio, dir);
+        testSequence(oiio, dir);
+        testNumberedStill(oiio, dir);
+    }
+    Reader ffmpeg;
+    if (reader("fr.inria.openfx.ReadFFmpeg", 64, 48, 5, &ffmpeg)) {
+        testVideo(ffmpeg, dir);
     }
 #ifdef IO_TESTS_WITH_EXR
     Reader exr;

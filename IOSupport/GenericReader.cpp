@@ -490,12 +490,24 @@ void
 GenericReaderPlugin::guessParamsLate()
 {
     try {
+        // the frame range first: the params are guessed from the file of the first frame
+        refreshFrameRangeFromFiles();
         // The output time of the first frame. changedFilename() uses the first file frame, which is the same time for a new
         // instance; only the OCIO menus use it, and they don't animate.
         const double refreshTime = _startingTime->getValue();
         const double warningTime = timeLineGetTime();
         if (guessParamsFromFirstFile(refreshTime, warningTime, eGuessParamsKeepChanged)) {
             _guessPending->setValue(false);
+            // the frame rate of a video, as changedFilename() sets it
+            if (!_customFPS->getValue()) {
+                string filename;
+                _fileParam->getValue(filename);
+                double fps;
+                if (getFrameRate(filename, &fps) && (_fps->getValue() != fps)) {
+                    _fps->setValue(fps);
+                }
+            }
+            changedFilenameLate();
         } else {
             // (no message at load for a file that is still missing: the render reports it)
             clearPersistentMessage();
@@ -2501,6 +2513,39 @@ GenericReaderPlugin::changedFilename(const InstanceChangedArgs& args)
         }
     }
 } // GenericReaderPlugin::changedFilename
+
+/**
+ * @brief For a late guess (see guessParamsLate()): sets the frame range params (First Frame, Last Frame, and the
+ * Starting Time) from the files that are there now, as a user edit of the file name of a new instance does (see
+ * changedFilename()), if they still have the range that that edit gave while the files were missing (1..1, in Natron
+ * too: Node::computeFrameRangeForReader()); a range that the user set is kept. The range is the one that the edit of
+ * the file name would give now: in Natron, kParamOriginalFrameRange, which Natron computes from the file name when the
+ * project loads (a plain name, such as that of a numbered still, is one file); else that of the files that match it.
+ * The Starting Time is set to the first frame, unless the user set it (_timeDomainUserSet) in Starting Time mode; in
+ * Time Offset mode, the offset is kept and the Starting Time follows (as kParamOriginalFrameRange does, #260).
+ **/
+void
+GenericReaderPlugin::refreshFrameRangeFromFiles()
+{
+    if ((_firstFrame->getValue() != 1) || (_lastFrame->getValue() != 1)) {
+        return;
+    }
+    OfxRangeI range;
+    if (!getSequenceTimeDomainInternal(range, true) || ((range.min == 1) && (range.max == 1))) {
+        return;
+    }
+    _firstFrame->setDisplayRange(range.min, range.max);
+    _lastFrame->setDisplayRange(range.min, range.max);
+    _firstFrame->setValue(range.min);
+    _firstFrame->setDefault(range.min);
+    _lastFrame->setValue(range.max);
+    _lastFrame->setDefault(range.max);
+    _startingTime->setDefault(range.min);
+    if ((frameModeOption(_frameMode->getValue()) != eFrameModeTimeOffset) && !_timeDomainUserSet->getValue()) {
+        _startingTime->setValue(range.min);
+    }
+    syncTimeParams();
+}
 
 /**
  * @brief Sets the params that describe the file from the file of the first frame (guessParamsFromFilename()): the

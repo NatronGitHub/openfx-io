@@ -212,6 +212,9 @@ public:
 private:
     // Sets the Start Timecode param from the file (see ReadFFmpeg.cpp)
     void refreshTimecode();
+    // a late guess (a file that was missing when it was set): the Start Timecode, as changedParam() sets it
+    virtual void changedFilenameLate() OVERRIDE FINAL { refreshTimecode(); }
+
     // The Probe Film Grain button (see ReadFFmpeg.cpp)
     void probeFilmGrain(double time);
 
@@ -421,9 +424,10 @@ ReadFFmpegPlugin::changedParam(const InstanceChangedArgs& args,
 }
 
 // The Start Timecode param shows the timecode of the file (FFmpegFile::getTimecode()), empty if it has none or cannot be
-// opened. Set from instanceChanged only (paramSetValue "should only be called from within a kOfxActionInstanceChanged
-// or interact action", openfx/include/ofxParam.h:1509), when the file name changes: the param is saved with the
-// project.
+// opened. Set when the file name changes (instanceChanged), and from createInstance when the file only appeared after
+// the project was saved (changedFilenameLate()). paramSetValue is allowed in both (instanceChanged:
+// openfx/include/ofxParam.h:1527; createInstance: the spec's ofxParameter.rst "Setting Parameters"). The param is saved
+// with the project.
 void
 ReadFFmpegPlugin::refreshTimecode()
 {
