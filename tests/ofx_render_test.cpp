@@ -975,6 +975,7 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
     size_t npix = (size_t)W * H;
     int rw = W, rh = H; // the render window
     int rfail = 0;
+    int firstFrameFailures = 0; // (with expectRenderFailure: frame 1 must be rendered)
     gAbort = wp.abortRenders ? 1 : 0;
     for (int t = 1; t <= nFrames; ++t) {
         if ((t == 2) && wp.beforeSecondFrame) {
@@ -1030,7 +1031,12 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
             pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, view);
             OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
             if (!ok(st)) {
-                std::printf(wp.allowEncodeFailure ? "  render frame %d view %d = %d (a failure is allowed)\n" : "  FAIL: render frame %d view %d = %d\n", t, view, st);
+                // (the result is judged after endSequenceRender: expectRenderFailure counts the failures of frames 2..N)
+                firstFrameFailures += (t == 1) ? 1 : 0;
+                const char* const format = wp.allowEncodeFailure ? "  render frame %d view %d = %d (a failure is allowed)\n"
+                    : (wp.expectRenderFailure && (t > 1)) ? "  render frame %d view %d = %d (expected to fail)\n"
+                                                          : "  FAIL: render frame %d view %d = %d\n";
+                std::printf(format, t, view, st);
                 ++rfail;
             }
         }
@@ -1074,8 +1080,8 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
     if (movieBeingWritten(outFile) != outFile) { std::printf("  FAIL: a temporary file was left after endSequenceRender\n"); return 1; }
     if (wp.expectRenderFailure) {
         const int expected = (nFrames - 1) * (int)wp.views.size();
-        if ((rfail != expected) || (error.find(wp.renderErrorText) == std::string::npos)) {
-            std::printf("  FAIL: expected %d render failures, \"%s\" (error: \"%s\")\n", expected, wp.renderErrorText.c_str(), error.c_str());
+        if ((rfail != expected) || firstFrameFailures || (error.find(wp.renderErrorText) == std::string::npos)) {
+            std::printf("  FAIL: expected %d render failures, of frames 2..%d, \"%s\" (error: \"%s\")\n", expected, nFrames, wp.renderErrorText.c_str(), error.c_str());
             return 1;
         }
         std::printf("  PASS (render failed as expected: %s)\n", error.c_str());
