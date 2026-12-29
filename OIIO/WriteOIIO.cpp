@@ -625,6 +625,7 @@ private:
     // Sets the error of the last failed call on data.output (and the write error of data.file, if any) as the
     // persistent message, and fails the render.
     [[noreturn]] void reportOutputError(const WriteOIIOEncodePlanesData& data);
+    static string outputError(const WriteOIIOEncodePlanesData& data);
     // Sets "Cannot write filename: error" as the persistent message, and fails the render.
     [[noreturn]] void reportWriteError(const string& filename, const string& error);
     // #378: returns call(), a call to OpenImageIO that writes filename; if it throws a std::exception, sets its message
@@ -673,9 +674,14 @@ private:
     std::list<string> _currentInputComponents;
     std::list<string> _availableViews;
     // the compression ("zstd" or "lj2k") that a file of this sequence render was written with as zip (#171), or NULL:
-    // set by endEncodeParts() (on render threads), reset by beginEncode() and read by endEncode()
+    // set by endEncodeParts() (on render threads), reset by beginEncode() and taken by endEncode()
     // (beginSequenceRender and endSequenceRender, while no frame of the sequence renders)
     std::atomic<const char*> _compressionWrittenAsZip { nullptr };
+    // the writer of a file of this sequence render whose alpha channel was dropped (no alpha in the writer), e.g.
+    // "pnm writer (.pfm)", or empty: set by endEncodeParts(), reset by beginEncode() and taken by endEncode(), as
+    // _compressionWrittenAsZip, under _alphaDroppedMutex
+    std::mutex _alphaDroppedMutex;
+    string _alphaDroppedWriter;
 };
 
 WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
@@ -1897,6 +1903,8 @@ public:
 
     // The first error (empty if none). Call it after close().
     const string& failure() const { return _failure; }
+    // false if the writer never wrote through this proxy (it wrote the file by name)
+    bool used() const { return _created; }
 
 private:
     // true if the file is open (created on the first call)
@@ -1946,6 +1954,10 @@ struct WriteOIIOEncodePlanesData {
     string filename; // the file that output writes (for the error messages of endEncodeParts())
     // an EXR file with the zstd or lj2k compression, which OpenImageIO writes as zip (#171): that compression, or NULL
     const char* compressionWrittenAsZip = nullptr;
+    // the format of the file, if its writer has no alpha and the alpha of an image that has one was dropped, or NULL
+    // (OpenImageIO's format_name(), which every OpenImageIO writer returns as a string literal: the pointer outlives
+    // the writer)
+    const char* alphaDroppedFormat = nullptr;
     bool makeTexture = false;
     ImageBufAlgo::MakeTextureMode textureMode = ImageBufAlgo::MakeTxTexture;
     string textureWrapModes = kWrapModeBlack "," kWrapModeBlack; // the "wrapmodes" attribute of a texture (make_texture()'s default)
@@ -1961,6 +1973,9 @@ struct WriteOIIOEncodePlanesData {
     // in another order): encodePart() keeps a copy of each part until the last, then writes them all
     bool deferred = false;
     bool opened = false; // output is open (openOutput())
+    // the number of channels of each part (indices in specs) of 1 or 2 channels that openOutput() padded to 3, for a
+    // writer that refuses them (0: not padded): writePart() writes them from a copy of 3 channels
+    vector<int> padded;
     struct Pixels {
         vector<float> copy; // (empty for the last part, which is written from the host's buffer)
         const char* firstRow = nullptr; // the top row of the image of the part
@@ -2506,10 +2521,36 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
 
         return result;
     };
-    auto setChannels = [](ImageSpec& partSpec, const vector<string>& channels) {
-        if (channels.size() == 4 && (channels[3] == "A" || channels[3] == "alpha")) {
-            partSpec.alpha_channel = 3;
-        } else if (channels.size() == 1 && (channels[0] == "A" || channels[0] == "alpha")) {
+    // A writer that has no alpha (supports("alpha") false) gets the RGB of an RGBA part, without its alpha: some of
+    // them refuse more than 3 channels, e.g. OpenImageIO's pnm writer (PFM, PPM) and its hdr writer (Radiance HDR),
+    // which claim only "ioproxy" (OpenImageIO 3.2.3 pnmoutput.cpp:21-24 and :219-220, hdroutput.cpp:21-24 and
+    // :203-204), while the jpeg writer drops the channels after the third itself (jpegoutput.cpp:209-213). Only the
+    // channels R, G, B, A are changed: a layer written alone comes through encode(), which names them so. Layer names
+    // (e.g. "mask.A") come only with several layers or views, in parts, which these writers refuse (no "multiimage"),
+    // or in a single part, where a 4th channel such as mask.A is a layer that the user asked for, not the alpha of the
+    // image: dropping it would lose it, so that case is not touched. The pixels need no change: encodePart()
+    // passes OpenImageIO the stride of the source's pixels, so it reads only their first 3 channels, which GenericWriter
+    // made the RGB of a format without alpha (supportsAlpha(), the same query): a premultiplied input as it is (over
+    // black), never unpremultiplied (fetchPlaneConvertAndCopy()).
+    // The alpha that is dropped is then warned about (endEncode()), as WriteFFmpeg warns when its encoder writes no
+    // alpha, unless the image is opaque: Input Premult set to Opaque, or a source without alpha (whose alpha
+    // GenericWriter made 1). An Alpha image (one channel) is never dropped: it is written as gray.
+    const bool writesAlpha = data->output->supports("alpha");
+    const bool opaque = (ofxsChoiceToEnum(_premult->getValueAtTime(time), eImageUnPreMultiplied).value_or(eImagePreMultiplied) == eImageOpaque)
+        || (_inputClip->getPixelComponents() != ePixelComponentRGBA);
+    auto isAlphaName = [](const string& name) { return (name == "A") || (name == "alpha"); };
+    auto setChannels = [&](ImageSpec& partSpec, vector<string> channels) {
+        if ((channels.size() == 4) && isAlphaName(channels[3])) {
+            if (writesAlpha) {
+                partSpec.alpha_channel = 3;
+            } else {
+                channels.pop_back();
+                partSpec.alpha_channel = -1;
+                if (!opaque) {
+                    data->alphaDroppedFormat = data->output->format_name();
+                }
+            }
+        } else if ((channels.size() == 1) && isAlphaName(channels[0])) {
             // Alpha component only
             partSpec.alpha_channel = 0;
         } else {
@@ -2580,7 +2621,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
                 channels.insert(channels.end(), planeChannels.begin(), planeChannels.end());
             }
         }
-        setChannels(partSpec, channels);
+        setChannels(partSpec, std::move(channels));
         // (every view has the union of the windows)
         data->cropX[0] = setPartWindows(*data->output, display, viewsBounds.at(viewsToRender.begin()->first), partSpec);
         data->specs[0] = partSpec;
@@ -2601,7 +2642,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
                 const vector<string> planeChannels = planeChannelNames(*it, string()).channels;
                 channels.insert(channels.end(), planeChannels.begin(), planeChannels.end());
             }
-            setChannels(partSpec, channels);
+            setChannels(partSpec, std::move(channels));
             data->cropX[specIndex] = setPartWindows(*data->output, display, viewsBounds.at(view->first), partSpec);
             data->specs[specIndex] = partSpec;
             ++specIndex;
@@ -2617,7 +2658,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             for (std::list<string>::const_iterator it = planes.begin(); it != planes.end(); ++it) {
                 ImageSpec partSpec = spec;
                 PlaneChannels planeChannels = planeChannelNames(*it, string());
-                setChannels(partSpec, planeChannels.channels);
+                setChannels(partSpec, std::move(planeChannels.channels));
                 partLayers.push_back(std::move(planeChannels.layer));
                 if (viewsToRender.size() > 1) {
                     partSpec.attribute("view", view->second);
@@ -2769,37 +2810,104 @@ WriteOIIOPlugin::openOutput(WriteOIIOEncodePlanesData& data)
 {
     assert(!data.opened);
     removeExistingFile(data.filename);
-    if (data.output->supports("ioproxy")) {
-        data.file = std::make_unique<CheckedFile>(data.filename);
-        // set_ioproxy(), not the oiio:ioproxy attribute, which the multi-part EXR writer ignores (OpenImageIO 3.1.17
-        // exroutput.cpp:765-790); true, since the output supports ioproxy
-        (void)data.output->set_ioproxy(data.file.get());
-    }
-    vector<ImageSpec> specs;
-    if (data.fileOrder.empty()) {
-        specs = data.specs;
-    } else {
-        for (int i : data.fileOrder) {
-            specs.push_back(data.specs[i]);
+    // opens data.output with every part of data.specs (in the order of the file); false, or an exception, on failure
+    auto openParts = [&]() {
+        if (data.output->supports("ioproxy")) {
+            data.file = std::make_unique<CheckedFile>(data.filename);
+            // set_ioproxy(), not the oiio:ioproxy attribute, which the multi-part EXR writer ignores (OpenImageIO
+            // 3.1.17 exroutput.cpp:765-790); true, since the output supports ioproxy
+            (void)data.output->set_ioproxy(data.file.get());
         }
-    }
-    // Some formats only support opening all subimages at once.
-    // See https://openimageio.readthedocs.io/en/stable/imageoutput.html
-    if (!callOIIO(data.filename, [&] { return data.output->open(data.filename, specs.size(), &specs.front()); })) {
-        reportOutputError(data);
+        vector<ImageSpec> specs;
+        if (data.fileOrder.empty()) {
+            specs = data.specs;
+        } else {
+            for (int i : data.fileOrder) {
+                specs.push_back(data.specs[i]);
+            }
+        }
+        // Some formats only support opening all subimages at once.
+        // See https://openimageio.readthedocs.io/en/stable/imageoutput.html
+        return data.output->open(data.filename, specs.size(), &specs.front());
+    };
+    if (!callOIIO(data.filename, openParts)) {
+        // A writer may refuse 1 or 2 channels, which GenericWriter gives for an Alpha image, an XY plane (motion
+        // vectors, disparity) or one or two checked channels. In OpenImageIO 3.2.3, the writers of PFM and PPM (pnm),
+        // BMP, HEIF and AVIF, and JPEG 2000 refuse 2 channels, and those of Radiance HDR, GIF, WebP and IFF 1 and 2
+        // (e.g. pnmoutput.cpp:219-220, hdroutput.cpp:203-204, iffoutput.cpp:161-165), while others write them
+        // (OpenEXR, TIFF, PNG as gray and alpha, JPEG as gray or as the first 2 channels of RGB,
+        // jpegoutput.cpp:214-228). OpenImageIO has no query for the numbers of channels that a writer takes, so a
+        // failed open() with a part of 1 or 2 channels is taken to be about that number: the parts of 1 or 2 channels
+        // (all of them, in a file of several parts) are opened again, once, as 3 channels, as WritePFM writes them
+        // (copyLine()): a single channel replicated in R, G and B (gray), 2 channels with a third of zeros. If that
+        // fails too, both errors are reported (the second, once the number of channels is accepted, may be the
+        // cause, e.g. a directory that doesn't exist). Only a writer that wrote nothing through the proxy is opened
+        // again (the proxy creates the file at the first write); the writers that open 1 or 2 channels are unchanged.
+        // ACES Compliant is never retried: its strict policy refuses the channels of an Alpha or 2-channel image
+        // (OpenImageIO 3.2.3 exroutput.cpp:364-392), and gray or a zero B would make a container of other data.
+        const bool fewChannels = std::any_of(data.specs.begin(), data.specs.end(), [](const ImageSpec& s) { return (s.nchannels == 1) || (s.nchannels == 2); });
+        const string error = outputError(data);
+        if (!fewChannels || writesACESContainer() || (data.file && data.file->used())) {
+            reportWriteError(data.filename, error);
+        }
+        data.output.reset(); // (before the file, which its destructor may still use)
+        data.file.reset();
+        data.output = ImageOutput::create(data.filename);
+        if (!data.output) {
+            (void)OIIO::geterror();
+            reportWriteError(data.filename, error);
+        }
+        data.padded.assign(data.specs.size(), 0);
+        for (std::size_t part = 0; part < data.specs.size(); ++part) {
+            ImageSpec& spec = data.specs[part];
+            if (spec.nchannels == 1) {
+                spec.channelnames = { "R", "G", "B" };
+                spec.alpha_channel = -1; // (gray, not alpha)
+            } else if (spec.nchannels == 2) {
+                // (OpenImageIO's default name of the third channel, ImageSpec::default_channel_names(), unless the
+                // part has it)
+                const bool hasB = std::find(spec.channelnames.begin(), spec.channelnames.end(), "B") != spec.channelnames.end();
+                spec.channelnames.push_back(hasB ? "channel2" : "B");
+            } else {
+                continue;
+            }
+            data.padded[part] = spec.nchannels;
+            spec.nchannels = 3;
+        }
+        bool reopened = false;
+        string retryError;
+        try {
+            reopened = openParts();
+            if (!reopened) {
+                retryError = outputError(data);
+            }
+        } catch (const std::exception& e) {
+            retryError = e.what();
+        }
+        if (!reopened) {
+            reportWriteError(data.filename, error + "; as 3 channels: " + (retryError.empty() ? string("failed") : retryError));
+        }
     }
     data.opened = true;
 }
 
-void
-WriteOIIOPlugin::reportOutputError(const WriteOIIOEncodePlanesData& data)
+// The error of data.output (which it clears), with the failure of its file
+string
+WriteOIIOPlugin::outputError(const WriteOIIOEncodePlanesData& data)
 {
     string error = data.output->geterror();
     // e.g. "File too large", which the error of OpenImageIO may not say ("Failed OpenEXR write: ... File output failed.")
     if (data.file && !data.file->failure().empty() && (error.find(data.file->failure()) == string::npos)) {
         error += (error.empty() ? "" : " (") + data.file->failure() + (error.empty() ? "" : ")");
     }
-    reportWriteError(data.filename, error);
+
+    return error;
+}
+
+void
+WriteOIIOPlugin::reportOutputError(const WriteOIIOEncodePlanesData& data)
+{
+    reportWriteError(data.filename, outputError(data));
 }
 
 void
@@ -3165,6 +3273,33 @@ WriteOIIOPlugin::writePart(WriteOIIOEncodePlanesData& data,
         return;
     }
     const string& filename = data.filename;
+    // a part of 1 or 2 channels that openOutput() padded to 3: a copy of its pixels, the single channel replicated,
+    // or the 2 channels and a third of zeros
+    vector<float> paddedPixels;
+    const int part = data.fileOrder.empty() ? fileIndex : data.fileOrder[fileIndex];
+    const int sourceChannels = data.padded.empty() ? 0 : data.padded[part];
+    if (sourceChannels) {
+        assert(spec.nchannels == 3);
+        const std::size_t width = (std::size_t)spec.width;
+        paddedPixels.assign(width * (std::size_t)spec.height * 3, 0.f);
+        for (int y = 0; y < spec.height; ++y) {
+            const char* row = firstRow + (ptrdiff_t)y * yStride;
+            float* dst = &paddedPixels[width * 3 * (std::size_t)y];
+            for (std::size_t x = 0; x < width; ++x, dst += 3) {
+                const char* pix = row + (ptrdiff_t)x * xStride;
+                if (sourceChannels == 1) {
+                    float gray;
+                    std::memcpy(&gray, pix, sizeof(float));
+                    dst[0] = dst[1] = dst[2] = gray;
+                } else {
+                    std::memcpy(dst, pix, 2 * sizeof(float));
+                }
+            }
+        }
+        firstRow = (const char*)paddedPixels.data();
+        xStride = 3 * sizeof(float);
+        yStride = (stride_t)(width * 3 * sizeof(float));
+    }
     if (fileIndex != 0) {
         if (!callOIIO(filename, [&] { return data.output->open(filename, spec, ImageOutput::AppendSubimage); })) {
             reportOutputError(data);
@@ -3197,6 +3332,56 @@ WriteOIIOPlugin::writePart(WriteOIIOEncodePlanesData& data,
     }
 }
 
+// The error that reading the file back gives (empty if it reads, or if OpenImageIO has no reader for its format): a
+// writer that ignores the proxy writes the file by name, and its write errors may be lost. OpenJPH (JPEG 2000 with a
+// htj2k compression, OpenImageIO 3.2.3 jpeg2000output.cpp:227-237, :829-830) ignores the result of the writes of the
+// coded data (OpenJPH 0.33.0 ojph_precinct.cpp:289, :311, :322) and of fclose() (ojph_file.cpp:92-97), and
+// OpenImageIO's close() then returns true (jpeg2000output.cpp:371-378): on a full disk, the file was truncated and the
+// render succeeded. Every subimage is read (not deep ones), by rows of tiles or strips of scan lines into one buffer, so
+// that the memory read back stays small.
+static string
+readBackError(const string& filename)
+{
+    std::unique_ptr<ImageInput> in = ImageInput::create(filename);
+    if (!in) { // (no reader for the format)
+        (void)OIIO::geterror();
+        return string();
+    }
+    const string readError = "the file can not be read back";
+    ImageSpec spec;
+    if (!in->open(filename, spec)) {
+        const string error = in->geterror();
+        return readError + (error.empty() ? string() : ": " + error);
+    }
+    vector<unsigned char> rows;
+    for (int subimage = 0; in->seek_subimage(subimage, 0); ++subimage) {
+        spec = in->spec();
+        if (spec.deep) {
+            continue;
+        }
+        // (tiles of a positive size only, so that a malformed spec can't loop forever)
+        const bool tiled = (spec.tile_width > 0) && (spec.tile_height > 0);
+        const int strip = tiled ? spec.tile_height : 64;
+        const int depth = (std::max)(spec.depth, 1);
+        rows.resize(spec.pixel_bytes(/*native=*/true) * (std::size_t)spec.width * (std::size_t)strip
+                    * (std::size_t)depth);
+        for (int y = spec.y; y < spec.y + spec.height; y += strip) {
+            const int yend = (std::min)(y + strip, spec.y + spec.height);
+            const bool read = tiled
+                ? in->read_tiles(subimage, 0, spec.x, spec.x + spec.width, y, yend, spec.z, spec.z + depth, 0,
+                                 spec.nchannels, TypeDesc::UNKNOWN, rows.data())
+                : in->read_scanlines(subimage, 0, y, yend, spec.z, 0, spec.nchannels, TypeDesc::UNKNOWN, rows.data());
+            if (!read) {
+                const string error = in->geterror();
+                return readError + (error.empty() ? string() : ": " + error);
+            }
+        }
+    }
+    (void)in->geterror(); // (seek_subimage() past the last one sets an error)
+
+    return string();
+}
+
 void
 WriteOIIOPlugin::endEncodeParts(void* user_data)
 {
@@ -3221,10 +3406,24 @@ WriteOIIOPlugin::endEncodeParts(void* user_data)
             if (!data->file->failure().empty()) {
                 reportWriteError(data->filename, data->file->failure());
             }
+            // the writer wrote the file by name, so its write errors were not checked: the file must read back
+            if (!data->file->used()) {
+                string error;
+                (void)callOIIO(data->filename, [&] { error = readBackError(data->filename); return true; });
+                if (!error.empty()) {
+                    reportWriteError(data->filename, error);
+                }
+            }
         }
     }
     if (data->compressionWrittenAsZip) {
         _compressionWrittenAsZip = data->compressionWrittenAsZip;
+    }
+    if (data->alphaDroppedFormat) {
+        // (the extension of the file, e.g. .pfm for the pnm writer)
+        const string writer = string(data->alphaDroppedFormat) + " writer (" + Filesystem::extension(data->filename) + ")";
+        std::lock_guard<std::mutex> lock(_alphaDroppedMutex);
+        _alphaDroppedWriter = writer;
     }
 }
 
@@ -3235,6 +3434,10 @@ WriteOIIOPlugin::beginEncode(const string& filename,
                              const BeginSequenceRenderArguments& args)
 {
     _compressionWrittenAsZip = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(_alphaDroppedMutex);
+        _alphaDroppedWriter.clear();
+    }
     // #82: the ICC profile of From OCIO Colour Space, generated here (an RGB or RGBA output: the images that get one)
     std::unique_ptr<ImageOutput> output = createFormatOutput(filename);
     const int comps = _outputComponents->getValueAtTime(args.frameRange.min);
@@ -3249,12 +3452,24 @@ WriteOIIOPlugin::endEncode(const EndSequenceRenderArguments& /*args*/)
     // #171: shown after the sequence render, since GenericWriterPlugin::renderFile() clears the persistent message
     // after each frame. A warning, not an error, so that the projects that use zstd or lj2k still render.
     // #82: the warning of the ICC profile (a config without interchange roles)
+    // The flags are taken (cleared): GenericWriter also calls endEncode() at the end of a rejected beginSequenceRender,
+    // which must not show the warnings of the previous sequence render again.
     string warning = _icc.warning();
-    if (const char* compression = _compressionWrittenAsZip) {
+    if (const char* compression = _compressionWrittenAsZip.exchange(nullptr)) {
         const string exrVersion = oiioOpenEXRVersion();
         warning = "The " + string(compression) + " compression needs OpenImageIO 3.2.1 or later, built with OpenEXR 3.5 or later (running with OpenImageIO "
             + oiioVersionString(openimageio_version()) + ", OpenEXR " + (exrVersion.empty() ? string("unknown") : exrVersion)
             + "): the EXR files were written with the zip compression." + (warning.empty() ? string() : '\n' + warning);
+    }
+    string alphaDroppedWriter;
+    {
+        std::lock_guard<std::mutex> lock(_alphaDroppedMutex);
+        alphaDroppedWriter.swap(_alphaDroppedWriter);
+    }
+    if (!alphaDroppedWriter.empty()) {
+        // (WriteFFmpeg's wording, encodeWarnings())
+        warning = "The image has an alpha channel, but OpenImageIO's " + alphaDroppedWriter
+            + " writes no alpha channel: the alpha channel is dropped." + (warning.empty() ? string() : '\n' + warning);
     }
     setEndOfSequenceWarning(warning); // (not instead of the error of a failed frame, #527)
 }

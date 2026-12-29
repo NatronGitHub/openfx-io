@@ -212,6 +212,12 @@
  *       with the JPH boxes): each file must be read back, with its views,
  *       and Output Components must be shown (issue #540: the Source clip has its Color plane), and hidden in a case
  *       whose Source clip has no planes
+ *     - an RGBA source in PFM, PPM and Radiance HDR files, and an RGBA layer other than the colour one, written alone,
+ *       in a PFM file, whose writers have no alpha and refuse 4 channels: each file has 3 channels, the
+ *       first 3 channels of each 4-float source pixel
+ *     - a premultiplied RGBA image to JPEG and PFM, an unpremultiplied one to JPEG (no alpha in the writer): a
+ *       persistent warning that the alpha channel is dropped; none for an opaque image (an RGB source, Input Premult
+ *       Opaque), for EXR, or for an EXR file after a JPEG one on the same instance
  *     - EXR files with the zstd and lj2k compressions (issue #171): if the file read back does not have that
  *       compression (OpenImageIO < 3.2.1, or its OpenEXR < 3.5, writes zip), the render must end with a persistent
  *       warning that names it; else no warning; a zip render of the same instance then ends without a warning
@@ -221,6 +227,12 @@
  *     - Quality is shown when a plug-in edit (a script, in Natron) sets the compression of a TIFF file to JPEG, and
  *       Tile Size is hidden for JPEG 2000 (issue #378)
  *     - a PFM file of more than 64 MiB (issue #476): its rows are in order
+ *     - PFM files of an Alpha and of an RGB input, with the defaults: a 1-channel ("Pf") and a 3-channel ("PF") file
+ *       holding the input's values bit for bit (the raw values, as WritePFM writes them)
+ *     - 2 checked channels of an RGB input to PFM and HDR, whose writers refuse 2 channels: a 3-channel file with the
+ *       2 channels (bit for bit in the PFM) and a third of zeros; an Alpha input to HDR and IFF (tiled), whose writers
+ *       refuse 1 channel: a 3-channel gray file; as WritePFM writes them. 2 channels to a PFM file in a directory that
+ *       doesn't exist: the error says so; an Alpha input with ACES Compliant (OpenImageIO 3.1.7 and later): refused
  *     - a JPEG XL file (Natron#980; skipped without OpenImageIO's jpegxl plug-in): the Quality param is visible, quality
  *       100 (the default) is lossless, and quality 50 is lossy and smaller
  *     - EXR and TIFF textures (issue #81): the Texture Format param is visible for both (it was EXR-only), the file is
@@ -479,6 +491,7 @@ extern "C" {
 #include <iterator> // std::istreambuf_iterator
 #include <set>
 #include <string>
+#include <system_error> // std::generic_category()
 #include <thread>
 #include <utility>
 #include <vector>
@@ -962,6 +975,7 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
     size_t npix = (size_t)W * H;
     int rw = W, rh = H; // the render window
     int rfail = 0;
+    int firstFrameFailures = 0; // (with expectRenderFailure: frame 1 must be rendered)
     gAbort = wp.abortRenders ? 1 : 0;
     for (int t = 1; t <= nFrames; ++t) {
         if ((t == 2) && wp.beforeSecondFrame) {
@@ -1017,7 +1031,12 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
             pSetInt(PH(&a), kFnOfxImageEffectPropView, 0, view);
             OfxStatus st = p->mainEntry(kOfxImageEffectActionRender, EH(inst), PH(&a), nullptr);
             if (!ok(st)) {
-                std::printf(wp.allowEncodeFailure ? "  render frame %d view %d = %d (a failure is allowed)\n" : "  FAIL: render frame %d view %d = %d\n", t, view, st);
+                // (the result is judged after endSequenceRender: expectRenderFailure counts the failures of frames 2..N)
+                firstFrameFailures += (t == 1) ? 1 : 0;
+                const char* const format = wp.allowEncodeFailure ? "  render frame %d view %d = %d (a failure is allowed)\n"
+                    : (wp.expectRenderFailure && (t > 1)) ? "  render frame %d view %d = %d (expected to fail)\n"
+                                                          : "  FAIL: render frame %d view %d = %d\n";
+                std::printf(format, t, view, st);
                 ++rfail;
             }
         }
@@ -1061,8 +1080,8 @@ int testWriteFFmpeg(const std::string& outFile, int W, int H, int nFrames, const
     if (movieBeingWritten(outFile) != outFile) { std::printf("  FAIL: a temporary file was left after endSequenceRender\n"); return 1; }
     if (wp.expectRenderFailure) {
         const int expected = (nFrames - 1) * (int)wp.views.size();
-        if ((rfail != expected) || (error.find(wp.renderErrorText) == std::string::npos)) {
-            std::printf("  FAIL: expected %d render failures, \"%s\" (error: \"%s\")\n", expected, wp.renderErrorText.c_str(), error.c_str());
+        if ((rfail != expected) || firstFrameFailures || (error.find(wp.renderErrorText) == std::string::npos)) {
+            std::printf("  FAIL: expected %d render failures, of frames 2..%d, \"%s\" (error: \"%s\")\n", expected, nFrames, wp.renderErrorText.c_str(), error.c_str());
             return 1;
         }
         std::printf("  PASS (render failed as expected: %s)\n", error.c_str());
@@ -4060,6 +4079,25 @@ bool readBackOIIO(const std::string& file, int W, int H, const std::vector<int>&
 
 bool hasOpenJPH();
 
+// true if every pixel of the 3-channel file is rgb, within tolerance (a FAIL line for the first one that is not; else
+// the values read and the largest error)
+bool hasPixelsRGB(const std::string& file, const float rgb[3], float tolerance)
+{
+    const std::vector<float> pix = readPixelsOIIO<float>(file);
+    if (pix.empty() || (pix.size() % 3)) { std::printf("  FAIL: %s has no pixels, or not 3 channels\n", file.c_str()); return false; }
+    float maxError = 0.f;
+    for (size_t i = 0; i < pix.size(); ++i) {
+        const float error = std::fabs(pix[i] - rgb[i % 3]);
+        if (!(error <= tolerance)) {
+            std::printf("  FAIL: pixel %zu of %s is (%.9g, %.9g, %.9g), expected (%g, %g, %g) within %g\n", i / 3, file.c_str(), pix[i - i % 3], pix[i - i % 3 + 1], pix[i - i % 3 + 2], rgb[0], rgb[1], rgb[2], tolerance);
+            return false;
+        }
+        maxError = std::max(maxError, error);
+    }
+    std::printf("  read: pixel 0 is (%.9g, %.9g, %.9g), the largest error of the %zu pixels is %g (tolerance %g)\n", pix[0], pix[1], pix[2], pix.size() / 3, maxError, tolerance);
+    return true;
+}
+
 // #292, #362, #378, POSIX only: WriteOIIO, the file can not grow beyond a few KB (RLIMIT_FSIZE, as on a full disk), so
 // that a write fails, after open() succeeded: the render must fail with an error that names the file, and the process
 // must survive (and not hang: a tiled EXR file, and an EXR texture, #605). OpenImageIO
@@ -4097,7 +4135,8 @@ int testWriteOIIODiskFull(const std::string& outFile)
         // #378: tiles of 64x64; OpenEXR waited forever for the tile buffer of the failed write when OpenImageIO wrote
         // the next row of tiles
         { "tiled EXR (Tile Size 64)", "exr", 1, { 4 }, 1 },
-        // #378: OpenJPH, which writes the file by name, throws on a write error (skipped without OpenJPH)
+        // #378: OpenJPH, which writes the file by name, throws on some write errors and loses others (skipped
+        // without OpenJPH): WriteOIIO reads such a file back
         { "JPEG 2000, compression htj2k256 (OpenJPH)", "jp2", 1, { 4 }, 0, "htj2k256" },
         // multi-part, through the proxy: OpenEXR writes the offset tables when the file is closed, after seeking back
         { "2-view EXR, Parts Split Views", "exr", 2, { 4, 4 } },
@@ -4198,7 +4237,17 @@ int testWriteOIIOFiles(const std::string& outFile)
         std::vector<int> nChannels; // the channels of each subimage of the file
         bool noPlanes = false; // the Source clip has no planes (#540): Output Components stays hidden
         int tileSize = 0; // the index of the Tile Size option (0: Scan-Line Based)
+        float rgbTolerance = 0.f; // if not 0, every pixel of the file must be the RGB of kRGBA, within this tolerance
+        bool layer = false; // the source is a layer other than the colour one, mylayer (R, G, B, A), rendered alone
     };
+    // the RGBA of the source of the cases with an rgbTolerance (premultiplied; WriteOIIO expects premultiplied input, so
+    // GenericWriter passes it as it is): the file must hold the first 3 channels of each 4-float pixel, which differ, so
+    // that a wrong stride or channel selection fails. (The premultiplication rule of the formats without alpha is
+    // tested by test-writer-no-alpha-premult.)
+    static const float kRGBA[4] = { 0.125f, 0.25f, 0.5f, 0.5f };
+    const std::string layerPlane = std::string(kNatronOfxImageComponentsPlaneName) + "mylayer" + kNatronOfxImageComponentsPlaneLabel + "mylayer"
+        + kNatronOfxImageComponentsPlaneChannel + "R" + kNatronOfxImageComponentsPlaneChannel + "G" + kNatronOfxImageComponentsPlaneChannel + "B"
+        + kNatronOfxImageComponentsPlaneChannel + "A";
     // Parts: 0 "Single Part", 1 "Split Views", 2 "Split Views,Layers" (the default); the views: "All" (the default)
     const Case cases[] = {
         { "EXR, 2 views, Split Views,Layers (multi-part)", "exr", nullptr, -1, 2, { 4, 4 } },
@@ -4219,10 +4268,18 @@ int testWriteOIIOFiles(const std::string& outFile)
         // #378: the IFF writer of OpenImageIO 3.1 makes 64x64 tiles whatever the spec says, and can't write scan
         // lines: WriteOIIO writes the tiles of the opened file
         { "IFF, Scan-Line Based", "iff", nullptr, -1, 1, { 4 } },
+        // an RGBA source (Output Components RGBA, its default) and a format whose writer has no alpha: the pnm and hdr
+        // writers of OpenImageIO refuse more than 3 channels, WriteOIIO writes the RGB (RGBE holds these values exactly)
+        { "PFM, an RGBA source (no alpha in the format)", "pfm", nullptr, -1, 1, { 3 }, false, 0, 1e-6f },
+        { "PPM, an RGBA source (no alpha in the format)", "ppm", nullptr, -1, 1, { 3 }, false, 0, 0.6f / 255.f },
+        { "Radiance HDR, an RGBA source (no alpha in the format)", "hdr", nullptr, -1, 1, { 3 }, false, 0, 1e-6f },
+        // the same with a layer other than the colour one (Output Layer), written alone: GenericWriter gives WriteOIIO's
+        // encode() its 4 channels
+        { "PFM, an RGBA layer other than the colour one (no alpha in the format)", "pfm", nullptr, -1, 1, { 3 }, false, 0, 1e-6f, true },
     };
     for (const Case& c : cases) {
         const std::string file = outFile + "." + c.ext;
-        std::printf(std::strstr(c.label, "(issue") ? "==== WriteOIIO %s ====\n" : "==== WriteOIIO %s (issue #362) ====\n", c.label);
+        std::printf((std::strstr(c.label, "(issue") || (c.rgbTolerance != 0.f)) ? "==== WriteOIIO %s ====\n" : "==== WriteOIIO %s (issue #362) ====\n", c.label);
         if (c.compression && !std::strncmp(c.compression, "htj2k", 5) && !hasOpenJPH()) {
             std::printf("  SKIP: OpenImageIO was built without OpenJPH\n");
             ++skipped;
@@ -4241,12 +4298,39 @@ int testWriteOIIOFiles(const std::string& outFile)
         if (c.parts >= 0) wp.ints.emplace_back("partSplitting", c.parts);
         if (c.tileSize) wp.ints.emplace_back("tileSize", c.tileSize);
         const ViewCountGuard viewCount(c.nViews);
+        Clip layer; // the image of mylayer (declared before the session, which points to it)
         WriterSession s;
-        if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO") || (c.compression && !s.setChoice("compression", c.compression))) { ++failures; }
-        else if (c.noPlanes && ((s.source().props.props.erase(kFnOfxImageEffectPropComponentsPresent) != 1) || !ok(s.clipPreferences()))) { std::printf("  FAIL: the Source clip had no Color plane to remove (setupClipImage()), or getClipPreferences failed\n"); ++failures; }
-        else if (s.renderAll(1)) { std::printf("  FAIL: the render: \"%s\"\n", persistentError().c_str()); ++failures; }
+        if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO") || (c.compression && !s.setChoice("compression", c.compression))) { ++failures; continue; }
+        if (c.rgbTolerance != 0.f) {
+            // a premultiplied source (setupClipImage() and Input Premult), of kRGBA, or its layer mylayer
+            setupClipImage(&s.source(), W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+            s.setInt("inputPremult", 1);
+            Clip* image = &s.source();
+            if (c.layer) {
+                layer.name = kOfxImageEffectSimpleSourceClipName;
+                layer.connected = true;
+                setupClipImage(&layer, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                for (PropSet* p : { &layer.image, &layer.props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, layerPlane.c_str());
+                s.source().planes = { { layerPlane, &layer } };
+                image = &layer;
+            }
+            float* src = reinterpret_cast<float*>(image->buffer.data());
+            for (size_t i = 0; i < (size_t)W * H; ++i) std::copy(kRGBA, kRGBA + 4, src + 4 * i);
+            if (!ok(s.clipPreferences())) { std::printf("  FAIL: getClipPreferences\n"); ++failures; continue; }
+        }
+        // the frame, of the colour plane, or of mylayer alone: 0 if it was written
+        auto renderFrame = [&]() {
+            if (!c.layer) return s.renderAll(1);
+            OfxStatus st = s.begin(1);
+            if (ok(st)) st = s.render(1., OfxRectI { 0, 0, W, H }, 0, { layerPlane });
+            const OfxStatus est = s.end(1);
+            return (ok(st) && ok(est)) ? 0 : 1;
+        };
+        if (c.noPlanes && ((s.source().props.props.erase(kFnOfxImageEffectPropComponentsPresent) != 1) || !ok(s.clipPreferences()))) { std::printf("  FAIL: the Source clip had no Color plane to remove (setupClipImage()), or getClipPreferences failed\n"); ++failures; }
+        else if (renderFrame()) { std::printf("  FAIL: the render: \"%s\"\n", persistentError().c_str()); ++failures; }
         else if (!readBackOIIO(file, W, H, c.nChannels, (c.nViews > 1) ? std::vector<std::string> { "main", "right" } : std::vector<std::string> {})) { ++failures; }
         else if (jph && !isJphFile(file)) { std::printf("  FAIL: not a JPH file (no JPEG 2000 signature box, or no valid File Type box with the \"jph \" brand)\n"); ++failures; }
+        else if ((c.rgbTolerance != 0.f) && !hasPixelsRGB(file, kRGBA, c.rgbTolerance)) { ++failures; }
         else {
             // #540: the Source clip has its Color plane (setupClipImage()), as in Natron: the output plane is found,
             // and Output Components is shown (these renders went through the hidden path); without planes, it is hidden
@@ -4469,6 +4553,74 @@ int testWriteOIIOTiledPixels(const std::string& outFile)
         if (!same) { std::printf("  FAIL: %s: the tiled file is not the scan-line file in tiles\n", c.label); ++failures; }
     }
     if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// WriteOIIO, a writer without alpha (supports("alpha") false): the render of a premultiplied or unpremultiplied RGBA
+// image to JPEG and to PFM must end with a persistent warning that the alpha channel is dropped, which names the writer
+// and the extension (as WriteFFmpeg warns when its encoder writes no alpha), and without it for an RGB source written as
+// RGBA (opaque), an RGBA source whose Input Premult is Opaque, and an RGBA image to EXR, which has alpha. The same
+// instance, after the warning of a JPEG file, then writes an EXR file: no warning (none carried over).
+int testWriteOIIOAlphaDroppedWarning(const std::string& outFile)
+{
+    const int W = 16, H = 8;
+    struct Case {
+        const char* label;
+        const char* ext;
+        const char* components; // of the source
+        int inputPremult; // (0: Opaque, 1: PreMultiplied, 2: UnPreMultiplied)
+        const char* warning; // the writer that the warning names, or NULL: no warning
+    };
+    const Case cases[] = {
+        { "premultiplied RGBA to JPEG", "jpg", kOfxImageComponentRGBA, 1, "jpeg writer (.jpg)" },
+        { "unpremultiplied RGBA to JPEG", "jpg", kOfxImageComponentRGBA, 2, "jpeg writer (.jpg)" },
+        { "premultiplied RGBA to PFM", "pfm", kOfxImageComponentRGBA, 1, "pnm writer (.pfm)" },
+        { "RGB source written as RGBA to JPEG", "jpg", kOfxImageComponentRGB, 0, nullptr },
+        { "RGBA with Input Premult Opaque to JPEG", "jpg", kOfxImageComponentRGBA, 0, nullptr },
+        { "premultiplied RGBA to EXR (alpha)", "exr", kOfxImageComponentRGBA, 1, nullptr },
+    };
+    auto takeWarning = [] {
+        std::lock_guard<std::mutex> lock(gMessagesMutex);
+        std::string warning;
+        warning.swap(gPersistentWarning);
+        return warning;
+    };
+    // the warning that the render ends with checked: 0 if as expected
+    auto check = [](const std::string& warning, const char* writer) {
+        const bool warned = warning.find("the alpha channel is dropped") != std::string::npos;
+        if ((warned != (writer != nullptr)) || (writer && (warning.find(writer) == std::string::npos))) {
+            std::printf("  FAIL: persistent warning \"%s\"\n", warning.c_str());
+            return 1;
+        }
+        std::printf("  PASS: persistent warning \"%s\"\n", warning.c_str());
+        return 0;
+    };
+    int failures = 0;
+    for (const Case& c : cases) {
+        std::printf("==== WriteOIIO, %s: %s ====\n", c.label, c.warning ? "a warning that the alpha is dropped" : "no warning");
+        const std::string file = outFile + ".alpha-dropped." + c.ext;
+        std::remove(file.c_str());
+        const ScopedRemove removeFile { file };
+        (void)takeWarning();
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO") || !s.setChoice("outputComponents", "RGBA")) { ++failures; continue; }
+        const bool rgba = !std::strcmp(c.components, kOfxImageComponentRGBA);
+        setupClipImage(&s.source(), W, H, c.components, kOfxBitDepthFloat, !rgba);
+        s.setInt("inputPremult", c.inputPremult);
+        if (!ok(s.clipPreferences())) { std::printf("  FAIL: getClipPreferences\n"); ++failures; continue; }
+        if (s.renderAll(1)) { ++failures; continue; }
+        failures += check(takeWarning(), c.warning);
+        if (!std::strcmp(c.ext, "jpg") && (c.inputPremult == 1)) {
+            // the same instance, then to EXR
+            std::printf("  then the same instance to EXR: no warning\n");
+            const std::string exr = outFile + ".alpha-dropped.then.exr";
+            const ScopedRemove removeExr { exr };
+            s.setFilename(exr);
+            s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName);
+            if (s.renderAll(1)) { ++failures; continue; }
+            failures += check(takeWarning(), nullptr);
+        }
+    }
     return failures;
 }
 
@@ -7668,6 +7820,170 @@ int testWriteOIIOPFMRows(const std::string& outFile)
     if (badRows) { std::printf("  FAIL: %d of %d rows are out of order\n", badRows, H); return 1; }
     std::printf("  PASS\n");
     return 0;
+}
+
+// WriteOIIO, PFM files hold the raw values, as WritePFM writes them: with the defaults (32-bit float, the scene_linear
+// output colorspace, an OCIO identity from the scene_linear input), an Alpha input is a 1-channel file ("Pf"), and an RGB
+// input a 3-channel file ("PF"), whose values are those of the input, bit for bit, values below 0 and above 1 included.
+// (A premultiplied RGBA input is written as RGB as it is: test-writeoiio-files' "PFM, an RGBA source" case.)
+int testWriteOIIOPFMRaw(const std::string& outFile)
+{
+    const int W = 37, H = 23;
+    int failures = 0;
+    for (const bool alpha : { true, false }) {
+        const int n = alpha ? 1 : 3;
+        const std::string file = outFile + (alpha ? ".raw-alpha.pfm" : ".raw-rgb.pfm");
+        std::printf("==== WriteOIIO PFM, %s input: the raw values, bit for bit ====\n", alpha ? "an Alpha" : "an RGB");
+        std::remove(file.c_str());
+        const ScopedRemove removeFile { file };
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO") || !s.setChoice("outputComponents", alpha ? "Alpha" : "RGB")) { ++failures; continue; }
+        for (const char* name : { kNatronOfxParamProcessR, kNatronOfxParamProcessG, kNatronOfxParamProcessB }) s.setInt(name, alpha ? 0 : 1);
+        s.setInt(kNatronOfxParamProcessA, alpha ? 1 : 0);
+        // the input, as the host gives it for these Output Components (getClipPreferences): Alpha premultiplied, RGB opaque
+        setupClipImage(&s.source(), W, H, alpha ? kOfxImageComponentAlpha : kOfxImageComponentRGB, kOfxBitDepthFloat, !alpha);
+        float* src = reinterpret_cast<float*>(s.source().buffer.data());
+        for (size_t i = 0; i < (size_t)W * H * n; ++i) src[i] = ((float)i * 0.7310585f - 700.f) / 257.f; // about -2.7 to 4.9
+        if (!ok(s.clipPreferences())) { std::printf("  FAIL: getClipPreferences\n"); ++failures; continue; }
+        if (s.renderAll(1)) { ++failures; continue; }
+        const std::string data = fileContents(file);
+        if (data.compare(0, 3, alpha ? "Pf\n" : "PF\n") != 0) { std::printf("  FAIL: the file does not start with \"%s\"\n", alpha ? "Pf" : "PF"); ++failures; continue; }
+        OIIO::ImageSpec spec;
+        const std::vector<float> pix = readPixelsOIIO<float>(file, &spec);
+        if ((spec.nchannels != n) || (pix.size() != (size_t)W * H * n)) { std::printf("  FAIL: %d channels, %zu values\n", spec.nchannels, pix.size()); ++failures; continue; }
+        int bad = 0;
+        for (int y = 0; y < H; ++y) { // (row y of the file, top-down, is row H - 1 - y of the OFX image)
+            for (int i = 0; i < W * n; ++i) {
+                const float e = src[(size_t)(H - 1 - y) * W * n + i], g = pix[(size_t)y * W * n + i];
+                if (std::memcmp(&e, &g, sizeof(float)) != 0) {
+                    if (bad++ < 5) std::printf("  FAIL: row %d, value %d: %.9g, the input's %.9g\n", y, i, (double)g, (double)e);
+                }
+            }
+        }
+        if (bad) { std::printf("  FAIL: %d values differ\n", bad); ++failures; }
+        else std::printf("  PASS: %d channel(s), the %zu values of the input (e.g. %.9g, %.9g)\n", n, pix.size(), (double)pix[0], (double)pix.back());
+    }
+    return failures;
+}
+
+// WriteOIIO, 1 or 2 channels to the writers that refuse them, e.g. OpenImageIO's pnm writer (PFM: 2), its hdr writer
+// (Radiance HDR: 1 and 2) and its iff writer (IFF: 1 and 2, written in tiles): a 3-channel file, as WritePFM writes them
+// (bit for bit in a PFM file, within the precision of the shared exponent in an HDR one, and of 8 bits in an IFF one).
+// Two checked channels of an RGB input are the first 2 channels, and the third is zero: R and B for the PFM (a third
+// channel named B exists), R and G for the HDR. An Alpha input to HDR or IFF is gray: its channel in R, G and B.
+// Then the cases that the retry must not hide: 2 channels to a PFM file in a directory that doesn't exist (the error
+// names the file-system error), and an Alpha input with ACES Compliant (OpenImageIO 3.1.7 and later), which stays
+// refused.
+int testWriteOIIOFewChannels(const std::string& outFile)
+{
+    const int W = 37, H = 23;
+    struct Case {
+        const char* ext;
+        const char* header; // the start of the file
+        int second; // the input channel written second (1: G, 2: B; 0: an Alpha input)
+        double relTolerance; // of the largest component of the pixel (RGBE)
+        double absTolerance;
+    };
+    // (RGBE: 8 bits of mantissa for the largest component of the pixel; IFF: 8-bit integers)
+    const Case cases[] = { { ".2ch.pfm", "PF\n", 2, 0., 0. }, { ".2ch.hdr", "#?", 1, 1. / 128., 0. }, { ".1ch.hdr", "#?", 0, 1. / 128., 0. },
+                           { ".1ch.iff", "FOR4", 0, 0., 0.6 / 255. } };
+    int failures = 0;
+    for (const Case& c : cases) {
+        const bool exact = (c.relTolerance == 0.) && (c.absTolerance == 0.);
+        const bool alpha = (c.second == 0);
+        const int n = alpha ? 1 : 3; // (channels of the input)
+        const std::string file = outFile + c.ext;
+        if (alpha) std::printf("==== WriteOIIO %s, an Alpha input: a 3-channel file, gray ====\n", c.ext + 5);
+        else std::printf("==== WriteOIIO %s, 2 checked channels (R, %s): a 3-channel file, the third zero ====\n", c.ext + 5, c.second == 1 ? "G" : "B");
+        std::remove(file.c_str());
+        const ScopedRemove removeFile { file };
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO") || !s.setChoice("outputComponents", alpha ? "Alpha" : "RGB")) { ++failures; continue; }
+        s.setInt(kNatronOfxParamProcessR, alpha ? 0 : 1);
+        s.setInt(kNatronOfxParamProcessG, c.second == 1 ? 1 : 0);
+        s.setInt(kNatronOfxParamProcessB, c.second == 2 ? 1 : 0);
+        s.setInt(kNatronOfxParamProcessA, alpha ? 1 : 0);
+        // the input, as the host gives it for these Output Components (getClipPreferences): Alpha premultiplied, RGB opaque
+        setupClipImage(&s.source(), W, H, alpha ? kOfxImageComponentAlpha : kOfxImageComponentRGB, kOfxBitDepthFloat, !alpha);
+        float* src = reinterpret_cast<float*>(s.source().buffer.data());
+        for (size_t i = 0; i < (size_t)W * H * n; ++i) {
+            // PFM: about -2.7 to 4.9; HDR and IFF (no negative values, IFF none above 1): 0.05 to 0.95
+            src[i] = exact ? ((float)i * 0.7310585f - 700.f) / 257.f : 0.05f + (float)(i % 901) * 0.001f;
+        }
+        if (!ok(s.clipPreferences())) { std::printf("  FAIL: getClipPreferences\n"); ++failures; continue; }
+        if (s.renderAll(1)) { ++failures; continue; }
+        const std::string data = fileContents(file);
+        if (data.compare(0, std::strlen(c.header), c.header) != 0) { std::printf("  FAIL: the file does not start with \"%s\"\n", c.header); ++failures; continue; }
+        OIIO::ImageSpec spec;
+        const std::vector<float> pix = readPixelsOIIO<float>(file, &spec);
+        if ((spec.nchannels != 3) || (pix.size() != (size_t)W * H * 3)) { std::printf("  FAIL: %d channels, %zu values\n", spec.nchannels, pix.size()); ++failures; continue; }
+        int bad = 0;
+        double largest = 0.;
+        for (int y = 0; y < H; ++y) { // (row y of the file, top-down, is row H - 1 - y of the OFX image)
+            for (int x = 0; x < W; ++x) {
+                const float* in = &src[((size_t)(H - 1 - y) * W + x) * n];
+                const float* got = &pix[((size_t)y * W + x) * 3];
+                const float expected[3] = { in[0], alpha ? in[0] : in[c.second], alpha ? in[0] : 0.f };
+                const double tolerance = c.absTolerance + (std::max)(expected[0], expected[1]) * c.relTolerance;
+                for (int k = 0; k < 3; ++k) {
+                    const double error = std::fabs((double)got[k] - (double)expected[k]);
+                    largest = (std::max)(largest, error);
+                    const bool same = (exact || ((k == 2) && !alpha)) ? (std::memcmp(&got[k], &expected[k], sizeof(float)) == 0) : (error <= tolerance);
+                    if (!same && (bad++ < 5)) std::printf("  FAIL: pixel (%d, %d), channel %d: %.9g, expected %.9g\n", x, y, k, (double)got[k], (double)expected[k]);
+                }
+            }
+        }
+        if (bad) { std::printf("  FAIL: %d values differ\n", bad); ++failures; }
+        else std::printf("  PASS: 3 channels, pixel 0 (%.9g, %.9g, %.9g), largest error %.3g\n", (double)pix[0], (double)pix[1], (double)pix[2], largest);
+    }
+
+    // the render of 2 channels (R and G) or of an Alpha input, which must fail: the persistent error
+    auto failedRender = [&](const std::string& file, bool alpha, const std::function<void(WriterSession&)>& setup) -> std::optional<std::string> {
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO") || !s.setChoice("outputComponents", alpha ? "Alpha" : "RGB")) return std::nullopt;
+        s.setInt(kNatronOfxParamProcessR, alpha ? 0 : 1);
+        s.setInt(kNatronOfxParamProcessG, alpha ? 0 : 1);
+        s.setInt(kNatronOfxParamProcessB, 0);
+        s.setInt(kNatronOfxParamProcessA, alpha ? 1 : 0);
+        setup(s);
+        setupClipImage(&s.source(), W, H, alpha ? kOfxImageComponentAlpha : kOfxImageComponentRGB, kOfxBitDepthFloat, !alpha);
+        if (!ok(s.clipPreferences())) { std::printf("  FAIL: getClipPreferences\n"); return std::nullopt; }
+        OfxStatus st = s.begin(1);
+        st = ok(st) ? s.render(1.) : st;
+        const OfxStatus est = s.end(1);
+        if (ok(st) && ok(est)) { std::printf("  FAIL: the render succeeded\n"); return std::nullopt; }
+        return persistentError();
+    };
+    {
+        std::printf("==== WriteOIIO pfm, 2 channels in a directory that doesn't exist: the error says so ====\n");
+        const std::string file = outFile + ".no-such-dir/2ch.pfm";
+        const std::string enoent = std::generic_category().message(ENOENT);
+        const std::optional<std::string> error = failedRender(file, false, [](WriterSession&) {});
+        if (!error) ++failures;
+        else if (error->find(enoent) == std::string::npos) { std::printf("  FAIL: the error does not say \"%s\": \"%s\"\n", enoent.c_str(), error->c_str()); ++failures; }
+        else std::printf("  PASS: \"%s\"\n", error->c_str());
+    }
+    {
+        std::printf("==== WriteOIIO exr, an Alpha input with ACES Compliant: refused (not written as gray) ====\n");
+        const std::string file = outFile + ".1ch-aces.exr";
+        std::remove(file.c_str());
+        const ScopedRemove removeFile { file };
+        if (OIIO::openimageio_version() < 30107) {
+            std::printf("  SKIPPED: ACES Compliant needs OpenImageIO 3.1.7 or later\n");
+        } else {
+            bool shown = false;
+            const std::optional<std::string> error = failedRender(file, true, [&](WriterSession& s) {
+                shown = !paramIsSecret(s, "acesCompliant");
+                s.setInt("acesCompliant", 1);
+                s.instanceChanged(kOfxTypeParameter, "acesCompliant");
+            });
+            if (!shown) { std::printf("  FAIL: ACES Compliant is hidden for EXR\n"); ++failures; }
+            else if (!error) ++failures;
+            else if (error->find("non-compliant ACES Container") == std::string::npos) { std::printf("  FAIL: the error is not OpenImageIO's ACES refusal: \"%s\"\n", error->c_str()); ++failures; }
+            else std::printf("  PASS: \"%s\"\n", error->c_str());
+        }
+    }
+    return failures;
 }
 
 // #294, POSIX only: WritePFM, the file can not grow beyond 16 KB (RLIMIT_FSIZE, as on a full disk), so that fwrite()
@@ -16517,8 +16833,8 @@ main(int argc, char** argv)
             failures = testWriteOIIOViewsRoD(outFile) + testWriteOIIOViewsAllOutput(outFile) + testWriteOIIOSingleViewOutput(outFile)
                 + testWriterClipToRoDVisibility(outFile);
         } else if (mode == "--writeoiio-files") {
-            failures = testWriteOIIOFiles(outFile) + testWriteOIIOParamVisibility(outFile) + testWriteOIIOCompressionMenuOrder() + testWriteOIIOTiledPixels(outFile)
-                + testWriteOIIOEXRZipFallback(outFile, "zstd") + testWriteOIIOEXRZipFallback(outFile, "lj2k") + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
+            failures = testWriteOIIOFiles(outFile) + testWriteOIIOAlphaDroppedWarning(outFile) + testWriteOIIOParamVisibility(outFile) + testWriteOIIOCompressionMenuOrder() + testWriteOIIOTiledPixels(outFile)
+                + testWriteOIIOEXRZipFallback(outFile, "zstd") + testWriteOIIOEXRZipFallback(outFile, "lj2k") + testWriteOIIOPFMRows(outFile) + testWriteOIIOPFMRaw(outFile) + testWriteOIIOFewChannels(outFile) + testWriteOIIOJpegXL(outFile)
                 + testWriteOIIOTextures(outFile) + testWriteOIIOInteropColorSpace(outFile);
         } else if (mode == "--icc-profile") {
             failures = testICCProfile(outFile);
