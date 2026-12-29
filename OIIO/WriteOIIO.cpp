@@ -673,9 +673,14 @@ private:
     std::list<string> _currentInputComponents;
     std::list<string> _availableViews;
     // the compression ("zstd" or "lj2k") that a file of this sequence render was written with as zip (#171), or NULL:
-    // set by endEncodeParts() (on render threads), reset by beginEncode() and read by endEncode()
+    // set by endEncodeParts() (on render threads), reset by beginEncode() and taken by endEncode()
     // (beginSequenceRender and endSequenceRender, while no frame of the sequence renders)
     std::atomic<const char*> _compressionWrittenAsZip { nullptr };
+    // the writer of a file of this sequence render whose alpha channel was dropped (no alpha in the writer), e.g.
+    // "pnm writer (.pfm)", or empty: set by endEncodeParts(), reset by beginEncode() and taken by endEncode(), as
+    // _compressionWrittenAsZip, under _alphaDroppedMutex
+    std::mutex _alphaDroppedMutex;
+    string _alphaDroppedWriter;
 };
 
 WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
@@ -1946,6 +1951,10 @@ struct WriteOIIOEncodePlanesData {
     string filename; // the file that output writes (for the error messages of endEncodeParts())
     // an EXR file with the zstd or lj2k compression, which OpenImageIO writes as zip (#171): that compression, or NULL
     const char* compressionWrittenAsZip = nullptr;
+    // the format of the file, if its writer has no alpha and the alpha of an image that has one was dropped, or NULL
+    // (OpenImageIO's format_name(), which every OpenImageIO writer returns as a string literal: the pointer outlives
+    // the writer)
+    const char* alphaDroppedFormat = nullptr;
     bool makeTexture = false;
     ImageBufAlgo::MakeTextureMode textureMode = ImageBufAlgo::MakeTxTexture;
     string textureWrapModes = kWrapModeBlack "," kWrapModeBlack; // the "wrapmodes" attribute of a texture (make_texture()'s default)
@@ -2506,10 +2515,36 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
 
         return result;
     };
-    auto setChannels = [](ImageSpec& partSpec, const vector<string>& channels) {
-        if (channels.size() == 4 && (channels[3] == "A" || channels[3] == "alpha")) {
-            partSpec.alpha_channel = 3;
-        } else if (channels.size() == 1 && (channels[0] == "A" || channels[0] == "alpha")) {
+    // A writer that has no alpha (supports("alpha") false) gets the RGB of an RGBA part, without its alpha: some of
+    // them refuse more than 3 channels, e.g. OpenImageIO's pnm writer (PFM, PPM) and its hdr writer (Radiance HDR),
+    // which claim only "ioproxy" (OpenImageIO 3.2.3 pnmoutput.cpp:21-24 and :219-220, hdroutput.cpp:21-24 and
+    // :203-204), while the jpeg writer drops the channels after the third itself (jpegoutput.cpp:209-213). Only the
+    // channels R, G, B, A are changed: a layer written alone comes through encode(), which names them so. Layer names
+    // (e.g. "mask.A") come only with several layers or views, in parts, which these writers refuse (no "multiimage"),
+    // or in a single part, where a 4th channel such as mask.A is a layer that the user asked for, not the alpha of the
+    // image: dropping it would lose it, so that case is not touched. The pixels need no change: encodePart()
+    // passes OpenImageIO the stride of the source's pixels, so it reads only their first 3 channels, which GenericWriter
+    // made the RGB of a format without alpha (supportsAlpha(), the same query): a premultiplied input as it is (over
+    // black), never unpremultiplied (fetchPlaneConvertAndCopy()).
+    // The alpha that is dropped is then warned about (endEncode()), as WriteFFmpeg warns when its encoder writes no
+    // alpha, unless the image is opaque: Input Premult set to Opaque, or a source without alpha (whose alpha
+    // GenericWriter made 1). An Alpha image (one channel) is never dropped: it is written as gray.
+    const bool writesAlpha = data->output->supports("alpha");
+    const bool opaque = (ofxsChoiceToEnum(_premult->getValueAtTime(time), eImageUnPreMultiplied).value_or(eImagePreMultiplied) == eImageOpaque)
+        || (_inputClip->getPixelComponents() != ePixelComponentRGBA);
+    auto isAlphaName = [](const string& name) { return (name == "A") || (name == "alpha"); };
+    auto setChannels = [&](ImageSpec& partSpec, vector<string> channels) {
+        if ((channels.size() == 4) && isAlphaName(channels[3])) {
+            if (writesAlpha) {
+                partSpec.alpha_channel = 3;
+            } else {
+                channels.pop_back();
+                partSpec.alpha_channel = -1;
+                if (!opaque) {
+                    data->alphaDroppedFormat = data->output->format_name();
+                }
+            }
+        } else if ((channels.size() == 1) && isAlphaName(channels[0])) {
             // Alpha component only
             partSpec.alpha_channel = 0;
         } else {
@@ -2580,7 +2615,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
                 channels.insert(channels.end(), planeChannels.begin(), planeChannels.end());
             }
         }
-        setChannels(partSpec, channels);
+        setChannels(partSpec, std::move(channels));
         // (every view has the union of the windows)
         data->cropX[0] = setPartWindows(*data->output, display, viewsBounds.at(viewsToRender.begin()->first), partSpec);
         data->specs[0] = partSpec;
@@ -2601,7 +2636,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
                 const vector<string> planeChannels = planeChannelNames(*it, string()).channels;
                 channels.insert(channels.end(), planeChannels.begin(), planeChannels.end());
             }
-            setChannels(partSpec, channels);
+            setChannels(partSpec, std::move(channels));
             data->cropX[specIndex] = setPartWindows(*data->output, display, viewsBounds.at(view->first), partSpec);
             data->specs[specIndex] = partSpec;
             ++specIndex;
@@ -2617,7 +2652,7 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
             for (std::list<string>::const_iterator it = planes.begin(); it != planes.end(); ++it) {
                 ImageSpec partSpec = spec;
                 PlaneChannels planeChannels = planeChannelNames(*it, string());
-                setChannels(partSpec, planeChannels.channels);
+                setChannels(partSpec, std::move(planeChannels.channels));
                 partLayers.push_back(std::move(planeChannels.layer));
                 if (viewsToRender.size() > 1) {
                     partSpec.attribute("view", view->second);
@@ -3226,6 +3261,12 @@ WriteOIIOPlugin::endEncodeParts(void* user_data)
     if (data->compressionWrittenAsZip) {
         _compressionWrittenAsZip = data->compressionWrittenAsZip;
     }
+    if (data->alphaDroppedFormat) {
+        // (the extension of the file, e.g. .pfm for the pnm writer)
+        const string writer = string(data->alphaDroppedFormat) + " writer (" + Filesystem::extension(data->filename) + ")";
+        std::lock_guard<std::mutex> lock(_alphaDroppedMutex);
+        _alphaDroppedWriter = writer;
+    }
 }
 
 void
@@ -3235,6 +3276,10 @@ WriteOIIOPlugin::beginEncode(const string& filename,
                              const BeginSequenceRenderArguments& args)
 {
     _compressionWrittenAsZip = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(_alphaDroppedMutex);
+        _alphaDroppedWriter.clear();
+    }
     // #82: the ICC profile of From OCIO Colour Space, generated here (an RGB or RGBA output: the images that get one)
     std::unique_ptr<ImageOutput> output = createFormatOutput(filename);
     const int comps = _outputComponents->getValueAtTime(args.frameRange.min);
@@ -3249,12 +3294,24 @@ WriteOIIOPlugin::endEncode(const EndSequenceRenderArguments& /*args*/)
     // #171: shown after the sequence render, since GenericWriterPlugin::renderFile() clears the persistent message
     // after each frame. A warning, not an error, so that the projects that use zstd or lj2k still render.
     // #82: the warning of the ICC profile (a config without interchange roles)
+    // The flags are taken (cleared): GenericWriter also calls endEncode() at the end of a rejected beginSequenceRender,
+    // which must not show the warnings of the previous sequence render again.
     string warning = _icc.warning();
-    if (const char* compression = _compressionWrittenAsZip) {
+    if (const char* compression = _compressionWrittenAsZip.exchange(nullptr)) {
         const string exrVersion = oiioOpenEXRVersion();
         warning = "The " + string(compression) + " compression needs OpenImageIO 3.2.1 or later, built with OpenEXR 3.5 or later (running with OpenImageIO "
             + oiioVersionString(openimageio_version()) + ", OpenEXR " + (exrVersion.empty() ? string("unknown") : exrVersion)
             + "): the EXR files were written with the zip compression." + (warning.empty() ? string() : '\n' + warning);
+    }
+    string alphaDroppedWriter;
+    {
+        std::lock_guard<std::mutex> lock(_alphaDroppedMutex);
+        alphaDroppedWriter.swap(_alphaDroppedWriter);
+    }
+    if (!alphaDroppedWriter.empty()) {
+        // (WriteFFmpeg's wording, encodeWarnings())
+        warning = "The image has an alpha channel, but OpenImageIO's " + alphaDroppedWriter
+            + " writes no alpha channel: the alpha channel is dropped." + (warning.empty() ? string() : '\n' + warning);
     }
     setEndOfSequenceWarning(warning); // (not instead of the error of a failed frame, #527)
 }

@@ -124,7 +124,7 @@ test-writeffmpeg-alpha-follow-ups # WriteFFmpeg: alpha-dropped warning, persiste
 test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while other threads wait (#288)
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writer-disk-full # WriteOIIO and WritePFM: a write that runs out of space fails the render (#292, #362, #294; not on MS Windows)
-test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); JPH files, when OpenImageIO passed the .jph check (#732, #733); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode S and T (#81, #835); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
+test-writeoiio-files # WriteOIIO: multi-part EXR and OpenJPH files, which OpenImageIO writes by name (#362); JPH files, when OpenImageIO passed the .jph check (#732, #733); EXR zstd and lj2k warning (#171); LJ2K Quality shown only for EXR + lj2k; PFM row order (#476); RGBA source or layer to PFM, PPM and HDR, written as RGB, with a warning that the alpha is dropped; JPEG XL quality (Natron#980); EXR and TIFF textures, Wrap Mode S and T (#81, #835); Display P3 PNG tagged with cICP from its Color Interop ID (#82); Output Components shown in a multi-planar host (#540)
 test-writeoiio-views-rod # WriteOIIO: a 2-view EXR whose views have different RoDs, Views All: each part of a view has the RoD of its view, a single part their union, every part one display window; the output of each view is its input view (#742), converted when its components differ (#758); with one view selected, another view outputs it and writes nothing (#757); Clip To RoD shown in a format with a display window, any Format Type (#593)
 test-writeoiio-exr-features # WriteOIIO: Tile Size Custom (#682), ACES Compliant, Autocrop, and the EXR channel names (Standard Layer Names, Hero View, Truncate Channel Names, First Part Layer) (#619); a layer that a view lacks, with each Parts option (#680)
 test-writeoiio-windows-metadata # WriteOIIO: Clip To RoD writes the data and display windows in DPX, RLA and EXR, a RoD past the format cropped in DPX, a TIFF of a format at a negative offset moved to (0,0), the windows of a project format not at (0,0) with Clip To RoD (#558); the PixelAspectRatio of the output format (Input, Project, Fixed) in EXR, TIFF and DPX, and with Clip To RoD the display window in the source's pixels; the Metadata param, typed and guessed attributes, SMPTE timecode and keycode, refused and invalid lines (#81); wrapmodes in plain EXR and TIFF files, refused in a texture (#835)
@@ -664,7 +664,14 @@ written. Without OpenJPH, the JPEG 2000 cases with the htj2k256 compression prin
 is "PASS (N cases skipped)". Two JPH files (`.jph`, HTJ2K in the JPH file format, also with Tile Size 64; issues
 #732, #733) are written and read back as well, and must start with the JPH boxes (the JPEG 2000 signature box and a
 file type box with the `jph ` brand), but only when the configure-time check of OpenImageIO's `.jph` output passed
-(section 1); otherwise WriteOIIO does not offer `.jph`, and these cases print a `SKIP:` line.
+(section 1); otherwise WriteOIIO does not offer `.jph`, and these cases print a `SKIP:` line. An RGBA source is
+written to PFM, PPM and Radiance HDR, and an RGBA layer other than the colour one, written alone, to PFM,
+whose OpenImageIO writers have no alpha and refuse more than 3 channels: each file must have 3 channels, the first 3
+channels of each 4-float source pixel (the premultiplication rule is tested by `test-writer-no-alpha-premult`).
+A premultiplied RGBA image written to JPEG and to PFM, and an unpremultiplied one to JPEG, must end with a persistent
+warning that the alpha channel is dropped, which names the writer and the extension (e.g. "pnm writer (.pfm)"), and
+an opaque one (an RGB source written as RGBA, or Input Premult Opaque), or one written to EXR, without it; the same
+instance, after the JPEG warning, then writes an EXR file without a warning.
 It then checks that LJ2K Quality is shown only for an EXR file with the lj2k compression (not for TIFF, nor for
 another EXR compression), and writes EXR files with the zstd and lj2k (lossy HTJ2K) compressions (issue #171).
 OpenImageIO < 3.2.1, or one built with OpenEXR < 3.5, writes zip instead without an error: if the file read back

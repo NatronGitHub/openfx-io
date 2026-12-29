@@ -212,6 +212,12 @@
  *       with the JPH boxes): each file must be read back, with its views,
  *       and Output Components must be shown (issue #540: the Source clip has its Color plane), and hidden in a case
  *       whose Source clip has no planes
+ *     - an RGBA source in PFM, PPM and Radiance HDR files, and an RGBA layer other than the colour one, written alone,
+ *       in a PFM file, whose writers have no alpha and refuse 4 channels: each file has 3 channels, the
+ *       first 3 channels of each 4-float source pixel
+ *     - a premultiplied RGBA image to JPEG and PFM, an unpremultiplied one to JPEG (no alpha in the writer): a
+ *       persistent warning that the alpha channel is dropped; none for an opaque image (an RGB source, Input Premult
+ *       Opaque), for EXR, or for an EXR file after a JPEG one on the same instance
  *     - EXR files with the zstd and lj2k compressions (issue #171): if the file read back does not have that
  *       compression (OpenImageIO < 3.2.1, or its OpenEXR < 3.5, writes zip), the render must end with a persistent
  *       warning that names it; else no warning; a zip render of the same instance then ends without a warning
@@ -4060,6 +4066,25 @@ bool readBackOIIO(const std::string& file, int W, int H, const std::vector<int>&
 
 bool hasOpenJPH();
 
+// true if every pixel of the 3-channel file is rgb, within tolerance (a FAIL line for the first one that is not; else
+// the values read and the largest error)
+bool hasPixelsRGB(const std::string& file, const float rgb[3], float tolerance)
+{
+    const std::vector<float> pix = readPixelsOIIO<float>(file);
+    if (pix.empty() || (pix.size() % 3)) { std::printf("  FAIL: %s has no pixels, or not 3 channels\n", file.c_str()); return false; }
+    float maxError = 0.f;
+    for (size_t i = 0; i < pix.size(); ++i) {
+        const float error = std::fabs(pix[i] - rgb[i % 3]);
+        if (!(error <= tolerance)) {
+            std::printf("  FAIL: pixel %zu of %s is (%.9g, %.9g, %.9g), expected (%g, %g, %g) within %g\n", i / 3, file.c_str(), pix[i - i % 3], pix[i - i % 3 + 1], pix[i - i % 3 + 2], rgb[0], rgb[1], rgb[2], tolerance);
+            return false;
+        }
+        maxError = std::max(maxError, error);
+    }
+    std::printf("  read: pixel 0 is (%.9g, %.9g, %.9g), the largest error of the %zu pixels is %g (tolerance %g)\n", pix[0], pix[1], pix[2], pix.size() / 3, maxError, tolerance);
+    return true;
+}
+
 // #292, #362, #378, POSIX only: WriteOIIO, the file can not grow beyond a few KB (RLIMIT_FSIZE, as on a full disk), so
 // that a write fails, after open() succeeded: the render must fail with an error that names the file, and the process
 // must survive (and not hang: a tiled EXR file, and an EXR texture, #605). OpenImageIO
@@ -4198,7 +4223,17 @@ int testWriteOIIOFiles(const std::string& outFile)
         std::vector<int> nChannels; // the channels of each subimage of the file
         bool noPlanes = false; // the Source clip has no planes (#540): Output Components stays hidden
         int tileSize = 0; // the index of the Tile Size option (0: Scan-Line Based)
+        float rgbTolerance = 0.f; // if not 0, every pixel of the file must be the RGB of kRGBA, within this tolerance
+        bool layer = false; // the source is a layer other than the colour one, mylayer (R, G, B, A), rendered alone
     };
+    // the RGBA of the source of the cases with an rgbTolerance (premultiplied; WriteOIIO expects premultiplied input, so
+    // GenericWriter passes it as it is): the file must hold the first 3 channels of each 4-float pixel, which differ, so
+    // that a wrong stride or channel selection fails. (The premultiplication rule of the formats without alpha is
+    // tested by test-writer-no-alpha-premult.)
+    static const float kRGBA[4] = { 0.125f, 0.25f, 0.5f, 0.5f };
+    const std::string layerPlane = std::string(kNatronOfxImageComponentsPlaneName) + "mylayer" + kNatronOfxImageComponentsPlaneLabel + "mylayer"
+        + kNatronOfxImageComponentsPlaneChannel + "R" + kNatronOfxImageComponentsPlaneChannel + "G" + kNatronOfxImageComponentsPlaneChannel + "B"
+        + kNatronOfxImageComponentsPlaneChannel + "A";
     // Parts: 0 "Single Part", 1 "Split Views", 2 "Split Views,Layers" (the default); the views: "All" (the default)
     const Case cases[] = {
         { "EXR, 2 views, Split Views,Layers (multi-part)", "exr", nullptr, -1, 2, { 4, 4 } },
@@ -4219,10 +4254,18 @@ int testWriteOIIOFiles(const std::string& outFile)
         // #378: the IFF writer of OpenImageIO 3.1 makes 64x64 tiles whatever the spec says, and can't write scan
         // lines: WriteOIIO writes the tiles of the opened file
         { "IFF, Scan-Line Based", "iff", nullptr, -1, 1, { 4 } },
+        // an RGBA source (Output Components RGBA, its default) and a format whose writer has no alpha: the pnm and hdr
+        // writers of OpenImageIO refuse more than 3 channels, WriteOIIO writes the RGB (RGBE holds these values exactly)
+        { "PFM, an RGBA source (no alpha in the format)", "pfm", nullptr, -1, 1, { 3 }, false, 0, 1e-6f },
+        { "PPM, an RGBA source (no alpha in the format)", "ppm", nullptr, -1, 1, { 3 }, false, 0, 0.6f / 255.f },
+        { "Radiance HDR, an RGBA source (no alpha in the format)", "hdr", nullptr, -1, 1, { 3 }, false, 0, 1e-6f },
+        // the same with a layer other than the colour one (Output Layer), written alone: GenericWriter gives WriteOIIO's
+        // encode() its 4 channels
+        { "PFM, an RGBA layer other than the colour one (no alpha in the format)", "pfm", nullptr, -1, 1, { 3 }, false, 0, 1e-6f, true },
     };
     for (const Case& c : cases) {
         const std::string file = outFile + "." + c.ext;
-        std::printf(std::strstr(c.label, "(issue") ? "==== WriteOIIO %s ====\n" : "==== WriteOIIO %s (issue #362) ====\n", c.label);
+        std::printf((std::strstr(c.label, "(issue") || (c.rgbTolerance != 0.f)) ? "==== WriteOIIO %s ====\n" : "==== WriteOIIO %s (issue #362) ====\n", c.label);
         if (c.compression && !std::strncmp(c.compression, "htj2k", 5) && !hasOpenJPH()) {
             std::printf("  SKIP: OpenImageIO was built without OpenJPH\n");
             ++skipped;
@@ -4241,12 +4284,39 @@ int testWriteOIIOFiles(const std::string& outFile)
         if (c.parts >= 0) wp.ints.emplace_back("partSplitting", c.parts);
         if (c.tileSize) wp.ints.emplace_back("tileSize", c.tileSize);
         const ViewCountGuard viewCount(c.nViews);
+        Clip layer; // the image of mylayer (declared before the session, which points to it)
         WriterSession s;
-        if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO") || (c.compression && !s.setChoice("compression", c.compression))) { ++failures; }
-        else if (c.noPlanes && ((s.source().props.props.erase(kFnOfxImageEffectPropComponentsPresent) != 1) || !ok(s.clipPreferences()))) { std::printf("  FAIL: the Source clip had no Color plane to remove (setupClipImage()), or getClipPreferences failed\n"); ++failures; }
-        else if (s.renderAll(1)) { std::printf("  FAIL: the render: \"%s\"\n", persistentError().c_str()); ++failures; }
+        if (s.create(file, W, H, 1, wp, "fr.inria.openfx.WriteOIIO") || (c.compression && !s.setChoice("compression", c.compression))) { ++failures; continue; }
+        if (c.rgbTolerance != 0.f) {
+            // a premultiplied source (setupClipImage() and Input Premult), of kRGBA, or its layer mylayer
+            setupClipImage(&s.source(), W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+            s.setInt("inputPremult", 1);
+            Clip* image = &s.source();
+            if (c.layer) {
+                layer.name = kOfxImageEffectSimpleSourceClipName;
+                layer.connected = true;
+                setupClipImage(&layer, W, H, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                for (PropSet* p : { &layer.image, &layer.props }) pSetString(PH(p), kOfxImageEffectPropComponents, 0, layerPlane.c_str());
+                s.source().planes = { { layerPlane, &layer } };
+                image = &layer;
+            }
+            float* src = reinterpret_cast<float*>(image->buffer.data());
+            for (size_t i = 0; i < (size_t)W * H; ++i) std::copy(kRGBA, kRGBA + 4, src + 4 * i);
+            if (!ok(s.clipPreferences())) { std::printf("  FAIL: getClipPreferences\n"); ++failures; continue; }
+        }
+        // the frame, of the colour plane, or of mylayer alone: 0 if it was written
+        auto renderFrame = [&]() {
+            if (!c.layer) return s.renderAll(1);
+            OfxStatus st = s.begin(1);
+            if (ok(st)) st = s.render(1., OfxRectI { 0, 0, W, H }, 0, { layerPlane });
+            const OfxStatus est = s.end(1);
+            return (ok(st) && ok(est)) ? 0 : 1;
+        };
+        if (c.noPlanes && ((s.source().props.props.erase(kFnOfxImageEffectPropComponentsPresent) != 1) || !ok(s.clipPreferences()))) { std::printf("  FAIL: the Source clip had no Color plane to remove (setupClipImage()), or getClipPreferences failed\n"); ++failures; }
+        else if (renderFrame()) { std::printf("  FAIL: the render: \"%s\"\n", persistentError().c_str()); ++failures; }
         else if (!readBackOIIO(file, W, H, c.nChannels, (c.nViews > 1) ? std::vector<std::string> { "main", "right" } : std::vector<std::string> {})) { ++failures; }
         else if (jph && !isJphFile(file)) { std::printf("  FAIL: not a JPH file (no JPEG 2000 signature box, or no valid File Type box with the \"jph \" brand)\n"); ++failures; }
+        else if ((c.rgbTolerance != 0.f) && !hasPixelsRGB(file, kRGBA, c.rgbTolerance)) { ++failures; }
         else {
             // #540: the Source clip has its Color plane (setupClipImage()), as in Natron: the output plane is found,
             // and Output Components is shown (these renders went through the hidden path); without planes, it is hidden
@@ -4469,6 +4539,74 @@ int testWriteOIIOTiledPixels(const std::string& outFile)
         if (!same) { std::printf("  FAIL: %s: the tiled file is not the scan-line file in tiles\n", c.label); ++failures; }
     }
     if (!failures) std::printf("  PASS\n");
+    return failures;
+}
+
+// WriteOIIO, a writer without alpha (supports("alpha") false): the render of a premultiplied or unpremultiplied RGBA
+// image to JPEG and to PFM must end with a persistent warning that the alpha channel is dropped, which names the writer
+// and the extension (as WriteFFmpeg warns when its encoder writes no alpha), and without it for an RGB source written as
+// RGBA (opaque), an RGBA source whose Input Premult is Opaque, and an RGBA image to EXR, which has alpha. The same
+// instance, after the warning of a JPEG file, then writes an EXR file: no warning (none carried over).
+int testWriteOIIOAlphaDroppedWarning(const std::string& outFile)
+{
+    const int W = 16, H = 8;
+    struct Case {
+        const char* label;
+        const char* ext;
+        const char* components; // of the source
+        int inputPremult; // (0: Opaque, 1: PreMultiplied, 2: UnPreMultiplied)
+        const char* warning; // the writer that the warning names, or NULL: no warning
+    };
+    const Case cases[] = {
+        { "premultiplied RGBA to JPEG", "jpg", kOfxImageComponentRGBA, 1, "jpeg writer (.jpg)" },
+        { "unpremultiplied RGBA to JPEG", "jpg", kOfxImageComponentRGBA, 2, "jpeg writer (.jpg)" },
+        { "premultiplied RGBA to PFM", "pfm", kOfxImageComponentRGBA, 1, "pnm writer (.pfm)" },
+        { "RGB source written as RGBA to JPEG", "jpg", kOfxImageComponentRGB, 0, nullptr },
+        { "RGBA with Input Premult Opaque to JPEG", "jpg", kOfxImageComponentRGBA, 0, nullptr },
+        { "premultiplied RGBA to EXR (alpha)", "exr", kOfxImageComponentRGBA, 1, nullptr },
+    };
+    auto takeWarning = [] {
+        std::lock_guard<std::mutex> lock(gMessagesMutex);
+        std::string warning;
+        warning.swap(gPersistentWarning);
+        return warning;
+    };
+    // the warning that the render ends with checked: 0 if as expected
+    auto check = [](const std::string& warning, const char* writer) {
+        const bool warned = warning.find("the alpha channel is dropped") != std::string::npos;
+        if ((warned != (writer != nullptr)) || (writer && (warning.find(writer) == std::string::npos))) {
+            std::printf("  FAIL: persistent warning \"%s\"\n", warning.c_str());
+            return 1;
+        }
+        std::printf("  PASS: persistent warning \"%s\"\n", warning.c_str());
+        return 0;
+    };
+    int failures = 0;
+    for (const Case& c : cases) {
+        std::printf("==== WriteOIIO, %s: %s ====\n", c.label, c.warning ? "a warning that the alpha is dropped" : "no warning");
+        const std::string file = outFile + ".alpha-dropped." + c.ext;
+        std::remove(file.c_str());
+        const ScopedRemove removeFile { file };
+        (void)takeWarning();
+        WriterSession s;
+        if (s.create(file, W, H, 1, WriterParams(), "fr.inria.openfx.WriteOIIO") || !s.setChoice("outputComponents", "RGBA")) { ++failures; continue; }
+        const bool rgba = !std::strcmp(c.components, kOfxImageComponentRGBA);
+        setupClipImage(&s.source(), W, H, c.components, kOfxBitDepthFloat, !rgba);
+        s.setInt("inputPremult", c.inputPremult);
+        if (!ok(s.clipPreferences())) { std::printf("  FAIL: getClipPreferences\n"); ++failures; continue; }
+        if (s.renderAll(1)) { ++failures; continue; }
+        failures += check(takeWarning(), c.warning);
+        if (!std::strcmp(c.ext, "jpg") && (c.inputPremult == 1)) {
+            // the same instance, then to EXR
+            std::printf("  then the same instance to EXR: no warning\n");
+            const std::string exr = outFile + ".alpha-dropped.then.exr";
+            const ScopedRemove removeExr { exr };
+            s.setFilename(exr);
+            s.instanceChanged(kOfxTypeParameter, kOfxImageEffectFileParamName);
+            if (s.renderAll(1)) { ++failures; continue; }
+            failures += check(takeWarning(), nullptr);
+        }
+    }
     return failures;
 }
 
@@ -16517,7 +16655,7 @@ main(int argc, char** argv)
             failures = testWriteOIIOViewsRoD(outFile) + testWriteOIIOViewsAllOutput(outFile) + testWriteOIIOSingleViewOutput(outFile)
                 + testWriterClipToRoDVisibility(outFile);
         } else if (mode == "--writeoiio-files") {
-            failures = testWriteOIIOFiles(outFile) + testWriteOIIOParamVisibility(outFile) + testWriteOIIOCompressionMenuOrder() + testWriteOIIOTiledPixels(outFile)
+            failures = testWriteOIIOFiles(outFile) + testWriteOIIOAlphaDroppedWarning(outFile) + testWriteOIIOParamVisibility(outFile) + testWriteOIIOCompressionMenuOrder() + testWriteOIIOTiledPixels(outFile)
                 + testWriteOIIOEXRZipFallback(outFile, "zstd") + testWriteOIIOEXRZipFallback(outFile, "lj2k") + testWriteOIIOPFMRows(outFile) + testWriteOIIOJpegXL(outFile)
                 + testWriteOIIOTextures(outFile) + testWriteOIIOInteropColorSpace(outFile);
         } else if (mode == "--icc-profile") {
