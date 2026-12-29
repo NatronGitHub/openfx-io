@@ -172,7 +172,7 @@ env:
   # SOURCES.txt and sources/, and their copy on this repository's natron-sources releases (the sources job); and
   # collect -i accepts the -f files of the Linux SDK's sources, which the ubuntu_24 bundle lists
   # (https://github.com/NatronGitHub/Natron/pull/3318).
-  NATRON_CI_COMMIT: d35bb90254d511b40b3966c96026266c6d76419e
+  NATRON_CI_COMMIT: 34c7c6836456edb451bf15e04c420cd36c8ad4bc
 
   # SeExpr 2.11 is built (by seexpr211_build.sh) with the patches of Natron's SDKs, at this Natron commit, in this
   # order: those of the MacPorts seexpr211 port (tools/MacPorts/graphics/seexpr211/Portfile) on macOS, and the same ones
@@ -1301,12 +1301,14 @@ jobs:
           ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-ci
           persist-credentials: false
-          # linux_sdk.sh pin runs linux_sdk_hash.sh (git ls-tree only); macos_sdk.sh sources macos_sdk_definition.sh
+          # linux_sdk.sh pin runs linux_sdk_hash.sh (git ls-tree only); macos_sdk.sh sources macos_sdk_definition.sh;
+          # both read the pin lines with sdk_pins.sh
           sparse-checkout: |
             .github/workflows/linux_sdk.sh
             .github/workflows/linux_sdk_hash.sh
             .github/workflows/macos_sdk.sh
             .github/workflows/macos_sdk_definition.sh
+            .github/workflows/sdk_pins.sh
             tools/sdk-pins.txt
           sparse-checkout-cone-mode: false
       - name: Read the pins
@@ -2330,7 +2332,8 @@ jobs:
           persist-credentials: false
           # macos_sdk.sh with its macos_sdk_definition.sh and sdk_release.sh; restore installs MacPorts (for its
           # macports user) with tools/tart/provision.sh, which sources tools/jenkins/macos-release.sh; check-minos.sh,
-          # check-static-lgpl.sh and source-archive.sh are used below
+          # check-static-lgpl.sh and source-archive.sh are used below (source-archive.sh collect -p macos runs
+          # tools/utils/sdk_usage_macos.py)
           sparse-checkout: |
             .github/workflows/macos_sdk.sh
             .github/workflows/macos_sdk_definition.sh
@@ -2340,6 +2343,7 @@ jobs:
             tools/jenkins/macos-release.sh
             tools/license/check-static-lgpl.sh
             tools/license/source-archive.sh
+            tools/utils/sdk_usage_macos.py
           sparse-checkout-cone-mode: false
       - name: Download and unpack Natron's macOS SDK (macos_sdk.sh)
         env:
@@ -2557,9 +2561,9 @@ jobs:
   weekly-key:
     name: Weekly build key
     needs: weekly-inputs
-    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@d35bb90254d511b40b3966c96026266c6d76419e
+    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@34c7c6836456edb451bf15e04c420cd36c8ad4bc
     with:
-      script_ref: d35bb90254d511b40b3966c96026266c6d76419e
+      script_ref: 34c7c6836456edb451bf15e04c420cd36c8ad4bc
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-inputs.outputs.inputs }}
@@ -2707,9 +2711,9 @@ jobs:
        needs.windows-natron.result == 'success' || needs.macos-natron.result == 'success')
     permissions:
       contents: write
-    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@d35bb90254d511b40b3966c96026266c6d76419e
+    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@34c7c6836456edb451bf15e04c420cd36c8ad4bc
     with:
-      script_ref: d35bb90254d511b40b3966c96026266c6d76419e
+      script_ref: 34c7c6836456edb451bf15e04c420cd36c8ad4bc
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-key.outputs.inputs }}
