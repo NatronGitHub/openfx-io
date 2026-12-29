@@ -14444,14 +14444,14 @@ int testWriteOIIOMissingOutputLayer(const std::string& outFile)
 
 // WriteOIIO's output layer menu also keeps a selected layer that a loaded project or preset names while its input
 // already lacks it. The menu is described with kNatronOfxParamPropChoiceKeepsMissingOption set to 1 (SupportExt's
-// Factory::setChoiceKeepsMissingOption()), with which Natron, loading a saved option that is not among the described
-// options (none, in a multi-planar host), appends it after them with its name as its label and selects it. In a
-// multi-planar host (dynamic choices), General context, an EXR file: the host loads depth so, and the Source clip has
-// only the colour plane; after getClipPreferences, which builds the menu, the menu still has depth, last, with the
-// host's label, and the render fails with an error that names it and writes no file; when depth comes to the Source
-// clip, the render succeeds. Only the check of the property depends on WriteOIIO's call of
-// Factory::setChoiceKeepsMissingOption(): the test appends the saved option whether or not the property is set, so the
-// other checks show the behaviour with a host that honours it.
+// describeInContextAddPlaneChoice() with keepsMissingOption), with which Natron, loading a saved option that is not
+// among the described options (none, in a multi-planar host), appends it after them with its name as its label and
+// selects it. In a multi-planar host (dynamic choices), General context, an EXR file: the host loads depth so, and the
+// Source clip has only the colour plane; after getClipPreferences, which builds the menu, the menu still has depth,
+// last, with the host's label, and the render fails with an error that names it and writes no file; when depth comes to
+// the Source clip, the render succeeds. Only the check of the property depends on WriteOIIO's keepsMissingOption
+// argument: the test appends the saved option whether or not the property is set, so the other checks show the
+// behaviour with a host that honours it.
 int testWriteOIIOLoadedMissingOutputLayer(const std::string& outFile)
 {
     const int W = 8, H = 4;

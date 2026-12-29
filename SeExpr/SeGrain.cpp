@@ -81,6 +81,7 @@ typedef SeVec3d Vec3d;
 #include "IOUtility.h" // validRenderScale()
 #include "SeExprNoiseRange.h" // seexprFBMOctavesInRange()
 #include "ofxsAnalysisScope.h" // InAnalysisScope, ProgressScope (Analyze Sample)
+#include "ofxsClipPreferences.h" // ofxsOutputFollowsClip(), ofxsClipsKeepOwnDepth()
 #include "ofxsCoords.h"
 #include "ofxsGrainAnalyze.h" // GrainFit::analyzeSample(), describeFit() & co. (Analyze Sample)
 #include "ofxsGrainFit.h" // GrainFit::Model, GrainFit::planeStats()
@@ -628,7 +629,11 @@ public:
                     // would round differently, and change version 1's output
                     unpPix[c] = (weight == 1.) ? (float)grained : (float)(unpPix[c] + weight * (grained - unpPix[c]));
                 }
-                ofxsMaskMixPix<PIX, nComponents, maxValue, true>(unpPix, x, y, srcPix, _doMasking, _maskImg, (float)_mix, _maskInvert, dstPix, /*maskFringe=*/false, _maskClamp);
+                // in the Output's layout and range, which ofxsMaskMixPix() takes: the alpha (unchanged) first for an
+                // Alpha Output, and [0, maxValue] (exact in float, where maxValue is 1)
+                float tmpPix[4];
+                ofxsPremult<PIX, nComponents, maxValue>(unpPix, tmpPix, /*premult=*/false, /*premultChannel=*/3);
+                ofxsMaskMixPix<PIX, nComponents, maxValue, true>(tmpPix, x, y, srcPix, _doMasking, _maskImg, (float)_mix, _maskInvert, dstPix, /*maskFringe=*/false, _maskClamp);
                 dstPix += nComponents;
             }
         }
@@ -748,10 +753,12 @@ public:
         , _sampleFrameRange(nullptr)
     {
 
+        // (the components that describeInContext() lists, XY included, and Alpha, which render() handles too: the
+        // Output keeps the Source's alpha)
         _dstClip = fetchClip(kOfxImageEffectOutputClipName);
-        assert(_dstClip && (!_dstClip->isConnected() || _dstClip->getPixelComponents() == ePixelComponentRGB || _dstClip->getPixelComponents() == ePixelComponentRGBA || _dstClip->getPixelComponents() == ePixelComponentAlpha));
+        assert(_dstClip && (!_dstClip->isConnected() || _dstClip->getPixelComponents() == ePixelComponentRGB || _dstClip->getPixelComponents() == ePixelComponentRGBA || _dstClip->getPixelComponents() == ePixelComponentXY || _dstClip->getPixelComponents() == ePixelComponentAlpha));
         _srcClip = getContext() == eContextGenerator ? NULL : fetchClip(kOfxImageEffectSimpleSourceClipName);
-        assert((!_srcClip && getContext() == eContextGenerator) || (_srcClip && (!_srcClip->isConnected() || _srcClip->getPixelComponents() == ePixelComponentRGB || _srcClip->getPixelComponents() == ePixelComponentRGBA || _srcClip->getPixelComponents() == ePixelComponentAlpha)));
+        assert((!_srcClip && getContext() == eContextGenerator) || (_srcClip && (!_srcClip->isConnected() || _srcClip->getPixelComponents() == ePixelComponentRGB || _srcClip->getPixelComponents() == ePixelComponentRGBA || _srcClip->getPixelComponents() == ePixelComponentXY || _srcClip->getPixelComponents() == ePixelComponentAlpha)));
         _maskClip = fetchClip(getContext() == eContextPaint ? "Brush" : "Mask");
         assert(!_maskClip || !_maskClip->isConnected() || _maskClip->getPixelComponents() == ePixelComponentAlpha);
 
@@ -1125,15 +1132,6 @@ SeGrainPlugin::changedClip(const InstanceChangedArgs& args,
     }
 }
 
-// The depth of a clip as SeGrain reads it: its own, or float for one that it doesn't read (half)
-static BitDepthEnum
-segrainReadDepth(const Clip& clip)
-{
-    const BitDepthEnum depth = clip.getUnmappedPixelDepth();
-
-    return ((depth == eBitDepthUByte) || (depth == eBitDepthUShort)) ? depth : eBitDepthFloat;
-}
-
 // The grain moves along z with the frame (unless Static Seed), continuously.
 // Version 2, on a host that supports multiple clip depths and pixel aspect ratios: the Output has the Source's
 // components, depth, pixel aspect ratio and premultiplication, so that connecting Sample or Sample Clean, which only
@@ -1144,17 +1142,8 @@ segrainReadDepth(const Clip& clip)
 // pixel aspect ratio. On another host (an OFX 1.4 host that doesn't support them), the spec's single depth and pixel
 // aspect ratio mapping applies, and a Sample may change them, but the components and the premultiplication are still
 // set. Version 1, which has no Sample, declares a single depth and pixel aspect ratio (describe()) and sets neither.
-// https://openfx.readthedocs.io/en/main/Reference/ofxClipPreferences.html: with
-// kOfxImageEffectPropSupportsMultipleClipDepths 0, "the host will transparently map all of an effect's input and
-// output clips to a single depth", "the deepest depth of any input clip", and likewise for the pixel aspect ratios
-// ("the smallest on all the inputs"); "If *both* the plugin and host set this to 1, then the plugin can [...] specify
-// how the host is to map each clip, including the output clip". In the general context, "The output clip has its
-// default components set to be: RGBA if any of the inputs is RGBA", but "all input clips may be remapped, as can the
-// output clip"; in the filter context, "a plugin cannot change the component type of the *Output* clip, it will always
-// be the same as the *Source* clip". The plug-in sets the premultiplication of the Output, since the host's default
-// comes from all the inputs. In the paint context
-// (https://openfx.readthedocs.io/en/main/Reference/ofxImageEffectContexts.html), "a plugin cannot change any of the
-// pixel preferences of any of the clips": nothing is set there.
+// The steps, and the spec's rules that they follow (nothing is set in the paint context), are SupportExt's
+// ofxsClipPreferences.h.
 void
 SeGrainPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
 {
@@ -1162,48 +1151,13 @@ SeGrainPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
         clipPreferences.setOutputFrameVarying(true);
     }
     clipPreferences.setOutputHasContinuousSamples(true);
-    if (_legacy || (getContext() == eContextPaint)) {
+    if (_legacy) {
         return;
     }
-    const ImageEffectHostDescription& host = *getImageEffectHostDescription();
-    if (host.supportsMultipleClipDepths) {
-        for (Clip* clip : { _sampleClip, _sampleCleanClip }) {
-            if (clip->isConnected()) {
-                clipPreferences.setClipBitDepth(*clip, segrainReadDepth(*clip));
-            }
-        }
-    }
-    if (!_srcClip->isConnected()) {
-        return;
-    }
-    // the Source's own components, or RGBA, to which the host maps the others (the Source takes RGB, RGBA and XY):
-    // the Output's, set in the general context (in the filter context, the Output has the Source's components already)
-    PixelComponentEnum comps = _srcClip->getUnmappedPixelComponents();
-    if ((comps != ePixelComponentRGB) && (comps != ePixelComponentXY)) {
-        comps = ePixelComponentRGBA;
-    }
-    if (getContext() == eContextGeneral) {
-        clipPreferences.setClipComponents(*_srcClip, comps);
-        clipPreferences.setClipComponents(*_dstClip, comps);
-    }
-    // the Source's premultiplication: an output without alpha is opaque
-    clipPreferences.setOutputPremultiplication((comps == ePixelComponentRGBA) ? _srcClip->getPreMultiplication() : eImageOpaque);
-    const bool masked = _maskClip && _maskClip->isConnected();
-    if (host.supportsMultipleClipDepths) {
-        const BitDepthEnum depth = segrainReadDepth(*_srcClip);
-        clipPreferences.setClipBitDepth(*_srcClip, depth);
-        clipPreferences.setClipBitDepth(*_dstClip, depth);
-        if (masked) {
-            clipPreferences.setClipBitDepth(*_maskClip, depth);
-        }
-    }
-    if (host.supportsMultipleClipPARs) {
-        const double par = _srcClip->getPixelAspectRatio();
-        clipPreferences.setPixelAspectRatio(*_dstClip, par);
-        if (masked) {
-            clipPreferences.setPixelAspectRatio(*_maskClip, par);
-        }
-    }
+    // the Source takes RGB, RGBA and XY (the host maps the others to RGBA); the Mask is read with the Output's pixel
+    // type
+    ofxsClipsKeepOwnDepth(*this, clipPreferences, { _sampleClip, _sampleCleanClip });
+    ofxsOutputFollowsClip(*this, clipPreferences, *_srcClip, *_dstClip, { ePixelComponentRGB, ePixelComponentXY }, { _maskClip });
 }
 
 void

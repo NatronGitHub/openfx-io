@@ -737,16 +737,15 @@ WriteOIIOPlugin::WriteOIIOPlugin(OfxImageEffectHandle handle,
         _outputLayers = fetchChoiceParam(kParamOutputChannels);
 
         {
-            FetchChoiceParamOptions args = FetchChoiceParamOptions::createFetchChoiceParamOptionsForOutputPlane();
+            FetchChoiceParamOptions args = FetchChoiceParamOptions::createFetchChoiceParamOptionsForOutputPlane(/*keepMissingOption=*/true);
             args.dependsClips.push_back(_inputClip);
             // When the input loses the selected layer, the menu keeps it (it would otherwise move to another layer,
             // which the render would write instead), and the render fails (checkOutputLayer()). So does a project or a
             // preset loaded while its input already lacks the layer, on a host that gives the saved option to a menu
-            // described with Factory::setChoiceKeepsMissingOption() (Natron's
-            // kNatronOfxParamPropChoiceKeepsMissingOption); other hosts have replaced it before the menu is built.
-            // The kept layer stays selected only if the host selects the same option name again after the options
-            // change, as Natron 2.5.0 and 2.6 do (see FetchChoiceParamOptions::keepMissingOption).
-            args.keepMissingOption = true;
+            // described with keepsMissingOption (Natron's kNatronOfxParamPropChoiceKeepsMissingOption,
+            // describeInContext()); other hosts have replaced it before the menu is built. The kept layer stays
+            // selected only if the host selects the same option name again after the options change, as Natron 2.5.0
+            // and 2.6 do (see FetchChoiceParamOptions::keepMissingOption).
             fetchDynamicMultiplaneChoiceParameter(kParamOutputChannels, args);
         }
         onAllParametersFetched();
@@ -990,8 +989,10 @@ WriteOIIOPlugin::getClipComponents(const ClipComponentsArguments& args,
     int channelIndex = -1;
     MultiPlane::MultiPlaneEffect::GetPlaneNeededRetCodeEnum stat = getPlaneNeeded(args.time, _outputLayers->getName(), &clip, &dstPlane, &channelIndex);
     if (stat == MultiPlane::MultiPlaneEffect::eGetPlaneNeededRetCodeFailed) {
-        // only OK or ReplyDefault: no host handles a failure of this action (#494); the render fails for a selected
-        // layer that the input lacks (checkOutputLayer()), and doesn't write the default plane in its place
+        // the default, not a failure (#494): the render fails instead, with a message that names the layer
+        // (checkOutputLayer()), and doesn't write the default plane in its place. A failure of this action reaches the
+        // host (the Support library passes it on), but gains nothing: Natron 2.6 then takes the default planes too
+        // (uncached), and Natron 2.5.0 leaves the planes and the pass-through time unset and caches that
         return kOfxStatReplyDefault;
     }
 
@@ -1044,11 +1045,11 @@ WriteOIIOPlugin::checkChoiceParams(std::optional<double> time)
 }
 
 // Fails the render if the layer selected in Layer(s) is not in the input: the menu keeps a layer that the input lost
-// (keepMissingOption), and getPlaneNeeded() fails for it. getClipComponents() can't fail, so the host then asks for
-// the colour plane, which would be written in its place. An input that gives no planes at all (a host that doesn't
-// list them, or no input) is not checked: the host gives its colour plane, as before. (The planes listed now are
-// read here, while getPlaneNeeded() reads those of the last getClipPreferences, which rebuilt the menu: the same
-// planes on a host that calls it after each change of its input, as Natron does.)
+// (keepMissingOption), and getPlaneNeeded() fails for it. getClipComponents() then replies the default (see there), so
+// the host asks for the colour plane, which would be written in its place. An input that gives no planes at all (a host
+// that doesn't list them, or no input) is not checked: the host gives its colour plane, as before. (The planes listed
+// now are read here, while getPlaneNeeded() reads those of the last getClipPreferences, which rebuilt the menu: the
+// same planes on a host that calls it after each change of its input, as Natron does.)
 void
 WriteOIIOPlugin::checkOutputLayer(double time)
 {
@@ -3676,11 +3677,9 @@ WriteOIIOPluginFactory::describeInContext(ImageEffectDescriptor& desc,
 
     if (gIsMultiplanarV2) {
 
-        {
-            ChoiceParamDescriptor* param = MultiPlane::Factory::describeInContextAddPlaneChoice(desc, page, kParamOutputChannels, kParamOutputChannelsLabel, kParamOutputChannelsHint);
-            // the instance fetches it with keepMissingOption: a loaded layer that the input lacks is kept too
-            MultiPlane::Factory::setChoiceKeepsMissingOption(param);
-        }
+        // the instance fetches it with keepMissingOption: a loaded layer that the input lacks is kept too
+        MultiPlane::Factory::describeInContextAddPlaneChoice(desc, page, kParamOutputChannels, kParamOutputChannelsLabel, kParamOutputChannelsHint,
+                                                             /*keepsMissingOption=*/true);
         MultiPlane::Factory::describeInContextAddAllPlanesOutputCheckbox(desc, page);
         {
             ChoiceParamDescriptor* param = desc.defineChoiceParam(kParamPartsSplitting);
