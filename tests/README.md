@@ -1797,6 +1797,8 @@ test depend on the network.
   such an edit, the first connection still sets the Size to the source's.
 * **OIIOResize, the source's format on the first connection**: an HD Source sets Type Format and HD, and a
   2048x2048 Source Type Format and square_2K (the search stopped before the last format, so it set Type Size).
+  A 914x778 Source with a PAR of 2 sets 1K_Cinemascope (its canonical size, 1828x778, was compared with the format's, so
+  it set Type Size); in a host without multiple clip PARs, the size in pixels alone selects the format.
 * **OIIOResize, a Format whose pixel aspect ratio is not the host's**, in a host with and without multiple clip PARs:
   the Output's PAR is the format's, or stays the host's, and the image has the size of the format in pixels in both.
   Without multiple clip PARs, 1K_Cinemascope (914x778, PAR 2) gave 1828x778 pixels in a host of PAR 1, and HD 1800x1080

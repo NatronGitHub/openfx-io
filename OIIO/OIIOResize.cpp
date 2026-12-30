@@ -709,12 +709,21 @@ OIIOResizePlugin::changedClip(const InstanceChangedArgs& args,
 
         /// Try to find a format matching the source format (every format, the first match), in which case we switch to
         /// format mode, otherwise switch to size mode and set the size accordingly
+        /// (a format is in pixels, the RoD in canonical units; in a host without multiple clip PARs, the output has the
+        /// source's PAR, whatever the format's)
+        OfxPointD rsOne;
+        rsOne.x = rsOne.y = 1.;
+        OfxRectI srcRodPixel;
+        Coords::toPixelNearest(srcRod, rsOne, Coords::parOrOne(srcpar), &srcRodPixel);
+        const double srcWidth = (double)srcRodPixel.x2 - srcRodPixel.x1; // (double: the RoD may be infinite)
+        const double srcHeight = (double)srcRodPixel.y2 - srcRodPixel.y1;
+        const bool anyPar = !getImageEffectHostDescription()->supportsMultipleClipPARs;
         bool foundFormat = false;
         for (int i = (int)eParamFormatPCVideo; i < (int)eParamFormatCount; ++i) {
             int w, h;
             double par;
             getFormatResolution((EParamFormat)i, &w, &h, &par);
-            if ((w == (srcRod.x2 - srcRod.x1)) && (h == (srcRod.y2 - srcRod.y1)) && (par == srcpar)) {
+            if ((w == srcWidth) && (h == srcHeight) && (anyPar || (par == srcpar))) {
                 _format->setValue((EParamFormat)i);
                 _type->setValue((int)eResizeTypeFormat);
                 foundFormat = true;

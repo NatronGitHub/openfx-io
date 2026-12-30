@@ -19,8 +19,8 @@
  *    text (#295).
  *  - OIIOResize: the user sets the output Type, Size or Format before the Source is first connected; connecting it then
  *    keeps them (it replaced them with the source's, #523), and sets the Size from the Source without such an edit.
- *  - OIIOResize: the first connection of a Source of a format's size selects that format, square_2K (the last one)
- *    included (it gave Type Size).
+ *  - OIIOResize: the first connection of a Source of a format's size in pixels and PAR selects that format, square_2K (the
+ *    last one) and the formats whose PAR is not 1 included (they gave Type Size).
  *  - OIIOResize, a Format whose pixel aspect ratio is not the host's, in a host with and without multiple clip PARs: the
  *    output's PAR is the format's, or stays the host's, and the image has the size of the format in pixels in both.
  *  - OIIOResize and OIIOText with images they can't render (depths that differ or are not supported, a render window
@@ -412,39 +412,6 @@ testUserSizeBeforeConnection(OfxPlugin* p)
     }
 }
 
-// The first connection of a Source whose size and PAR are those of a format selects that format (Type Format), the
-// last one (square_2K) included: the search stopped before it, so a 2048x2048 Source gave Type Size.
-void
-testSourceFormatOnConnection(OfxPlugin* p)
-{
-    std::printf("==== the first connection of a Source of a format's size selects that format ====\n");
-    const struct {
-        int w, h;
-        int format; // the expected Format option
-    } cases[] = {
-        { 1920, 1080, 6 }, // HD
-        { 2048, 2048, 19 }, // square_2K, the last format
-    };
-    for (const auto& c : cases) {
-        Resize r(p);
-        if (!r.created) {
-            check(false, "CreateInstance");
-
-            return;
-        }
-        r.src()->connected = true;
-        setupClipImage(r.src(), 8, 8, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
-        r.setSrcRoD(0., 0., c.w, c.h);
-        const OfxStatus st = instanceChanged(p, r.inst, kOfxImageEffectSimpleSourceClipName, kOfxChangeUserEdited, kOfxTypeClip);
-        const ParamRec& type = r.ctx.params["type"];
-        const ParamRec& format = r.ctx.params["format"];
-        const int t = type.ov.i.empty() ? -1 : type.ov.i[0];
-        const int f = format.ov.i.empty() ? -1 : format.ov.i[0];
-        check(ok(st) && (t == 0) && (f == c.format), "a %d x %d Source: type %d, format %d (expected type 0, format %d)",
-              c.w, c.h, t, f, c.format);
-    }
-}
-
 // Loads and describes OIIOResize in a host with or without multiple clip PARs (the Support library reads the host's
 // properties at load); null, and a failure, if it can't. what: the case, for the message.
 OfxPlugin*
@@ -466,6 +433,61 @@ loadResize(bool hostPARs, const char* what)
     }
 
     return p;
+}
+
+// The first connection of a Source whose size in pixels and PAR are those of a format selects that format (Type Format),
+// the last one (square_2K) included: the search stopped before it, so a 2048x2048 Source gave Type Size. The size was
+// compared with the Source's RoD, which is canonical, so a Source with a PAR other than 1 never selected its format. In a
+// host without multiple clip PARs, the Output has the Source's PAR, and the size alone selects the format.
+void
+testSourceFormatOnConnection()
+{
+    std::printf("==== the first connection of a Source of a format's size selects that format ====\n");
+    const struct {
+        bool hostPARs; // the host has multiple clip PARs
+        int w, h; // in pixels
+        double par;
+        int format; // the expected Format option, or -1 for Type Size
+    } cases[] = {
+        { true, 1920, 1080, 1., 6 }, // HD
+        { true, 2048, 2048, 1., 19 }, // square_2K, the last format
+        { true, 914, 778, 2., 9 }, // 1K_Cinemascope
+        { true, 720, 576, 1.09, 2 }, // PAL
+        { true, 1828, 778, 1., -1 }, // (the canonical size of 1K_Cinemascope)
+        { true, 914, 778, 1., -1 }, // (not its PAR)
+        { false, 914, 778, 1., 9 },
+        { false, 1920, 1080, 768. / 720., 6 },
+    };
+    int savedPARs = 0;
+    pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, &savedPARs);
+    for (const auto& c : cases) {
+        char what[100];
+        std::snprintf(what, sizeof(what), "a %d x %d Source of PAR %g, %s multiple clip PARs", c.w, c.h, c.par, c.hostPARs ? "with" : "without");
+        OfxPlugin* const p = loadResize(c.hostPARs, what);
+        if (!p) {
+            continue;
+        }
+        {
+            Resize r(p);
+            check(r.created, "%s: CreateInstance", what);
+            if (r.created) {
+                r.src()->connected = true;
+                setupClipImage(r.src(), 8, 8, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                r.setSrcRoD(0., 0., c.w * c.par, c.h);
+                pSetDouble(PH(&r.src()->props), kOfxImagePropPixelAspectRatio, 0, c.par);
+                const OfxStatus st = instanceChanged(p, r.inst, kOfxImageEffectSimpleSourceClipName, kOfxChangeUserEdited, kOfxTypeClip);
+                const ParamRec& type = r.ctx.params["type"];
+                const ParamRec& format = r.ctx.params["format"];
+                const int t = type.ov.i.empty() ? -1 : type.ov.i[0];
+                const int f = format.ov.i.empty() ? -1 : format.ov.i[0];
+                const int tExpected = (c.format < 0) ? 1 : 0; // Size or Format
+                check(ok(st) && (t == tExpected) && (f == c.format), "%s: type %d, format %d (expected type %d, format %d)", what, t, f,
+                      tExpected, c.format);
+            }
+        }
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    }
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, savedPARs);
 }
 
 // Type Format, with a Source of the size of the format in pixels and the host's PAR. A host with multiple clip PARs gives
@@ -691,8 +713,8 @@ main()
     testChangedClipInfiniteRoD(p);
     testResizeBadImages(p);
     testUserSizeBeforeConnection(p);
-    testSourceFormatOnConnection(p);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    testSourceFormatOnConnection();
     testFormatPar();
     testText();
 
