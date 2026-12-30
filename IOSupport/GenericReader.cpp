@@ -4149,15 +4149,20 @@ remapToKnownChannelName(const string& channel)
     return channel;
 }
 
-/// Returns true if one is found
+/// Returns true if the layer exists and can't get the channel of this part: it has a channel of that name, or it is in
+/// another part (the channels of a layer are read from one part, LayerChannelIndexes::subImageIdx)
 static bool
 hasDuplicate(const LayersMap& layers,
              const string& layer,
-             const string& channel)
+             const string& channel,
+             std::size_t part)
 {
     // Try to find an existing layer, or a duplicate
     for (std::size_t c = 0; c < layers.size(); ++c) {
         if (layers[c].first == layer) {
+            if (layers[c].second.subImageIdx != (int)part) {
+                return true;
+            }
             for (std::size_t i = 0; i < layers[c].second.channelNames.size(); ++i) {
                 if (layers[c].second.channelNames[i] == channel) {
                     return true;
@@ -4446,10 +4451,11 @@ getImageLayers(const vector<ImagePartChannels>& parts,
             }
 
             // There may be duplicates, e.g: 2 parts of a EXR file with same RGBA layer, we have no choice but to prepend the part index
+            // (also for other channels of a layer that is in another part)
             {
                 int attempts = 1;
                 string baseLayerName = layer;
-                while (hasDuplicate(foundView->second, layer, channel)) {
+                while (hasDuplicate(foundView->second, layer, channel, i)) {
                     stringstream ss;
 
                     ss << "Part" << attempts;

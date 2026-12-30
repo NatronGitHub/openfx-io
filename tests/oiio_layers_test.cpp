@@ -358,6 +358,11 @@ main()
     checkParts("unnamed composite, then named layers (PSD)",
                { { "", "", { "R", "G", "B", "A" } }, { "bg", "", { "R", "G", "B", "A" } }, { "fg", "", { "R", "G", "B", "A" } } },
                "Main/Color:0.0,1,2,3 Main/bg:1.0,1,2,3 Main/fg:2.0,1,2,3 | Color bg fg");
+    // a layer whose channels are in two parts: a layer per part (they were one layer, whose channels were all read from
+    // the last part)
+    checkParts("multi-part, a layer in two parts",
+               { { "a", "", { "R", "G", "B", "diffuse.R", "diffuse.G" } }, { "b", "", { "other.U", "diffuse.B" } } },
+               "Main/Color:0.0,1,2 Main/diffuse:0.3,4 Main/other:1.0 Main/Part1.diffuse:1.1 | Color diffuse other Part1.diffuse");
     // a part per view (OpenEXR MultiViewOpenEXR.rst's "Simple stereo EXR"), the colour after another layer
     checkParts("multi-part, two views",
                { { "depthleft", "left", { "depth.Z" } }, { "rgbleft", "left", { "R", "G", "B" } }, { "rgbright", "right", { "R", "G", "B" } },
