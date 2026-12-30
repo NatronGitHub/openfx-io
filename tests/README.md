@@ -196,7 +196,7 @@ test-oiio-threads-tsan # the same with ThreadSanitizer (instances counted from s
 test-exit-without-unload # a host renders ReadOIIO, destroys the instance and exits without kOfxActionUnload (10 times)
 test-raw-unload # a host renders a DNG file with ReadOIIO (LibRaw, OpenMP), unloads IO.ofx, keeps running, exits (5 times)
 test-sequence-parsing # SequenceParsing: its own test (patterns, views, UTF-8, negative frames, %d, padding, int limits) and UTF-8 cases (UBSan)
-test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images and render windows they can't render fail with kOfxStatFailed and a message (#494, #545); OIIOResize keeps a Type, Size or Format set before the Source is connected (#523), and selects the source's format on the first connection (square_2K included)
+test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images and render windows they can't render fail with kOfxStatFailed and a message (#494, #545); OIIOResize keeps a Type, Size or Format set before the Source is connected (#523), and selects the source's format on the first connection (square_2K included), and its Format gives the size of the format in pixels with and without multiple clip PARs
 test-exr      # ReadEXR: pixels, data/display windows, UINT, luminance/chroma and luminance files (#641), truncated file, concurrent renders, layers, views; ReadOIIO: deep files read flattened (#641)
 test-exr-tsan # test-exr, built with ThreadSanitizer
 test-exr-ubsan # test-exr, built with UndefinedBehaviorSanitizer
@@ -1797,6 +1797,10 @@ test depend on the network.
   such an edit, the first connection still sets the Size to the source's.
 * **OIIOResize, the source's format on the first connection**: an HD Source sets Type Format and HD, and a
   2048x2048 Source Type Format and square_2K (the search stopped before the last format, so it set Type Size).
+* **OIIOResize, a Format whose pixel aspect ratio is not the host's**, in a host with and without multiple clip PARs:
+  the Output's PAR is the format's, or stays the host's, and the image has the size of the format in pixels in both.
+  Without multiple clip PARs, 1K_Cinemascope (914x778, PAR 2) gave 1828x778 pixels in a host of PAR 1, and HD 1800x1080
+  in one of PAR 768/720. A Source of the format's size is passed through only if it has the Output's PAR.
 
 OIIOText needs one of OpenImageIO's default fonts (DroidSans, cour, Courier New or FreeMono; on Ubuntu:
 `fonts-freefont-ttf`), or a directory with one of them in `OPENIMAGEIO_FONTS` (OpenImageIO only searches the system

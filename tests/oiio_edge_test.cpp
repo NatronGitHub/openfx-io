@@ -21,6 +21,8 @@
  *    keeps them (it replaced them with the source's, #523), and sets the Size from the Source without such an edit.
  *  - OIIOResize: the first connection of a Source of a format's size selects that format, square_2K (the last one)
  *    included (it gave Type Size).
+ *  - OIIOResize, a Format whose pixel aspect ratio is not the host's, in a host with and without multiple clip PARs: the
+ *    output's PAR is the format's, or stays the host's, and the image has the size of the format in pixels in both.
  *  - OIIOResize and OIIOText with images they can't render (depths that differ or are not supported, a render window
  *    out of the output image): the render fails with kOfxStatFailed, the only failure code the OFX spec lists for it,
  *    and an error message (#494: kOfxStatErrImageFormat, ErrUnsupported, ErrFormat or ErrValue, and no message).
@@ -443,6 +445,108 @@ testSourceFormatOnConnection(OfxPlugin* p)
     }
 }
 
+// Loads and describes OIIOResize in a host with or without multiple clip PARs (the Support library reads the host's
+// properties at load); null, and a failure, if it can't. what: the case, for the message.
+OfxPlugin*
+loadResize(bool hostPARs, const char* what)
+{
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, hostPARs ? 1 : 0);
+    OfxPlugin* p = findPlugin("fr.inria.openfx.OIIOResize"); // (a new one after each unload)
+    if (!p) {
+        check(false, "%s: OIIOResize not found", what);
+
+        return nullptr;
+    }
+    Effect describeEffect;
+    p->setHost(&gOfxHost);
+    if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(describeEffect), nullptr, nullptr))) {
+        check(false, "%s: load/describe", what);
+
+        return nullptr;
+    }
+
+    return p;
+}
+
+// Type Format, with a Source of the size of the format in pixels and the host's PAR. A host with multiple clip PARs gives
+// the Output the format's PAR, which getClipPreferences() sets. In a host without them, all the clips have the host's PAR,
+// and getClipPreferences() sets none. In both, the output image has the size of the format in pixels (without multiple
+// clip PARs, it was larger or smaller if the PARs of the format and of the host differ: 1828x778 for 1K_Cinemascope and
+// a host PAR of 1), and the Source is passed through only if it has the PAR of the Output.
+void
+testFormatPar()
+{
+    std::printf("==== Type Format, in a host with and without multiple clip PARs ====\n");
+    const struct {
+        bool hostPARs; // the host has multiple clip PARs
+        double hostPar; // the PAR of the Source, and of the Output before getClipPreferences()
+        int format, w, h;
+        double par; // the expected PAR of the Output
+        bool identity; // the Source is passed through
+    } cases[] = {
+        { true, 1., 9, 914, 778, 2., false }, // 1K_Cinemascope, PAR 2
+        { true, 2., 9, 914, 778, 2., true },
+        { false, 1., 9, 914, 778, 1., true },
+        { false, 2., 9, 914, 778, 2., true },
+        { false, 1.5, 9, 914, 778, 1.5, true },
+        { false, 768. / 720., 6, 1920, 1080, 768. / 720., true }, // HD, PAR 1
+    };
+    int savedPARs = 0;
+    pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, &savedPARs);
+    for (const auto& c : cases) {
+        char what[100];
+        std::snprintf(what, sizeof(what), "%s multiple clip PARs, PAR %g, format %d", c.hostPARs ? "with" : "without", c.hostPar, c.format);
+        OfxPlugin* const p = loadResize(c.hostPARs, what);
+        if (!p) {
+            continue;
+        }
+        {
+            Resize r(p);
+            check(r.created, "%s: CreateInstance", what);
+            if (r.created) {
+                r.src()->connected = true;
+                setupClipImage(r.src(), c.w, c.h, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                r.setSrcRoD(0., 0., c.w * c.hostPar, c.h);
+                pSetDouble(PH(&r.src()->props), kOfxImagePropPixelAspectRatio, 0, c.hostPar);
+                setOverrideInt(&r.ctx, "type", 0); // Format
+                setOverrideInt(&r.ctx, "format", c.format);
+
+                // as a host does: outArgs holds the PAR of the Output, which is then given to the clip
+                const char* const parProp = "OfxImageClipPropPAR_" kOfxImageEffectOutputClipName;
+                PropSet prefs;
+                pSetDouble(PH(&prefs), parProp, 0, c.hostPar);
+                OfxStatus st = p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(r.inst), nullptr, PH(&prefs));
+                double par = 0.;
+                pGetDouble(PH(&prefs), parProp, 0, &par);
+                check(ok(st) && (par == c.par), "%s: getClipPreferences = %d, the PAR of the Output is %g (expected %g)", what, st, par, c.par);
+                pSetDouble(PH(&r.dst()->props), kOfxImagePropPixelAspectRatio, 0, par);
+
+                PropSet a;
+                pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
+                double rs[2] = { 1., 1. };
+                pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
+                PropSet o;
+                st = p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(r.inst), PH(&a), PH(&o));
+                double rod[4] = { -1., -1., -1., -1. };
+                pGetDoubleN(PH(&o), kOfxImageEffectPropRegionOfDefinition, 4, rod);
+                const double width = rod[2] / par; // in pixels (w * par / par may differ from w in the last bits)
+                check((st == kOfxStatOK) && (rod[0] == 0.) && (rod[1] == 0.) && (std::fabs(width - c.w) < 1e-6) && (rod[3] == c.h),
+                      "%s: getRegionOfDefinition = %d, %g,%g,%g,%g: %g x %g pixels (expected %d x %d)", what, st, rod[0], rod[1], rod[2], rod[3],
+                      width, rod[3], c.w, c.h);
+
+                PropSet ia = makeRenderInArgs(1., c.w, c.h);
+                PropSet io;
+                st = p->mainEntry(kOfxImageEffectActionIsIdentity, EH(r.inst), PH(&ia), PH(&io));
+                const OfxStatus stExpected = c.identity ? kOfxStatOK : kOfxStatReplyDefault;
+                check(st == stExpected, "%s: isIdentity = %d (expected %d: the PARs of the Source and the Output are %g and %g)", what, st,
+                      stExpected, c.hostPar, par);
+            }
+        }
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    }
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, savedPARs);
+}
+
 struct TextRender {
     OfxStatus st;
     int notSource; // the number of output values that are not the source (-1: not rendered)
@@ -589,6 +693,7 @@ main()
     testUserSizeBeforeConnection(p);
     testSourceFormatOnConnection(p);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    testFormatPar();
     testText();
 
     std::printf("Result: failures=%d\n", gFailures);

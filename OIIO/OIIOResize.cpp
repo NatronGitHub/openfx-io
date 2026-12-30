@@ -602,7 +602,9 @@ OIIOResizePlugin::isIdentity(const IsIdentityArguments& args,
         double par = 1.;
         int w = 0, h = 0;
         getFormatResolution(formatOption(), &w, &h, &par);
-        if (srcPAR != par) {
+        // the source passes through only if it has the output's PAR: the format's, or the host's in a host without
+        // multiple clip PARs
+        if ( srcPAR != _dstClip->getPixelAspectRatio() ) {
             return false;
         }
         OfxPointD rsOne;
@@ -735,17 +737,12 @@ OIIOResizePlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
 {
     switch ( typeOption() ) {
     case eResizeTypeFormat: {
-        // specific output format
+        // specific output format, with the output's PAR, so that the image has the size of the format: it is the format's
+        // PAR, or the host's in a host without multiple clip PARs, where getClipPreferences() can't set it
         double par = 1.;
         int w = 0, h = 0;
         getFormatResolution(formatOption(), &w, &h, &par);
-        OfxRectI rodPixel;
-        rodPixel.x1 = rodPixel.y1 = 0;
-        rodPixel.x2 = w;
-        rodPixel.y2 = h;
-        OfxPointD rsOne;
-        rsOne.x = rsOne.y = 1.;
-        Coords::toCanonical(rodPixel, rsOne, par, &rod);
+        rod = Coords::formatToCanonical( OfxRectI{0, 0, w, h}, _dstClip->getPixelAspectRatio() );
         break;
     }
 
