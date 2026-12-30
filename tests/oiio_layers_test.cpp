@@ -12,7 +12,8 @@
  *
  * And the layers of a multi-part file: the colour channels without a layer name are the Color layer, whatever the name
  * of their part (OpenImageIO names the parts of a multi-part EXR that WriteOIIO writes subimage00, subimage01...), and
- * Color comes first in the Output Layer menu.
+ * Color comes first in the Output Layer menu. The view that a part declares is not part of the name of its layer: the
+ * parts depth.left and depth.right are the layer depth in both views. A layer is in one part of a view.
  *
  * And which subimages of a file ReadOIIO reads (getSpecsFromImageInput(), #563), from an ImageInput whose subimages have
  * given names and views: the first, and a later one only if it has an oiio:subimagename or a view (a repeated name too),
@@ -358,11 +359,65 @@ main()
     checkParts("unnamed composite, then named layers (PSD)",
                { { "", "", { "R", "G", "B", "A" } }, { "bg", "", { "R", "G", "B", "A" } }, { "fg", "", { "R", "G", "B", "A" } } },
                "Main/Color:0.0,1,2,3 Main/bg:1.0,1,2,3 Main/fg:2.0,1,2,3 | Color bg fg");
+    // a layer whose channels are in two parts: a layer per part (they were one layer, whose channels were all read from
+    // the last part)
+    checkParts("multi-part, a layer in two parts",
+               { { "a", "", { "R", "G", "B", "diffuse.R", "diffuse.G" } }, { "b", "", { "other.U", "diffuse.B" } } },
+               "Main/Color:0.0,1,2 Main/diffuse:0.3,4 Main/other:1.0 Main/Part1.diffuse:1.1 | Color diffuse other Part1.diffuse");
     // a part per view (OpenEXR MultiViewOpenEXR.rst's "Simple stereo EXR"), the colour after another layer
     checkParts("multi-part, two views",
                { { "depthleft", "left", { "depth.Z" } }, { "rgbleft", "left", { "R", "G", "B" } }, { "rgbright", "right", { "R", "G", "B" } },
                  { "depthright", "right", { "depth.Z" } } },
                "left/depth:0.0 left/Color:1.0,1,2 right/Color:2.0,1,2 right/depth:3.0 | Color depth");
+    // OpenEXR's sample Stereo/composited.exr: the view of a part is not in the name of its layer, which is one layer in
+    // both views (they were depth.left in the view left and depth.right in the view right)
+    checkParts("multi-part, two views, parts named layer.view",
+               { { "rgba.left", "left", { "R", "G", "B", "A" } }, { "depth.left", "left", { "Z" } }, { "rgba.right", "right", { "R", "G", "B", "A" } },
+                 { "depth.right", "right", { "Z" } } },
+               "left/Color:0.0,1,2,3 left/depth:1.0 right/Color:2.0,1,2,3 right/depth:3.0 | Color depth");
+    // the view first, other separators and another case; the colour channels of a second part of each view
+    checkParts("multi-part, two views, parts named view_layer and layer-view",
+               { { "left_rgba", "left", { "R", "G", "B" } }, { "left_diffuse", "left", { "R", "G", "B" } }, { "right_rgba", "right", { "R", "G", "B" } },
+                 { "diffuse-Right", "right", { "R", "G", "B" } } },
+               "left/Color:0.0,1,2 left/diffuse:1.0,1,2 right/Color:2.0,1,2 right/diffuse:3.0,1,2 | Color diffuse");
+    // names that are kept: no separator, and a view that is not the part's
+    checkParts("multi-part, two views, part names that keep the view",
+               { { "bright", "right", { "Z" } }, { "depth.right", "left", { "Z" } } },
+               "right/bright:0.0 left/depth.right:1.0 | bright depth.right");
+    // one part per view, named after it: the channels have the layers that they have in a part without a name
+    checkParts("multi-part, two views, parts named left and right",
+               { { "left", "left", { "R", "G", "B", "A", "Z", "U" } }, { "right", "Right", { "R", "G", "B", "A", "Z", "U" } } },
+               "left/Color:0.0,1,2,3 left/depth:0.4 left/U:0.5 Right/Color:1.0,1,2,3 Right/depth:1.4 Right/U:1.5 | Color depth U");
+    // Color is the name of the colour layer: a Z in a part of that name is not its fourth channel, the alpha
+    checkParts("multi-part, two views, parts named Color.left and Color.right",
+               { { "Color.left", "left", { "R", "G", "B", "Z" } }, { "Color.right", "right", { "R", "G", "B", "Z" } } },
+               "left/Color:0.0,1,2 left/depth:0.3 right/Color:1.0,1,2 right/depth:1.3 | Color depth");
+    checkParts("a part named Color", { { "Color", "", { "R", "G", "B", "Z" } } }, "Main/Color:0.0,1,2 Main/depth:0.3 | Color depth");
+    // without a view attribute, the view is not known
+    checkParts("multi-part, no view attribute, parts named layer.view",
+               { { "depth.left", "", { "Z" } }, { "depth.right", "", { "Z" } } },
+               "Main/depth.left:0.0 Main/depth.right:1.0 | depth.left depth.right");
+    // the name without the view is another part of the view: that part keeps its layer, as in Natron 2.5.0
+    checkParts("multi-part, two views, parts depth.left and depth of the same view",
+               { { "depth.left", "left", { "Z" } }, { "depth", "left", { "Z" } }, { "depth.right", "right", { "Z" } } },
+               "left/depth.left:0.0 left/depth:1.0 right/depth:2.0 | depth.left depth");
+    checkParts("multi-part, two views, parts left and depth of the same view",
+               { { "left", "left", { "R", "G", "B", "A", "Z" } }, { "depth", "left", { "Z" } }, { "right", "right", { "R", "G", "B", "A", "Z" } } },
+               "left/Color:0.0,1,2,3 left/left.depth:0.4 left/depth:1.0 right/Color:2.0,1,2,3 right/depth:2.4 | Color left.depth depth");
+    checkParts("multi-part, parts left and mask of the same view",
+               { { "left", "left", { "R", "G", "B", "A", "mask" } }, { "mask", "left", { "mask" } } },
+               "left/Color:0.0,1,2,3 left/left.mask:0.4 left/mask:1.0 | Color left.mask mask");
+    checkParts("multi-part, parts Color and depth", { { "Color", "", { "R", "G", "B", "Z" } }, { "depth", "", { "Z" } } },
+               "Main/Color:0.0,1,2 Main/Color.depth:0.3 Main/depth:1.0 | Color Color.depth depth");
+    // (the layers of a PSD file may have the same name)
+    checkParts("an unnamed part, then two parts named Color",
+               { { "", "", { "R", "G", "B", "A" } }, { "Color", "", { "R", "G", "B", "A" } }, { "Color", "", { "R", "G", "B", "A" } } },
+               "Main/Color:0.0,1,2,3 Main/Part1.Color:1.0,1,2,3 Main/Part2.Color:2.0,1,2,3 | Color Part1.Color Part2.Color");
+    // the view in the channel names too
+    checkParts("multi-part, two views, channels left.Z and right.Z",
+               { { "a", "left", { "left.R", "left.G", "left.B" } }, { "z.left", "left", { "left.Z" } }, { "b", "right", { "right.R", "right.G", "right.B" } },
+                 { "z.right", "right", { "right.Z" } } },
+               "left/Color:0.0,1,2 left/z:1.0 right/Color:2.0,1,2 right/z:3.0 | Color z");
     checkLayerSubimages("pages without names (a pyramid or multi-page TIFF, an ICO file)", { { "", "" }, { "", "" }, { "", "" } }, { 0 });
     checkLayerSubimages("named parts (OpenEXR)", { { "rgba", "" }, { "aov", "" }, { "depth", "" } }, { 0, 1, 2 });
     checkLayerSubimages("an unnamed first subimage, then named layers (PSD)", { { "", "" }, { "bg", "" }, { "fg", "" } }, { 0, 1, 2 });

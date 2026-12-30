@@ -881,6 +881,37 @@ ReadOIIOPlugin::getLayers(const vector<ImageSpec>& subimages,
     }
 }
 
+/// The layer that a project of Natron 2.5.0 saved as `option`, if it is named otherwise now, else an empty string.
+/// ReadOIIO 2.0 named a layer after its part, view included ("depth.left.Z"), and rendered it in that view only: it is
+/// now the layer without the view, in all the views that have it (LayerChannelIndexes::oldName). (Not found if other
+/// channels of the part have the layer in their own names, e.g. depth.Zback in the part depth.left.)
+static string
+layerOfOldOption(const ViewsLayersMap& layersMap,
+                 const string& option)
+{
+    for (const auto& view : layersMap) {
+        const LayersMap& layers = view.second;
+        for (std::size_t l = 0; l < layers.size(); ++l) {
+            const string& oldName = layers[l].second.oldName;
+            if (oldName.empty()) {
+                continue;
+            }
+            // (all the channels of the part, which may be in several layers, e.g. of 4 channels)
+            string oldOption = oldName + '.';
+            for (std::size_t k = l; (k < layers.size()) && (layers[k].second.oldName == oldName); ++k) {
+                for (const string& channel : layers[k].second.channelNames) {
+                    oldOption += channel;
+                }
+            }
+            if (oldOption == option) {
+                return layers[l].first;
+            }
+        }
+    }
+
+    return string();
+}
+
 bool
 ReadOIIOPlugin::buildOutputLayerMenu(const vector<ImageSpec>& subimages)
 {
@@ -1000,6 +1031,16 @@ ReadOIIOPlugin::buildOutputLayerMenu(const vector<ImageSpec>& subimages)
             if ((parts > 1) && (oldChoice == valueStr)) {
                 foundOption = i;
                 _outputLayerString->setValue(options[i]);
+            }
+        }
+        if (foundOption == -1) {
+            const string layerName = layerOfOldOption(layersMap, valueStr);
+            for (int i = 0; !layerName.empty() && (i < (int)options.size()); ++i) {
+                if (_outputLayerMenu[i].first == layerName) {
+                    foundOption = i;
+                    _outputLayerString->setValue(options[i]);
+                    break;
+                }
             }
         }
         if (foundOption != -1) {

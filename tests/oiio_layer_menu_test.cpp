@@ -36,6 +36,9 @@
  * with named parts has both, and its R, G, B without a layer name are the first option, Color.RGB, whatever the name of
  * their part and wherever it is in the file (they were rgba.RGB, or subimage01.RGB after the other layer).
  *
+ * And a multi-part stereo file with a part per layer and view (depth.left, depth.right): one layer, depth, for both
+ * views, which is selected in a project where Natron 2.5.0 saved depth.left.Z or depth.right.Z.
+ *
  * Usage: oiio_layer_menu_test <scratch dir>   (needs $OCIO, see tests/CMakeLists.txt)
  * Exit status: 0 = all checks passed.
  */
@@ -124,6 +127,40 @@ layerOption(Effect& ctx, int i)
     }
 
     return v;
+}
+
+// a multi-part EXR file of two views; false if it can't be written
+bool
+writeStereo(const std::string& path)
+{
+    // the parts of OpenEXR's sample Stereo/composited.exr, and a part of 5 channels in the view right
+    const struct {
+        const char* name;
+        const char* view;
+        std::vector<std::string> channels;
+    } parts[] = {
+        { "rgba.left", "left", { "R", "G", "B", "A" } },
+        { "depth.left", "left", { "Z" } },
+        { "rgba.right", "right", { "R", "G", "B", "A" } },
+        { "depth.right", "right", { "Z" } },
+        { "deep.right", "right", { "R", "G", "B", "A", "Z" } },
+    };
+    std::vector<OIIO::ImageSpec> specs;
+    for (const auto& part : parts) {
+        OIIO::ImageSpec spec(kW, kH, (int)part.channels.size(), OIIO::TypeDesc::FLOAT);
+        spec.channelnames = part.channels;
+        spec.attribute("oiio:subimagename", part.name);
+        spec.attribute("view", part.view);
+        specs.push_back(spec);
+    }
+    auto out = OIIO::ImageOutput::create(path);
+    bool written = out && out->open(path, (int)specs.size(), specs.data());
+    for (std::size_t i = 0; written && (i < specs.size()); ++i) {
+        const std::vector<float> pix((size_t)kW * kH * specs[i].nchannels, 0.5f);
+        written = ((i == 0) || out->open(path, specs[i], OIIO::ImageOutput::AppendSubimage)) && out->write_image(OIIO::TypeDesc::FLOAT, pix.data());
+    }
+
+    return out && out->close() && written;
 }
 
 // a file of RGB subimages of the given sizes, named by names (if not empty), whose channels are R, G, B in the subimage
@@ -367,6 +404,52 @@ main(int argc,
                 // first option, the default)
                 const std::string first = layerOption(ctx, 0);
                 check(first == "Color.RGB", "%s: the first option is %s (expected Color.RGB)", f.what, first.c_str());
+            }
+
+            std::printf("==== ReadOIIO: a multi-part stereo file, and the layers that Natron 2.5.0 saved ====\n");
+            const std::string stereo = dir + "/stereo.exr";
+            if (writeStereo(stereo)) {
+                // the layer saved in a project, and the option that it selects
+                const struct {
+                    const char* saved;
+                    const char* option;
+                } layers[] = {
+                    { "depth.Z", "depth.Z" },
+                    { "depth.left.Z", "depth.Z" }, // (Natron 2.5.0: the layer of each part, with its view)
+                    { "depth.right.Z", "depth.Z" },
+                    { "deep.right.RGBAZ", "deep.RGBA" }, // (it read the first 4 channels)
+                    { "rgba.right.RGBA", "Color.RGBA" }, // (not found: the first option)
+                    { "depth.left.RGB", "Color.RGBA" }, // (likewise: not the channels of that part)
+                };
+                for (const auto& l : layers) {
+                    setOverrideString(&ctx, "outputLayerChoice", l.saved);
+                    {
+                        HostWrite lock;
+                        fileParam.ov.s = { stereo };
+                    }
+                    const bool changed = ok(instanceChanged(p, inst, kOfxImageEffectFileParamName));
+                    const ParamRec& menu = ctx.params.at("outputLayer");
+                    const std::string option = menu.ov.i.empty() ? std::string() : layerOption(ctx, menu.ov.i[0]);
+                    const ParamRec& name = ctx.params.at("outputLayerChoice");
+                    const std::string saved = name.ov.s.empty() ? std::string() : name.ov.s[0];
+                    check(changed && (nLayerOptions(ctx) == 4) && (option == l.option) && (saved == l.option),
+                          "a project with the layer %s: %d layers in the menu (expected 4), %s selected and %s saved (expected %s)", l.saved,
+                          nLayerOptions(ctx), option.c_str(), saved.c_str(), l.option);
+                }
+                // and in a new instance, as when a project is loaded
+                setOverrideString(&ctx, "outputLayerChoice", "depth.right.Z");
+                Effect loaded;
+                loaded.delegate = &ctx;
+                setInstanceProps(loaded, kW, kH, 1, kOfxImageEffectContextReader);
+                const bool loadedOk = ok(p->mainEntry(kOfxActionCreateInstance, EH(loaded), nullptr, nullptr));
+                const ParamRec& menu = ctx.params.at("outputLayer");
+                const std::string option = menu.ov.i.empty() ? std::string() : layerOption(ctx, menu.ov.i[0]);
+                check(loadedOk && (option == "depth.Z"), "an instance created with the layer depth.right.Z: %s selected (expected depth.Z)", option.c_str());
+                if (loadedOk) {
+                    p->mainEntry(kOfxActionDestroyInstance, EH(loaded), nullptr, nullptr);
+                }
+            } else {
+                check(false, "write %s", stereo.c_str());
             }
         }
         if (created) {

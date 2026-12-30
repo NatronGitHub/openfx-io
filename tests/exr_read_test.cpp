@@ -2141,6 +2141,86 @@ testLumaChromaViews(OfxPlugin* p, const std::string& dir)
     gViewCount = oldCount;
 }
 
+// A multi-part file of two views whose parts are named after their view (as OpenEXR's sample Stereo/composited.exr),
+// each with its own values: ReadOIIO's plane depth is the part depth.left in the view left and depth.right in the view
+// right. Before, it had the planes depth.left and depth.right, and each failed in the other view.
+void
+testPartViews(OfxPlugin* oiio, const std::string& dir)
+{
+    std::printf("==== ReadOIIO: the parts rgba.left, depth.left, rgba.right, depth.right ====\n");
+    if (!oiio) {
+        check(false, "ReadOIIO, loaded");
+
+        return;
+    }
+    const std::string path = dir + "/part-views.exr";
+    // the channels of the file, view.channel, in the order of the parts: the k-th one is channelValue(x, y, k)
+    const std::vector<std::string> channels = { "left.R", "left.G", "left.B", "left.A", "left.Z", "right.R", "right.G", "right.B", "right.A", "right.Z" };
+    try {
+        std::vector<Imf::Header> headers;
+        for (const char* view : { "left", "right" }) {
+            for (const char* layer : { "rgba", "depth" }) {
+                Imf::Header header(kLayersW, kLayersH);
+                header.setName(std::string(layer) + "." + view);
+                header.setView(view);
+                header.setType(Imf::SCANLINEIMAGE);
+                for (const char* c : std::strcmp(layer, "rgba") ? std::vector<const char*> { "Z" } : std::vector<const char*> { "R", "G", "B", "A" }) {
+                    header.channels().insert(c, Imf::Channel(Imf::FLOAT));
+                }
+                headers.push_back(header);
+            }
+        }
+        Imf::MultiPartOutputFile file(path.c_str(), headers.data(), (int)headers.size());
+        for (int part = 0; part < (int)headers.size(); ++part) {
+            const Imf::ChannelList& list = headers[part].channels();
+            std::vector<std::vector<float>> data; // (one per channel)
+            Imf::FrameBuffer fb;
+            for (Imf::ChannelList::ConstIterator it = list.begin(); it != list.end(); ++it) {
+                const int k = channelIndex(channels, headers[part].view() + "." + it.name());
+                data.emplace_back((size_t)kLayersW * kLayersH);
+                for (int y = 0; y < kLayersH; ++y) {
+                    for (int x = 0; x < kLayersW; ++x) {
+                        data.back()[(size_t)y * kLayersW + x] = channelValue(x, y, k);
+                    }
+                }
+                fb.insert(it.name(), Imf::Slice(Imf::FLOAT, (char*)data.back().data(), sizeof(float), sizeof(float) * kLayersW));
+            }
+            Imf::OutputPart out(file, part);
+            out.setFrameBuffer(fb);
+            out.writePixels(kLayersH);
+        }
+    } catch (const std::exception& e) {
+        check(false, "write %s: %s", path.c_str(), e.what());
+
+        return;
+    }
+    const std::vector<std::string> oldNames = gViewNames;
+    const int oldCount = gViewCount;
+    setViews({ "left", "right" });
+    Reader r;
+    if (!r.create(oiio, path) || !ok(r.prepare())) {
+        check(false, "getRegionOfDefinition");
+    } else {
+        const std::string depth = planeString("depth", { "Z" });
+        const std::vector<std::string> expectedPlanes = { depth, kFnOfxImagePlaneColour };
+        for (int view = 0; view < 2; ++view) {
+            const std::string name = gViewNames[view];
+            const std::vector<std::string> planes = r.planes(view);
+            check(planes == expectedPlanes, "view %s: planes %s (expected %s)", name.c_str(), joined(planes).c_str(), joined(expectedPlanes).c_str());
+            gPersistentError.clear();
+            OfxStatus st = r.renderPlane(kFnOfxImagePlaneColour, kOfxImageComponentRGBA, 4, view);
+            int bad = ok(st) ? wrongPlaneValues(r, channels, { name + ".R", name + ".G", name + ".B", name + ".A" }) : -1;
+            check(ok(st) && bad == 0, "view %s: the color plane is the part rgba.%s (render = %d, %d wrong values)", name.c_str(), name.c_str(), st, bad);
+            st = r.renderPlane(depth, depth, 1, view);
+            bad = ok(st) ? wrongPlaneValues(r, channels, { name + ".Z" }) : -1;
+            check(ok(st) && bad == 0, "view %s: the plane depth is the part depth.%s (render = %d, %d wrong values%s%s)", name.c_str(), name.c_str(), st, bad,
+                  gPersistentError.empty() ? "" : ", error: ", gPersistentError.c_str());
+        }
+    }
+    gViewNames = oldNames;
+    gViewCount = oldCount;
+}
+
 // ------------------------------------------------------------------ ReadOIIO: deep cases (#641)
 
 // A sample of a deep pixel
@@ -2586,6 +2666,7 @@ main(int argc, char** argv)
         testDeepMultiPart(oiio, dir, false);
         testWideLayer(p, oiio, dir);
         testNamedPart(p, oiio, dir);
+        testPartViews(oiio, dir);
         testPlanesWhileFileChanges(p, dir);
         testThreads(p, dir);
         if (oiio) {
