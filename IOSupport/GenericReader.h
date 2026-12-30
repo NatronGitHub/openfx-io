@@ -68,8 +68,9 @@ struct ImagePartChannels {
     std::vector<std::string> channelNames; // in the order of the channels of the part
     std::vector<std::string> multiView; // the views of a single-part file (OpenEXR's multiView attribute)
     std::string view; // the view of this part of a multi-part file (OpenEXR's view attribute)
-    std::string name; // the name of this part (OpenEXR's name attribute): the layer of its channels that have none, but
-                      // the colour channels of the first part of a view that has them (see getImageLayers())
+    std::string name; // the name of this part (OpenEXR's name attribute). Without its view ("depth" for "depth.left"),
+                      // it names the layer of the channels that have none, except the colour channels of the first
+                      // colour part of a view (see getImageLayers())
 };
 
 struct LayerChannelIndexes {
@@ -83,6 +84,10 @@ struct LayerChannelIndexes {
     // A vector with the same size as channelIndexes: the channel names, without layer and view (R, G, B, A and Z
     // for red, Green, alpha, depth...)
     std::vector<std::string> channelNames;
+
+    // The name that the layer had in Natron 2.5.0, if it is another one now, e.g. "depth.left" for the layer depth of
+    // the part depth.left (see getImageLayers()), else empty (also for the first colour part of a view, now Color)
+    std::string oldName;
 };
 
 struct LayerUnionData {

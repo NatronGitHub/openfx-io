@@ -4251,6 +4251,32 @@ extractLayerName(const string& encodedLayerName,
     }
 }
 
+/// The name of a part without its view, if it is the first or the last component of the name ("depth" for "depth.left",
+/// "right_depth" or "depth-right"), empty if the name is the view, else the name. OpenEXR's part names are unique, so
+/// the parts of a layer in several views have different names; only a view that the part declares (its view attribute)
+/// is removed, and only next to a separator ("bright" is not a "b" of the view right).
+static string
+partNameWithoutView(const string& name,
+                    const string& view)
+{
+    const auto isSeparator = [](char c) { return (c == '.') || (c == '_') || (c == '-'); };
+    if (!view.empty() && iequals(name, view)) {
+        return string();
+    }
+    if (view.empty() || (name.size() < view.size() + 2)) {
+        return name;
+    }
+    const std::size_t rest = name.size() - view.size(); // (at least 2: a separator, and a name that is not empty)
+    if (isSeparator(name[rest - 1]) && iequals(name.substr(rest), view)) {
+        return name.substr(0, rest - 1);
+    }
+    if (isSeparator(name[view.size()]) && iequals(name.substr(0, view.size()), view)) {
+        return name.substr(view.size() + 1);
+    }
+
+    return name;
+}
+
 // e.g: find "X" in view.layer.z
 static bool
 hasChannelName(const vector<string>& viewsList,
@@ -4342,9 +4368,15 @@ getImageLayers(const vector<ImagePartChannels>& parts,
             }
             string view = originalView;
             string layer = originalLayer;
+            string oldName; // (LayerChannelIndexes::oldName)
 
             if (view.empty() && !partsViewAttribute.empty() && (i < partsViewAttribute.size()) && !partsViewAttribute[i].empty()) {
                 view = partsViewAttribute[i];
+                if (iequals(layer, view)) {
+                    // (a channel left.Z in a part of the view left: the view, not a layer)
+                    oldName = layer;
+                    layer.clear();
+                }
             }
             if (view.empty() && !layer.empty()) {
                 /// Check if the layer we parsed is in fact not a view name
@@ -4433,7 +4465,11 @@ getImageLayers(const vector<ImagePartChannels>& parts,
             // first colour part of a view is the first part, in the order of the file, with a channel mapped to Color
             // above (R, G, B, A or I, or a Y without X and Z or R, G, B, I), even if that is only an alpha or a
             // luminance: a matte part of one A before the part of R, G, B is the Color layer. The colour channels of a
-            // later part of that view, which would duplicate them, keep its name.
+            // later part of that view, which would duplicate them, are named after it.
+            // The layer has the name of the part without its view, so that the parts depth.left and depth.right are the
+            // layer depth in both views, unless another part of the view, or without a view, has that name. A part named
+            // after its view only, or "Color" (the name of the colour layer, in which a Z would be read as the alpha),
+            // gives no layer name: its channels keep the layer found above ("left.depth" if there is a part depth).
             if (unprefixed) {
                 bool firstColourPart = false;
                 if (layer == kReaderColorLayer) {
@@ -4441,7 +4477,25 @@ getImageLayers(const vector<ImagePartChannels>& parts,
                     firstColourPart = (colourPart == i);
                 }
                 if (!firstColourPart && !parts[i].name.empty()) {
-                    layer = parts[i].name;
+                    const auto isOtherPart = [&](const string& partName) {
+                        return std::any_of(parts.begin(), parts.end(), [&](const ImagePartChannels& p) {
+                            return (p.name != parts[i].name) && (p.name == partName) && (p.view.empty() || (p.view == parts[i].view));
+                        });
+                    };
+                    const string name = partNameWithoutView(parts[i].name, parts[i].view);
+                    if (!name.empty() && (name != kReaderColorLayer)) {
+                        layer = isOtherPart(name) ? parts[i].name : name;
+                    } else {
+                        if (layer.empty()) {
+                            layer = channel; // (as below)
+                        }
+                        if (isOtherPart(layer)) {
+                            layer = parts[i].name + '.' + layer;
+                        }
+                    }
+                    if (oldName.empty() && (layer != parts[i].name)) {
+                        oldName = parts[i].name;
+                    }
                 }
             }
 
@@ -4478,6 +4532,7 @@ getImageLayers(const vector<ImagePartChannels>& parts,
             if (layerIndex == -1) {
                 foundView->second.push_back(make_pair(layer, LayerChannelIndexes()));
                 layerIndex = (int)foundView->second.size() - 1;
+                foundView->second[layerIndex].second.oldName = oldName;
             }
             // Now we are sure there are no duplicates
             foundView->second[layerIndex].second.subImageIdx = i;
