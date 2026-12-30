@@ -196,7 +196,7 @@ test-oiio-threads-tsan # the same with ThreadSanitizer (instances counted from s
 test-exit-without-unload # a host renders ReadOIIO, destroys the instance and exits without kOfxActionUnload (10 times)
 test-raw-unload # a host renders a DNG file with ReadOIIO (LibRaw, OpenMP), unloads IO.ofx, keeps running, exits (5 times)
 test-sequence-parsing # SequenceParsing: its own test (patterns, views, UTF-8, negative frames, %d, padding, int limits) and UTF-8 cases (UBSan)
-test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images and render windows they can't render fail with kOfxStatFailed and a message (#494, #545); OIIOResize keeps a Type, Size or Format set before the Source is connected (#523), and selects the source's format on the first connection (square_2K included)
+test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images and render windows they can't render fail with kOfxStatFailed and a message (#494, #545); OIIOResize keeps a Type, Size or Format set before the Source is connected (#523), and selects the source's format on the first connection (square_2K included), and its Format gives the size of the format in pixels with and without multiple clip PARs
 test-exr      # ReadEXR: pixels, data/display windows, UINT, luminance/chroma and luminance files (#641), truncated file, concurrent renders, layers, views; ReadOIIO: deep files read flattened (#641)
 test-exr-tsan # test-exr, built with ThreadSanitizer
 test-exr-ubsan # test-exr, built with UndefinedBehaviorSanitizer
@@ -216,7 +216,7 @@ test-ofx14-scan # the same after a plug-in scan (Load, Describe, then Unload of 
 test-ofx14-scan-asan # the same, built with AddressSanitizer
 test-ofx14-rowbytes # every plug-in with images in padded and top-down rows (negative kOfxImagePropRowBytes), with ASan and UBSan's pointer-overflow and enum checks (#456)
 test-ofx14-choices # every Choice param of every plug-in out of its range (-1, its number of options, INT_MAX), with ASan and UBSan's enum check: no crash; the render fails with an error where the option selects what is rendered or written (WritePNG's Bit Depth crashed, #299)
-test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeGrain 2's noise transform, 2-D size and alpha mask, its presets' Correlation, SeGrain 1's output unchanged (#653), SeGrain 2's PAR and size 0 (#777); SeNoise 2's X Rotate, Y Rotate and sample position as NoiseOFX's, SeNoise 1's kept (#731); SeNoise's Reset Center at a scale near DBL_MAX (#714); SeNoise's noise 0 where its coordinates would overflow SeExpr's lattice index (#779)
+test-seexpr   # SeExpr's frames needed, cpixel() domain (black beyond 1e100, as the frames needed, #489) and param variables at the render time, SeNoise/SeGrain degenerate params (the SeExpr of the build, SEEXPR_HOME); a render window not in the output image fails (#545); Impulse at pixel edges, interp numbers; the mask weight clamped in the new versions, not in the old ones; SeExpr's Format region in pixels in version 3, not in version 2; SeGrain 2's noise transform, 2-D size and alpha mask, its presets' Correlation, SeGrain 1's output unchanged (#653), SeGrain 2's PAR and size 0 (#777); SeNoise 2's X Rotate, Y Rotate and sample position as NoiseOFX's, SeNoise 1's kept (#731); SeNoise's Reset Center at a scale near DBL_MAX (#714); SeNoise's noise 0 where its coordinates would overflow SeExpr's lattice index (#779)
 test-seexpr-ubsan # the same, built with UBSan (IO_TESTS_SANITIZERS; libSeExpr's own conversions only with a libSeExpr built with UBSan)
 test-nuke-harness # tests/nuke without the reference host: the rule of its parity fixtures (test_conftest.py), harness.py's runs of the reference host through refhost.py (test_harness.py), ocio.py's search for the reference's OCIO configurations (test_ocio.py), where Python, 3.10 or later, has pytest, NumPy and OpenImageIO's module
 test-time-domain # the time domain of SeExpr, SeExprSimple, SeNoise and RunScript (all non-mask inputs optional): the union of the connected non-mask inputs in the general context (an infinite start or end stays infinite), not trapped without inputs or in the other contexts (Natron#3010)
@@ -1268,6 +1268,8 @@ host of `ofx_test_host.h`, linked with `GenericReader.cpp` and its dependencies 
 * **`isOutputFrameVarying()`**: after `getClipPreferences`, the output
   `kOfxImageEffectFrameVarying` is 0 for a still image held before and after with
   the default implementation, and 1 when the reader overrides it to return true.
+* **The pixel aspect ratio of the output**: the first file's in a host with multiple clip PARs. In a host without them,
+  whose PAR is 1.5, a file with a PAR of 2 leaves it, and the region of definition is the file's size times 1.5.
 * **`getRenderTime()`**: `decode()` records it and its `time` argument, and fills
   the image with a value computed from it (like a reader evaluating an animated
   param at the render time). For renders at integer and non-integer times, of a
@@ -1795,6 +1797,12 @@ test depend on the network.
   such an edit, the first connection still sets the Size to the source's.
 * **OIIOResize, the source's format on the first connection**: an HD Source sets Type Format and HD, and a
   2048x2048 Source Type Format and square_2K (the search stopped before the last format, so it set Type Size).
+  A 914x778 Source with a PAR of 2 sets 1K_Cinemascope (its canonical size, 1828x778, was compared with the format's, so
+  it set Type Size); in a host without multiple clip PARs, the size in pixels alone selects the format.
+* **OIIOResize, a Format whose pixel aspect ratio is not the host's**, in a host with and without multiple clip PARs:
+  the Output's PAR is the format's, or stays the host's, and the image has the size of the format in pixels in both.
+  Without multiple clip PARs, 1K_Cinemascope (914x778, PAR 2) gave 1828x778 pixels in a host of PAR 1, and HD 1800x1080
+  in one of PAR 768/720. A Source of the format's size is passed through only if it has the Output's PAR.
 
 OIIOText needs one of OpenImageIO's default fonts (DroidSans, cour, Courier New or FreeMono; on Ubuntu:
 `fonts-freefont-ttf`), or a directory with one of them in `OPENIMAGEIO_FONTS` (OpenImageIO only searches the system
@@ -2409,6 +2417,10 @@ with the SeExpr of the CMake build), in the Filter context:
   0, -1 and 0.75, give the source plus the effect (the output with Mix 1 and no mask, minus the source) times Mix
   times the mask clamped to [0, 1], as the reference host; SeExpr and SeExprSimple 2, SeGrain and SeNoise 1, kept for
   old projects, don't clamp it.
+* **Region of Definition, Format**: SeExpr and SeExprSimple 3 give the size of the format in pixels, in a host with
+  multiple clip PARs (the Output has the format's PAR) and in one without them (it keeps the host's); version 2, kept for
+  old projects, takes that size as canonical units, so that 1K_Cinemascope (914x778, PAR 2) gives 457x778 pixels.
+  Region of Definition and Format are both clip preferences slave params, as both change the PAR of the Output.
 * **SeGrain 2** ([#653](https://github.com/NatronGitHub/openfx-io/issues/653)): the render against a model written in
   the test, SeExpr's FBM at Rx(-a) Ry(-a) (x / (rs w), y / (rs h), z) at the pixel (x, y), with a 2-D size per
   channel, at render scales 1 and 0.5 (a is 45 irregularity degrees, rs the render scale): irregularity 0 is the

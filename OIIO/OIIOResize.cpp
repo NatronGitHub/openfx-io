@@ -602,7 +602,9 @@ OIIOResizePlugin::isIdentity(const IsIdentityArguments& args,
         double par = 1.;
         int w = 0, h = 0;
         getFormatResolution(formatOption(), &w, &h, &par);
-        if (srcPAR != par) {
+        // the source passes through only if it has the output's PAR: the format's, or the host's in a host without
+        // multiple clip PARs
+        if ( srcPAR != _dstClip->getPixelAspectRatio() ) {
             return false;
         }
         OfxPointD rsOne;
@@ -707,12 +709,21 @@ OIIOResizePlugin::changedClip(const InstanceChangedArgs& args,
 
         /// Try to find a format matching the source format (every format, the first match), in which case we switch to
         /// format mode, otherwise switch to size mode and set the size accordingly
+        /// (a format is in pixels, the RoD in canonical units; in a host without multiple clip PARs, the output has the
+        /// source's PAR, whatever the format's)
+        OfxPointD rsOne;
+        rsOne.x = rsOne.y = 1.;
+        OfxRectI srcRodPixel;
+        Coords::toPixelNearest(srcRod, rsOne, Coords::parOrOne(srcpar), &srcRodPixel);
+        const double srcWidth = (double)srcRodPixel.x2 - srcRodPixel.x1; // (double: the RoD may be infinite)
+        const double srcHeight = (double)srcRodPixel.y2 - srcRodPixel.y1;
+        const bool anyPar = !getImageEffectHostDescription()->supportsMultipleClipPARs;
         bool foundFormat = false;
         for (int i = (int)eParamFormatPCVideo; i < (int)eParamFormatCount; ++i) {
             int w, h;
             double par;
             getFormatResolution((EParamFormat)i, &w, &h, &par);
-            if ((w == (srcRod.x2 - srcRod.x1)) && (h == (srcRod.y2 - srcRod.y1)) && (par == srcpar)) {
+            if ((w == srcWidth) && (h == srcHeight) && (anyPar || (par == srcpar))) {
                 _format->setValue((EParamFormat)i);
                 _type->setValue((int)eResizeTypeFormat);
                 foundFormat = true;
@@ -735,17 +746,12 @@ OIIOResizePlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
 {
     switch ( typeOption() ) {
     case eResizeTypeFormat: {
-        // specific output format
+        // specific output format, with the output's PAR, so that the image has the size of the format: it is the format's
+        // PAR, or the host's in a host without multiple clip PARs, where getClipPreferences() can't set it
         double par = 1.;
         int w = 0, h = 0;
         getFormatResolution(formatOption(), &w, &h, &par);
-        OfxRectI rodPixel;
-        rodPixel.x1 = rodPixel.y1 = 0;
-        rodPixel.x2 = w;
-        rodPixel.y2 = h;
-        OfxPointD rsOne;
-        rsOne.x = rsOne.y = 1.;
-        Coords::toCanonical(rodPixel, rsOne, par, &rod);
+        rod = Coords::formatToCanonical( OfxRectI{0, 0, w, h}, _dstClip->getPixelAspectRatio() );
         break;
     }
 

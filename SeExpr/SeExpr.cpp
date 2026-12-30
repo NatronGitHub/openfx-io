@@ -297,6 +297,8 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginVersionMinorV2 1 // the minor version of version 2
 #define kPluginVersionMajorMaskClamp 3 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
+#define kPluginVersionMajorFormatInPixels 3 // the first major version whose Format region is in pixels
+static_assert(kPluginVersionMajorFormatInPixels <= kPluginVersionMajor, "the first major version whose Format region is in pixels must exist");
 // History:
 // version 1: initial version
 // version 2: $scale replaced with $scalex, $scaley; added $par, $cx, $cy; getPixel replaced by cpixel/apixel
@@ -305,7 +307,8 @@ static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first ma
 //   black; 2 to 8 gave the filter documented one lower); impulse takes a position within 1e-9 pixel of a pixel edge
 //   as on the edge (NatronGitHub/openfx-misc#492)
 // version 3: the weight of the mask is clamped to [0, 1] (MaskClampEnum::eMaskClampWeight); version 2 (obsolete) is
-//   kept, so that old projects render as before
+//   kept, so that old projects render as before; the Format region of definition has the size of the format in pixels
+//   (version 2 takes that size as canonical units: 1K_Cinemascope, 914x778 with a PAR of 2, gives 457x778 pixels)
 // versions 2.1 and 3.0: in the general context, the time domain is the union of the frame ranges of the connected
 //   inputs 1 to 10 (all optional; Mask doesn't count; an input unlimited on one side makes it unlimited on that side);
 //   a host that follows the OFX spec made it infinite; with no input connected, the host decides (Natron#3010)
@@ -634,7 +637,7 @@ class SeExprPlugin
     : public ImageEffect {
 public:
     /** @brief ctor */
-    SeExprPlugin(OfxImageEffectHandle handle, bool simple, MaskClampEnum maskClamp);
+    SeExprPlugin(OfxImageEffectHandle handle, bool simple, MaskClampEnum maskClamp, bool formatInPixels);
 
     /* Override the render */
     virtual void render(const RenderArguments& args) OVERRIDE FINAL;
@@ -707,6 +710,7 @@ private:
 
     const bool _simple;
     const MaskClampEnum _maskClamp; // eMaskClampNone in version 2
+    const bool _formatInPixels; // the size of the Format region is in pixels (in canonical units in version 2)
     Clip* _srcClip[kSourceClipCount]{};
     Clip* _maskClip;
     Clip* _dstClip;
@@ -3685,10 +3689,12 @@ private:
 
 SeExprPlugin::SeExprPlugin(OfxImageEffectHandle handle,
                            bool simple,
-                           MaskClampEnum maskClamp)
+                           MaskClampEnum maskClamp,
+                           bool formatInPixels)
     : ImageEffect(handle)
     , _simple(simple)
     , _maskClamp(maskClamp)
+    , _formatInPixels(formatInPixels)
 {
     // the inputs, defined in every context (describeInContext), the generator context included
     for (int i = 0; i < kSourceClipCount; ++i) {
@@ -4611,9 +4617,9 @@ SeExprPlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
         int w = 0, h = 0;
         if ( getFormatResolution(_format->getValueAtTime(time), &w, &h, &par) ) {
             assert(par != -1);
-            rod.x1 = rod.y1 = 0;
-            rod.x2 = w;
-            rod.y2 = h;
+            // version 3: with the output's PAR, which is the format's, or the host's in a host without multiple clip
+            // PARs, where getClipPreferences() can't set it; version 2: without a PAR
+            rod = Coords::formatToCanonical(OfxRectI{0, 0, w, h}, _formatInPixels ? _dstClip->getPixelAspectRatio() : 1.);
             rodSet = true;
         }
         break;
@@ -4992,6 +4998,7 @@ SeExprPluginFactory<simple, majorVersion>::describeInContext(ImageEffectDescript
             param->appendOption(kParamRegionOfDefinitionOptionCustomInput + istr, kParamRegionOfDefinitionOptionCustomInputHelp + istr, kParamRegionOfDefinitionOptionCustomInputEnum + istr);
         }
         param->setAnimates(false);
+        desc.addClipPreferencesSlaveParam(*param); // Format sets the output's PAR
         if (page) {
             page->addChild(*param);
         }
@@ -5427,7 +5434,8 @@ ImageEffect*
 SeExprPluginFactory<simple, majorVersion>::createInstance(OfxImageEffectHandle handle,
                                                           ContextEnum /*context*/)
 {
-    return new SeExprPlugin(handle, simple, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp));
+    return new SeExprPlugin(handle, simple, ofxsMaskClampFromMajor(this->getMajorVersion(), kPluginVersionMajorMaskClamp),
+                            this->getMajorVersion() >= kPluginVersionMajorFormatInPixels);
 }
 
 static SeExprPluginFactory<false, kPluginVersionMajor> p1(kPluginIdentifier, kPluginVersionMinor);
