@@ -119,8 +119,10 @@ concurrency:
   # Runs of draft pull requests (which skip every job) have their own group too: otherwise a late run of a push made
   # while the PR was a draft cancels the ready_for_review run, then skips itself, and no CI runs at all.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.event_name || 'ci' }}${{ github.event.pull_request.draft && '-draft' || '' }}
-  # Not for tags, nor for the weekly and manual runs: a run cancelled while weekly-publish replaces a stable asset
-  # (sdk_release.sh upload deletes it first) would leave it missing until the next publication. Nor for merge groups:
+  # Not for tags, nor for the weekly and manual runs: a run cancelled while weekly-publish publishes would leave the
+  # week half-published until the next publication: some of its builds up and others not, and, if cancelled between
+  # the renames of sdk_release.sh upload (which keeps each old asset until its new one is up, then swaps their names),
+  # a stable name missing. Nor for merge groups:
   # each has its own ref (gh-readonly-queue/master/pr-N-<sha>), so its own group, and is never cancelled by another run.
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && github.event_name != 'merge_group' }}
 
@@ -161,18 +163,20 @@ env:
   # https://github.com/NatronGitHub/Natron/pull/2645) bundle; install_natron_pacman_repo.sh checks the package
   # repository zip against its .sha256 (https://github.com/NatronGitHub/Natron/pull/2669). It pins the SDKs with
   # LibRaw's half-size centring patch (https://github.com/NatronGitHub/Natron/pull/2968), and its package repository
-  # has it too. It pins the SDKs and the package repository of the SDK round of 2026-12-24
-  # (https://github.com/NatronGitHub/Natron/pull/3266: their FFmpeg has the ProRes alpha and timecode track rate
-  # patches of openfx-io #815 and #255, their OpenImageIO writes .jph files, except the macOS x86_64 SDK's, an
-  # earlier build of that round), and the licence rule of opencore-amr, whose DLLs the windows job bundles
+  # has it too. It pins the SDKs of the SDK round of 2026-12-28 and the package repository 20261228-2
+  # (https://github.com/NatronGitHub/Natron/pull/3347; since https://github.com/NatronGitHub/Natron/pull/3266, their
+  # FFmpeg has the ProRes alpha and timecode track rate patches of openfx-io #815 and #255, and their OpenImageIO
+  # writes .jph files), and the licence rule of opencore-amr, whose DLLs the windows job bundles
   # (https://github.com/NatronGitHub/Natron/pull/3311). The SDKs, the package repository and the licence lists all
-  # move together, when this pin is bumped.
+  # move together, when this pin is bumped. The SDK scripts read the pins with sdk_pins.sh
+  # (https://github.com/NatronGitHub/Natron/pull/3335), which the sparse checkouts must list. When this pin is bumped,
+  # NATRON_SEEXPR_COMMIT below must have the same SeExpr patches: the ubuntu_24 job checks it.
   # It also has tools/license/source-archive.sh with collect -i, publish -R (whose check finds the upstream files on
   # Natron's mirrors), published and prune -G (https://github.com/NatronGitHub/Natron/issues/3092): the bundles'
   # SOURCES.txt and sources/, and their copy on this repository's natron-sources releases (the sources job); and
   # collect -i accepts the -f files of the Linux SDK's sources, which the ubuntu_24 bundle lists
   # (https://github.com/NatronGitHub/Natron/pull/3318).
-  NATRON_CI_COMMIT: d35bb90254d511b40b3966c96026266c6d76419e
+  NATRON_CI_COMMIT: 34c7c6836456edb451bf15e04c420cd36c8ad4bc
 
   # SeExpr 2.11 is built (by seexpr211_build.sh) with the patches of Natron's SDKs, at this Natron commit, in this
   # order: those of the MacPorts seexpr211 port (tools/MacPorts/graphics/seexpr211/Portfile) on macOS, and the same ones
@@ -180,7 +184,7 @@ env:
   # on Linux. The Linux SDK also applies 0003 (the Windows DLL install destination) and 0005 (no SeExprEditor and
   # demos, which the script's sed removes too), which don't change libSeExpr on Linux. 0008 makes the parser build with
   # flex >= 2.7.8. The SeExpr cache keys contain these two and the script's hash.
-  NATRON_SEEXPR_COMMIT: a659e93445b470d409eca37fdfc9fa8c923d80e6
+  NATRON_SEEXPR_COMMIT: 34c7c6836456edb451bf15e04c420cd36c8ad4bc
   NATRON_SEEXPR_PATCHES: >-
     0001-seexpr-2.11-fix-cxxflags.patch
     0002-seexpr-2.11-fix-inline-error.patch
@@ -552,9 +556,8 @@ jobs:
       - name: Build SeExpr 2.11 (UBSan)
         if: steps.cache-seexpr.outputs.cache-hit != 'true'
         run: |
-          # as in the "linux" job, with UBSan: SeExpr's CMakeLists.txt sets CMAKE_CXX_FLAGS itself, so the flags go in
-          # those of its Release build type, and in the link of libSeExpr.so (which then needs GCC's libubsan; the
-          # driver ignores -O3, -DNDEBUG and -g there)
+          # as in the "linux" job, with UBSan: the flags replace those of the Release build type (-O3 -DNDEBUG), and go
+          # in the link of libSeExpr.so (which then needs GCC's libubsan; the driver ignores -O3, -DNDEBUG and -g there)
           .github/workflows/seexpr211_build.sh "$GITHUB_WORKSPACE/SeExprBuild" LinuxSDK \
             "-DCMAKE_CXX_FLAGS_RELEASE=$SEEXPR_CXX_FLAGS_RELEASE" "-DCMAKE_SHARED_LINKER_FLAGS=$SEEXPR_CXX_FLAGS_RELEASE"
       - name: Build (C++17, CMake, IO_TESTS_SANITIZERS)
@@ -1301,12 +1304,14 @@ jobs:
           ref: ${{ env.NATRON_CI_COMMIT }}
           path: natron-ci
           persist-credentials: false
-          # linux_sdk.sh pin runs linux_sdk_hash.sh (git ls-tree only); macos_sdk.sh sources macos_sdk_definition.sh
+          # linux_sdk.sh pin runs linux_sdk_hash.sh (git ls-tree only); macos_sdk.sh sources macos_sdk_definition.sh;
+          # both read the pin lines with sdk_pins.sh
           sparse-checkout: |
             .github/workflows/linux_sdk.sh
             .github/workflows/linux_sdk_hash.sh
             .github/workflows/macos_sdk.sh
             .github/workflows/macos_sdk_definition.sh
+            .github/workflows/sdk_pins.sh
             tools/sdk-pins.txt
           sparse-checkout-cone-mode: false
       - name: Read the pins
@@ -2330,7 +2335,8 @@ jobs:
           persist-credentials: false
           # macos_sdk.sh with its macos_sdk_definition.sh and sdk_release.sh; restore installs MacPorts (for its
           # macports user) with tools/tart/provision.sh, which sources tools/jenkins/macos-release.sh; check-minos.sh,
-          # check-static-lgpl.sh and source-archive.sh are used below
+          # check-static-lgpl.sh and source-archive.sh are used below (source-archive.sh collect -p macos runs
+          # tools/utils/sdk_usage_macos.py)
           sparse-checkout: |
             .github/workflows/macos_sdk.sh
             .github/workflows/macos_sdk_definition.sh
@@ -2340,6 +2346,7 @@ jobs:
             tools/jenkins/macos-release.sh
             tools/license/check-static-lgpl.sh
             tools/license/source-archive.sh
+            tools/utils/sdk_usage_macos.py
           sparse-checkout-cone-mode: false
       - name: Download and unpack Natron's macOS SDK (macos_sdk.sh)
         env:
@@ -2557,9 +2564,9 @@ jobs:
   weekly-key:
     name: Weekly build key
     needs: weekly-inputs
-    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@d35bb90254d511b40b3966c96026266c6d76419e
+    uses: NatronGitHub/Natron/.github/workflows/weekly_key.yml@34c7c6836456edb451bf15e04c420cd36c8ad4bc
     with:
-      script_ref: d35bb90254d511b40b3966c96026266c6d76419e
+      script_ref: 34c7c6836456edb451bf15e04c420cd36c8ad4bc
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-inputs.outputs.inputs }}
@@ -2585,7 +2592,7 @@ jobs:
     needs: [weekly-inputs, weekly-key, linux-ubuntu24, rocky9-clean, windows-natron, macos-natron]
     if: ${{ !cancelled() && needs.weekly-inputs.result == 'success' && needs.weekly-key.result == 'success' }}
     runs-on: ubuntu-latest
-    # The lock of Natron's weekly_release.yml (d35bb902, .github/workflows/weekly_release.yml:131-133, which asks the
+    # The lock of Natron's weekly_release.yml (its concurrency group weekly-release-<repository>, which asks the
     # caller's own publish -R and prune -G jobs to take it): no other run's publish -R, upload or prune runs while this
     # job does. The lock is per job, released before weekly-publish takes it: what keeps this run's folder until its
     # bundles are published is that prune -G deletes only folders older than 30 days whose commit is no longer
@@ -2707,9 +2714,9 @@ jobs:
        needs.windows-natron.result == 'success' || needs.macos-natron.result == 'success')
     permissions:
       contents: write
-    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@d35bb90254d511b40b3966c96026266c6d76419e
+    uses: NatronGitHub/Natron/.github/workflows/weekly_release.yml@34c7c6836456edb451bf15e04c420cd36c8ad4bc
     with:
-      script_ref: d35bb90254d511b40b3966c96026266c6d76419e
+      script_ref: 34c7c6836456edb451bf15e04c420cd36c8ad4bc
       tag: natron_testing
       pattern: ${{ needs.weekly-inputs.outputs.pattern }}
       key_inputs: ${{ needs.weekly-key.outputs.inputs }}
