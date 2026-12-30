@@ -2785,6 +2785,96 @@ testClipPreferencesPremult()
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 }
 
+// SeExpr's and SeExprSimple's Region of Definition set to Format, with 1K_Cinemascope (914x778, PAR 2) and HD (PAR 1):
+// in a host with multiple clip PARs, the Output gets the format's PAR; in a host without them, it keeps the host's. In
+// version 3, the region is the size of the format in pixels; in version 2 (obsolete), the format's size in canonical
+// units, so 457x778 pixels for 1K_Cinemascope at PAR 2.
+void
+testFormatRegion()
+{
+    std::printf("==== SeExpr, SeExprSimple: the Format region of definition, in hosts with and without multiple clip PARs ====\n");
+    const struct {
+        bool hostPARs; // the host has multiple clip PARs
+        double hostPar; // the PAR of the Output before getClipPreferences()
+        int format, w, h;
+        double par; // the expected PAR of the Output
+    } cases[] = {
+        { true, 1., 9, 914, 778, 2. }, // 1K_Cinemascope
+        { true, 1., 6, 1920, 1080, 1. }, // HD
+        { false, 1., 9, 914, 778, 1. },
+        { false, 768. / 720., 6, 1920, 1080, 768. / 720. },
+    };
+    int savedPARs = 0;
+    pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, &savedPARs);
+    for (const char* id : { kPluginIdentifier, "fr.inria.openfx.SeExprSimple" }) {
+        for (int major : { 2, 3 }) {
+            for (const auto& c : cases) {
+                char what[150];
+                std::snprintf(what, sizeof(what), "%s %d, %s multiple clip PARs, PAR %g, format %d", id, major, c.hostPARs ? "with" : "without", c.hostPar, c.format);
+                pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, c.hostPARs ? 1 : 0);
+                OfxPlugin* p = findPlugin(id, major);
+                if (!p) {
+                    check(false, "%s: not found", what);
+                    continue;
+                }
+                Effect describeEffect, ctx;
+                if (loadAndDescribe(p, describeEffect, ctx, kOfxImageEffectContextGenerator) != 0) {
+                    check(false, "%s: load/describe", what);
+                    continue;
+                }
+                // the host asks for the clip preferences again when one of these params changes
+                int slaves = 0;
+                pGetDimension(PH(&ctx.props), kOfxImageEffectPropClipPreferencesSlaveParam, &slaves);
+                bool rodSlave = false, formatSlave = false;
+                for (int i = 0; i < slaves; ++i) {
+                    const char* name = "";
+                    pGetString(PH(&ctx.props), kOfxImageEffectPropClipPreferencesSlaveParam, i, &name);
+                    rodSlave = rodSlave || !std::strcmp(name, "rod");
+                    formatSlave = formatSlave || !std::strcmp(name, "format");
+                }
+                check(rodSlave && formatSlave, "%s: the Region of Definition (%d) and Format (%d) params change the clip preferences", what,
+                      rodSlave, formatSlave);
+                setOverrideInt(&ctx, "rod", 3); // Format
+                setOverrideInt(&ctx, "format", c.format);
+                Clip* out = ctx.clips[kOfxImageEffectOutputClipName];
+                out->connected = true;
+                setupClipImage(out, kMaskW, kMaskH, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                Effect inst;
+                inst.delegate = &ctx;
+                setInstanceProps(inst, kMaskW, kMaskH, 100, kOfxImageEffectContextGenerator);
+                if (ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) {
+                    // as a host does: outArgs holds the PAR of the Output, which is then given to the clip
+                    const char* const parProp = "OfxImageClipPropPAR_" kOfxImageEffectOutputClipName;
+                    PropSet prefs;
+                    pSetDouble(PH(&prefs), parProp, 0, c.hostPar);
+                    OfxStatus st = p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(inst), nullptr, PH(&prefs));
+                    double par = 0.;
+                    pGetDouble(PH(&prefs), parProp, 0, &par);
+                    check(ok(st) && (par == c.par), "%s: getClipPreferences = %d, the PAR of the Output is %g (expected %g)", what, st, par, c.par);
+                    pSetDouble(PH(&out->props), kOfxImagePropPixelAspectRatio, 0, par);
+
+                    PropSet a, o;
+                    pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
+                    const double rs[2] = { 1., 1. };
+                    pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
+                    st = p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(inst), PH(&a), PH(&o));
+                    double rod[4] = { -1., -1., -1., -1. };
+                    pGetDoubleN(PH(&o), kOfxImageEffectPropRegionOfDefinition, 4, rod);
+                    const double width = (major >= 3) ? c.w * c.par : c.w; // canonical
+                    check((st == kOfxStatOK) && (rod[0] == 0.) && (rod[1] == 0.) && (std::fabs(rod[2] - width) < 1e-6) && (rod[3] == c.h),
+                          "%s: getRegionOfDefinition = %d, %g,%g,%g,%g: %g x %g pixels (expected %g x %d)", what, st, rod[0], rod[1], rod[2],
+                          rod[3], rod[2] / par, rod[3], width / c.par, c.h);
+                    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+                } else {
+                    check(false, "%s: createInstance", what);
+                }
+                p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+            }
+        }
+    }
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, savedPARs);
+}
+
 // SeGrain's clip preferences: in version 2, on a host that supports multiple clip depths (and, in the second pass,
 // pixel aspect ratios; in the third, neither, as an OFX 1.4 host may, where only the components and the
 // premultiplication are set, here of a premultiplied RGBA Source; in the fourth, an XY Source, which keeps its
@@ -3710,6 +3800,7 @@ main(int /*argc*/,
     testMixIdentity();
     testHostComponents();
     testClipPreferencesPremult();
+    testFormatRegion();
     testOpaqueAlpha();
 
     std::printf("Result: failures=%d\n", gFailures);
