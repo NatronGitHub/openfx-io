@@ -761,7 +761,8 @@ if(TARGET io_tests_ofx)
   # saved); -b-not-natron: in a host that is not Natron; also (#783) the readers and writers (ReadPFM, WritePFM), the
   # node's own config file (-a), version 1's menu default and OCIOLookTransform's Look (-d: no reference, two looks;
   # -d-not-natron: its params with the node's own config file in a host that is not Natron); -a: the lookup of the usual
-  # colorspace names (GenericOCIO::colorspaceNameInConfig()) in ocio_default/natron_names.ocio, Natron 2.6's names
+  # colorspace names (GenericOCIO::colorspaceNameInConfig()) in ocio_default/natron_names.ocio, Natron 2.6's names;
+  # -nonascii: a.ocio, copied by the test into a folder whose name is not ASCII, which it sets $OCIO to
   io_test_program(ocio_default_test OFX SOURCES ${T}/ocio_default_test.cpp ${S}/OCIO/OCIOColorSpace.cpp ${S}/OCIO/OCIODisplay.cpp
                   ${S}/OCIO/OCIOLookTransform.cpp ${S}/PFM/ReadPFM.cpp ${S}/PFM/WritePFM.cpp ${S}/IOSupport/GenericWriter.cpp
                   ${_io_reader_srcs} ${_io_ocio_v2_srcs} DEFINITIONS ${_io_gl_defs} INCLUDES ${_io_gl_incs}
@@ -773,6 +774,7 @@ if(TARGET io_tests_ofx)
   io_test(test-ocio-default-d-not-natron ENV "OCIO=${T}/ocio_default/d.ocio" COMMAND ocio_default_test d --not-natron)
   io_test(test-ocio-default-builtin ENV "OCIO=ocio://cg-config-v2.2.0_aces-v1.3_ocio-v2.4" COMMAND ocio_default_test builtin)
   set_tests_properties(test-ocio-default-builtin PROPERTIES SKIP_RETURN_CODE 77)
+  io_test(test-ocio-default-nonascii ENV "OCIO=${T}/ocio_default/a.ocio" COMMAND ocio_default_test nonascii)
 
   # test-ocio-named-transform: OCIONamedTransform (functional), with the hand-written configs of tests/ocio_nt: its
   # menu, renders, name lookup (aliases, case, an inactive name), errors, context params, mask, mix and premult, the
@@ -1193,7 +1195,7 @@ if(TARGET io_tests_ofx)
     io_ofx14_test(test-ofx14-gl ENV OFX14_GL=1 OFX14_SEQSTATUS=0)
     io_ofx14_test(test-ofx14-resolve ENV OFX14_GL=1 OFX14_HOSTNAME=DaVinciResolve)
     io_ofx14_test(test-ofx14-full ARGS --full)
-    # test-ofx14-no-ocio: every plug-in with no OCIO config ($OCIO empty, a config that fails to load; MS Windows deletes
+    # test-ofx14-no-ocio: every plug-in with no OCIO config ($OCIO empty, the same as unset; MS Windows deletes
     # the variable): no action may crash (OCIOLookTransform's Append dereferenced the NULL config). The OCIO plug-ins and
     # the readers' and writers' colour conversions then fail their renders with an error, as they should, so only the
     # end of the run is checked (its "Result:" line, which a crash never prints), not the exit status.
