@@ -1268,6 +1268,8 @@ host of `ofx_test_host.h`, linked with `GenericReader.cpp` and its dependencies 
 * **`isOutputFrameVarying()`**: after `getClipPreferences`, the output
   `kOfxImageEffectFrameVarying` is 0 for a still image held before and after with
   the default implementation, and 1 when the reader overrides it to return true.
+* **The pixel aspect ratio of the output**: the first file's in a host with multiple clip PARs. In a host without them,
+  whose PAR is 1.5, a file with a PAR of 2 leaves it, and the region of definition is the file's size times 1.5.
 * **`getRenderTime()`**: `decode()` records it and its `time` argument, and fills
   the image with a value computed from it (like a reader evaluating an animated
   param at the render time). For renders at integer and non-integer times, of a

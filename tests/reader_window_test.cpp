@@ -3310,6 +3310,8 @@ main(int argc,
     const std::string dir = argv[1];
     std::setvbuf(stdout, nullptr, _IOLBF, 0); // (the output before a crash)
     initHost();
+    // as Natron: a reader sets the PAR of its output, the file's (a host without multiple clip PARs keeps its own)
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, 1);
     // $READER_WINDOW_MULTIPLANE=1: a Natron-like host (dynamic choices, multiple planes), for the 2-part EXR test only
     const bool multiPlane = envIsOne("READER_WINDOW_MULTIPLANE");
     if (multiPlane) {

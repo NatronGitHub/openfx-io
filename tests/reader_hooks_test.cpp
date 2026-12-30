@@ -839,6 +839,50 @@ testClipPreferencesPar(OfxPlugin* pDefault, const std::string& prefix)
     }
 }
 
+// 1b'. The same in a host without multiple clip PARs, whose clips all have the same PAR, 1.5: a file with a PAR of 2 leaves
+// it, and the region of definition is the file's size in pixels times it. Loads and unloads the default test reader,
+// which must not be loaded: the Support library reads the host's properties at load.
+void
+testSingleClipPar(const std::string& prefix)
+{
+    std::printf("==== getClipPreferences(), a file with PAR 2 in a host without multiple clip PARs, of PAR 1.5 ====\n");
+    const double kHostPar = 1.5;
+    const std::string file = prefix + ".par2.tst";
+    int savedPARs = 0;
+    pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, &savedPARs);
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, 0);
+    Effect describeEffect;
+    OfxPlugin* p = loadPlugin(kPluginIdentifierDefault, describeEffect);
+    check(p != nullptr, "load the test reader");
+    if (p && touch(file)) {
+        {
+            Reader r;
+            if (r.create(p, file)) {
+                // as a host does: outArgs holds the PAR of the output, which is then given to the clip
+                const char* const parProp = "OfxImageClipPropPAR_" kOfxImageEffectOutputClipName;
+                PropSet outArgs;
+                pSetDouble(PH(&outArgs), parProp, 0, kHostPar);
+                OfxStatus st = r.clipPreferences(&outArgs);
+                double par = 0.;
+                pGetDouble(PH(&outArgs), parProp, 0, &par);
+                check(ok(st) && (par == kHostPar), "getClipPreferences = %d, output PAR = %g (expected %g, the host's)", st, par, kHostPar);
+                pSetDouble(PH(&r.out->props), kOfxImagePropPixelAspectRatio, 0, par);
+                OfxRectD rod = { 0., 0., 0., 0. };
+                st = r.regionOfDefinition(1., OfxPointD { 1., 1. }, &rod);
+                check(ok(st) && (rod.x1 == 0.) && (rod.y1 == 0.) && (rod.x2 == kWidth * kHostPar) && (rod.y2 == kHeight),
+                      "getRegionOfDefinition = %d, %g,%g,%g,%g (expected 0,0,%g,%d)", st, rod.x1, rod.y1, rod.x2, rod.y2, kWidth * kHostPar, kHeight);
+            } else {
+                ++gFailures;
+            }
+        }
+        std::remove(file.c_str());
+    }
+    if (p) {
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    }
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, savedPARs);
+}
+
 // 1d. IOUtility.h: getLevelFromScale() for an invalid scale (0 or less: std::log() gave -inf or NaN, converted to
 // int); floatToInt(); proxyScaleFromFloat() and isAtProxyScale().
 void
@@ -2561,6 +2605,8 @@ int
 main(int argc, char** argv)
 {
     initHost();
+    // as Natron: a reader sets the PAR of its output, the file's (a host without multiple clip PARs keeps its own)
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, 1);
     // GenericReader only calls decodePlane() for multi-planar readers on a multi-planar host
     pSetInt(PH(&gHostProps), kFnOfxImageEffectPropMultiPlanar, 0, 1);
     const std::string prefix = (argc > 1) ? argv[1] : "/tmp/reader_hooks_test";
@@ -2623,6 +2669,7 @@ main(int argc, char** argv)
     pMipmap->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     pTiles->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     pClip->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    testSingleClipPar(prefix);
     std::remove(still.c_str());
     std::remove(video.c_str());
     std::remove(big.c_str());
