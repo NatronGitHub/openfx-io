@@ -23,6 +23,8 @@
  *    last one) and the formats whose PAR is not 1 included (they gave Type Size).
  *  - OIIOResize, a Format whose pixel aspect ratio is not the host's, in a host with and without multiple clip PARs: the
  *    output's PAR is the format's, or stays the host's, and the image has the size of the format in pixels in both.
+ *  - OIIOResize, Type Size with a Source whose pixel aspect ratio is not 1: the Size is in pixels in version 3, and in
+ *    canonical units in version 2, which Natron 2.5.0 has.
  *  - OIIOResize and OIIOText with images they can't render (depths that differ or are not supported, a render window
  *    out of the output image): the render fails with kOfxStatFailed, the only failure code the OFX spec lists for it,
  *    and an error message (#494: kOfxStatErrImageFormat, ErrUnsupported, ErrFormat or ErrValue, and no message).
@@ -37,6 +39,7 @@
  */
 #include "ofx_test_host.h"
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <climits>
@@ -44,6 +47,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -413,12 +417,13 @@ testUserSizeBeforeConnection(OfxPlugin* p)
 }
 
 // Loads and describes OIIOResize in a host with or without multiple clip PARs (the Support library reads the host's
-// properties at load); null, and a failure, if it can't. what: the case, for the message.
+// properties at load); null, and a failure, if it can't. what: the case, for the message; major: the version (-1: the
+// highest).
 OfxPlugin*
-loadResize(bool hostPARs, const char* what)
+loadResize(bool hostPARs, const char* what, int major = -1)
 {
     pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, hostPARs ? 1 : 0);
-    OfxPlugin* p = findPlugin("fr.inria.openfx.OIIOResize"); // (a new one after each unload)
+    OfxPlugin* p = findPlugin("fr.inria.openfx.OIIOResize", major); // (a new one after each unload)
     if (!p) {
         check(false, "%s: OIIOResize not found", what);
 
@@ -512,6 +517,7 @@ testFormatPar()
         { false, 2., 9, 914, 778, 2., true },
         { false, 1.5, 9, 914, 778, 1.5, true },
         { false, 768. / 720., 6, 1920, 1080, 768. / 720., true }, // HD, PAR 1
+        { false, 1.33, 6, 1920, 1080, 1.33, true }, // (1920 * 1.33 / 1.33 is above 1920)
     };
     int savedPARs = 0;
     pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, &savedPARs);
@@ -551,8 +557,8 @@ testFormatPar()
                 st = p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(r.inst), PH(&a), PH(&o));
                 double rod[4] = { -1., -1., -1., -1. };
                 pGetDoubleN(PH(&o), kOfxImageEffectPropRegionOfDefinition, 4, rod);
-                const double width = rod[2] / par; // in pixels (w * par / par may differ from w in the last bits)
-                check((st == kOfxStatOK) && (rod[0] == 0.) && (rod[1] == 0.) && (std::fabs(width - c.w) < 1e-6) && (rod[3] == c.h),
+                const double width = std::ceil(rod[2] / par); // in pixels (as a host does)
+                check((st == kOfxStatOK) && (rod[0] == 0.) && (rod[1] == 0.) && (width == c.w) && (rod[3] == c.h),
                       "%s: getRegionOfDefinition = %d, %g,%g,%g,%g: %g x %g pixels (expected %d x %d)", what, st, rod[0], rod[1], rod[2], rod[3],
                       width, rod[3], c.w, c.h);
 
@@ -567,6 +573,161 @@ testFormatPar()
         p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     }
     pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, savedPARs);
+}
+
+// The RoDs of testPreserveParHugeRoD() and testChangedClipInfiniteRoD() in version 2, which has its own code for them
+void
+testVersion2HugeRoD()
+{
+    OfxPlugin* const p = loadResize(false, "version 2", 2);
+    if (p) {
+        testPreserveParHugeRoD(p);
+        testChangedClipInfiniteRoD(p);
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    }
+}
+
+// Type Size, with a Source whose PAR is not 1 (the Output has the same). In version 3, the Size is in pixels: the output
+// image has that size, or the largest size of the Source's aspect ratio in it (Preserve PAR), a Source of that size is
+// passed through, and the first connection sets the Size of the Source in pixels. Version 2, for the projects of Natron
+// 2.5.0, takes the Size in canonical units: the output image is Size / PAR wide.
+void
+testSizePar()
+{
+    std::printf("==== Type Size, Source PAR other than 1 ====\n");
+    const struct {
+        int major;
+        double par;
+        int srcW, srcH; // in pixels
+        int sizeW, sizeH; // the Size param
+        bool preservePar;
+        double w, h; // the expected output image, in pixels
+        bool identity; // the Source is passed through
+    } cases[] = {
+        { 3, 2., 900, 700, 300, 200, false, 300., 200., false },
+        { 3, 2., 900, 700, 450, 450, true, 450., 350., false },
+        { 3, 2., 900, 700, 900, 350, true, 450., 350., false },
+        { 3, 2., 900, 700, 900, 700, true, 900., 700., true },
+        { 3, 1.09, 720, 576, 360, 576, true, 360., 288., false }, // (720 * 1.09 / 1.09 may not be 720)
+        { 3, 1.33, 2000, 1080, 1920, 1080, false, 1920., 1080., false }, // (1920 * 1.33 / 1.33 is above 1920)
+        { 3, 1.33, 1920, 1080, 1920, 1080, false, 1920., 1080., true },
+        { 3, 16. / 11., 480, 360, 480, 360, true, 480., 360., true },
+        { 3, 1., 900, 700, 450, 450, true, 450., 350., false },
+        { 2, 2., 900, 700, 300, 200, false, 150., 200., false },
+        { 2, 2., 900, 700, 900, 900, true, 450., 350., false },
+        { 2, 2., 900, 700, 900, 700, false, 450., 700., true }, // (its pass-through test is in pixels)
+        { 1, 2., 900, 700, 300, 200, false, 150., 200., false },
+        { 2, 1., 900, 700, 450, 450, true, 450., 350., false },
+    };
+    for (const bool hostPARs : { true, false }) {
+        int savedPARs = 0;
+        pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, &savedPARs);
+        for (const auto& c : cases) {
+            char what[160];
+            std::snprintf(what, sizeof(what), "version %d, %s multiple clip PARs, a %d x %d Source of PAR %g, Size %d x %d%s", c.major,
+                          hostPARs ? "with" : "without", c.srcW, c.srcH, c.par, c.sizeW, c.sizeH, c.preservePar ? ", Preserve PAR" : "");
+            OfxPlugin* const p = loadResize(hostPARs, what, c.major);
+            if (!p) {
+                continue;
+            }
+            {
+                Resize r(p);
+                check(r.created, "%s: CreateInstance", what);
+                if (r.created) {
+                    r.src()->connected = true;
+                    setupClipImage(r.src(), 8, 8, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                    r.setSrcRoD(0., 0., c.srcW * c.par, c.srcH);
+                    for (Clip* clip : { r.src(), r.dst() }) {
+                        pSetDouble(PH(&clip->props), kOfxImagePropPixelAspectRatio, 0, c.par);
+                    }
+                    OfxStatus st = instanceChanged(p, r.inst, kOfxImageEffectSimpleSourceClipName, kOfxChangeUserEdited, kOfxTypeClip);
+                    ParamRec& size = r.ctx.params["size"];
+                    const std::vector<int> connected = size.ov.i;
+                    const std::vector<int> expected = { (c.major < 3) ? (int)(c.srcW * c.par) : c.srcW, c.srcH };
+                    check(ok(st) && (connected == expected), "%s: the first connection sets the Size %d x %d (expected %d x %d)", what,
+                          connected.empty() ? -1 : connected[0], (connected.size() < 2) ? -1 : connected[1], expected[0], expected[1]);
+
+                    setOverrideInt(&r.ctx, "type", 1); // Size
+                    setOverrideInt(&r.ctx, "preservePAR", c.preservePar ? 1 : 0);
+                    size.hasOv = true;
+                    size.ov.i = { c.sizeW, c.sizeH };
+                    PropSet a;
+                    pSetDouble(PH(&a), kOfxPropTime, 0, 1.);
+                    double rs[2] = { 1., 1. };
+                    pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, rs);
+                    PropSet o;
+                    st = p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(r.inst), PH(&a), PH(&o));
+                    double rod[4] = { -1., -1., -1., -1. };
+                    pGetDoubleN(PH(&o), kOfxImageEffectPropRegionOfDefinition, 4, rod);
+                    const double width = std::ceil(rod[2] / c.par); // (as a host does)
+                    check((st == kOfxStatOK) && (rod[0] == 0.) && (rod[1] == 0.) && (width == c.w) && (rod[3] == c.h),
+                          "%s: getRegionOfDefinition = %d, %g x %g pixels (expected %g x %g)", what, st, width, rod[3], c.w, c.h);
+
+                    PropSet prefs;
+                    st = p->mainEntry(kOfxImageEffectActionGetClipPreferences, EH(r.inst), nullptr, PH(&prefs));
+                    const std::vector<int>& format = prefs.props[kOfxImageClipPropFormat].i;
+                    check(ok(st) && (format == std::vector<int> { 0, 0, c.sizeW, c.sizeH }), "%s: getClipPreferences = %d, the output format is the Size",
+                          what, st);
+
+                    PropSet ia = makeRenderInArgs(1., c.srcW, c.srcH);
+                    PropSet io;
+                    st = p->mainEntry(kOfxImageEffectActionIsIdentity, EH(r.inst), PH(&ia), PH(&io));
+                    const OfxStatus stExpected = c.identity ? kOfxStatOK : kOfxStatReplyDefault;
+                    check(st == stExpected, "%s: isIdentity = %d (expected %d)", what, st, stExpected);
+                }
+            }
+            p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        }
+        pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, savedPARs);
+    }
+}
+
+// The output format depends on the Type, Format and Size: they are clip preferences slave params, so that a change of one
+// of them makes the host call getClipPreferences() (the Size was not)
+void
+testClipPreferencesParams(OfxPlugin* p)
+{
+    std::printf("==== the clip preferences slave params ====\n");
+    Resize r(p);
+    const std::vector<std::string>& params = r.ctx.props.props[kOfxImageEffectPropClipPreferencesSlaveParam].s;
+    for (const char* name : { "type", "format", "size" }) {
+        check(std::find(params.begin(), params.end(), name) != params.end(), "%s is a clip preferences slave param", name);
+    }
+}
+
+// A Source whose RoD ends inside its last pixel (1919.5 in a 1920 pixels wide image) is passed through, as in Natron 2.5.0,
+// and one that ends in the next pixel (1920.4) is not: Type Format in version 2, and Type Size in version 3
+void
+testFractionalRoDIdentity()
+{
+    std::printf("==== isIdentity, fractional source RoD ====\n");
+    for (const int major : { 2, 3 }) {
+        OfxPlugin* const p = loadResize(false, "fractional RoD", major);
+        if (!p) {
+            continue;
+        }
+        {
+            Resize r(p);
+            check(r.created, "version %d: CreateInstance", major);
+            if (r.created) {
+                r.src()->connected = true;
+                setupClipImage(r.src(), 8, 8, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                setOverrideInt(&r.ctx, "type", (major == 2) ? 0 : 1); // Format or Size
+                setOverrideInt(&r.ctx, "format", 6); // HD
+                r.ctx.params["size"].hasOv = true;
+                r.ctx.params["size"].ov.i = { 1920, 1080 };
+                for (const double x2 : { 1919.5, 1920., 1920.4 }) {
+                    r.setSrcRoD(0., 0., x2, 1080.);
+                    PropSet ia = makeRenderInArgs(1., 1920, 1080);
+                    PropSet io;
+                    const OfxStatus st = p->mainEntry(kOfxImageEffectActionIsIdentity, EH(r.inst), PH(&ia), PH(&io));
+                    const OfxStatus stExpected = (x2 <= 1920.) ? kOfxStatOK : kOfxStatReplyDefault;
+                    check(st == stExpected, "version %d, RoD 0..%g: isIdentity = %d (expected %d)", major, x2, st, stExpected);
+                }
+            }
+        }
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    }
 }
 
 struct TextRender {
@@ -713,9 +874,13 @@ main()
     testChangedClipInfiniteRoD(p);
     testResizeBadImages(p);
     testUserSizeBeforeConnection(p);
+    testClipPreferencesParams(p);
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     testSourceFormatOnConnection();
     testFormatPar();
+    testVersion2HugeRoD();
+    testSizePar();
+    testFractionalRoDIdentity();
     testText();
 
     std::printf("Result: failures=%d\n", gFailures);

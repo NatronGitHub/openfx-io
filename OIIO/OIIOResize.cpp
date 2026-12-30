@@ -88,6 +88,28 @@ clampRoDCoord(double v)
     return (v > maxCoord) ? maxCoord : ((v < -maxCoord) ? -maxCoord : v);
 }
 
+// The width in canonical units of an image of w pixels. w * par / par may be just above w (1920 at a PAR of 1.33), and a host
+// rounds it up to get the pixels of a RoD: the result is then the double just below, so that the image is not w + 1 wide.
+static double
+widthToCanonical(int w,
+                 double par)
+{
+    par = Coords::parOrOne(par);
+    const double width = w * par;
+
+    return (std::ceil(width / par) > w) ? std::nextafter(width, 0.) : width;
+}
+
+// Whether a RoD from 0 to x2 has w enclosing pixels in x, but for the rounding of x2 / par, which may be just above w (see
+// widthToCanonical())
+static bool
+isPixelWidth(double x2,
+             int w,
+             double par)
+{
+    return std::ceil(x2 / Coords::parOrOne(par) - 1e-6) == w;
+}
+
 OFXS_NAMESPACE_ANONYMOUS_ENTER
 
 #define kPluginName "ResizeOIIO"
@@ -101,7 +123,10 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 // History:
 // version 1.0: initial version
 // version 2.0: add the "default" filter, which is blackman-harris when increasing resolution, lanczos3 when decreasing resolution
-#define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
+// version 3.0: Type Size: the Size is in pixels, also if the pixel aspect ratio is not 1 (the output region had that size in
+//              canonical units: a Size of 200x100 gave 100x100 pixels for a pixel aspect ratio of 2). Preserve PAR takes the
+//              source's size in whole pixels.
+#define kPluginVersionMajor 3 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
 
 #define kSupportsTiles 0
@@ -130,7 +155,8 @@ enum ResizeTypeEnum {
 
 #define kParamSize "size"
 #define kParamSizeLabel "Size"
-#define kParamSizeHint "The output size"
+#define kParamSizeHint "The output size, in pixels."
+#define kParamSizeHintV2 "The output size, in canonical units (pixels multiplied horizontally by the pixel aspect ratio)."
 
 #define kParamPreservePAR "preservePAR"
 #define kParamPreservePARLabel "Preserve PAR"
@@ -158,7 +184,8 @@ class OIIOResizePlugin
     OIIOThreadsUser _oiioThreads;
 
 public:
-    OIIOResizePlugin(OfxImageEffectHandle handle);
+    // sizeInPixels: the Size is in pixels (version 3), not in canonical units (versions 1 and 2)
+    OIIOResizePlugin(OfxImageEffectHandle handle, bool sizeInPixels);
 
     virtual ~OIIOResizePlugin();
 
@@ -208,6 +235,8 @@ private:
     ResizeTypeEnum typeOption() const;
     EParamFormat formatOption() const;
 
+    const bool _sizeInPixels; // the unit of the Size, see the constructor
+
     // do not need to delete these, the ImageEffect is managing them for us
     Clip* _dstClip;
     Clip* _srcClip;
@@ -220,8 +249,10 @@ private:
     BooleanParam* _srcClipChanged; // set to true the first time the user connects src, or edits the size, type or format (#523)
 };
 
-OIIOResizePlugin::OIIOResizePlugin(OfxImageEffectHandle handle)
+OIIOResizePlugin::OIIOResizePlugin(OfxImageEffectHandle handle,
+                                   bool sizeInPixels)
     : ImageEffect(handle)
+    , _sizeInPixels(sizeInPixels)
     , _dstClip(NULL)
     , _srcClip(NULL)
     , _type(NULL)
@@ -611,7 +642,7 @@ OIIOResizePlugin::isIdentity(const IsIdentityArguments& args,
         rsOne.x = rsOne.y = 1.;
         OfxRectI srcRoDPixel;
         Coords::toPixelEnclosing(srcRoD, rsOne, srcPAR, &srcRoDPixel);
-        if ((srcRoDPixel.x1 == 0) && (srcRoDPixel.y1 == 0) && (srcRoDPixel.x2 == (int)w) && (srcRoD.y2 == (int)h)) {
+        if ((srcRoDPixel.x1 == 0) && (srcRoDPixel.y1 == 0) && isPixelWidth(srcRoD.x2, w, srcPAR) && (srcRoD.y2 == h)) {
             identityClip = _srcClip;
 
             return true;
@@ -630,7 +661,8 @@ OIIOResizePlugin::isIdentity(const IsIdentityArguments& args,
 
         int w, h;
         _size->getValue(w, h);
-        if ((srcRoDPixel.x1 == 0) && (srcRoDPixel.y1 == 0) && (srcRoDPixel.x2 == w) && (srcRoDPixel.y2 == h)) {
+        const bool sameWidth = _sizeInPixels ? isPixelWidth(srcRoD.x2, w, srcPAR) : (srcRoDPixel.x2 == w);
+        if ((srcRoDPixel.x1 == 0) && (srcRoDPixel.y1 == 0) && sameWidth && (srcRoDPixel.y2 == h)) {
             identityClip = _srcClip;
 
             return true;
@@ -731,9 +763,13 @@ OIIOResizePlugin::changedClip(const InstanceChangedArgs& args,
             }
         }
         // the RoD may be huge or infinite (kOfxFlagInfiniteMin..Max): its size is clamped to the range of int
-        // (std::trunc(x2) - x1: the same value as before, (int)x2 - x1, for a RoD in the range of int)
-        _size->setValue(sizeToInt(std::trunc(clampRoDCoord(srcRod.x2)) - clampRoDCoord(srcRod.x1)),
-                        sizeToInt(std::trunc(clampRoDCoord(srcRod.y2)) - clampRoDCoord(srcRod.y1)));
+        if (_sizeInPixels) {
+            _size->setValue(sizeToInt(srcWidth), sizeToInt(srcHeight));
+        } else {
+            // (std::trunc(x2) - x1: the same value as before, (int)x2 - x1, for a RoD in the range of int)
+            _size->setValue(sizeToInt(std::trunc(clampRoDCoord(srcRod.x2)) - clampRoDCoord(srcRod.x1)),
+                            sizeToInt(std::trunc(clampRoDCoord(srcRod.y2)) - clampRoDCoord(srcRod.y1)));
+        }
         if (!foundFormat) {
             _type->setValue((int)eResizeTypeSize);
         }
@@ -751,7 +787,10 @@ OIIOResizePlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
         double par = 1.;
         int w = 0, h = 0;
         getFormatResolution(formatOption(), &w, &h, &par);
-        rod = Coords::formatToCanonical( OfxRectI{0, 0, w, h}, _dstClip->getPixelAspectRatio() );
+        rod.x1 = 0;
+        rod.y1 = 0;
+        rod.x2 = widthToCanonical(w, _dstClip->getPixelAspectRatio());
+        rod.y2 = h;
         break;
     }
 
@@ -767,6 +806,12 @@ OIIOResizePlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
             // the ratios below are finite (inf / inf would be NaN); the result is unchanged for coordinates within +-5e289
             double srcW = clampRoDCoord(srcRoD.x2) - clampRoDCoord(srcRoD.x1);
             double srcH = clampRoDCoord(srcRoD.y2) - clampRoDCoord(srcRoD.y1);
+            if (_sizeInPixels) {
+                // the source and the output have the same PAR (rounded, so that a source of 720 pixels is not one of
+                // 720.0000001, whose resized height would be 1 pixel less once converted to int)
+                srcW = std::round(srcW / Coords::parOrOne(_srcClip->getPixelAspectRatio()));
+                srcH = std::round(srcH);
+            }
 
             /// Don't crash if we were provided weird RoDs
             if ((srcH < 1) || (srcW < 1)) {
@@ -783,7 +828,7 @@ OIIOResizePlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
         }
         rod.x1 = 0;
         rod.y1 = 0;
-        rod.x2 = w;
+        rod.x2 = _sizeInPixels ? widthToCanonical(w, _dstClip->getPixelAspectRatio()) : w;
         rod.y2 = h;
         break;
     }
@@ -1001,7 +1046,7 @@ OIIOResizePluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& 
     {
         Int2DParamDescriptor* param = desc.defineInt2DParam(kParamSize);
         param->setLabel(kParamSizeLabel);
-        param->setHint(kParamSizeHint);
+        param->setHint((majorVersion < 3) ? kParamSizeHintV2 : kParamSizeHint);
         param->setDefault(200, 200);
         param->setAnimates(false);
         // param->setIsSecretAndDisabled(true); // done in the plugin constructor
@@ -1009,6 +1054,7 @@ OIIOResizePluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& 
         param->setRange(1, 1, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
         param->setDisplayRange(0, 0, 10000, 10000);
         param->setLayoutHint(eLayoutHintNoNewLine, 1);
+        desc.addClipPreferencesSlaveParam(*param); // (the output format)
         if (page) {
             page->addChild(*param);
         }
@@ -1078,15 +1124,17 @@ ImageEffect*
 OIIOResizePluginFactory<majorVersion>::createInstance(OfxImageEffectHandle handle,
                                                       ContextEnum /*context*/)
 {
-    return new OIIOResizePlugin(handle);
+    return new OIIOResizePlugin(handle, majorVersion >= 3);
 }
 
-// Declare old versions for backward compatibility.
-// They don't have the "default" filter option
+// Declare old versions for backward compatibility (see the history above).
 static OIIOResizePluginFactory<1> p1(kPluginIdentifier, 0);
 mRegisterPluginFactoryInstance(p1)
 
-    static OIIOResizePluginFactory<kPluginVersionMajor> p2(kPluginIdentifier, kPluginVersionMinor);
+    static OIIOResizePluginFactory<2> p2(kPluginIdentifier, 0);
 mRegisterPluginFactoryInstance(p2)
+
+    static OIIOResizePluginFactory<kPluginVersionMajor> p3(kPluginIdentifier, kPluginVersionMinor);
+mRegisterPluginFactoryInstance(p3)
 
     OFXS_NAMESPACE_ANONYMOUS_EXIT

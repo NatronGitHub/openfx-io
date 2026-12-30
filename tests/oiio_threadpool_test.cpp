@@ -2,7 +2,7 @@
  * oiio_threadpool_test — the OIIO plug-ins share OpenImageIO's thread pool, which is stopped by the unload of
  * the last OIIO plug-in loaded, not by the first one (#118), driven by the in-process host (ofx_test_host.h).
  *
- * In the combined IO.ofx, ReadOIIO, WriteOIIO, OIIOText and OIIOResize (two versions) all use OpenImageIO's
+ * In the combined IO.ofx, ReadOIIO, WriteOIIO, OIIOText and OIIOResize (three versions) all use OpenImageIO's
  * default thread pool, and stop it in their unload action (kOfxActionUnload), so that its threads are not
  * joined while the binary is unloaded (a deadlock on MS Windows). Before #118, the first OIIO plug-in to be
  * unloaded stopped the pool that the others still used.
@@ -149,9 +149,9 @@ int main()
 
     OfxPlugin* read = readOIIO();
     OfxPlugin* write = writeOIIO();
-    OfxPlugin* resize = resizeOIIO(2);
+    OfxPlugin* resize = resizeOIIO(3);
     if (!read || !write || !resize || !resizeOIIO(1)) {
-        std::printf("FAIL: ReadOIIO, WriteOIIO or OIIOResize (v1, v2) not found\n");
+        std::printf("FAIL: ReadOIIO, WriteOIIO or OIIOResize (v1, v3) not found\n");
         return 1;
     }
     const int expected = expectedPoolSize();
@@ -207,7 +207,7 @@ int main()
         check(poolSize() == expected, "the pool keeps its threads");
         check(r.render(), "OIIOResize renders");
 
-        std::printf("== load and unload OIIOResize v1 (OIIOResize v2 is another plug-in)\n");
+        std::printf("== load and unload OIIOResize v1 (OIIOResize v3 is another plug-in)\n");
         {
             Effect ctx1;
             OfxPlugin* resize1 = resizeOIIO(1);
@@ -248,7 +248,7 @@ int main()
     }
 
     std::printf("== load OIIOResize again, render, unload\n");
-    resize = resizeOIIO(2);
+    resize = resizeOIIO(3);
     if (resize) {
         ResizeInstance r(resize);
         check(loadAndDescribe(resize, r.ctx, r.ctx, kOfxImageEffectContextFilter) == 0, "OIIOResize load/describe");
