@@ -544,7 +544,7 @@ rawvideoFallbackMessage(const AVOutputFormat* fmt,
 
 #define kPluginIdentifier "fr.inria.openfx.WriteFFmpeg"
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 5 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 6 // Increment this when you have fixed a bug or made it faster.
 #define kPluginEvaluation 0 // plugin quality from 0 (bad) to 100 (perfect) or -1 if not evaluated
 
 #define kSupportsRGBA true
@@ -706,7 +706,7 @@ codecReplacedMessage(const MissingCodecReplacement& replacement,
 }
 
 #define kParamPrefAlpha "enableAlpha" // enableAlpha rather than prefAlpha for backward compat
-#define kParamPrefAlphaLabel "Alpha", "If checked, and the input contains alpha, formats with an alpha channel are preferred."
+#define kParamPrefAlphaLabel "Alpha", "If checked, and the input contains alpha, formats with an alpha channel are preferred. If the movie gets no alpha channel, a premultiplied input is written as it is, over black."
 
 #define kParamPrefShow "prefShow"
 #define kParamPrefShowLabel "Show Avail.", "Show available pixel codings for this codec."
@@ -1201,9 +1201,12 @@ dnxhdBitrateMbps(const DNxHDCidEntry& cid,
 #define kParamDNxHDEncodeVideoRangeOptionVideo "Video Range", "", "video"
 
 #define kParamHapFormat "HapFormat"
-#define kParamHapFormatLabel "Hap Format", "Only for the Hap codec, select the target format."
+#define kParamHapFormatLabelText "Hap Format"
+#define kParamHapFormatLabel kParamHapFormatLabelText, "Only for the Hap codec, select the target format."
 #define kParamHapFormatOptionHap "Hap 1", "DXT1 textures (FourCC Hap1)", "hap"
-#define kParamHapFormatOptionHapAlpha "Hap Alpha", "DXT5 textures (FourCC Hap5)", "hap_alpha"
+#define kHapAlphaLabel "Hap Alpha"
+#define kHapFormatOptionAlpha "hap_alpha" // the value of the "format" option of the encoder
+#define kParamHapFormatOptionHapAlpha kHapAlphaLabel, "DXT5 textures (FourCC Hap5)", kHapFormatOptionAlpha
 #define kParamHapFormatOptionHapQ "Hap Q", "DXT5-YCoCg textures (FourCC HapY)", "hap_q"
 enum HapFormatEnum {
     eHapFormatHap = 0,
@@ -2624,6 +2627,11 @@ private:
     bool setFieldCoding(AVCodecContext* avCodecContext, const AVCodec* videoCodec) const;
     string getSettingsErrors() const;
     string getSettingsWarnings() const;
+    const char* hapFormatOption() const;
+    string alphaDroppedBySettings(const AVOutputFormat* fmt,
+                                  const AVCodec* videoCodec,
+                                  const string& codecShortName,
+                                  const string& codecOptions) const;
     string encodeWarnings(const AVOutputFormat* fmt,
                           const AVCodec* videoCodec,
                           FFmpeg::PixelCodingEnum prefPixelCoding,
@@ -2631,6 +2639,7 @@ private:
                           bool prefAlpha,
                           AVPixelFormat target,
                           AVPixelFormat alphaFormat,
+                          const string& alphaDropped,
                           bool* checkFirstPacketAlpha = nullptr) const;
     void updatePersistentMessage();
     void forgetShownSettingsMessage();
@@ -2720,6 +2729,8 @@ private:
     // #650: whether writeVideo() checks that the next video packet decodes with alpha (set by beginEncode(), see
     // encodeWarnings(), and cleared at the first packet)
     bool _checkFirstPacketAlpha;
+    // #868: whether the movie being written has an alpha channel, for supportsAlpha() (set by beginEncode())
+    bool _writesAlpha;
     WriterError _error;
     AVFormatContext* _formatContext;
     SwsContext* _convertCtx;
@@ -3092,6 +3103,7 @@ WriteFFmpegPlugin::WriteFFmpegPlugin(OfxImageEffectHandle handle,
     , _lastDts(AV_NOPTS_VALUE)
     , _packetsWritten(0)
     , _checkFirstPacketAlpha(false)
+    , _writesAlpha(false)
     , _error(IGNORE_FINISH)
     , _formatContext(nullptr)
     , _convertCtx(nullptr)
@@ -3776,33 +3788,6 @@ WriteFFmpegPlugin::setRenderActive(bool active)
     ++_shownSettingsMessageGeneration;
 }
 
-// #76: whether the encoder, given a pixel format with alpha, drops the alpha channel with these Codec Options: an
-// encoder with an alpha_quality AVOption writes the alpha only if it is above 0 (hevc_videotoolbox, whose default is 0:
-// videotoolboxenc.c:589-597, 1420-1432 and 2963 in FFmpeg n9.1). The option is read through the AVOption API, on a
-// context given the Codec Options, so no encoder is named; an encoder without it writes the alpha of the format.
-static bool
-encoderOptionDropsAlpha(const AVCodec* videoCodec,
-                        const string& codecOptions)
-{
-    static const char* const kAlphaQuality = "alpha_quality";
-    AVCodecContext* ctx = videoCodec ? avcodec_alloc_context3(videoCodec) : nullptr;
-    bool drops = false;
-    if (ctx && ctx->priv_data && av_opt_find(ctx->priv_data, kAlphaQuality, nullptr, 0, 0)) {
-        AVDictionary* dict = nullptr;
-        string error;
-        const AVDictionaryEntry* entry = parseOptionString(codecOptions, &dict, &error) ? av_dict_get(dict, kAlphaQuality, nullptr, 0) : nullptr;
-        if (entry) {
-            av_opt_set(ctx->priv_data, kAlphaQuality, entry->value, 0);
-        }
-        double quality = 0.;
-        drops = (av_opt_get_double(ctx->priv_data, kAlphaQuality, 0, &quality) >= 0) && !(quality > 0.);
-        av_dict_free(&dict);
-    }
-    avcodec_free_context(&ctx);
-
-    return drops;
-}
-
 // #650, #668: whether the first packet pkt of the opened encoder, given a pixel format with alpha, decodes without
 // alpha. An encoder may write no alpha layer without an error (hevc_videotoolbox in a macOS virtual machine), and the
 // parameter sets may still list one, so the packet is decoded, single-threaded, with the parameters of the written
@@ -3865,12 +3850,99 @@ alphaDroppedMessage(const AVCodec* videoCodec,
         + (targetName ? targetName : "?") + " is written.";
 }
 
+// The value of the "format" option of the Hap encoder that the Hap Format param selects.
+const char*
+WriteFFmpegPlugin::hapFormatOption() const
+{
+    switch (ofxsChoiceToEnum(_hapFormat->getValue(), eHapFormatHapQ).value_or(eHapFormatHap)) {
+    case eHapFormatHap:
+        break;
+    case eHapFormatHapAlpha:
+        return kHapFormatOptionAlpha;
+    case eHapFormatHapQ:
+        return "hap_q";
+    }
+
+    return "hap";
+}
+
+// #76, #868: the warning that says why the alpha is dropped although the encoder is given a pixel format with alpha, or an
+// empty string if it is written. The settings are read on a context that gets the ones of the plug-in that matter here,
+// then the Codec Options that the encoder is opened with (codecOptions, which take precedence, as in openCodec()):
+// - alpha_quality (hevc_videotoolbox, whose default is 0: videotoolboxenc.c:589-597, 1420-1432 and 2963 in FFmpeg n9.1)
+//   and alpha_bits (prores_ks, whose default is 16: proresenc_kostya.c:798 and 1019): an encoder with one of these
+//   options writes the alpha only if it is above 0;
+// - Hap: the only pixel format is RGBA (hapenc.c:364), but only the textures of Hap Alpha hold the alpha;
+// - ProRes: the 422 profiles have no alpha, whatever the pixel format (prores_ks and prores_videotoolbox);
+// - VP8 and VP9: the alpha is a second stream in the side data of the packets, which only the Matroska and WebM muxers
+//   write (matroskaenc.c); the others drop it without an error.
+// FFmpeg has no query for the last three, hence the tests on the codec (#335).
+// codecShortName: the Codec menu entry (a prores_ks profile).
+string
+WriteFFmpegPlugin::alphaDroppedBySettings(const AVOutputFormat* fmt,
+                                          const AVCodec* videoCodec,
+                                          const string& codecShortName,
+                                          const string& codecOptions) const
+{
+    const string dropped = ": the alpha channel is dropped. ";
+    if (((videoCodec->id == AV_CODEC_ID_VP8) || (videoCodec->id == AV_CODEC_ID_VP9)) && !av_match_name(fmt->name, "matroska,webm")) {
+        return string("Alpha is checked, but the ") + fmt->name + " container can not store the alpha of the " + videoCodec->name + " encoder"
+            + dropped + "Write a .webm or .mkv file to keep it.";
+    }
+    std::unique_ptr<AVCodecContext, void (*)(AVCodecContext*)> ctx(avcodec_alloc_context3(videoCodec), [](AVCodecContext* c) { avcodec_free_context(&c); });
+    if (!ctx) {
+        return string();
+    }
+    if (videoCodec->id == AV_CODEC_ID_HAP) {
+        av_opt_set(ctx->priv_data, "format", hapFormatOption(), 0);
+    }
+    if (isProresKs(videoCodec)) {
+        av_opt_set(ctx->priv_data, "profile", getProfileStringFromShortName(codecShortName), 0);
+    }
+    AVDictionaryHolder options;
+    string error;
+    if (!parseOptionString(codecOptions, options.ptr(), &error)) {
+        av_dict_free(options.ptr()); // (the render fails with this error)
+    }
+    for (const char* name : { "alpha_quality", "alpha_bits", "format", "profile" }) {
+        const AVDictionaryEntry* entry = av_dict_get(options.get(), name, nullptr, 0);
+        if (entry) {
+            av_opt_set(ctx.get(), name, entry->value, AV_OPT_SEARCH_CHILDREN);
+        }
+    }
+    for (const char* name : { "alpha_quality", "alpha_bits" }) {
+        double value = 0.;
+        if ((av_opt_get_double(ctx.get(), name, AV_OPT_SEARCH_CHILDREN, &value) >= 0) && !(value > 0.)) {
+            return string("Alpha is checked, but the ") + videoCodec->name + " encoder writes no alpha channel with its " + name + " option at 0"
+                + (av_dict_get(options.get(), name, nullptr, 0) ? "" : " (its default)") + dropped + "Set " + name + " above 0 in the "
+                + kParamCodecOptionsLabel + (std::strcmp(name, "alpha_quality") ? "" : " (e.g. alpha_quality=0.5)") + " to write it.";
+        }
+    }
+    int64_t value = 0;
+    if (videoCodec->id == AV_CODEC_ID_HAP) {
+        const AVOption* const withAlpha = av_opt_find(ctx->priv_data, kHapFormatOptionAlpha, "format", 0, 0);
+        if (withAlpha && (av_opt_get_int(ctx->priv_data, "format", 0, &value) >= 0) && (value != withAlpha->default_val.i64)) {
+            return string("Alpha is checked, but only ") + kHapAlphaLabel + " has an alpha channel" + dropped + "Set " + kParamHapFormatLabelText + " to "
+                + kHapAlphaLabel + (av_dict_get(options.get(), "format", nullptr, 0) ? string(", and remove format from the ") + kParamCodecOptionsLabel + "," : string())
+                + " to write it.";
+        }
+    } else if ((videoCodec->id == AV_CODEC_ID_PRORES) && (av_opt_get_int(ctx.get(), "profile", AV_OPT_SEARCH_CHILDREN, &value) >= 0)
+               && (value >= AV_PROFILE_PRORES_PROXY) && (value < AV_PROFILE_PRORES_4444)) {
+        // (a negative value: the profile is chosen from the pixel format)
+        return string("Alpha is checked, but the ProRes 422 profile set in the ") + kParamCodecOptionsLabel + " has no alpha channel" + dropped
+            + "Set profile to 4444 to write it.";
+    }
+
+    return string();
+}
+
 // The warnings about the file that is written with the pixel format target (one per line, or an empty string): the
 // codec of the project was replaced (codecReplacedMessage()), rawvideo has no pixel format with the Pref. params in
 // this container (rawvideoFallbackMessage()), or the encoder can not write alpha (alphaDroppedMessage(), if
 // alphaFormat, the format with alpha that it lists, is not AV_PIX_FMT_NONE), or alpha is wanted (prefAlpha) and target
-// has none. If alpha is wanted and target has it, with no such warning, *checkFirstPacketAlpha (if not null, once the
-// encoder is open) is set: whether the alpha is written is then checked on the first packet (noAlphaWrittenMessage()).
+// has none, or the settings drop it (alphaDropped: the warning of alphaDroppedBySettings(), or an empty string). If
+// alpha is wanted and target has it, with no such warning, *checkFirstPacketAlpha (if not null, once the encoder is
+// open) is set: whether the alpha is written is then checked on the first packet (noAlphaWrittenMessage()).
 string
 WriteFFmpegPlugin::encodeWarnings(const AVOutputFormat* fmt,
                                   const AVCodec* videoCodec,
@@ -3879,6 +3951,7 @@ WriteFFmpegPlugin::encodeWarnings(const AVOutputFormat* fmt,
                                   bool prefAlpha,
                                   AVPixelFormat target,
                                   AVPixelFormat alphaFormat,
+                                  const string& alphaDropped,
                                   bool* checkFirstPacketAlpha) const
 {
     if (checkFirstPacketAlpha) {
@@ -3897,19 +3970,10 @@ WriteFFmpegPlugin::encodeWarnings(const AVOutputFormat* fmt,
     if (!warnings.empty() && (warnings.back() != '\n')) {
         warnings += "\n";
     }
-    string codecOptions;
-    _codecOptions->getValue(codecOptions);
     if (videoCodec && (alphaFormat != AV_PIX_FMT_NONE)) {
         warnings += alphaDroppedMessage(videoCodec, alphaFormat, target);
-    } else if (videoCodec && prefAlpha && FFmpeg::pixelFormatAlpha(target) && encoderOptionDropsAlpha(videoCodec, codecOptions)) {
-        // #76: the format has alpha, but an option of the encoder drops it (see encoderOptionDropsAlpha())
-        AVDictionary* dict = nullptr;
-        string error;
-        const bool set = parseOptionString(codecOptions, &dict, &error) && av_dict_get(dict, "alpha_quality", nullptr, 0);
-        av_dict_free(&dict);
-        warnings += string("Alpha is checked, but the ") + videoCodec->name + " encoder writes no alpha channel with its alpha_quality option at 0"
-            + (set ? "" : " (its default)") + ": the alpha channel is dropped. Set alpha_quality above 0 in the " + kParamCodecOptionsLabel
-            + " (e.g. alpha_quality=0.5) to write it.";
+    } else if (!alphaDropped.empty()) {
+        warnings += alphaDropped;
     } else if (videoCodec && prefAlpha && FFmpeg::pixelFormatAlpha(target) && checkFirstPacketAlpha) {
         // #650: the encoder opens with a format with alpha: whether it writes the alpha is known from its first packet
         // (see decodesWithoutAlpha() and writeVideo())
@@ -3938,7 +4002,7 @@ WriteFFmpegPlugin::getSettingsWarnings() const
     const AVOutputFormat* fmt = initFormat();
     const AVCodec* videoCodec = initCodec(fmt);
     if (!videoCodec) {
-        return encodeWarnings(nullptr, nullptr, FFmpeg::ePixelCodingNone, 0, false, AV_PIX_FMT_NONE, AV_PIX_FMT_NONE);
+        return encodeWarnings(nullptr, nullptr, FFmpeg::ePixelCodingNone, 0, false, AV_PIX_FMT_NONE, AV_PIX_FMT_NONE, string());
     }
     const bool alpha = alphaEnabled();
     // #76: a hardware encoder is probed once (probeHardwareEncoder()), when it is selected or loaded
@@ -3956,7 +4020,12 @@ WriteFFmpegPlugin::getSettingsWarnings() const
     AVPixelFormat rgbBufferPixelFormat = AV_PIX_FMT_NONE;
     getPixelFormats(fmt, videoCodec, pixelCoding, bitdepth, alpha, rgbBufferPixelFormat, targetPixelFormat, &alphaFormat);
     string warnings = hardwareEncoderWarning(videoCodec);
-    const string otherWarnings = encodeWarnings(fmt, videoCodec, pixelCoding, bitdepth, alpha, targetPixelFormat, alphaFormat);
+    string codecOptions;
+    _codecOptions->getValue(codecOptions);
+    const string alphaDropped = (alpha && FFmpeg::pixelFormatAlpha(targetPixelFormat))
+        ? alphaDroppedBySettings(fmt, videoCodec, selectedCodecShortName(), codecOptions)
+        : string();
+    const string otherWarnings = encodeWarnings(fmt, videoCodec, pixelCoding, bitdepth, alpha, targetPixelFormat, alphaFormat, alphaDropped);
     if (!otherWarnings.empty()) {
         warnings += (warnings.empty() ? "" : "\n") + otherWarnings;
     }
@@ -5340,18 +5409,7 @@ WriteFFmpegPlugin::configureVideoStream(const AVCodec* avCodec,
     }
 
     if (AV_CODEC_ID_HAP == avCodecContext->codec_id) {
-        const HapFormatEnum hapFormat = ofxsChoiceToEnum(_hapFormat->getValue(), eHapFormatHapQ).value_or(eHapFormatHap);
-        switch (hapFormat) {
-        case eHapFormatHap:
-            av_opt_set(avCodecContext->priv_data, "format", "hap", 0);
-            break;
-        case eHapFormatHapAlpha:
-            av_opt_set(avCodecContext->priv_data, "format", "hap_alpha", 0);
-            break;
-        case eHapFormatHapQ:
-            av_opt_set(avCodecContext->priv_data, "format", "hap_q", 0);
-            break;
-        }
+        av_opt_set(avCodecContext->priv_data, "format", hapFormatOption(), 0);
     }
 
     // Currently not set - the main problem being that the mov32 reader will use it to set its defaults.
@@ -6721,6 +6779,7 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     clearPersistentMessage();
     _encodeWarnings.clear();
     _checkFirstPacketAlpha = false;
+    _writesAlpha = false;
 
     FFmpeg::PixelCodingEnum pixelCoding;
     int bitdepth;
@@ -6873,6 +6932,8 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     // avcodec_open2() removes the options that it recognizes from the dictionary.
     AVDictionaryHolder codecOptionsLeft;
     av_dict_copy(codecOptionsLeft.ptr(), codecOptions.get(), 0);
+    string encoderCodecOptions; // the Codec Options that the encoder is opened with
+    _codecOptions->getValue(encoderCodecOptions);
     string correctedSettings;
     string fallbackWarning;
     {
@@ -6933,6 +6994,7 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
                 + fallback->name + profile + " (" + kParamSoftwareFallbackLabel + "), with the settings shown for " + videoCodec->name
                 + " but without the " + kParamCodecOptionsLabel + ".";
             videoCodec = fallback;
+            encoderCodecOptions.clear();
             av_dict_free(codecOptionsLeft.ptr()); // (not reported as not applied: they were not given)
         } else if (isHardwareEncoder(videoCodec)) {
             if (av_dict_count(codecOptions.get()) == 0) {
@@ -6945,9 +7007,15 @@ WriteFFmpegPlugin::beginEncode(const string& filename,
     if (av_dict_count(codecOptionsLeft.get()) > 0) {
         unrecognizedOptions += string(kParamCodecOptionsLabel) + " not applied by the " + videoCodec->name + " encoder: " + dictToString(codecOptionsLeft.get()) + "\n";
     }
+    // An encoder that writes no alpha layer without an error is only known from its first packet
+    // (_checkFirstPacketAlpha), after the first image was converted: its warning says that the alpha is dropped.
+    const string alphaDropped = (alpha && FFmpeg::pixelFormatAlpha(targetPixelFormat))
+        ? alphaDroppedBySettings(avOutputFormat, videoCodec, codecShortName, encoderCodecOptions)
+        : string();
+    _writesAlpha = alpha && FFmpeg::pixelFormatAlpha(targetPixelFormat) && alphaDropped.empty();
     // shown again by endEncode(), since GenericWriterPlugin::render() clears the persistent message
     _encodeWarnings = encodeWarnings(avOutputFormat, videoCodec, pixelCoding, bitdepth, alpha, targetPixelFormat, droppedAlphaFormat,
-                                     &_checkFirstPacketAlpha);
+                                     alphaDropped, &_checkFirstPacketAlpha);
     if (!fallbackWarning.empty()) {
         _encodeWarnings = fallbackWarning + (_encodeWarnings.empty() ? "" : "\n") + _encodeWarnings;
     }
@@ -7952,12 +8020,11 @@ WriteFFmpegPlugin::onOutputFileChanged(const string& filename,
     updateVisibility();
 } // WriteFFmpegPlugin::onOutputFileChanged
 
+// #868: if false, GenericWriter doesn't divide the colors by the alpha (called by the renders, after beginEncode())
 bool
 WriteFFmpegPlugin::supportsAlpha(const std::string&) const
 {
-    string pf;
-    _infoPixelFormat->getValue(pf);
-    return kSupportsRGBA && (pf.find('A') != string::npos);
+    return _writesAlpha;
 }
 
 static string

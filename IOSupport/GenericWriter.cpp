@@ -158,11 +158,13 @@ enum FormatTypeEnum {
 #define kParamInputPremultLabel "Input Premult"
 #define kParamInputPremultHint                                                                                 \
     "Input is considered to have this premultiplication state.\n"                                              \
-    "A premultiplied input is divided by its alpha before the colorspace conversion and, for a file format with " \
-    "alpha that stores premultiplied colors, multiplied again after it; an unpremultiplied input is multiplied by " \
-    "its alpha for a file format with alpha that stores premultiplied colors. A file format without alpha that "   \
-    "stores premultiplied colors gets the RGB of the input as it is, converted, whether the input is premultiplied " \
-    "or not.\n"                                                                                                  \
+    "If the file has an alpha channel, a premultiplied input is divided by its alpha before the colorspace "       \
+    "conversion and, for a file format that stores premultiplied colors, multiplied again after it; an "           \
+    "unpremultiplied input is multiplied by its alpha for a file format that stores premultiplied colors.\n"       \
+    "If the file has no alpha channel (or the A checkbox is unchecked), the RGB of a premultiplied input is "      \
+    "written as it is, converted: this is the image over black, as the viewer shows it. The RGB of an "             \
+    "unpremultiplied input is written as it is too, except by WriteOIIO and WriteEXR if the A checkbox is "        \
+    "unchecked for a file format with alpha: they multiply it by its alpha.\n"                                     \
     kIOPremultRuleHint                                                                                            \
     "This is set automatically from the input stream information, but can be adjusted if this information is wrong."
 #define kParamInputPremultOptionOpaqueHint "The image is opaque and so has no premultiplication state, as if the alpha component in all pixels were set to the white point.", "opaque"
@@ -774,10 +776,11 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                 //   true  |      P      |            P          |          yes          |        yes
                 //  false  |      U      |            U          |           no          |         no
                 //  false  |      U      |            P          |           no          |         NO
-                //  false  |      P      |            U          |          yes          |         no
                 //  false  |      P      |            P          |           NO          |         NO (2)
                 // Note the last line: it says that when saving to a format that doesn't handle alpha (eg jpg),
                 // users prefer just considering the image as opaque and dropping alpha before color conversion.
+                // There is no "false | P | U": render() asks for premultiplied colors when the file has no alpha
+                // (#868).
 
                 // OCIO expects unpremultiplied input
                 if (noPremult || (userPremult == eImageUnPreMultiplied)) {
@@ -795,8 +798,8 @@ GenericWriterPlugin::fetchPlaneConvertAndCopy(const string& plane,
                 } else {
                     assert(userPremult == eImagePreMultiplied);
                     // see https://github.com/NatronGitHub/Natron/issues/582#issuecomment-792465844
-                    if (alphaOK || pluginExpectedPremult == eImageUnPreMultiplied) {
-                        // unpremult before colorspace conversion, only if the plugin expects unpremult data (eg WritePNG)
+                    if (alphaOK) {
+                        // unpremult before colorspace conversion, only if the alpha is written
                         premultIOPixelData(*this, PremultDirectionEnum::eUnpremultiply, /*rgbaSupported=*/true, renderWindowClipped, renderScale, srcPixelData, *bounds, srcMappedComponents, srcMappedComponentsCount, bitDepth, srcRowBytes, tmpPixelData, renderWindow, srcMappedComponents, srcMappedComponentsCount, bitDepth, tmpRowBytes);
                     } else {
                         copyPixels(*this, renderWindowClipped, renderScale,
@@ -1469,6 +1472,16 @@ GenericWriterPlugin::renderFile(const RenderArguments& args,
     LayerViewsPartsEnum partsSplit = getPartsSplittingPreference();
 
     bool alphaOK = supportsAlpha(filename);
+    if (doAnyPacking && (userPremult == eImagePreMultiplied) && (std::find(packingMapping.begin(), packingMapping.end(), 3) == packingMapping.end())) {
+        // The A checkbox is unchecked: the file gets no alpha, whatever its format. An unpremultiplied input is left as
+        // before: a writer that expects premultiplied colors gets it multiplied by the alpha, that is, over black too.
+        alphaOK = false;
+    }
+    if (!alphaOK) {
+        // Without the alpha, colors divided by it are not the image over any background: the RGB of the input is
+        // written as it is, converted, which is a premultiplied input over black (#868, Natron#582).
+        pluginExpectedPremult = eImagePreMultiplied;
+    }
     if ((viewNames.size() == 1) && (args.planes.size() == 1)) {
         // Regular case, just do a simple part
         int viewIndex = viewNames.begin()->first;
