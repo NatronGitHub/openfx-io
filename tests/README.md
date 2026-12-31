@@ -413,6 +413,9 @@ the real render pipeline, linked directly (no host binary):
   and unspecified for ACES2065-1 and ACEScg (AP0 and AP1 have no ITU-T H.273 code), with
   ProRes 4444 (ACES2065-1) too. A colorspace WriteFFmpeg doesn't know (ProRes 422 HQ, SD,
   AlexaV3LogC) still gets the default SMPTE 170M primaries and BT.709 transfer function.
+* **WriteFFmpeg, Fixed Format**: the RoD has the size of the format in pixels, and not one more in x, once rounded
+  outwards: HD at a pixel aspect ratio of 1.33 and 40/33 (1920 * 1.33 / 1.33 is just above 1920), and a ratio of 0,
+  which is invalid and replaced by 1.
 * **WriteFFmpeg, output RoD changed during the render**: from the second frame
   on, the render window and the source image are smaller (64x32) or larger
   (192x160) than the movie (128x128, the RoD at `beginSequenceRender`), as when
@@ -1292,10 +1295,11 @@ host of `ofx_test_host.h`, linked with `GenericReader.cpp` and its dependencies 
 * **A proxy file whose aspect ratio is not the original's** (#439): a 16x8 file with a 10x5 proxy, rendered at scale
   1/2 in a 10x5 window: the proxy's pixels are written in the RoD (8x4 at that scale) only, the rest is transparent
   black.
-* **An up-to-date RoD at a pixel aspect ratio of 40/33** (#163, #465): a 1920-pixel-wide file, whose canonical RoD
-  (`x2 = 1920 * 40/33`) converts back to 1921 pixels with IEEE division (1920.0000000000002) and to 1920 in a host
-  built with fast-math: renders of windows of both pixel RoDs must not call `refreshFrameBounds()`. The two pixel RoDs
-  are given, not computed, so that the test is the same at `-Ofast`.
+* **An up-to-date RoD at a pixel aspect ratio of 40/33** (#163, #465): the canonical RoD of a 1920-pixel-wide file must
+  be 1920 pixels wide once rounded outwards to pixels. It was `x2 = 1920 * 40/33`, which converts back to 1921 pixels
+  with IEEE division (1920.0000000000002) and to 1920 in a host built with fast-math. A host may still have that RoD:
+  renders of windows of both pixel RoDs must not call `refreshFrameBounds()`. The two pixel RoDs are given, not
+  computed, so that the test is the same at `-Ofast`.
 * **A RoD one pixel larger than the frame bounds, at 1920 pixels and near INT_MAX and INT_MIN** (#532): on each side,
   a render of a window in the host's RoD and across its larger side must call `refreshFrameBounds()` once, and a
   render with an up-to-date RoD not at all. GenericReader's shrink of the host's RoD before its conversion to pixels

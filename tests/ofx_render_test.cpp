@@ -3017,46 +3017,59 @@ int testUncompressed(const std::string& outFile, const UncompressedCase& c)
     return failures;
 }
 
-// A Fixed output format whose PAR is 0 (the range of the PAR param starts at 0): the PAR is invalid, and is
-// replaced by 1. Before, the RoD had a width of 0 (the format was multiplied by the PAR), and beginSequenceRender
-// divided by the PAR (0/0 = NaN, converted to int) (PR #174).
-int testWriterFormatPar0()
+// The RoD of a writer with a Fixed output format, which the host and beginSequenceRender round outwards to pixels:
+//  - a PAR of 0 (the range of the PAR param starts at 0) is invalid, and is replaced by 1. Before, the RoD had a width
+//    of 0 (the format was multiplied by the PAR), and beginSequenceRender divided by the PAR (0/0 = NaN, converted to
+//    int) (PR #174);
+//  - at a PAR of 1.33 or 40/33, the RoD of an HD format has 1920 pixels in x. It had 1921, as 1920 * PAR / PAR is just
+//    above 1920, and so had the movie.
+int testWriterFormatPar()
 {
-    OfxPlugin* p = findPlugin("fr.inria.openfx.WriteFFmpeg");
-    if (!p) { std::printf("  FAIL: WriteFFmpeg not found\n"); return 1; }
-    Effect ctx;
-    if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextWriter) != 0) { std::printf("  FAIL: load/describe\n"); return 1; }
-    if (!ctx.params.count("formatType") || !ctx.params.count(kNatronParamFormatSize) || !ctx.params.count(kNatronParamFormatPar)) {
-        std::printf("  FAIL: no formatType, %s or %s param\n", kNatronParamFormatSize, kNatronParamFormatPar);
-        return 1;
+    const struct {
+        int w, h;
+        double par, usedPar;
+    } cases[] = {
+        { 64, 48, 0., 1. },
+        { 1920, 1080, 1.33, 1.33 },
+        { 1920, 1080, 40. / 33., 40. / 33. },
+    };
+    int failures = 0;
+    for (const auto& c : cases) {
+        OfxPlugin* p = findPlugin("fr.inria.openfx.WriteFFmpeg");
+        if (!p) { std::printf("  FAIL: WriteFFmpeg not found\n"); return failures + 1; }
+        Effect ctx;
+        if (loadAndDescribe(p, ctx, ctx, kOfxImageEffectContextWriter) != 0) { std::printf("  FAIL: load/describe\n"); return failures + 1; }
+        if (!ctx.params.count("formatType") || !ctx.params.count(kNatronParamFormatSize) || !ctx.params.count(kNatronParamFormatPar)) {
+            std::printf("  FAIL: no formatType, %s or %s param\n", kNatronParamFormatSize, kNatronParamFormatPar);
+            return failures + 1;
+        }
+        setOverrideString(&ctx, kOfxImageEffectFileParamName, "/tmp/ofx_render_test_par.mov");
+        setOverrideInt(&ctx, "formatType", 2); // Fixed
+        if (ctx.params.count("clipToRoD")) setOverrideInt(&ctx, "clipToRoD", 0);
+        ctx.params[kNatronParamFormatSize].hasOv = true;
+        ctx.params[kNatronParamFormatSize].ov.i = { c.w, c.h };
+        ctx.params[kNatronParamFormatPar].hasOv = true;
+        ctx.params[kNatronParamFormatPar].ov.d = { c.par };
+        Effect inst;
+        inst.delegate = &ctx;
+        setInstanceProps(inst, 128, 128, 3, kOfxImageEffectContextWriter);
+        if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); return failures + 1; }
+        PropSet a; OfxPropertySetHandle ap = PH(&a);
+        pSetDouble(ap, kOfxPropTime, 0, 1.);
+        double rs[2] = { 1., 1. }; pSetDoubleN(ap, kOfxImageEffectPropRenderScale, 2, rs);
+        PropSet o;
+        OfxStatus st = p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(inst), PH(&a), PH(&o));
+        double rod[4] = { -1., -1., -1., -1. };
+        pGetDoubleN(PH(&o), kOfxImageEffectPropRegionOfDefinition, 4, rod);
+        const double width = std::ceil(rod[2] / c.usedPar);
+        const bool pass = ok(st) && (rod[0] == 0.) && (rod[1] == 0.) && (width == c.w) && (rod[3] == c.h);
+        std::printf("  %s: Fixed Format %dx%d, PAR %g: status=%d RoD=%g,%g,%.17g,%g, %g pixels in x (expected %d)\n", pass ? "PASS" : "FAIL",
+                    c.w, c.h, c.par, st, rod[0], rod[1], rod[2], rod[3], width, c.w);
+        failures += pass ? 0 : 1;
+        p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
     }
-    setOverrideString(&ctx, kOfxImageEffectFileParamName, "/tmp/ofx_render_test_par0.mov");
-    setOverrideInt(&ctx, "formatType", 2); // Fixed
-    if (ctx.params.count("clipToRoD")) setOverrideInt(&ctx, "clipToRoD", 0);
-    ctx.params[kNatronParamFormatSize].hasOv = true;
-    ctx.params[kNatronParamFormatSize].ov.i = { 64, 48 };
-    ctx.params[kNatronParamFormatPar].hasOv = true;
-    ctx.params[kNatronParamFormatPar].ov.d = { 0. };
-    Effect inst;
-    inst.delegate = &ctx;
-    setInstanceProps(inst, 128, 128, 3, kOfxImageEffectContextWriter);
-    if (!ok(p->mainEntry(kOfxActionCreateInstance, EH(inst), nullptr, nullptr))) { std::printf("  FAIL: CreateInstance\n"); return 1; }
-    PropSet a; OfxPropertySetHandle ap = PH(&a);
-    pSetDouble(ap, kOfxPropTime, 0, 1.);
-    double rs[2] = { 1., 1. }; pSetDoubleN(ap, kOfxImageEffectPropRenderScale, 2, rs);
-    PropSet o;
-    OfxStatus st = p->mainEntry(kOfxImageEffectActionGetRegionOfDefinition, EH(inst), PH(&a), PH(&o));
-    double rod[4] = { -1., -1., -1., -1. };
-    pGetDoubleN(PH(&o), kOfxImageEffectPropRegionOfDefinition, 4, rod);
-    std::printf("  status=%d RoD=%g,%g,%g,%g\n", st, rod[0], rod[1], rod[2], rod[3]);
-    p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
-    p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
-    if (!ok(st) || rod[0] != 0. || rod[1] != 0. || rod[2] != 64. || rod[3] != 48.) {
-        std::printf("  FAIL: expected the RoD 0,0,64,48 (the PAR of 0 is replaced by 1)\n");
-        return 1;
-    }
-    std::printf("  PASS\n");
-    return 0;
+    return failures;
 }
 
 // #398: beginSequenceRender (which may be called on a render thread) must not set the params, even if the Codec param
@@ -17371,8 +17384,8 @@ main(int argc, char** argv)
     std::printf("==== WriteFFmpeg, the image gets larger than the movie during the render: it is cropped ====\n");
     failures += testWriteFFmpegRoDChanged(outFile + ".rod.mov", W, H, N, 192, 160);
 
-    std::printf("==== WriteFFmpeg, Fixed output format with a PAR of 0: the PAR is 1 ====\n");
-    failures += testWriterFormatPar0();
+    std::printf("==== WriteFFmpeg, Fixed output format: the PAR of 0 is 1, and the RoD has the size of the format in pixels ====\n");
+    failures += testWriterFormatPar();
 
     {
         // #170: uncompressed codecs. RGB is exact (the pattern is on the 8-bit grid). Y'CbCr: the rounding of 8-bit or
