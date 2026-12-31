@@ -31,7 +31,9 @@
 #include <climits> // INT_MAX
 #include <cstdint>
 #include <cstdio>
-#include <cstring> // std::memcpy()
+#include <cstdlib> // std::getenv()
+#include <cstring> // std::memcpy(), std::strlen()
+#include <ctime> // std::strftime(), gmtime_r(), gmtime_s()
 #include <iterator> // std::begin(), std::end(), std::size()
 #include <limits>
 #include <list>
@@ -450,7 +452,11 @@ enum EParamWrapMode {
     "the proxy scale that it writes at a render scale other than 1 (" kIOProxyScaleAttribute "), and the names "    \
     "that start with oiio: or maketx: (instructions to OpenImageIO) are refused. wrapmodes, the standard OpenEXR "   \
     "attribute of the wrap modes of a texture map (e.g. \"wrapmodes = clamp,periodic\"), can be set on an image "    \
-    "that is not a texture. A line that can't be read fails the render, with its line number."
+    "that is not a texture. A line that can't be read fails the render, with its line number.\n"                     \
+    "EXR and TIFF files hold the time of the render as DateTime, unless it is given here (DateTime = YYYY:MM:DD "    \
+    "HH:MM:SS) or the environment variable SOURCE_DATE_EPOCH gives it (in seconds since 1970-01-01 00:00:00 UTC, "   \
+    "written in UTC), so that a file doesn't depend on when it is rendered. The other formats that can store "       \
+    "DateTime have it only if it is given in one of these ways."
 
 static string addMetadataAttributes(const string& text, bool texture, ImageSpec* spec);
 
@@ -1626,6 +1632,40 @@ addTypedMetadataAttribute(string_view typeName,
     return string();
 }
 
+// The DateTime attribute for the environment variable SOURCE_DATE_EPOCH, "YYYY:MM:DD HH:MM:SS" in UTC, so that a
+// build that renders images gives the same files each time (https://reproducible-builds.org/specs/source-date-epoch/:
+// "the number of seconds since the Unix epoch", in decimal). Returns an empty string if the variable is not set, or is
+// not such a number up to the year 3000, the last one of Windows' gmtime_s() (https://learn.microsoft.com/en-us/cpp/
+// c-runtime-library/reference/gmtime-s-gmtime32-s-gmtime64-s).
+static string
+sourceDateEpochDateTime()
+{
+    const char* const text = std::getenv("SOURCE_DATE_EPOCH");
+    if (!text) {
+        return string();
+    }
+    static constexpr int64_t kMaxSeconds = 32535215999; // 3000-12-31 23:59:59
+    const char* const end = text + std::strlen(text);
+    int64_t seconds = -1;
+    const std::from_chars_result r = std::from_chars(text, end, seconds);
+    if ((r.ec != std::errc()) || (r.ptr != end) || (seconds < 0) || (seconds > kMaxSeconds)) {
+        return string();
+    }
+    const std::time_t time = static_cast<std::time_t>(seconds);
+    std::tm utc = {};
+#ifdef _WIN32
+    if (gmtime_s(&utc, &time) != 0) {
+        return string();
+    }
+#else
+    if (!gmtime_r(&time, &utc)) {
+        return string();
+    }
+#endif
+    char dateTime[20]; // with the terminating null
+    return (std::strftime(dateTime, sizeof(dateTime), "%Y:%m:%d %H:%M:%S", &utc) > 0) ? string(dateTime) : string();
+}
+
 // #81: adds the attributes of text, the value of the Metadata param (see kParamOutputMetadataHint), to spec. Returns
 // an empty string, or the error of the first line that can't be read. Without a type, the value is an int, a float or
 // a string, as oiiotool --attrib guesses it (OpenImageIO 3.1.17 oiiotool.cpp:1480-1491), except that nan, inf and hex
@@ -2253,6 +2293,14 @@ WriteOIIOPlugin::beginEncodeParts(void* user_data,
         const string error = addMetadataAttributes(metadata, getTextureformat(*data->output) != eParamTextureformatNone, &spec);
         if (!error.empty()) {
             persistentErrorAndThrow(*this, error);
+        }
+        if (!spec.find_attribute("DateTime")) {
+            // else OpenImageIO's EXR and TIFF writers and make_texture() set it to the current time (v3.1.8.0
+            // exroutput.cpp:962-973, tiffoutput.cpp:860-871, maketexture.cpp:1605-1609)
+            const string dateTime = sourceDateEpochDateTime();
+            if (!dateTime.empty()) {
+                spec.attribute("DateTime", dateTime);
+            }
         }
     }
     if ((renderScale.x != 1.) || (renderScale.y != 1.)) {
