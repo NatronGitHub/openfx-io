@@ -1646,8 +1646,9 @@ testProxyFile(OfxPlugin* pDefault, const std::string& still, const std::string& 
 // render below gives the host's RoD (canonical coordinates, as a host that cached it), the output image and the render
 // window, without getRegionOfDefinition, and the number of refreshFrameBounds() calls that it must make:
 //  - #163: a cropped image (frame bounds 3,1-32,18) rendered in its display window (0,0-40,24);
-//  - bde21ce6 (#225 review): a PAR of 40/33 and a width of 1920: the RoD that getRegionOfDefinition() returns, x * PAR,
-//    converted back to pixels (x' / PAR) is not exactly 1920 (1920.0000000000002, so 1921 pixels). The host converts
+//  - bde21ce6 (#225 review): a PAR of 40/33 and a width of 1920: x * PAR, converted back to pixels (x' / PAR), is not
+//    exactly 1920 (1920.0000000000002, so 1921 pixels). getRegionOfDefinition() returned it; it now returns the double
+//    just below, which gives 1920 pixels, but a host may still have the other (e.g. computed from the format). It converts
 //    it to pixels for the output image and the render window (a reader that supports tiles: the image may be larger
 //    than the frame bounds): x2 = ceil(2327.2727272727275 / (40 / 33)) is 1921 with IEEE division, and 1920 for a host
 //    that computes it otherwise (e.g. built with fast-math, which may multiply by 33 / 40 instead): both are pixel RoDs
@@ -1735,7 +1736,13 @@ testRefreshFrameBounds(OfxPlugin* pTiles, const std::string& still, const std::s
                     pSetDouble(PH(&r.out->props), kOfxImagePropPixelAspectRatio, 0, c.par);
                     OfxRectD rod;
                     const OfxStatus st = r.regionOfDefinition(1., OfxPointD { 1., 1. }, &rod);
-                    const OfxRectD& expected = c.renders[0].hostRoD;
+                    OfxRectD expected = c.renders[0].hostRoD;
+                    if (std::ceil(expected.x2 / c.par) > c.frame.x2) {
+                        // rounded outwards to pixels, the RoD would be one pixel wider than the frame bounds
+                        expected.x2 = std::nextafter(expected.x2, 0.);
+                    }
+                    check(std::ceil(rod.x2 / c.par) == c.frame.x2, "the RoD has %g pixels in x once rounded outwards (expected %d)",
+                          std::ceil(rod.x2 / c.par), c.frame.x2);
                     check(ok(st) && rod.x1 == expected.x1 && rod.y1 == expected.y1 && rod.x2 == expected.x2 && rod.y2 == expected.y2,
                           "getRegionOfDefinition = %d, %.17g,%.17g,%.17g,%.17g (expected %.17g,%.17g,%.17g,%.17g)", st, rod.x1, rod.y1, rod.x2, rod.y2,
                           expected.x1, expected.y1, expected.x2, expected.y2);

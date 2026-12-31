@@ -1507,10 +1507,8 @@ GenericReaderPlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& ar
     }
     // get the PAR from the clip preferences, since it should be constant over time
     par = _outputClip->getPixelAspectRatio();
-    rod.x1 = bounds.x1 * par;
-    rod.x2 = bounds.x2 * par;
-    rod.y1 = bounds.y1;
-    rod.y2 = bounds.y2;
+    // (formatToCanonical(): the enclosing pixels of the RoD are the frame bounds, and not one more in x)
+    rod = Coords::formatToCanonical(bounds, par);
 
     return true;
 } // GenericReaderPlugin::getRegionOfDefinition
@@ -1988,8 +1986,9 @@ GenericReaderPlugin::render(const RenderArguments& args)
         // file is not read again for each render.
         OfxRectI hostRoD;
         {
-            // The RoD is bounds.x1 * par... (getRegionOfDefinition()): x * par / par is not always x (e.g. 1920 at a
-            // PAR of 40/33 gives 1920.0000000000002), so shrink it by much less than a pixel before converting it,
+            // The RoD is the frame bounds times the PAR in x, a few ulps inside them if need be (getRegionOfDefinition()).
+            // A host may compute its own copy: x * par / par is not always x (e.g. 1920 at a PAR of 40/33 gives
+            // 1920.0000000000002), so shrink it by much less than a pixel before converting it,
             // so that an up-to-date RoD is never one pixel larger than the frame bounds (a stale one is at least one
             // pixel larger). The rounding error is a few ulps (about 1e-16 relative): the shrink is 1e-6 relative
             // (plus 1e-6 near 0), at most 1e-2, so that it stays much less than a pixel for coordinates up to INT_MAX

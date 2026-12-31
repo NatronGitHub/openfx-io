@@ -413,6 +413,9 @@ the real render pipeline, linked directly (no host binary):
   and unspecified for ACES2065-1 and ACEScg (AP0 and AP1 have no ITU-T H.273 code), with
   ProRes 4444 (ACES2065-1) too. A colorspace WriteFFmpeg doesn't know (ProRes 422 HQ, SD,
   AlexaV3LogC) still gets the default SMPTE 170M primaries and BT.709 transfer function.
+* **WriteFFmpeg, Fixed Format**: the RoD has the size of the format in pixels, and not one more in x, once rounded
+  outwards: HD at a pixel aspect ratio of 1.33 and 40/33 (1920 * 1.33 / 1.33 is just above 1920), and a ratio of 0,
+  which is invalid and replaced by 1.
 * **WriteFFmpeg, output RoD changed during the render**: from the second frame
   on, the render window and the source image are smaller (64x32) or larger
   (192x160) than the movie (128x128, the RoD at `beginSequenceRender`), as when
@@ -1292,10 +1295,11 @@ host of `ofx_test_host.h`, linked with `GenericReader.cpp` and its dependencies 
 * **A proxy file whose aspect ratio is not the original's** (#439): a 16x8 file with a 10x5 proxy, rendered at scale
   1/2 in a 10x5 window: the proxy's pixels are written in the RoD (8x4 at that scale) only, the rest is transparent
   black.
-* **An up-to-date RoD at a pixel aspect ratio of 40/33** (#163, #465): a 1920-pixel-wide file, whose canonical RoD
-  (`x2 = 1920 * 40/33`) converts back to 1921 pixels with IEEE division (1920.0000000000002) and to 1920 in a host
-  built with fast-math: renders of windows of both pixel RoDs must not call `refreshFrameBounds()`. The two pixel RoDs
-  are given, not computed, so that the test is the same at `-Ofast`.
+* **An up-to-date RoD at a pixel aspect ratio of 40/33** (#163, #465): the canonical RoD of a 1920-pixel-wide file must
+  be 1920 pixels wide once rounded outwards to pixels. It was `x2 = 1920 * 40/33`, which converts back to 1921 pixels
+  with IEEE division (1920.0000000000002) and to 1920 in a host built with fast-math. A host may still have that RoD:
+  renders of windows of both pixel RoDs must not call `refreshFrameBounds()`. The two pixel RoDs are given, not
+  computed, so that the test is the same at `-Ofast`.
 * **A RoD one pixel larger than the frame bounds, at 1920 pixels and near INT_MAX and INT_MIN** (#532): on each side,
   a render of a window in the host's RoD and across its larger side must call `refreshFrameBounds()` once, and a
   render with an up-to-date RoD not at all. GenericReader's shrink of the host's RoD before its conversion to pixels
@@ -2434,8 +2438,9 @@ with the SeExpr of the CMake build), in the Filter context:
   times the mask clamped to [0, 1], as the reference host; SeExpr and SeExprSimple 2, SeGrain and SeNoise 1, kept for
   old projects, don't clamp it.
 * **Region of Definition, Format**: SeExpr and SeExprSimple 3 give the size of the format in pixels, in a host with
-  multiple clip PARs (the Output has the format's PAR) and in one without them (it keeps the host's); version 2, kept for
-  old projects, takes that size as canonical units, so that 1K_Cinemascope (914x778, PAR 2) gives 457x778 pixels.
+  multiple clip PARs (the Output has the format's PAR) and in one without them (it keeps the host's), and never one pixel
+  more once the host rounds the region outwards (HD at a PAR of 1.33: 1920 * 1.33 / 1.33 is just above 1920); version 2,
+  kept for old projects, takes that size as canonical units, so that 1K_Cinemascope (914x778, PAR 2) gives 457x778 pixels.
   Region of Definition and Format are both clip preferences slave params, as both change the PAR of the Output.
 * **SeGrain 2** ([#653](https://github.com/NatronGitHub/openfx-io/issues/653)): the render against a model written in
   the test, SeExpr's FBM at Rx(-a) Ry(-a) (x / (rs w), y / (rs h), z) at the pixel (x, y), with a 2-D size per

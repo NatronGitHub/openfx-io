@@ -2412,8 +2412,8 @@ GenericWriterPlugin::getOutputRoD(OfxTime time,
         double formatPar;
         getSelectedOutputFormat(time, view, &format, &formatPar);
         if (rod) {
-            OfxPointD renderScale = { 1., 1. };
-            Coords::toCanonical(format, renderScale, formatPar, rod);
+            // (formatToCanonical(): the enclosing pixels of the RoD are the format's, and not one more in x)
+            *rod = Coords::formatToCanonical(format, formatPar);
         }
         if (par) {
             *par = formatPar;
