@@ -439,6 +439,7 @@
 #include "tuttle/ofxReadWrite.h" // kTuttleOfxImageEffectPropSupportedExtensions
 
 #include <OpenImageIO/imageio.h>
+#include <OpenImageIO/sysutil.h>
 #include <OpenImageIO/imagebuf.h> // the test of #82
 #include <OpenImageIO/imagebufalgo.h>
 #ifdef OFX_IO_USING_OCIO
@@ -481,6 +482,7 @@ extern "C" {
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -15936,6 +15938,79 @@ void setTestEnv(const char* name, const char* value)
 #endif
 }
 
+// WriteOIIO's DateTime attribute: with $SOURCE_DATE_EPOCH, that time in UTC, so that a render gives the same file each
+// time (OpenImageIO's EXR and TIFF writers and make_texture() set the current local time); a DateTime in the Metadata
+// param wins; without the variable, or with a value that is not a number of seconds up to the year 3000, OpenImageIO's.
+int testWriteOIIODateTime(const std::string& outFile)
+{
+    std::printf("==== WriteOIIO: the DateTime attribute from $SOURCE_DATE_EPOCH ====\n");
+    enum class File { exr, tiff, texture, aces, png };
+    struct Case {
+        File file;
+        const char* epoch; // the value of SOURCE_DATE_EPOCH, or null: not set
+        const char* metadata; // the Metadata param
+        const char* expected; // the DateTime attribute, or null: the current time
+    };
+    const Case cases[] = {
+        { File::exr, "1700000000", "", "2023:11:14 22:13:20" },
+        { File::tiff, "1700000000", "", "2023:11:14 22:13:20" },
+        { File::texture, "1700000000", "", "2023:11:14 22:13:20" },
+        { File::aces, "1700000000", "", "2023:11:14 22:13:20" },
+        { File::png, "1700000000", "", "2023:11:14 22:13:20" },
+        { File::exr, "0", "", "1970:01:01 00:00:00" },
+        { File::exr, "32535215999", "", "3000:12:31 23:59:59" },
+        { File::exr, "1700000000", "DateTime = 2001:02:03 04:05:06\n", "2001:02:03 04:05:06" },
+        { File::exr, "1700000000", "datetime = 2001:02:03 04:05:06\n", "2001:02:03 04:05:06" },
+        { File::texture, "1700000000", "datetime = 2001:02:03 04:05:06\n", "2001:02:03 04:05:06" },
+        { File::exr, nullptr, "", nullptr },
+        { File::exr, "", "", nullptr },
+        { File::exr, "-1", "", nullptr },
+        { File::exr, "1700000000 ", "", nullptr },
+        { File::exr, "32535216000", "", nullptr },
+        { File::exr, "99999999999999999999", "", nullptr },
+    };
+    const char* const variable = "SOURCE_DATE_EPOCH";
+    const char* const saved = std::getenv(variable);
+    const std::optional<std::string> savedValue = saved ? std::optional<std::string>(saved) : std::nullopt;
+    const auto now = [] {
+        // as OpenImageIO: the local time
+        const std::time_t t = std::time(nullptr);
+        std::tm local = {};
+        OIIO::Sysutil::get_local_time(&t, &local);
+        char text[20];
+        return std::string(text, std::strftime(text, sizeof(text), "%Y:%m:%d %H:%M:%S", &local));
+    };
+    int failures = 0;
+    for (const Case& c : cases) {
+        const char* const kind = (c.file == File::exr) ? "EXR" : (c.file == File::tiff) ? "TIFF" : (c.file == File::texture) ? "EXR texture" : (c.file == File::png) ? "PNG" : "EXR, ACES Compliant";
+        const std::string label = std::string(kind) + ", SOURCE_DATE_EPOCH " + (c.epoch ? "\"" + std::string(c.epoch) + "\"" : "not set") + (c.metadata[0] ? ", DateTime in Metadata" : "");
+        const std::string file = outFile + ".datetime" + ((c.file == File::tiff) ? ".tif" : (c.file == File::png) ? ".png" : ".exr");
+        const ScopedRemove removeFile { file };
+        setTestEnv(variable, c.epoch);
+        WriterSession s;
+        if (s.create(file, 16, 8, 1, WriterParams(), "fr.inria.openfx.WriteOIIO")) { ++failures; continue; }
+        if ((c.file == File::texture) && !s.setChoice("textureFormat", "Plain Texture")) { std::printf("  FAIL: %s: no Texture Format\n", label.c_str()); ++failures; continue; }
+        if (c.file == File::aces) {
+            if (paramIsSecret(s, "acesCompliant")) { std::printf("  SKIP: %s: hidden with this OpenImageIO\n", label.c_str()); continue; }
+            s.setInt("acesCompliant", 1);
+            s.instanceChanged(kOfxTypeParameter, "acesCompliant");
+        }
+        s.setString("metadata", c.metadata);
+        const std::string before = now();
+        if (s.renderAll(1)) { std::printf("  FAIL: %s: the render: \"%s\"\n", label.c_str(), persistentError().c_str()); ++failures; continue; }
+        const std::string after = now();
+        auto in = OIIO::ImageInput::open(file);
+        if (!in) { std::printf("  FAIL: %s: cannot read back %s: %s\n", label.c_str(), file.c_str(), OIIO::geterror().c_str()); ++failures; continue; }
+        const std::string dateTime = in->spec().get_string_attribute("DateTime");
+        in->close();
+        const bool pass = c.expected ? (dateTime == c.expected) : ((dateTime >= before) && (dateTime <= after));
+        std::printf("  %s: %s: DateTime \"%s\" (expected %s)\n", pass ? "PASS" : "FAIL", label.c_str(), dateTime.c_str(), c.expected ? c.expected : "the current time");
+        failures += pass ? 0 : 1;
+    }
+    setTestEnv(variable, savedValue ? savedValue->c_str() : nullptr);
+    return failures;
+}
+
 // #389, #330, #269, #255: the encoder settings that WriteFFmpeg corrects (Codec Options that FFmpeg's encoders accept
 // but mishandle), and its warning about the timecode track of FFmpeg 9.1's mov muxer.
 int testEncoderCorrections(const std::string& outFile)
@@ -16839,7 +16914,8 @@ main(int argc, char** argv)
             failures += testWriteOIIODiskFull(outFile);
         } else if (mode == "--writeoiio-windows-metadata") {
             failures = testWriteOIIOClipToRoDWindows(outFile) + testWriteOIIONegativeFormatOffset(outFile) + testWriteOIIOFormatOffsetWindows(outFile)
-                + testWriteOIIOPixelAspectRatio(outFile) + testWriteOIIOMetadata(outFile) + testWriteOIIOMetadataTimecode(outFile);
+                + testWriteOIIOPixelAspectRatio(outFile) + testWriteOIIOMetadata(outFile) + testWriteOIIOMetadataTimecode(outFile)
+                + testWriteOIIODateTime(outFile);
         } else if (mode == "--writeoiio-exr-features") {
             failures = testWriteOIIOEXRFeatures(outFile);
         } else if (mode == "--writeoiio-views-rod") {
