@@ -2787,8 +2787,8 @@ testClipPreferencesPremult()
 
 // SeExpr's and SeExprSimple's Region of Definition set to Format, with 1K_Cinemascope (914x778, PAR 2) and HD (PAR 1):
 // in a host with multiple clip PARs, the Output gets the format's PAR; in a host without them, it keeps the host's. In
-// version 3, the region is the size of the format in pixels; in version 2 (obsolete), the format's size in canonical
-// units, so 457x778 pixels for 1K_Cinemascope at PAR 2.
+// version 3, the region is the size of the format in pixels, and not 1 more once the host rounds it outwards; in version 2
+// (obsolete), the format's size in canonical units, so 457x778 pixels for 1K_Cinemascope at PAR 2.
 void
 testFormatRegion()
 {
@@ -2803,6 +2803,7 @@ testFormatRegion()
         { true, 1., 6, 1920, 1080, 1. }, // HD
         { false, 1., 9, 914, 778, 1. },
         { false, 768. / 720., 6, 1920, 1080, 768. / 720. },
+        { false, 1.33, 6, 1920, 1080, 1.33 }, // 1920 * 1.33 / 1.33 is just above 1920
     };
     int savedPARs = 0;
     pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsMultipleClipPARs, 0, &savedPARs);
@@ -2864,6 +2865,11 @@ testFormatRegion()
                     check((st == kOfxStatOK) && (rod[0] == 0.) && (rod[1] == 0.) && (std::fabs(rod[2] - width) < 1e-6) && (rod[3] == c.h),
                           "%s: getRegionOfDefinition = %d, %g,%g,%g,%g: %g x %g pixels (expected %g x %d)", what, st, rod[0], rod[1], rod[2],
                           rod[3], rod[2] / par, rod[3], width / c.par, c.h);
+                    if (major >= 3) {
+                        // a host rounds the region outwards to whole pixels
+                        check(std::ceil(rod[2] / par) == c.w, "%s: the region has %g pixels in x once rounded outwards (expected %d)", what,
+                              std::ceil(rod[2] / par), c.w);
+                    }
                     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
                 } else {
                     check(false, "%s: createInstance", what);

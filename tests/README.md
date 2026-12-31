@@ -2432,8 +2432,9 @@ with the SeExpr of the CMake build), in the Filter context:
   times the mask clamped to [0, 1], as the reference host; SeExpr and SeExprSimple 2, SeGrain and SeNoise 1, kept for
   old projects, don't clamp it.
 * **Region of Definition, Format**: SeExpr and SeExprSimple 3 give the size of the format in pixels, in a host with
-  multiple clip PARs (the Output has the format's PAR) and in one without them (it keeps the host's); version 2, kept for
-  old projects, takes that size as canonical units, so that 1K_Cinemascope (914x778, PAR 2) gives 457x778 pixels.
+  multiple clip PARs (the Output has the format's PAR) and in one without them (it keeps the host's), and never one pixel
+  more once the host rounds the region outwards (HD at a PAR of 1.33: 1920 * 1.33 / 1.33 is just above 1920); version 2,
+  kept for old projects, takes that size as canonical units, so that 1K_Cinemascope (914x778, PAR 2) gives 457x778 pixels.
   Region of Definition and Format are both clip preferences slave params, as both change the PAR of the Output.
 * **SeGrain 2** ([#653](https://github.com/NatronGitHub/openfx-io/issues/653)): the render against a model written in
   the test, SeExpr's FBM at Rx(-a) Ry(-a) (x / (rs w), y / (rs h), z) at the pixel (x, y), with a 2-D size per
