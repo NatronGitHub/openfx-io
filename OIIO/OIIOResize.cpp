@@ -88,20 +88,8 @@ clampRoDCoord(double v)
     return (v > maxCoord) ? maxCoord : ((v < -maxCoord) ? -maxCoord : v);
 }
 
-// The width in canonical units of an image of w pixels. w * par / par may be just above w (1920 at a PAR of 1.33), and a host
-// rounds it up to get the pixels of a RoD: the result is then the double just below, so that the image is not w + 1 wide.
-static double
-widthToCanonical(int w,
-                 double par)
-{
-    par = Coords::parOrOne(par);
-    const double width = w * par;
-
-    return (std::ceil(width / par) > w) ? std::nextafter(width, 0.) : width;
-}
-
-// Whether a RoD from 0 to x2 has w enclosing pixels in x, but for the rounding of x2 / par, which may be just above w (see
-// widthToCanonical())
+// Whether a RoD from 0 to x2 has w enclosing pixels in x, but for the rounding of x2 / par, which may be just above w
+// (e.g. 1920 * 1.33 / 1.33)
 static bool
 isPixelWidth(double x2,
              int w,
@@ -787,10 +775,7 @@ OIIOResizePlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
         double par = 1.;
         int w = 0, h = 0;
         getFormatResolution(formatOption(), &w, &h, &par);
-        rod.x1 = 0;
-        rod.y1 = 0;
-        rod.x2 = widthToCanonical(w, _dstClip->getPixelAspectRatio());
-        rod.y2 = h;
+        rod = Coords::formatToCanonical(OfxRectI{0, 0, w, h}, _dstClip->getPixelAspectRatio());
         break;
     }
 
@@ -828,7 +813,8 @@ OIIOResizePlugin::getRegionOfDefinition(const RegionOfDefinitionArguments& args,
         }
         rod.x1 = 0;
         rod.y1 = 0;
-        rod.x2 = _sizeInPixels ? widthToCanonical(w, _dstClip->getPixelAspectRatio()) : w;
+        // (a height of 1: formatToCanonical() gives 0,0,0,0 for an empty format, and Preserve PAR may give a height of 0)
+        rod.x2 = _sizeInPixels ? Coords::formatToCanonical(OfxRectI{0, 0, w, 1}, _dstClip->getPixelAspectRatio()).x2 : w;
         rod.y2 = h;
         break;
     }
