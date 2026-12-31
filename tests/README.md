@@ -197,7 +197,7 @@ test-oiio-threads-tsan # the same with ThreadSanitizer (instances counted from s
 test-exit-without-unload # a host renders ReadOIIO, destroys the instance and exits without kOfxActionUnload (10 times)
 test-raw-unload # a host renders a DNG file with ReadOIIO (LibRaw, OpenMP), unloads IO.ofx, keeps running, exits (5 times)
 test-sequence-parsing # SequenceParsing: its own test (patterns, views, UTF-8, negative frames, %d, padding, int limits) and UTF-8 cases (UBSan)
-test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images and render windows they can't render fail with kOfxStatFailed and a message (#494, #545); OIIOResize keeps a Type, Size or Format set before the Source is connected (#523), and selects the source's format on the first connection (square_2K included), and its Format gives the size of the format in pixels with and without multiple clip PARs
+test-oiio-edge # OIIOResize and OIIOText with degenerate inputs (empty source, huge RoDs and positions, missing font); images and render windows they can't render fail with kOfxStatFailed and a message (#494, #545); OIIOResize keeps a Type, Size or Format set before the Source is connected (#523), and selects the source's format on the first connection (square_2K included), and its Format gives the size of the format in pixels with and without multiple clip PARs, and its Size is in pixels in version 3
 test-exr      # ReadEXR: pixels, data/display windows, UINT, luminance/chroma and luminance files (#641), truncated file, concurrent renders, layers, views; ReadOIIO: deep files read flattened (#641)
 test-exr-tsan # test-exr, built with ThreadSanitizer
 test-exr-ubsan # test-exr, built with UndefinedBehaviorSanitizer
@@ -1790,7 +1790,7 @@ test depend on the network.
   the sizes and ratios (inf / inf was NaN, converted to int): 100x100, and 100x0 for DBL_MAX x 10; sizes above INT_MAX
   give the same RoD as before (an infinite x and y 0..3e9: 100x69); 200x100 into 100x100 gives 100x50.
 * **OIIOResize, infinite source RoD**: when the source clip changes, the Size param is the RoD size clamped to INT_MAX
-  (the subtraction overflowed int).
+  (the subtraction overflowed int). In versions 2 and 3, as the Preserve PAR cases.
 * **OIIOText**: a text position of +-DBL_MAX or 1e12 renders the source (it was converted to int).
 * **OIIOText, a font that doesn't exist**: the render fails (`kOfxStatFailed`) with OpenImageIO's error message
   about the font (it succeeded, and passed the source through without the text, #295).
@@ -1809,6 +1809,14 @@ test depend on the network.
   the Output's PAR is the format's, or stays the host's, and the image has the size of the format in pixels in both.
   Without multiple clip PARs, 1K_Cinemascope (914x778, PAR 2) gave 1828x778 pixels in a host of PAR 1, and HD 1800x1080
   in one of PAR 768/720. A Source of the format's size is passed through only if it has the Output's PAR.
+* **OIIOResize, Type Size with a Source whose pixel aspect ratio is not 1**: in version 3, the Size is in pixels (a Size
+  of 300x200 gives 300x200 pixels), Preserve PAR included, a Source of that size is passed through, and the first
+  connection sets the Size of the Source in pixels. In version 2, kept for the projects of Natron 2.5.0, the Size is in
+  canonical units (300x200 gives 150x200 pixels with a PAR of 2). A Size of 1920 with a PAR of 1.33 gives 1920 pixels, not
+  1921 (1920 * 1.33 / 1.33 is just above 1920).
+* **OIIOResize, a Source whose region ends inside its last pixel** (0..1919.5): it is passed through for 1920 pixels, as in
+  Natron 2.5.0, and 0..1920.4 is not.
+* **OIIOResize, the clip preferences slave params**: the Type, the Format and the Size, which give the output format.
 
 OIIOText needs one of OpenImageIO's default fonts (DroidSans, cour, Courier New or FreeMono; on Ubuntu:
 `fonts-freefont-ttf`), or a directory with one of them in `OPENIMAGEIO_FONTS` (OpenImageIO only searches the system

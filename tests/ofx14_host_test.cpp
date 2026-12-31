@@ -14,7 +14,7 @@
  * GetFramesNeeded, IsIdentity, BeginSequenceRender, Render of one frame, EndSequenceRender, DestroyInstance, Unload.
  * Each action must succeed, the plug-in must post no error message, and:
  *   - the obsolete plug-ins (ReadEXR, WriteEXR, OIIOText, and every major version that has a higher one with the same
- *     id: OIIOResize v1, and the versions of the masked plug-ins that don't clamp the mask weight) must set
+ *     id: OIIOResize v1 and v2, and the versions of the masked plug-ins that don't clamp the mask weight) must set
  *     kOfxImageEffectPluginPropObsolete
  *     to 1 (not in the OFX 1.4-only host, which doesn't know it);
  *   - the file extensions of WriteOIIO, ReadFFmpeg and WriteFFmpeg (#80, #335, #732; full host only, see
@@ -1195,7 +1195,7 @@ testPlugin(OfxPlugin* p,
     {
         // obsolete plug-ins (#237): kOfxImageEffectPluginPropObsolete (next OFX release, after 1.5.1), which the
         // OFX 1.4-only host rejects as unknown (the plug-in must still describe). An older major version, kept for
-        // old projects (OIIOResize 1, and the masked plug-ins' versions that don't clamp the mask weight): the
+        // old projects (OIIOResize 1 and 2, and the masked plug-ins' versions that don't clamp the mask weight): the
         // bundle has a higher major version of the same id
         const char* id = p->pluginIdentifier;
         bool olderMajor = false;
