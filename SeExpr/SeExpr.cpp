@@ -4755,6 +4755,10 @@ SeExprInteract::penMotion(const PenArgs& args)
 
     _boundingBox->getValue(boundingBox_i);
     if (boundingBox_i != eRegionOfDefinitionOptionSize) {
+        // the bounding box changed during the drag (if any): abandon it, so that it doesn't go on when the rectangle is
+        // shown again (and give the cursor back)
+        abandonDrag();
+
         return false;
     }
 
@@ -4768,6 +4772,10 @@ SeExprInteract::penDown(const PenArgs& args)
 
     _boundingBox->getValue(boundingBox_i);
     if (boundingBox_i != eRegionOfDefinitionOptionSize) {
+        // the bounding box changed during the drag (if any): abandon it, so that it doesn't go on when the rectangle is
+        // shown again
+        abandonDrag();
+
         return false;
     }
 
@@ -4781,7 +4789,7 @@ SeExprInteract::penUp(const PenArgs& args)
 
     _boundingBox->getValue(boundingBox_i);
     if (boundingBox_i != eRegionOfDefinitionOptionSize) {
-        // the bounding box changed during the drag (if any): abandon it, as GeneratorInteract does
+        // the bounding box changed during the drag (if any): abandon it
         abandonDrag();
 
         return false;

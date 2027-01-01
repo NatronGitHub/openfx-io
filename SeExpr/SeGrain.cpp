@@ -1360,7 +1360,16 @@ public:
 
         return RectangleInteract::penMotion(args);
     }
-    virtual bool penDown(const PenArgs& args) OVERRIDE FINAL { return active() && RectangleInteract::penDown(args); }
+    virtual bool penDown(const PenArgs& args) OVERRIDE FINAL
+    {
+        if (!active()) {
+            abandonDrag(); // the Sample was disconnected during the drag: it doesn't go on when it is connected again
+
+            return false;
+        }
+
+        return RectangleInteract::penDown(args);
+    }
     virtual bool penUp(const PenArgs& args) OVERRIDE FINAL
     {
         if (!active()) {

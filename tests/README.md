@@ -2450,6 +2450,8 @@ with the SeExpr of the CMake build), in the Filter context:
   in Natron sets no param (it marked the project as modified); in the other hosts, folding the Transform group sets its
   Show Interact only. The transform's handles take the pen while its tab or group is open, the ramp's whenever there is a
   ramp, even in a project saved with the ramp's Show Interact unchecked, and first where both are at the same place.
+* **rectangle hidden during a drag**: SeExpr's rectangle (its Region of Definition no longer Size) and SeGrain's (its
+  Sample disconnected), hidden during a drag while the pen moves or is pressed, then shown again: the drag doesn't go on.
 * **SeNoise out of range**, versions 2 and 1: where a noise coordinate would overflow SeExpr's int lattice index
   (`SeExpr/SeExprNoiseRange.h`), the noise is 0, so a Z0 of 1e15 renders the Noise type as 0.5 everywhere, and FBM
   sums only the octaves in range: with 1000 octaves (gain 1) on the 8x8 image of noise size 3, it renders as with 21

@@ -40,6 +40,7 @@
  *    left as it is at Scale DBL_MAX / 2, where M d overflowed to infinity and the noise was NaN (#714).
  *  - SeNoise's handles: opening a tab in Natron sets no param; the transform's handles are shown while its tab is open or
  *    its group unfolded, the ramp's whenever there is a ramp.
+ *  - the rectangle of SeExpr and SeGrain, hidden during a drag and shown again: the drag doesn't go on.
  *  - the mask clamp: SeExpr and SeExprSimple 3, SeGrain and SeNoise 2 clamp the weight of the effect, Mix times the
  *    mask, to [0, 1], as the reference host (with Mix 0.5, a mask of 2 or more applies the effect fully, a negative
  *    mask not at all); their versions 2 (SeExpr, SeExprSimple) and 1 (SeGrain, SeNoise), kept for old projects, don't
@@ -592,13 +593,13 @@ userChangedParam(OfxPlugin* p,
     return instanceChanged(p, inst, paramName);
 }
 
-// An instance of SeNoise in the filter context, on an 8x8 Source: inst, whose descriptor is ctx. loadParams sets the
+// An instance of a plug-in in the filter context, on an 8x8 Source: inst, whose descriptor is ctx. loadParams sets the
 // params of ctx before the instance is created, as a host that loads a project
 bool
-createSeNoiseFilterInstance(OfxPlugin* p,
-                            Effect& ctx,
-                            Effect& inst,
-                            const std::function<void(Effect&)>& loadParams = nullptr)
+createFilterInstance(OfxPlugin* p,
+                     Effect& ctx,
+                     Effect& inst,
+                     const std::function<void(Effect&)>& loadParams = nullptr)
 {
     PropSet inArgs;
     pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
@@ -635,7 +636,7 @@ testSeNoiseResetCenter(OfxPlugin* p)
 {
     std::printf("==== SeNoise, Reset Center: the center, translation and center-changed flag are set in one edit block ====\n");
     Effect ctx, inst;
-    if (!createSeNoiseFilterInstance(p, ctx, inst)) {
+    if (!createFilterInstance(p, ctx, inst)) {
         return;
     }
     // the user moves the center: the host sets it, then sends instanceChanged
@@ -667,8 +668,77 @@ testSeNoiseResetCenter(OfxPlugin* p)
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
 }
 
-// Whether SeNoise's overlay takes a pen down at (x, y), at a pixel scale of 1. The pen then moves by drag in x and y
-// (0: it doesn't move) and goes up
+// The overlay of an instance of a plug-in, and the actions of a pen on it, at a pixel scale of 1
+class TestOverlay {
+public:
+    TestOverlay(OfxPlugin* p,
+                Effect& ctx,
+                Effect& inst)
+        : _inst(&inst)
+    {
+        void* entry = nullptr;
+        pGetPointer(PH(&ctx.props), kOfxImageEffectPluginPropOverlayInteractV1, 0, &entry);
+        if (!entry) {
+            check(false, "%s has an overlay", p->pluginIdentifier);
+
+            return;
+        }
+        PropSet descriptor(PropSet::eInteract);
+        pSetPointer(PH(&_interact), kOfxPropEffectInstance, 0, _inst);
+        pSetDoubleN(PH(&_interact), kOfxInteractPropPixelScale, 2, kOne);
+        pSetDoubleN(PH(&_interact), kOfxInteractPropBackgroundColour, 3, kBlack);
+        pSetInt(PH(&_interact), kOfxInteractPropBitDepth, 0, 8);
+        pSetInt(PH(&_interact), kOfxInteractPropHasAlpha, 0, 0);
+        OfxPluginEntryPoint* const main = reinterpret_cast<OfxPluginEntryPoint*>(entry);
+        const bool created = ok(main(kOfxActionDescribe, &descriptor, nullptr, nullptr)) && ok(main(kOfxActionCreateInstance, &_interact, nullptr, nullptr));
+        check(created, "%s: create the overlay", p->pluginIdentifier);
+        if (created) {
+            _entry = main;
+        }
+    }
+
+    ~TestOverlay()
+    {
+        if (_entry) {
+            _entry(kOfxActionDestroyInstance, &_interact, nullptr, nullptr);
+        }
+    }
+
+    TestOverlay(const TestOverlay&) = delete;
+    TestOverlay& operator=(const TestOverlay&) = delete;
+
+    // kOfxInteractActionPenDown, kOfxInteractActionPenMotion or kOfxInteractActionPenUp at (x, y): is it trapped?
+    bool pen(const char* action,
+             double x,
+             double y)
+    {
+        if (!_entry) {
+            return false;
+        }
+        PropSet a;
+        const double position[2] = { x, y };
+        const int viewport[2] = { (int)x, (int)y };
+        pSetPointer(PH(&a), kOfxPropEffectInstance, 0, _inst);
+        pSetDouble(PH(&a), kOfxPropTime, 0, 0.);
+        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, kOne);
+        pSetDoubleN(PH(&a), kOfxInteractPropPixelScale, 2, kOne);
+        pSetDoubleN(PH(&a), kOfxInteractPropBackgroundColour, 3, kBlack);
+        pSetDoubleN(PH(&a), kOfxInteractPropPenPosition, 2, position);
+        pSetIntN(PH(&a), kOfxInteractPropPenViewportPosition, 2, viewport);
+        pSetDouble(PH(&a), kOfxInteractPropPenPressure, 0, std::strcmp(action, kOfxInteractActionPenUp) ? 1. : 0.);
+
+        return _entry(action, &_interact, PH(&a), nullptr) == kOfxStatOK; // (kOfxStatReplyDefault: not trapped)
+    }
+
+private:
+    static constexpr double kOne[2] = { 1., 1. };
+    static constexpr double kBlack[3] = { 0., 0., 0. };
+    Effect* _inst;
+    PropSet _interact { PropSet::eInteract };
+    OfxPluginEntryPoint* _entry = nullptr; // NULL: no overlay was created
+};
+
+// Whether the overlay takes a pen down at (x, y). The pen then moves by drag in x and y (0: it doesn't move) and goes up
 bool
 overlayTakesPen(OfxPlugin* p,
                 Effect& ctx,
@@ -677,51 +747,14 @@ overlayTakesPen(OfxPlugin* p,
                 double y,
                 double drag = 0.)
 {
-    void* entryPtr = nullptr;
-    pGetPointer(PH(&ctx.props), kOfxImageEffectPluginPropOverlayInteractV1, 0, &entryPtr);
-    if (!entryPtr) {
-        check(false, "%s has an overlay", p->pluginIdentifier);
-
-        return false;
+    TestOverlay overlay(p, ctx, inst);
+    const bool taken = overlay.pen(kOfxInteractActionPenDown, x, y);
+    if (drag != 0.) {
+        overlay.pen(kOfxInteractActionPenMotion, x + drag, y + drag);
     }
-    OfxPluginEntryPoint* const entry = reinterpret_cast<OfxPluginEntryPoint*>(entryPtr);
-    PropSet descriptor(PropSet::eInteract), interact(PropSet::eInteract);
-    const double one[2] = { 1., 1. }, black[3] = { 0., 0., 0. };
-    pSetPointer(PH(&interact), kOfxPropEffectInstance, 0, &inst);
-    pSetDoubleN(PH(&interact), kOfxInteractPropPixelScale, 2, one);
-    pSetDoubleN(PH(&interact), kOfxInteractPropBackgroundColour, 3, black);
-    pSetInt(PH(&interact), kOfxInteractPropBitDepth, 0, 8);
-    pSetInt(PH(&interact), kOfxInteractPropHasAlpha, 0, 0);
-    if (!ok(entry(kOfxActionDescribe, &descriptor, nullptr, nullptr)) || !ok(entry(kOfxActionCreateInstance, &interact, nullptr, nullptr))) {
-        check(false, "create the overlay");
+    overlay.pen(kOfxInteractActionPenUp, x + drag, y + drag);
 
-        return false;
-    }
-    OfxStatus down = kOfxStatFailed;
-    for (const char* action : { kOfxInteractActionPenDown, kOfxInteractActionPenMotion, kOfxInteractActionPenUp }) {
-        const bool isDown = !std::strcmp(action, kOfxInteractActionPenDown);
-        if ((drag == 0.) && !std::strcmp(action, kOfxInteractActionPenMotion)) {
-            continue;
-        }
-        PropSet a;
-        const double position[2] = { x + (isDown ? 0. : drag), y + (isDown ? 0. : drag) };
-        const int viewport[2] = { (int)position[0], (int)position[1] };
-        pSetPointer(PH(&a), kOfxPropEffectInstance, 0, &inst);
-        pSetDouble(PH(&a), kOfxPropTime, 0, 0.);
-        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, one);
-        pSetDoubleN(PH(&a), kOfxInteractPropPixelScale, 2, one);
-        pSetDoubleN(PH(&a), kOfxInteractPropBackgroundColour, 3, black);
-        pSetDoubleN(PH(&a), kOfxInteractPropPenPosition, 2, position);
-        pSetIntN(PH(&a), kOfxInteractPropPenViewportPosition, 2, viewport);
-        pSetDouble(PH(&a), kOfxInteractPropPenPressure, 0, 1.);
-        const OfxStatus st = entry(action, &interact, PH(&a), nullptr);
-        if (isDown) {
-            down = st;
-        }
-    }
-    entry(kOfxActionDestroyInstance, &interact, nullptr, nullptr);
-
-    return down == kOfxStatOK; // (kOfxStatReplyDefault: not trapped)
+    return taken;
 }
 
 // SeNoise's handles in the Viewer. Opening a tab in Natron, which enables the page of the open tab only and sends
@@ -758,7 +791,7 @@ testSeNoiseHandles()
                 pSetInt(PH(e.params["rampInteractOpen"].props), kOfxParamPropSecret, 0, 0);
                 pSetInt(PH(e.params["rampInteractOpen"].props), kOfxParamPropEnabled, 0, 1);
             };
-            if (createSeNoiseFilterInstance(p, ctx, inst, loadOldRamp)) {
+            if (createFilterInstance(p, ctx, inst, loadOldRamp)) {
                 const char* const transform = natron ? "transformPage" : "transformGroup";
                 const char* const color = natron ? "colorPage" : "colorGroup";
                 check(ctx.params.count(transform) && ctx.params.count(color), "the params %s and %s", transform, color);
@@ -833,6 +866,76 @@ testSeNoiseHandles()
     pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, savedOverlays);
 }
 
+// The rectangle of SeExpr (Region of Definition: Size) and SeGrain (its Sample connected), hidden during a drag, then
+// shown again: the drag doesn't go on, whether the pen moved or was pressed meanwhile
+void
+testHiddenRectangleDrag()
+{
+    int savedOverlays = 0;
+    pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, &savedOverlays);
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, 1);
+    for (const bool grain : { false, true }) {
+        const char* const name = grain ? "SeGrain" : "SeExpr";
+        OfxPlugin* p = findPlugin(grain ? kPluginIdentifierSeGrain : kPluginIdentifier, grain ? 2 : 3);
+        if (!p) {
+            check(false, "%s not found", name);
+            continue;
+        }
+        Effect ctx, inst;
+        p->setHost(&gOfxHost);
+        if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(ctx), nullptr, nullptr))) {
+            check(false, "%s: load/describe", name);
+            continue;
+        }
+        if (createFilterInstance(p, ctx, inst)) {
+            // as the user does: the host changes the param or the clip, then sends instanceChanged
+            const auto show = [&](bool shown) {
+                if (grain) {
+                    ctx.clips["Sample"]->connected = shown;
+                    if (shown) {
+                        setupClipImage(ctx.clips["Sample"], 8, 8, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                    }
+                    pSetInt(PH(&ctx.clips["Sample"]->props), kOfxImageClipPropConnected, 0, shown ? 1 : 0);
+                    check(ok(instanceChanged(p, inst, "Sample", kOfxChangeUserEdited, kOfxTypeClip)), "instance changed (Sample)");
+                } else {
+                    setOverrideInt(&ctx, "rod", shown ? 2 : 0); // Size, Union
+                    check(ok(userChangedParam(p, inst, "rod")), "instance changed (rod)");
+                }
+            };
+            const auto setRectangle = [&ctx] {
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["bottomLeft"]), 1000., 1000.);
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["size"]), 400., 400.);
+            };
+            for (const char* meanwhile : { "", kOfxInteractActionPenMotion, kOfxInteractActionPenDown }) {
+                const bool hidden = meanwhile[0] != 0;
+                std::printf("==== %s, a drag of the rectangle%s%s ====\n", name, hidden ? ", hidden meanwhile: " : "", meanwhile);
+                show(true);
+                setRectangle();
+                TestOverlay overlay(p, ctx, inst);
+                check(overlay.pen(kOfxInteractActionPenDown, 1200., 1200.), "the pen takes the center of the rectangle");
+                if (hidden) {
+                    show(false);
+                    check(!overlay.pen(meanwhile, 1210., 1210.), "hidden: the pen is not taken");
+                    show(true);
+                }
+                setRectangle(); // (connecting the Sample may set it)
+                const OfxParameterSuiteV1 saved = gParamSuite;
+                gParamSuite.paramSetValue = recSetValue;
+                gSetInsideEdit.clear();
+                gSetOutsideEdit.clear();
+                overlay.pen(kOfxInteractActionPenMotion, 1250., 1250.);
+                overlay.pen(kOfxInteractActionPenUp, 1250., 1250.);
+                gParamSuite = saved;
+                const bool moved = !gSetInsideEdit.empty() || !gSetOutsideEdit.empty();
+                check(moved == !hidden, "%s", hidden ? "shown again: the drag doesn't go on" : "the drag moves the rectangle");
+            }
+            p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+        }
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    }
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, savedOverlays);
+}
+
 // SeNoise's Reset Center changes Translate by M d - d, M = R(-rotate) Skew Scale and d the move of the center, so that
 // the noise doesn't move; for a scale near DBL_MAX, where M d would overflow (Translate +-inf, a NaN noise), it leaves
 // Translate as it is (#714)
@@ -844,7 +947,7 @@ testSeNoiseResetCenterTranslate(OfxPlugin* p)
         std::printf("==== SeNoise, Reset Center at Scale %g: %s ====\n", scale,
                     huge ? "Translate is left as it is (M d would overflow)" : "Translate becomes M d - d");
         Effect ctx, inst;
-        if (!createSeNoiseFilterInstance(p, ctx, inst)) {
+        if (!createFilterInstance(p, ctx, inst)) {
             return;
         }
         ParamRec* center = &ctx.params[kParamTransformCenter];
@@ -3969,6 +4072,7 @@ main(int /*argc*/,
 
     testSeNoise();
     testSeNoiseHandles();
+    testHiddenRectangleDrag();
     testSeNoiseSeGrainComponents();
     testSeNoiseRotation();
     testSeNoiseOutOfRange();
