@@ -507,8 +507,8 @@ testOverlay(OfxPluginEntryPoint* entry,
     std::map<std::string, const ParamRec*> handles;
     for (const auto& kv : ctx->params) handles[kv.first] = &kv.second;
     // the params that show the overlays that draw nothing by default: SeExpr's and SeExprSimple's rectangle (Region of
-    // Definition: Size, a user edit, which shows the rectangle's params), SeNoise's transform and ramp (their groups
-    // open, in a host other than Natron)
+    // Definition: Size, a user edit, which shows the rectangle's params), SeNoise's transform (its Show Interact
+    // checked, as when its group is unfolded, in a host other than Natron)
     bool rodChanged = false;
     if (ctx->params.count("rod")) {
         const auto& opts = ctx->params["rod"].props->props[kOfxParamPropChoiceOption].s;
@@ -519,9 +519,7 @@ testOverlay(OfxPluginEntryPoint* entry,
             rodChanged = true;
         }
     }
-    for (const char* open : { "transformInteractOpen", "rampInteractOpen" }) {
-        if (ctx->params.count(open)) setOverrideInt(ctx, open, 1);
-    }
+    if (ctx->params.count("transformInteractOpen")) setOverrideInt(ctx, "transformInteractOpen", 1);
     std::string errors;
     errorMessages(&errors); // (forget the earlier messages)
     errors.clear();

@@ -38,6 +38,8 @@
  *    after the block, so undoing a Reset Center left it false, and the next source reconnection re-centred again.
  *    Its new Translate, the old one plus M d - d (d the move of the center), is exact at Scale 2, and Translate is
  *    left as it is at Scale DBL_MAX / 2, where M d overflowed to infinity and the noise was NaN (#714).
+ *  - SeNoise's handles: opening a tab in Natron sets no param; the transform's handles are shown while its tab is open or
+ *    its group unfolded, the ramp's whenever there is a ramp.
  *  - the mask clamp: SeExpr and SeExprSimple 3, SeGrain and SeNoise 2 clamp the weight of the effect, Mix times the
  *    mask, to [0, 1], as the reference host (with Mix 0.5, a mask of 2 or more applies the effect fully, a negative
  *    mask not at all); their versions 2 (SeExpr, SeExprSimple) and 1 (SeGrain, SeNoise), kept for old projects, don't
@@ -590,11 +592,13 @@ userChangedParam(OfxPlugin* p,
     return instanceChanged(p, inst, paramName);
 }
 
-// An instance of SeNoise in the filter context, on an 8x8 Source: inst, whose descriptor is ctx
+// An instance of SeNoise in the filter context, on an 8x8 Source: inst, whose descriptor is ctx. loadParams sets the
+// params of ctx before the instance is created, as a host that loads a project
 bool
 createSeNoiseFilterInstance(OfxPlugin* p,
                             Effect& ctx,
-                            Effect& inst)
+                            Effect& inst,
+                            const std::function<void(Effect&)>& loadParams = nullptr)
 {
     PropSet inArgs;
     pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
@@ -602,6 +606,9 @@ createSeNoiseFilterInstance(OfxPlugin* p,
         check(false, "describe in context");
 
         return false;
+    }
+    if (loadParams) {
+        loadParams(ctx);
     }
     const int W = 8, H8 = 8;
     Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
@@ -658,6 +665,172 @@ testSeNoiseResetCenter(OfxPlugin* p)
     check(has(gSetInsideEdit, kParamTransformCenterChanged) && !has(gSetOutsideEdit, kParamTransformCenterChanged),
           "%s is cleared inside the edit block, so that undo restores it (#351)", kParamTransformCenterChanged);
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+}
+
+// Whether SeNoise's overlay takes a pen down at (x, y), at a pixel scale of 1. The pen then moves by drag in x and y
+// (0: it doesn't move) and goes up
+bool
+overlayTakesPen(OfxPlugin* p,
+                Effect& ctx,
+                Effect& inst,
+                double x,
+                double y,
+                double drag = 0.)
+{
+    void* entryPtr = nullptr;
+    pGetPointer(PH(&ctx.props), kOfxImageEffectPluginPropOverlayInteractV1, 0, &entryPtr);
+    if (!entryPtr) {
+        check(false, "%s has an overlay", p->pluginIdentifier);
+
+        return false;
+    }
+    OfxPluginEntryPoint* const entry = reinterpret_cast<OfxPluginEntryPoint*>(entryPtr);
+    PropSet descriptor(PropSet::eInteract), interact(PropSet::eInteract);
+    const double one[2] = { 1., 1. }, black[3] = { 0., 0., 0. };
+    pSetPointer(PH(&interact), kOfxPropEffectInstance, 0, &inst);
+    pSetDoubleN(PH(&interact), kOfxInteractPropPixelScale, 2, one);
+    pSetDoubleN(PH(&interact), kOfxInteractPropBackgroundColour, 3, black);
+    pSetInt(PH(&interact), kOfxInteractPropBitDepth, 0, 8);
+    pSetInt(PH(&interact), kOfxInteractPropHasAlpha, 0, 0);
+    if (!ok(entry(kOfxActionDescribe, &descriptor, nullptr, nullptr)) || !ok(entry(kOfxActionCreateInstance, &interact, nullptr, nullptr))) {
+        check(false, "create the overlay");
+
+        return false;
+    }
+    OfxStatus down = kOfxStatFailed;
+    for (const char* action : { kOfxInteractActionPenDown, kOfxInteractActionPenMotion, kOfxInteractActionPenUp }) {
+        const bool isDown = !std::strcmp(action, kOfxInteractActionPenDown);
+        if ((drag == 0.) && !std::strcmp(action, kOfxInteractActionPenMotion)) {
+            continue;
+        }
+        PropSet a;
+        const double position[2] = { x + (isDown ? 0. : drag), y + (isDown ? 0. : drag) };
+        const int viewport[2] = { (int)position[0], (int)position[1] };
+        pSetPointer(PH(&a), kOfxPropEffectInstance, 0, &inst);
+        pSetDouble(PH(&a), kOfxPropTime, 0, 0.);
+        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, one);
+        pSetDoubleN(PH(&a), kOfxInteractPropPixelScale, 2, one);
+        pSetDoubleN(PH(&a), kOfxInteractPropBackgroundColour, 3, black);
+        pSetDoubleN(PH(&a), kOfxInteractPropPenPosition, 2, position);
+        pSetIntN(PH(&a), kOfxInteractPropPenViewportPosition, 2, viewport);
+        pSetDouble(PH(&a), kOfxInteractPropPenPressure, 0, 1.);
+        const OfxStatus st = entry(action, &interact, PH(&a), nullptr);
+        if (isDown) {
+            down = st;
+        }
+    }
+    entry(kOfxActionDestroyInstance, &interact, nullptr, nullptr);
+
+    return down == kOfxStatOK; // (kOfxStatReplyDefault: not trapped)
+}
+
+// SeNoise's handles in the Viewer. Opening a tab in Natron, which enables the page of the open tab only and sends
+// instanceChanged for it, sets no param (it marked the project as modified). The transform's handles are shown while its
+// tab is open, or in the other hosts while its group is unfolded. The ramp's are shown while there is a ramp,
+// whatever the tab or the group, and whatever its Show Interact, which the versions before 1.2 and 2.1 unchecked when the
+// Color tab or group was closed: a saved project has that value.
+void
+testSeNoiseHandles()
+{
+    int savedNatron = 0, savedOverlays = 0;
+    pGetInt(PH(&gHostProps), kNatronOfxHostIsNatron, 0, &savedNatron);
+    pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, &savedOverlays);
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, 1);
+    for (const int major : { 1, 2 }) {
+        for (const bool natron : { false, true }) {
+            std::printf("==== SeNoise %d, the handles, %s ====\n", major, natron ? "in Natron (tabs)" : "in another host (groups)");
+            pSetInt(PH(&gHostProps), kNatronOfxHostIsNatron, 0, natron ? 1 : 0);
+            OfxPlugin* p = findPlugin(kPluginIdentifierSeNoise, major);
+            if (!p) {
+                check(false, "SeNoise %d not found", major);
+                continue;
+            }
+            Effect ctx, inst;
+            p->setHost(&gOfxHost);
+            if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(ctx), nullptr, nullptr))) {
+                check(false, "load/describe");
+                continue;
+            }
+            // a project saved with a ramp by a version before 1.2 or 2.1: the ramp's Show Interact is visible and unchecked
+            const auto loadOldRamp = [](Effect& e) {
+                setOverrideInt(&e, "rampType", 0); // Linear
+                setOverrideInt(&e, "rampInteractOpen", 0);
+                pSetInt(PH(e.params["rampInteractOpen"].props), kOfxParamPropSecret, 0, 0);
+                pSetInt(PH(e.params["rampInteractOpen"].props), kOfxParamPropEnabled, 0, 1);
+            };
+            if (createSeNoiseFilterInstance(p, ctx, inst, loadOldRamp)) {
+                const char* const transform = natron ? "transformPage" : "transformGroup";
+                const char* const color = natron ? "colorPage" : "colorGroup";
+                check(ctx.params.count(transform) && ctx.params.count(color), "the params %s and %s", transform, color);
+                check(!ctx.params.count(natron ? "transformGroup" : "transformPage") && !ctx.params.count(natron ? "colorGroup" : "colorPage"),
+                      "%s", natron ? "no group" : "no other page");
+                const auto rampShowInteractHidden = [&ctx] {
+                    int secret = 0, enabled = 1;
+                    pGetInt(PH(ctx.params["rampInteractOpen"].props), kOfxParamPropSecret, 0, &secret);
+                    pGetInt(PH(ctx.params["rampInteractOpen"].props), kOfxParamPropEnabled, 0, &enabled);
+
+                    return secret && !enabled;
+                };
+                check(rampShowInteractHidden(), "the ramp's Show Interact, which isn't used, is hidden");
+                // the handles far from each other
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params[kParamTransformCenter]), 1000., 1000.);
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampPoint0"]), 3000., 3000.);
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampPoint1"]), 4000., 4000.);
+                check(ok(userChangedParam(p, inst, "rampType")), "instance changed (rampType)");
+                check(rampShowInteractHidden(), "and it stays hidden with a ramp");
+                const OfxParameterSuiteV1 saved = gParamSuite;
+                gParamSuite.paramSetValue = recSetValue;
+                // the user opens the tab, or folds or unfolds the group: does the plug-in set only the params expected?
+                const auto togglesSet = [&](const char* name, bool open, const std::vector<std::string>& expected) {
+                    gSetInsideEdit.clear();
+                    gSetOutsideEdit.clear();
+                    if (natron) {
+                        pSetInt(PH(ctx.params[name].props), kOfxParamPropEnabled, 0, open ? 1 : 0);
+                    }
+                    check(ok(userChangedParam(p, inst, name)), "instance changed (%s)", name);
+
+                    return gSetInsideEdit.empty() && (gSetOutsideEdit == expected);
+                };
+                const auto checkHandles = [&](const char* when, bool transformShown, bool rampShown) {
+                    check(overlayTakesPen(p, ctx, inst, 1000., 1000.) == transformShown, "%s: the transform's handles are %s", when, transformShown ? "shown" : "hidden");
+                    check(overlayTakesPen(p, ctx, inst, 3000., 3000.) == rampShown, "%s: the ramp's handles are %s", when, rampShown ? "shown" : "hidden");
+                };
+                // (in the other hosts, a fold sets Show Interact: the plug-in can't read the state of a group)
+                const std::vector<std::string> nothing, folds = natron ? nothing : std::vector<std::string>(1, "transformInteractOpen");
+                const char* const sets = natron ? "no param is set" : "only Show Interact is set";
+                if (natron) {
+                    check(togglesSet(transform, false, nothing), "the first tab open: no param is set");
+                }
+                checkHandles("at first", false, true);
+                check(togglesSet(transform, true, folds), "Transform open: %s", sets);
+                checkHandles("Transform open", true, true);
+                // a point of the ramp on the transform's center: the ramp takes the click
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampPoint0"]), 1000., 1000.);
+                gSetInsideEdit.clear();
+                gSetOutsideEdit.clear();
+                check(overlayTakesPen(p, ctx, inst, 1000., 1000., 50.), "the handles at the same place: the pen is taken");
+                std::vector<std::string> dragged(gSetInsideEdit);
+                dragged.insert(dragged.end(), gSetOutsideEdit.begin(), gSetOutsideEdit.end());
+                check(!dragged.empty() && (std::count(dragged.begin(), dragged.end(), "rampPoint0") == (std::ptrdiff_t)dragged.size()),
+                      "and it drags the ramp's point only");
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampPoint0"]), 3000., 3000.);
+                check(togglesSet(transform, false, folds), "Transform closed: %s", sets);
+                checkHandles("Transform closed", false, true);
+                check(togglesSet(color, true, nothing), "Color open: no param is set");
+                checkHandles("Color open", false, true);
+                check(togglesSet(color, false, nothing), "Color closed: no param is set");
+                checkHandles("Color closed", false, true);
+                gParamSuite = saved;
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampType"]), 5); // None
+                check(ok(userChangedParam(p, inst, "rampType")), "instance changed (rampType)");
+                checkHandles("Ramp Type None", false, false);
+                p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+            }
+            p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        }
+    }
+    pSetInt(PH(&gHostProps), kNatronOfxHostIsNatron, 0, savedNatron);
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, savedOverlays);
 }
 
 // SeNoise's Reset Center changes Translate by M d - d, M = R(-rotate) Skew Scale and d the move of the center, so that
@@ -3795,6 +3968,7 @@ main(int /*argc*/,
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 
     testSeNoise();
+    testSeNoiseHandles();
     testSeNoiseSeGrainComponents();
     testSeNoiseRotation();
     testSeNoiseOutOfRange();

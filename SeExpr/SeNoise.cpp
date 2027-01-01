@@ -146,9 +146,12 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //              (SeExprNoiseRange.h); unchanged wherever it was defined, except within the bounds' spare unit and,
 //              for Voronoi, within its cell margin below 2^32 (Cell Noise at a negative coordinate is still undefined
 //              in libSeExpr)
+// versions 1.2 and 2.1: opening the Transform or the Color tab in Natron sets no param (it marked the project as
+//              modified); the ramp's handles are shown whenever there is a ramp, not only while the Color tab or group
+//              is open
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 0 // Increment this when you have fixed a bug or made it faster.
-#define kPluginVersionMinorV1 1 // the minor version of version 1
+#define kPluginVersionMinor 1 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinorV1 2 // the minor version of version 1
 #define kPluginVersionMajorMaskClamp 2 // the first major version that clamps the weight of the mask (ofxsMaskClampFromMajor)
 static_assert(kPluginVersionMajorMaskClamp <= kPluginVersionMajor, "the first major version that clamps the mask weight must exist");
 #define kPluginVersionMajorNoisePlane 2 // the first major version that samples the noise on NoiseOFX's plane (NoisePlaneEnum)
@@ -280,12 +283,6 @@ enum VoronoiTypeEnum {
 #define kParamYRotateLabel "Y Rotate"
 #define kParamYRotateHint "Rotation about the Y axis in the 3D noise space (X,Y,Z). Noise artifacts may appear if it is 0 or a multiple of 90."
 #define kParamYRotateDefault 27.
-
-#define kPageTransform "transformPage"
-#define kPageTransformLabel "Transform"
-#define kPageTransformHint "Transform applied to the noise"
-
-#define kGroupTransform "transformGroup"
 
 #define kPageColor "colorPage"
 #define kPageColorLabel "Color"
@@ -658,8 +655,6 @@ public:
         , _octaves(NULL)
         , _lacunarity(NULL)
         , _gain(NULL)
-        , _pageTransform(NULL)
-        , _groupTransform(NULL)
         , _translate(NULL)
         , _rotate(NULL)
         , _scale(NULL)
@@ -668,19 +663,14 @@ public:
         , _skewY(NULL)
         , _skewOrder(NULL)
         , _center(NULL)
-        , _transformInteractOpen(NULL)
         , _transformInteractive(NULL)
         , _xRotate(NULL)
         , _yRotate(NULL)
-        , _pageColor(NULL)
-        , _groupColor(NULL)
-        , _groupColorIsOpen(false)
         , _point0(NULL)
         , _color0(NULL)
         , _point1(NULL)
         , _color1(NULL)
         , _type(NULL)
-        , _rampInteractOpen(NULL)
         , _rampInteractive(NULL)
     {
 
@@ -726,14 +716,6 @@ public:
         assert(_noiseType && _noiseColored && _noiseSize && _noiseZ && _noiseZSlope && _octaves && _lacunarity && _gain);
 #endif
 
-        if (paramExists(kPageTransform)) {
-            _pageTransform = fetchPageParam(kPageTransform);
-            assert(_pageTransform);
-        }
-        if (paramExists(kGroupTransform)) {
-            _groupTransform = fetchGroupParam(kGroupTransform);
-            assert(_groupTransform);
-        }
         _translate = fetchDouble2DParam(kParamTransformTranslate);
         _rotate = fetchDoubleParam(kParamTransformRotate);
         _scale = fetchDouble2DParam(kParamTransformScale);
@@ -743,29 +725,16 @@ public:
         _skewOrder = fetchChoiceParam(kParamTransformSkewOrder);
         _center = fetchDouble2DParam(kParamTransformCenter);
         _centerChanged = fetchBooleanParam(kParamTransformCenterChanged);
-        _transformInteractOpen = fetchBooleanParam(kParamTransformInteractOpen);
         _transformInteractive = fetchBooleanParam(kParamTransformInteractive);
         assert(_translate && _rotate && _scale && _scaleUniform && _skewX && _skewY && _skewOrder && _center && _transformInteractive);
         _xRotate = fetchDoubleParam(kParamXRotate);
         _yRotate = fetchDoubleParam(kParamYRotate);
 
-        if (paramExists(kPageColor)) {
-            _pageColor = fetchPageParam(kPageColor);
-            assert(_pageColor);
-        }
-        if (paramExists(kGroupColor)) {
-            _groupColor = fetchGroupParam(kGroupColor);
-            assert(_groupColor);
-            // get the initial state
-            //_groupColor->setOpen(_groupColor->getIsOpen());
-            _groupColorIsOpen = _groupColor->getIsOpen();
-        }
         _point0 = fetchDouble2DParam(kParamRampPoint0);
         _point1 = fetchDouble2DParam(kParamRampPoint1);
         _color0 = fetchRGBAParam(kParamRampColor0);
         _color1 = fetchRGBAParam(kParamRampColor1);
         _type = fetchChoiceParam(kParamRampType);
-        _rampInteractOpen = fetchBooleanParam(kParamRampInteractOpen);
         _rampInteractive = fetchBooleanParam(kParamRampInteractive);
         assert(_point0 && _point1 && _color0 && _color1 && _type && _rampInteractive);
 
@@ -776,6 +745,9 @@ public:
         args.renderScale.x = args.renderScale.y = 0.;
         changedParam(args, kParamNoiseType);
         changedParam(args, kParamRampType);
+        // the ramp's Show Interact isn't used (see SeNoiseRampInteractHelper), but a project saved with a ramp by a version
+        // before 1.2 or 2.1 has it visible, which Natron restores
+        fetchBooleanParam(kParamRampInteractOpen)->setIsSecretAndDisabled(true);
 
         // last: on a host that ignores normalised defaults (OFX 1.1 hosts, Resolve), the untouched default center
         // (0.5, 0.5) becomes the project centre. Its setValue may come back as an instanceChanged, which is not a user
@@ -858,8 +830,6 @@ private:
     IntParam* _octaves;
     DoubleParam* _lacunarity;
     DoubleParam* _gain;
-    PageParam* _pageTransform;
-    GroupParam* _groupTransform;
     Double2DParam* _translate;
     DoubleParam* _rotate;
     Double2DParam* _scale;
@@ -869,19 +839,15 @@ private:
     ChoiceParam* _skewOrder;
     Double2DParam* _center;
     BooleanParam* _centerChanged;
-    BooleanParam* _transformInteractOpen;
+    TransformGroupFolds _transformGroupFolds{*this};
     BooleanParam* _transformInteractive;
     DoubleParam* _xRotate;
     DoubleParam* _yRotate;
-    PageParam* _pageColor;
-    GroupParam* _groupColor;
-    bool _groupColorIsOpen;
     Double2DParam* _point0;
     RGBAParam* _color0;
     Double2DParam* _point1;
     RGBAParam* _color1;
     ChoiceParam* _type;
-    BooleanParam* _rampInteractOpen;
     BooleanParam* _rampInteractive;
 };
 
@@ -1358,23 +1324,10 @@ void
 SeNoisePlugin::changedParam(const InstanceChangedArgs& args,
                             const string& paramName)
 {
-    if (gHostIsNatron && (paramName == kPageTransform) && (args.reason == eChangeUserEdit)) {
-        bool isOpen = _pageTransform->getIsEnable() && !_pageTransform->getIsSecret();
-        // DBG(std::printf("kPageTransform=%d\n",(int)isOpen));
-        _transformInteractOpen->setValue(isOpen);
-    } else if (!gHostIsNatron && (paramName == kGroupTransform) && (args.reason == eChangeUserEdit)) {
-        // we have to track the group state by ourselves:
-        // as per the specs, getIsOpen() only returns the initial state
-        _transformInteractOpen->setValue(!_transformInteractOpen->getValue());
-    } else if (gHostIsNatron && (paramName == kPageColor) && (args.reason == eChangeUserEdit)) {
-        bool isOpen = _pageColor->getIsEnable() && !_pageColor->getIsSecret();
-        // DBG(std::printf("kPageColor=%d\n",(int)isOpen));
-        _rampInteractOpen->setValue(isOpen);
-    } else if (!gHostIsNatron && (paramName == kGroupColor) && (args.reason == eChangeUserEdit)) {
-        // we have to track the group state by ourselves:
-        // as per the specs, getIsOpen() only returns the initial state
-        _rampInteractOpen->setValue(!_rampInteractOpen->getValue());
-    } else if ((paramName == kParamNoiseType) && (args.reason == eChangeUserEdit)) {
+    if (_transformGroupFolds.changedParam(args, paramName)) {
+        return; // the Transform group, folded or unfolded: only its overlay changes
+    }
+    if ((paramName == kParamNoiseType) && (args.reason == eChangeUserEdit)) {
         int noiseType_i;
         _noiseType->getValue(noiseType_i);
         if ( (noiseType_i < 0) || ( noiseType_i >= _noiseType->getNOptions() ) ) {
@@ -1402,7 +1355,6 @@ SeNoisePlugin::changedParam(const InstanceChangedArgs& args,
         _color0->setIsSecretAndDisabled(noramp);
         _point0->setIsSecretAndDisabled(noramp);
         _point1->setIsSecretAndDisabled(noramp);
-        _rampInteractOpen->setIsSecretAndDisabled(noramp);
         _rampInteractive->setIsSecretAndDisabled(noramp);
     } else if (paramName == kParamTransformResetCenter) {
         resetCenter(args.time);
@@ -1423,10 +1375,31 @@ SeNoisePlugin::changedClip(const InstanceChangedArgs& args,
     }
 }
 
+// The ramp's handles, shown whenever there is a ramp. Its Show Interact isn't used: versions before 1.2 and 2.1 set it to
+// the state of the Color tab or group, so a saved project usually has it unchecked.
+class SeNoiseRampInteractHelper
+    : public RampInteractHelper {
+    static RampInteractParams rampParams()
+    {
+        RampInteractParams params;
+        params.interactOpen = NULL;
+
+        return params;
+    }
+
+public:
+    SeNoiseRampInteractHelper(ImageEffect* effect,
+                              Interact* interact)
+        : RampInteractHelper(effect, interact, rampParams())
+    {
+    }
+};
+
 // Draws with the DrawSuite when the host provides it: both helpers take the
 // draw mode of the interact being created (see ofxsOverlayDraw.h).
+// The ramp takes the clicks first, as in NoiseOFX: its points are smaller than the transform's handles.
 class SeNoiseOverlayDescriptorV2
-    : public DefaultEffectOverlayDescriptorV2<SeNoiseOverlayDescriptorV2, OverlayInteractFromHelpers2<TransformInteractHelper, RampInteractHelper>> {
+    : public DefaultEffectOverlayDescriptorV2<SeNoiseOverlayDescriptorV2, OverlayInteractFromHelpers2<SeNoiseRampInteractHelper, TransformInteractHelper>> {
 };
 
 mDeclarePluginFactoryVersioned(SeNoisePluginFactory, { ofxsThreadSuiteCheck(); }, {});
@@ -1719,22 +1692,8 @@ SeNoisePluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
         }
     }
     {
-        PageParamDescriptor* subpage = page;
-        if (gHostIsNatron) {
-            subpage = desc.definePageParam(kPageTransform);
-            subpage->setLabel(kPageTransformLabel);
-            subpage->setHint(kPageTransformHint);
-        }
-        GroupParamDescriptor* group = NULL;
-        if (!gHostIsNatron) {
-            // Natron makes separate tabs for each parameter page,
-            // but we have to use a group for Nuke and possibly others
-            group = desc.defineGroupParam(kGroupTransform);
-            group->setLabel(kPageTransformLabel);
-            group->setHint(kPageTransformHint);
-            group->setOpen(false);
-        }
-        ofxsTransformDescribeParams(desc, subpage, group, /*isOpen=*/false, /*oldParams=*/false, /*hasAmount=*/true, /*noTranslate=*/false);
+        // a page (a tab) in Natron, a group in the other hosts; the handles are shown only while it is open
+        const TransformPageDescriptor transform = ofxsTransformDescribePage(desc, page, /*oldParams=*/false, /*hasAmount=*/true, /*noTranslate=*/false);
         {
             DoubleParamDescriptor* param = desc.defineDoubleParam(kParamXRotate);
             param->setLabel(kParamXRotateLabel);
@@ -1742,11 +1701,11 @@ SeNoisePluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
             param->setDisplayRange(0., 90.);
             param->setDoubleType(eDoubleTypeAngle);
             param->setDefault(kParamXRotateDefault);
-            if (group) {
-                param->setParent(*group);
+            if (transform.group) {
+                param->setParent(*transform.group);
             }
-            if (subpage) {
-                subpage->addChild(*param);
+            if (transform.page) {
+                transform.page->addChild(*param);
             }
         }
         {
@@ -1756,16 +1715,12 @@ SeNoisePluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
             param->setDisplayRange(0., 90.);
             param->setDoubleType(eDoubleTypeAngle);
             param->setDefault(kParamYRotateDefault);
-            if (group) {
-                param->setParent(*group);
+            if (transform.group) {
+                param->setParent(*transform.group);
             }
-            if (subpage) {
-                subpage->addChild(*param);
+            if (transform.page) {
+                transform.page->addChild(*param);
             }
-        }
-
-        if (subpage && group) {
-            subpage->addChild(*group);
         }
     }
     {
@@ -1783,11 +1738,12 @@ SeNoisePluginFactory<majorVersion>::describeInContext(ImageEffectDescriptor& des
             group->setLabel(kPageColorLabel);
             group->setHint(kPageColorHint);
             group->setOpen(false);
+            if (page) {
+                page->addChild(*group);
+            }
         }
+        // (its Show Interact stays hidden, and isn't used: see SeNoiseRampInteractHelper)
         ofxsRampDescribeParams(desc, subpage, group, eRampTypeNone, /*isOpen=*/false, /*oldParams=*/false);
-        if (subpage && group) {
-            subpage->addChild(*group);
-        }
     }
 
     ofxsMaskMixDescribeParams(desc, page);
