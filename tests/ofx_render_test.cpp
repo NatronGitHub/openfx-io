@@ -424,9 +424,9 @@
  *   premultiplied one; a test writer unpremultiplies, premultiplies, and unpremultiplies, converts and
  *   premultiplies; the round trips give back the image at every alpha > 0; WritePNG (16 bits, with libpng) writes
  *   the straight colours of a premultiplied image (NaN as 0).
- *   GenericWriter, a format without alpha (option --writer-no-alpha-premult, only this test): a writer that expects
- *   premultiplied colours gets the input's RGB as it is, converted, with and without a colour conversion, from a
- *   premultiplied or an unpremultiplied input (it used to premultiply an unpremultiplied input at the identity only).
+ *   GenericWriter, a format without alpha (option --writer-no-alpha-premult, only this test): a writer gets
+ *   the input's RGB as it is, converted, with and without a colour conversion, from a premultiplied or an
+ *   unpremultiplied input, whichever it expects (#868).
  *
  * Exit status: 0 = all checks passed.
  */
@@ -9433,9 +9433,9 @@ int premultReadOIIO(const std::string& file, const std::string& swapOCIO, int fi
 // Renders the image in (RGBA, bottom-up rows) with the test writer (Input Premult inputPremult, the input colorspace x1
 // of swap.ocio and the output colorspace outSpace), which expects premultiplied input if expectsPremultiplied, and
 // sets *encoded to the pixels that encode() got (*comps: their number of components, if not null; else they must be
-// RGBA); supportsAlpha: the format has alpha. 0 on success.
+// RGBA); supportsAlpha: the format has alpha; processA: the A checkbox. 0 on success.
 int premultTestWrite(const std::string& outFile, const std::string& swapOCIO, const std::vector<float>& in, int inputPremult, const char* outSpace,
-                     bool expectsPremultiplied, std::vector<float>* encoded, bool supportsAlpha = true, int* comps = nullptr)
+                     bool expectsPremultiplied, std::vector<float>* encoded, bool supportsAlpha = true, int* comps = nullptr, bool processA = true)
 {
     TestWriterPremult::gPremultExpectsPremultiplied = expectsPremultiplied;
     TestWriterPremult::gPremultSupportsAlpha = supportsAlpha;
@@ -9447,6 +9447,7 @@ int premultTestWrite(const std::string& outFile, const std::string& swapOCIO, co
     if (s.create(outFile, kPremultW, kPremultH, 1, wp, "fr.inria.openfx.tests.TestWriterPremult")) return 1;
     s.setString("ocioInputSpace", "x1");
     s.setString("ocioOutputSpace", outSpace);
+    s.setInt(kNatronOfxParamProcessA, processA ? 1 : 0);
     std::copy(in.begin(), in.end(), s.sourcePixels());
     if (s.renderAll(1)) return 1;
     std::remove(outFile.c_str());
@@ -9604,11 +9605,15 @@ int testPremultRule(const std::string& outFile)
     return failures;
 }
 
-// A writer that expects premultiplied colours, for a format without alpha (as WriteOIIO for JPEG, HDR, PNM): the RGB
-// of the input is written as it is, converted, with and without a colour conversion, whether the input is
-// premultiplied or not (GenericWriter's table: "false | U | P | no | NO", "false | P | P | NO | NO"). An unpremultiplied
-// input used to be premultiplied (merged over black) when the conversion was the identity only. The test writer of
-// --premult-rule, the image of --premult-rule (its edge alphas, finite, infinite and NaN colours), x1 to x1 (the
+// A writer, for a file without alpha (as WriteOIIO for JPEG, HDR, PNM, or WriteFFmpeg for most codecs): the RGB of the
+// input is written as it is, converted, with and without a colour conversion, whether the input is premultiplied or not,
+// and whether the writer expects premultiplied or unpremultiplied colours (GenericWriter's table: "false | U | P | no |
+// NO", "false | P | P | NO | NO"). An unpremultiplied input used to be premultiplied (merged over black) when the
+// conversion was the identity only, and a premultiplied input was divided by the alpha for a writer that expects
+// unpremultiplied colours (#868). A premultiplied input is also written so for a format with alpha when the A checkbox is
+// unchecked: it was divided by the alpha, and then multiplied again for a writer that expects premultiplied colours,
+// which does not give it back at the alphas <= 0 (and gives another image when the conversion is not linear). The test
+// writer of --premult-rule, the image of --premult-rule (its edge alphas, finite, infinite and NaN colours), x1 to x1 (the
 // identity) and x1 to x2 (the colours halved) of swap.ocio; the RGB is compared bit for bit.
 int testWriterNoAlphaPremult(const std::string& outFile)
 {
@@ -9619,31 +9624,34 @@ int testWriterNoAlphaPremult(const std::string& outFile)
     const std::string file = outFile + ".noalpha.premult";
     const std::vector<float> in = premultTestImage();
     int failures = 0;
-    for (const int inputPremult : { 2, 1 }) {
-        for (const char* outSpace : { "x1", "x2" }) {
-            const float scale = std::strcmp(outSpace, "x2") ? 1.f : 0.5f;
-            std::printf("  Input Premult %s, x1 to %s%s:\n", (inputPremult == 2) ? "UnPreMultiplied" : "PreMultiplied", outSpace,
-                        (scale == 1.f) ? " (the identity)" : "");
-            std::vector<float> got;
-            int comps = 0;
-            if (premultTestWrite(file, swapOCIO, in, inputPremult, outSpace, true, &got, /*supportsAlpha=*/false, &comps)) { ++failures; continue; }
-            if ((comps < 3) || (got.size() != (size_t)kPremultW * kPremultH * comps)) { std::printf("  FAIL: encode() got %d components\n", comps); ++failures; continue; }
-            int bad = 0;
-            for (int y = 0; y < kPremultH; ++y) {
-                for (int x = 0; x < kPremultW; ++x) {
-                    for (int c = 0; c < 3; ++c) {
-                        const float e = in[((size_t)y * kPremultW + x) * 4 + c] * scale;
-                        const float g = got[((size_t)y * kPremultW + x) * comps + c];
-                        if (!premultSameFloat(g, e)) {
-                            if (bad < 10) std::printf("  FAIL: alpha %g, colour row %d, channel %d: %.9g, expected %.9g\n", (double)kPremultAlphas[x], y, c, (double)g, (double)e);
-                            ++bad;
-                        }
+    struct Case { bool expectsPremultiplied; int inputPremult; const char* outSpace; bool processA = true; };
+    const Case cases[] = { { true, 2, "x1" }, { true, 2, "x2" }, { true, 1, "x1" }, { true, 1, "x2" },
+                           { false, 2, "x1" }, { false, 2, "x2" }, { false, 1, "x1" }, { false, 1, "x2" },
+                           { true, 1, "x1", false }, { true, 1, "x2", false }, { false, 1, "x1", false }, { false, 1, "x2", false } };
+    for (const Case& k : cases) {
+        const float scale = std::strcmp(k.outSpace, "x2") ? 1.f : 0.5f;
+        std::printf("  a writer that expects %s, Input Premult %s, x1 to %s%s%s:\n", k.expectsPremultiplied ? "premultiplied" : "unpremultiplied",
+                    (k.inputPremult == 2) ? "UnPreMultiplied" : "PreMultiplied", k.outSpace, (scale == 1.f) ? " (the identity)" : "",
+                    k.processA ? "" : ", a format with alpha, A unchecked");
+        std::vector<float> got;
+        int comps = 0;
+        if (premultTestWrite(file, swapOCIO, in, k.inputPremult, k.outSpace, k.expectsPremultiplied, &got, /*supportsAlpha=*/!k.processA, &comps, k.processA)) { ++failures; continue; }
+        if ((comps < 3) || (got.size() != (size_t)kPremultW * kPremultH * comps)) { std::printf("  FAIL: encode() got %d components\n", comps); ++failures; continue; }
+        int bad = 0;
+        for (int y = 0; y < kPremultH; ++y) {
+            for (int x = 0; x < kPremultW; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    const float e = in[((size_t)y * kPremultW + x) * 4 + c] * scale;
+                    const float g = got[((size_t)y * kPremultW + x) * comps + c];
+                    if (!premultSameFloat(g, e)) {
+                        if (bad < 10) std::printf("  FAIL: alpha %g, colour row %d, channel %d: %.9g, expected %.9g\n", (double)kPremultAlphas[x], y, c, (double)g, (double)e);
+                        ++bad;
                     }
                 }
             }
-            std::printf("  %s (%d components)\n", bad ? "FAIL" : "PASS", comps);
-            failures += bad;
         }
+        std::printf("  %s (%d components)\n", bad ? "FAIL" : "PASS", comps);
+        failures += bad;
     }
     TestWriterPremult::gPremultSupportsAlpha = true;
     std::printf(failures ? "  FAIL\n" : "  PASS\n");
@@ -15705,6 +15713,157 @@ int64_t videoPacketBytes(const std::string& file)
     return bytes;
 }
 
+// The samples of the pixel at the center of the first frame of file, in the order of its pixel format's components
+// (without the alpha), on [0, 1]; empty if it can't be decoded.
+std::vector<double> centerPixel(const std::string& file)
+{
+    std::vector<double> v;
+    decodeFrames(file, [&v](const AVFrame* f, int index) {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(AVPixelFormat(f->format));
+        if ((index > 0) || !desc) return;
+        const bool chroma = !(desc->flags & AV_PIX_FMT_FLAG_RGB);
+        for (int c = 0; c < std::min(3, (int)desc->nb_components); ++c) {
+            const bool sub = chroma && (c > 0);
+            uint32_t sample = 0;
+            av_read_image_line2(&sample, const_cast<const uint8_t**>(f->data), f->linesize, desc, (f->width / 2) >> (sub ? desc->log2_chroma_w : 0),
+                                (f->height / 2) >> (sub ? desc->log2_chroma_h : 0), c, 1, 0, 4);
+            v.push_back(sample / (double)((1 << desc->comp[c].depth) - 1));
+        }
+    });
+    return v;
+}
+
+// Sets (value not null) or removes the environment variable name of this process
+void setTestEnv(const char* name, const char* value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// #868: without an alpha channel in the file, the colors of a premultiplied input are not divided by the alpha: the
+// file holds the image over black, as for JPEG (Natron#582). WriteFFmpeg divided them, then dropped the alpha, so that
+// semi-transparent areas were at full brightness, and WritePNG did so with the A checkbox unchecked. The color
+// (0.3, 0.2, 0.1) with alpha 0.4 must be written as the same opaque color, or, only for a premultiplied input to a file
+// with alpha, as the opaque color divided by 0.4: each file is compared with that opaque image, written with the same
+// settings but the A checkbox checked.
+int testNoAlphaPremult(const std::string& outFile)
+{
+    struct Case {
+        const char* label;
+        const char* plugin;     // nullptr: WriteFFmpeg
+        const char* extension;
+        const char* codec;      // codecShortName (its encoder: encoder)
+        const char* encoder;
+        bool alpha;             // the Alpha param
+        std::vector<std::pair<std::string, int>> ints;
+        const char* codecOptions;
+        bool processA;          // the A checkbox
+        bool writesAlpha;       // expected: the file has the alpha
+        const char* warning;    // (WriteFFmpeg) a part of the warning after the render, or nullptr: none about the alpha
+    };
+    const char* const kDropped = "the alpha channel is dropped";
+    const char* const kFallback = "prores_videotoolbox that does not open, Alpha, alpha_bits=0";
+    const Case cases[] = {
+        { "ProRes 422 HQ", nullptr, "mov", "prores_ksapch", "prores_ks", false, {}, "", true, false, nullptr },
+        { "ProRes 422 HQ, Alpha", nullptr, "mov", "prores_ksapch", "prores_ks", true, {}, "", true, false, kDropped },
+        { "ProRes 4444", nullptr, "mov", "prores_ksap4h", "prores_ks", false, {}, "", true, false, nullptr },
+        { "ProRes 4444, Alpha", nullptr, "mov", "prores_ksap4h", "prores_ks", true, {}, "", true, true, nullptr },
+        { "ProRes 4444, Alpha, alpha_bits=0", nullptr, "mov", "prores_ksap4h", "prores_ks", true, {}, "alpha_bits=0", true, false, "alpha_bits" },
+        { "FFV1 RGB", nullptr, "mkv", "ffv1", "ffv1", false, { { "prefPixelCoding", 3 } }, "", true, false, nullptr },
+        { "FFV1 RGB, Alpha", nullptr, "mkv", "ffv1", "ffv1", true, { { "prefPixelCoding", 3 } }, "", true, true, nullptr },
+        { "Hap 1, Alpha", nullptr, "mov", "hap", "hap", true, { { "HapFormat", 0 } }, "", true, false, "Hap Alpha" },
+        { "Hap Alpha, Alpha", nullptr, "mov", "hap", "hap", true, { { "HapFormat", 1 } }, "", true, true, nullptr },
+        { "Hap Q, Alpha", nullptr, "mov", "hap", "hap", true, { { "HapFormat", 2 } }, "", true, false, "Hap Alpha" },
+        // the Codec Options take precedence over the plug-in's settings
+        { "Hap 1, Alpha, format=hap_alpha", nullptr, "mov", "hap", "hap", true, { { "HapFormat", 0 } }, "format=hap_alpha", true, true, nullptr },
+        { "Hap Alpha, Alpha, format=hap", nullptr, "mov", "hap", "hap", true, { { "HapFormat", 1 } }, "format=hap", true, false, "remove format" },
+        { "ProRes 4444, Alpha, profile=hq", nullptr, "mov", "prores_ksap4h", "prores_ks", true, {}, "profile=hq", true, false, "ProRes 422 profile" },
+        { "prores_videotoolbox, Alpha, profile=hq", nullptr, "mov", "prores_videotoolbox", "prores_videotoolbox", true, {}, "profile=hq", true, false, kDropped },
+        // the alpha of VP9 is side data, which only the Matroska and WebM muxers write
+        { "VP9 in MP4, Alpha", nullptr, "mp4", "libvpx-vp9", "libvpx-vp9", true, { { "prefPixelCoding", 0 } }, "", true, false, "container" },
+        { "VP9 in WebM, Alpha", nullptr, "webm", "libvpx-vp9", "libvpx-vp9", true, { { "prefPixelCoding", 0 } }, "", true, true, nullptr },
+        { "VP9 in Matroska, Alpha", nullptr, "mkv", "libvpx-vp9", "libvpx-vp9", true, { { "prefPixelCoding", 0 } }, "", true, true, nullptr },
+        { "WritePNG", "fr.inria.openfx.WritePNG", "png", nullptr, nullptr, false, {}, "", true, true, nullptr },
+        { "WritePNG, A unchecked", "fr.inria.openfx.WritePNG", "png", nullptr, nullptr, false, {}, "", false, false, nullptr },
+        { "WriteOIIO JPEG", "fr.inria.openfx.WriteOIIO", "jpg", nullptr, nullptr, false, {}, "", true, false, nullptr },
+        // Software Fallback opens prores_ks 4444 without the Codec Options (last: the probe of the encoder is kept)
+        { kFallback, nullptr, "mov", "prores_videotoolbox", "prores_videotoolbox", true, {}, "alpha_bits=0", true, true, nullptr },
+    };
+    const float color[3] = { 0.3f, 0.2f, 0.1f };
+    const float alpha = 0.4f;
+    const int W = 64, H = 64;
+    const char* const premultNames[] = { "Opaque", "PreMultiplied", "UnPreMultiplied" };
+    int failures = 0, ran = 0;
+    std::printf("==== Writers: the colors of a file without alpha are not divided by it (issue #868) ====\n");
+    // writes the constant color * scale, with the alpha a; returns the pixel of the file
+    auto write = [&](const Case& c, float scale, float a, int inputPremult, bool processA, std::vector<double>* pixel) {
+        const std::string file = outFile + ".i868." + c.extension;
+        std::remove(file.c_str());
+        WriterParams wp;
+        if (c.codec) {
+            wp.strings = { { "codecShortName", c.codec }, { "codecOptions", c.codecOptions } };
+            wp.ints = c.ints;
+            wp.ints.push_back({ "enableAlpha", c.alpha ? 1 : 0 });
+        }
+        wp.ints.push_back({ "inputPremult", inputPremult });
+        WriterSession s;
+        if (s.create(file, W, H, 1, wp, c.plugin ? c.plugin : "fr.inria.openfx.WriteFFmpeg")) return 1;
+        s.setInt(kNatronOfxParamProcessA, processA ? 1 : 0);
+        float* p = s.sourcePixels();
+        for (int i = 0; i < W * H; ++i) {
+            for (int k = 0; k < 3; ++k) p[4 * i + k] = color[k] * scale;
+            p[4 * i + 3] = a;
+        }
+        gPersistentWarning.clear();
+        if (s.renderAll(1)) return 1;
+        *pixel = centerPixel(file);
+        std::remove(file.c_str());
+        return (pixel->size() == 3) ? 0 : 1;
+    };
+    for (const Case& c : cases) {
+        if (c.plugin ? !findPlugin(c.plugin) : !avcodec_find_encoder_by_name(c.encoder)) {
+            std::printf("  SKIP: %s: no %s\n", c.label, c.plugin ? c.plugin : c.encoder);
+            continue;
+        }
+        const bool fallback = (c.label == kFallback);
+        if (fallback && !kCanFailEncoderOpen) {
+            std::printf("  SKIP: %s: an encoder can not be made to fail to open here\n", c.label);
+            continue;
+        }
+        ++ran;
+        if (fallback) setTestEnv("OFX_IO_TEST_FAIL_OPEN_ENCODERS", c.encoder);
+        for (int inputPremult = 0; inputPremult < 3; ++inputPremult) {
+            const bool divided = c.writesAlpha && (inputPremult == 1);
+            std::vector<double> got, expected;
+            if (write(c, divided ? 1.f / alpha : 1.f, 1.f, 0, true, &expected) || write(c, 1.f, alpha, inputPremult, c.processA, &got)) {
+                std::printf("  FAIL: %s, %s: cannot write or read the file\n", c.label, premultNames[inputPremult]);
+                ++failures;
+                continue;
+            }
+            const std::string warning = gPersistentWarning;
+            double diff = 0.;
+            for (size_t k = 0; k < 3; ++k) diff = std::max(diff, std::fabs(got[k] - expected[k]));
+            // (the 8-bit files are within one step; undivided and divided colors are more than 0.2 apart)
+            const bool same = diff <= 1.01 / 255.;
+            const bool warned = c.plugin || (c.warning ? (warning.find(c.warning) != std::string::npos) : (warning.find(kDropped) == std::string::npos));
+            std::printf("  %s: %s, %s: %.4f %.4f %.4f, expected %.4f %.4f %.4f (%s)%s%s\n", (same && warned) ? "PASS" : "FAIL", c.label, premultNames[inputPremult],
+                        got[0], got[1], got[2], expected[0], expected[1], expected[2], divided ? "divided by the alpha" : "as it is",
+                        warned ? "" : ": unexpected warning: ", warned ? "" : warning.c_str());
+            failures += (same && warned) ? 0 : 1;
+        }
+        if (fallback) setTestEnv("OFX_IO_TEST_FAIL_OPEN_ENCODERS", nullptr);
+    }
+    if (!ran) { std::printf("  FAIL: nothing was tested\n"); ++failures; }
+    return failures;
+}
+
 // #335: the QuickTime sample description of WriteFFmpeg's movies.
 // - The compressor name of the sample description is the QuickTime name of the codec (e.g. "Apple ProRes 422 HQ"):
 //   the mov muxer writes the 'encoder' metadata of the stream there (libavformat/movenc.c:2737-2749 in FFmpeg n9.0.2),
@@ -15922,20 +16081,6 @@ int testWriteFFmpegProResRates(const std::string& outFile)
     }
     if (!failures) std::printf("  PASS\n");
     return failures;
-}
-
-// Sets (value not null) or removes the environment variable name of this process
-void setTestEnv(const char* name, const char* value)
-{
-#ifdef _WIN32
-    _putenv_s(name, value ? value : "");
-#else
-    if (value) {
-        setenv(name, value, 1);
-    } else {
-        unsetenv(name);
-    }
-#endif
 }
 
 // WriteOIIO's DateTime attribute: with $SOURCE_DATE_EPOCH, that time in UTC, so that a render gives the same file each
@@ -16904,6 +17049,8 @@ main(int argc, char** argv)
         } else if (mode == "--alpha-follow-ups") {
             std::printf("==== WriteFFmpeg alpha: warning without alpha, message not set again, silent open test (issue #149) ====\n");
             failures = testWriteFFmpegAlphaFollowUps(outFile);
+        } else if (mode == "--no-alpha-premult") {
+            failures = testNoAlphaPremult(outFile);
         } else if (mode == "--encode-failure") {
             failures = testWriteFFmpegEncodeFailures(outFile);
         } else if (mode == "--encode-failure-disk-full") {

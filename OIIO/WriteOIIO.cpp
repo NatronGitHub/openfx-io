@@ -84,7 +84,7 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginDescription "Write images using OpenImageIO."
 #define kPluginIdentifier "fr.inria.openfx.WriteOIIO"
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 6 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 7 // Increment this when you have fixed a bug or made it faster.
 #define kPluginEvaluation 91 // plugin quality from 0 (bad) to 100 (perfect) or -1 if not evaluated
 
 #define kSupportsRGBA true

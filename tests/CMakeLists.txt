@@ -456,6 +456,9 @@ if(TARGET io_tests_ofx)
   # test-writeffmpeg-alpha-follow-ups (#149): a warning when Alpha is checked and the pixel format has none; the
   # persistent message is not set again when it did not change; the open test of libx265 prints nothing
   io_render_test(test-writeffmpeg-alpha-follow-ups --alpha-follow-ups)
+  # test-writer-no-alpha-colors (#868): the colors of a premultiplied input are not divided by the alpha for a file
+  # without alpha (WriteFFmpeg, WritePNG, WriteOIIO)
+  io_render_test(test-writer-no-alpha-colors --no-alpha-premult OUT "${B}/.render_out.i868")
   # test-writeffmpeg-encode-failure (#288): frame 1 is aborted or fails a check of encode() while other threads wait
   # for their turn: they fail instead of waiting forever (the test exits after 60 s; the ctest time limit is a backstop)
   io_render_test(test-writeffmpeg-encode-failure --encode-failure OUT "${B}/.render_out.mov.i288.mov" TIMEOUT 300)
@@ -526,8 +529,8 @@ if(TARGET io_tests_ofx)
   # WritePNG with libpng) (un)premultiply by the Reference rule at the edge alphas (subnormal, FLT_EPSILON, 1.5,
   # +-inf, NaN...), around the conversions of swap.ocio, and the round trips give back the image at every alpha > 0
   io_render_test(test-premult-rule --premult-rule OUT "${B}/.render_out")
-  # test-writer-no-alpha-premult: a writer that expects premultiplied colours, for a format without alpha (WriteOIIO's
-  # JPEG, HDR, PNM), gets the input's RGB as it is, with and without a colour conversion, premultiplied or not
+  # test-writer-no-alpha-premult: a writer, for a format without alpha (WriteOIIO's JPEG, HDR, PNM, and most movies,
+  # #868), gets the input's RGB as it is, with and without a colour conversion, premultiplied or not
   io_render_test(test-writer-no-alpha-premult --writer-no-alpha-premult OUT "${B}/.render_out")
   # test-swscale-exact (#207, #220, #316): the conversions between Y'CbCr and RGB of ReadFFmpeg and WriteFFmpeg give
   # exact values (rawvideo written and decoded without swscale)

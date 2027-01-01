@@ -291,7 +291,9 @@ namespace IO {
 
         /**
          * @brief Must return whether your plug-in expects an input stream to be premultiplied or unpremultiplied to encode
-         * properly into the file.
+         * properly into the file. Only used if the file gets the alpha (see supportsAlpha()): otherwise encode() gets
+         * the RGB of the input as it is, converted (but an unpremultiplied input is still premultiplied if the format
+         * has alpha, only the A checkbox is unchecked, and this returns eImagePreMultiplied).
          **/
         virtual OFX::PreMultiplicationEnum getExpectedInputPremultiplication() const = 0;
 
@@ -540,7 +542,8 @@ namespace IO {
         void refreshClipToRoDVisibility(const std::string& filename);
 
         /**
-         * @brief Does the given filename support alpha channel.
+         * @brief Does the given filename support alpha channel. For a movie, whether the one being written gets the alpha
+         * (render() calls it after beginEncode()).
          **/
         virtual bool supportsAlpha(const std::string& filename) const = 0;
 

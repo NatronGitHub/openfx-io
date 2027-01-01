@@ -121,6 +121,7 @@ test-writeffmpeg-rawvideo-riff # WriteFFmpeg rawvideo in AVI and Matroska: the R
 test-ffmpeg-refusal-messages # WriteFFmpeg and ReadFFmpeg: a refused codec or container says why (#209)
 test-readffmpeg-webm-alpha # ReadFFmpeg: the alpha of VP9 in WebM with the libvpx-vp9 decoder, else a warning that it is read as opaque (#642)
 test-writeffmpeg-alpha-follow-ups # WriteFFmpeg: alpha-dropped warning, persistent message not set again, silent open test (#149)
+test-writer-no-alpha-colors # WriteFFmpeg, WritePNG, WriteOIIO: the colors of a premultiplied input are not divided by the alpha for a file without alpha (#868)
 test-writeffmpeg-encode-failure # WriteFFmpeg: frame 1 is aborted or fails while other threads wait (#288)
 test-writeffmpeg-encode-failure-disk-full # the same, frame 1 fails to be written (#288; not on MS Windows)
 test-writer-disk-full # WriteOIIO and WritePFM: a write that runs out of space fails the render (#292, #362, #294; not on MS Windows)
@@ -633,6 +634,16 @@ FFmpeg build has none), checking Alpha makes WriteFFmpeg test whether the encode
 ("Loaded libx265 does not support alpha layer encoding", at the level that FFmpeg's default callback prints) nor x265
 (its own warnings on stderr, not checked on MS Windows) may print anything.
 
+`test-writer-no-alpha-colors` (issue [#868](https://github.com/NatronGitHub/openfx-io/issues/868)) runs
+`ofx_render_test OUT --no-alpha-premult`: a semi-transparent constant color, as an opaque, a premultiplied and an
+unpremultiplied input, written with and without an alpha channel in the file. Only a premultiplied input to a file with
+alpha may be divided by the alpha. The files without alpha are those of a codec without it (ProRes 422), of Alpha
+unchecked, of an encoder setting that drops it (`alpha_bits=0`, Hap 1 and Hap Q, and Codec Options that override the
+plug-in's settings: `format=hap`, `profile=hq`), of a container that can't store it (VP9 in MP4), of the A checkbox
+unchecked, and JPEG. After Software Fallback, whose encoder gets no Codec Options, `alpha_bits=0` must not count.
+Each file is compared with one of the expected opaque color, written with the same settings, within one 8-bit step. With
+Alpha checked, a movie without alpha must say so in a warning, and one with alpha must not.
+
 `test-writeffmpeg-encode-failure` (issue #288) runs `ofx_render_test OUT --encode-failure`: frames 2 to 4 are
 rendered on other threads, which wait in `encode()` for frame 1, then frame 1 is aborted (the host's abort stays
 true, as when the user cancels a render in Natron: `GenericWriterPlugin::render()` returns before `encode()`), or is
@@ -878,11 +889,13 @@ clamped and quantized, within 1 LSB (a NaN sample as 0, as SupportExt's `floatTo
 alpha > 0 is the straight file's colour. The test fails with the Legacy rule.
 
 `test-writer-no-alpha-premult` runs `ofx_render_test OUT --writer-no-alpha-premult`: the test writer of
-`test-premult-rule`, for a format without alpha (`supportsAlpha()` false) that expects premultiplied colours, as
-WriteOIIO does for JPEG, Radiance HDR, PNM and Z files. With a premultiplied and with an unpremultiplied input, x1 to x1
-(the identity) and x1 to x2 of `swap.ocio`, `encode()` must get the input's RGB as it is (halved by x1 to x2), bit for
-bit, as GenericWriter's table says for a format without alpha. An unpremultiplied input used to be premultiplied
-(merged over black) when the conversion was the identity only.
+`test-premult-rule`, for a format without alpha (`supportsAlpha()` false), which expects premultiplied colours, as
+WriteOIIO does for JPEG, Radiance HDR, PNM and Z files, or unpremultiplied ones, as WriteFFmpeg does. With a
+premultiplied and with an unpremultiplied input, x1 to x1 (the identity) and x1 to x2 of `swap.ocio`, `encode()` must
+get the input's RGB as it is (halved by x1 to x2), bit for bit, as GenericWriter's table says for a format without
+alpha. An unpremultiplied input used to be premultiplied (merged over black) when the conversion was the identity only,
+and a premultiplied one was divided by the alpha for a writer that expects unpremultiplied colours (#868). A
+premultiplied input must also be written so for a format with alpha when the A checkbox is unchecked.
 
 `test-swscale-exact` (issues #207, #220, #316) runs `ofx_render_test OUT --swscale-exact`. ReadFFmpeg reads rawvideo
 (8 bits) and FFV1 (10 and 12 bits) written with libavcodec, without swscale (4:2:0, 4:2:2 and 4:4:4, 8, 10 and 12 bits, video and full range, with alpha,
