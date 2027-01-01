@@ -847,6 +847,38 @@ testSeNoiseHandles()
                 check(!dragged.empty() && (std::count(dragged.begin(), dragged.end(), "rampPoint0") == (std::ptrdiff_t)dragged.size()),
                       "and it drags the ramp's point only");
                 prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampPoint0"]), 3000., 3000.);
+                // hidden during a drag, then shown again: the drag doesn't go on, whether the pen moved or was pressed
+                // meanwhile. The transform (its tab or group closed), then the ramp (its Type None)
+                for (const bool ramp : { false, true }) {
+                    const double at = ramp ? 3000. : 1000.;
+                    const auto show = [&](bool shown) {
+                        if (ramp) {
+                            prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampType"]), shown ? 0 : 5); // Linear, None
+                            check(ok(userChangedParam(p, inst, "rampType")), "instance changed (rampType)");
+                        } else {
+                            togglesSet(transform, shown, folds);
+                        }
+                    };
+                    for (const char* meanwhile : { "", kOfxInteractActionPenMotion, kOfxInteractActionPenDown }) {
+                        const bool hidden = meanwhile[0] != 0;
+                        TestOverlay overlay(p, ctx, inst);
+                        check(overlay.pen(kOfxInteractActionPenDown, at, at), "a drag of the %s", ramp ? "ramp" : "transform");
+                        if (hidden) {
+                            show(false);
+                            check(!overlay.pen(meanwhile, at + 10., at + 10.), "hidden, %s: the pen is not taken", meanwhile);
+                            show(true);
+                        }
+                        gSetInsideEdit.clear();
+                        gSetOutsideEdit.clear();
+                        overlay.pen(kOfxInteractActionPenMotion, at + 50., at + 50.);
+                        overlay.pen(kOfxInteractActionPenUp, at + 50., at + 50.);
+                        check((gSetInsideEdit.empty() && gSetOutsideEdit.empty()) == hidden, "%s",
+                              hidden ? "shown again: the drag doesn't go on" : "the drag sets its params");
+                        // (the drag moved them)
+                        prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params[kParamTransformTranslate]), 0., 0.);
+                        prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampPoint0"]), 3000., 3000.);
+                    }
+                }
                 check(togglesSet(transform, false, folds), "Transform closed: %s", sets);
                 checkHandles("Transform closed", false, true);
                 check(togglesSet(color, true, nothing), "Color open: no param is set");
