@@ -186,8 +186,9 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
     "deep image (or deep part) without alpha channel can not be read."
 #define kPluginIdentifier "fr.inria.openfx.ReadOIIO"
 // 2.2: deep images read flattened (#641)
+// 2.3: a sequence read before its files exist is frame varying
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 2 // Increment this when you have fixed a bug or made it faster.
+#define kPluginVersionMinor 3 // Increment this when you have fixed a bug or made it faster.
 #define kPluginEvaluation 91
 
 #define kSupportsRGBA true

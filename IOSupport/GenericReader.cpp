@@ -2784,10 +2784,13 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
         syncTimeParams();
     } else if ((paramName == kParamFirstFrame) && (args.reason == eChangeUserEdit)) {
         int first;
+        int last;
         int oFirst, oLast;
         _originalFrameRange->getValue(oFirst, oLast);
         _firstFrame->getValue(first);
-        _lastFrame->setDisplayRange(first, oLast);
+        _lastFrame->getValue(last);
+        // (the original range may end before first: it is (1, 1) in Natron if the files do not exist yet)
+        _lastFrame->setDisplayRange(first, (std::max)({ oLast, last, first }));
 
         int offset;
         _timeOffset->getValue(offset);
@@ -2801,7 +2804,7 @@ GenericReaderPlugin::changedParam(const InstanceChangedArgs& args,
         _originalFrameRange->getValue(oFirst, oLast);
         _firstFrame->getValue(first);
         _lastFrame->getValue(last);
-        _firstFrame->setDisplayRange(oFirst, last);
+        _firstFrame->setDisplayRange((std::min)({ oFirst, first, last }), last);
 
         _timeDomainUserSet->setValue(true);
     } else if ((paramName == kParamFrameMode) && (args.reason == eChangeUserEdit)) {
@@ -2958,11 +2961,14 @@ GenericReaderPlugin::getClipPreferences(ClipPreferencesSetter& clipPreferences)
 {
     // if there is only one frame and before/after behaviour is hold, then
     // the output is not framevarying
+    // (the range of the files alone does not tell: Natron sets kParamOriginalFrameRange to (1, 1) for a sequence whose
+    // files do not exist yet, while First Frame and Last Frame, which the render uses, may have the range of the files
+    // to come, from the saved project or from the user)
     bool frameVarying = true;
     OfxRangeI sequenceTimeDomain;
     bool gotSequenceTimeDomain = getSequenceTimeDomainInternal(sequenceTimeDomain, false);
 
-    if (sequenceTimeDomain.min == sequenceTimeDomain.max) {
+    if ((sequenceTimeDomain.min == sequenceTimeDomain.max) && (_firstFrame->getValue() == _lastFrame->getValue())) {
         const BeforeAfterEnum beforeChoice = beforeAfterOption( _beforeFirst->getValue() );
         const BeforeAfterEnum afterChoice = beforeAfterOption( _afterLast->getValue() );
         if ((beforeChoice == eBeforeAfterHold) && (afterChoice == eBeforeAfterHold)) {
@@ -3702,6 +3708,7 @@ GenericReaderDescribeInContextBegin(ImageEffectDescriptor& desc,
         param->setLabelAndHint(kParamFirstFrameLabel, kParamFirstFrameHint);
         param->setDefault(0);
         param->setAnimates(false);
+        desc.addClipPreferencesSlaveParam(*param); // (getClipPreferences(): whether the output is frame varying)
         param->setLayoutHint(eLayoutHintNoNewLine, 1);
         if (page) {
             page->addChild(*param);
@@ -3724,6 +3731,7 @@ GenericReaderDescribeInContextBegin(ImageEffectDescriptor& desc,
         param->appendOption(kReaderOptionError);
         param->setAnimates(true);
         param->setDefault(GenericReaderPlugin::eBeforeAfterHold);
+        desc.addClipPreferencesSlaveParam(*param); // (as kParamFirstFrame)
         if (page) {
             page->addChild(*param);
         }
@@ -3735,6 +3743,7 @@ GenericReaderDescribeInContextBegin(ImageEffectDescriptor& desc,
         param->setLabelAndHint(kParamLastFrameLabel, kParamLastFrameHint);
         param->setDefault(0);
         param->setAnimates(false);
+        desc.addClipPreferencesSlaveParam(*param); // (as kParamFirstFrame)
         param->setLayoutHint(eLayoutHintNoNewLine, 1);
         if (page) {
             page->addChild(*param);
@@ -3758,6 +3767,7 @@ GenericReaderDescribeInContextBegin(ImageEffectDescriptor& desc,
         param->appendOption(kReaderOptionError);
         param->setAnimates(true);
         param->setDefault(GenericReaderPlugin::eBeforeAfterHold);
+        desc.addClipPreferencesSlaveParam(*param); // (as kParamFirstFrame)
         if (page) {
             page->addChild(*param);
         }

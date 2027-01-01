@@ -1288,6 +1288,10 @@ host of `ofx_test_host.h`, linked with `GenericReader.cpp` and its dependencies 
 * **`isOutputFrameVarying()`**: after `getClipPreferences`, the output
   `kOfxImageEffectFrameVarying` is 0 for a still image held before and after with
   the default implementation, and 1 when the reader overrides it to return true.
+* **An image sequence whose files do not exist yet** (Original Range 1 to 1, as Natron sets it): the output is frame
+  varying if First Frame and Last Frame differ, or if Before or After is not Hold. These four params are clip
+  preferences slave params. When the user sets First Frame or Last Frame, the slider of the other one keeps an ordered
+  range.
 * **The pixel aspect ratio of the output**: the first file's in a host with multiple clip PARs. In a host without them,
   whose PAR is 1.5, a file with a PAR of 2 leaves it, and the region of definition is the file's size times 1.5.
 * **`getRenderTime()`**: `decode()` records it and its `time` argument, and fills
@@ -2051,7 +2055,8 @@ OCIOLookTransform's Look menu is checked. Then the params are restored, and the 
 and reads them with ReadEXR (linked with `GenericReader.cpp` and its dependencies) in
 the in-process host of `ofx_test_host.h`, in the Reader context:
 
-* **describe** (both runs): render thread safety FullySafe, version 1.2 (1.0 projects load as is, #386; 1.2: #641).
+* **describe** (both runs): render thread safety FullySafe, version 1.3 (1.0 projects load as is,
+  #386; 1.2: #641; 1.3: sequences whose files do not exist yet).
 * **pixels**: FLOAT and HALF files, with ZIP, PIZ or no compression, and the data and
   display windows of `hostdemo/run.sh` (offset, crop, overscan): the RoD, and every
   pixel and channel of the image, must be exact (the display window moved to (0,0), y

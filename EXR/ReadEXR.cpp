@@ -85,8 +85,9 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 #define kPluginIdentifier "fr.inria.openfx.ReadEXR"
 // 1.1: multi-planar (the layers of the file), and view-aware (the views of a multi-view file); 1.0 projects still load
 // 1.2: luminance/chroma channels converted to RGB, luminance alone read as grey (#641)
+// 1.3: a sequence read before its files exist is frame varying
 #define kPluginVersionMajor 1 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
-#define kPluginVersionMinor 2 // Increment this when you have fixed a bug, made it faster, or added a compatible feature.
+#define kPluginVersionMinor 3 // Increment this when you have fixed a bug, made it faster, or added a compatible feature.
 #define kPluginEvaluation 10
 
 #ifndef OPENEXR_IMF_NAMESPACE
