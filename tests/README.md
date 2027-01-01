@@ -1954,7 +1954,7 @@ overlays (and, on macOS and Linux, twice with an OpenGL context), and twice more
   Draw (V2 without a draw context, and with one where the host has the DrawSuite; V1 with an OpenGL context, see
   below), pen down, motion and up at the project centre, key down, repeat and up, gain and lose focus, then
   DestroyInstance; each action must succeed, without an error message. The overlays that draw nothing by default are
-  shown first (SeExpr's and SeExprSimple's Region of Definition set to Size, SeNoise's transform and ramp groups
+  shown first (SeExpr's and SeExprSimple's Region of Definition set to Size, SeNoise's transform group
   open), and their params and those that the pens set are restored afterwards. `test-ofx14-full-overlays` runs the
   full host with overlays (`OFX14_OVERLAYS=1`) and the OFX 1.5 DrawSuite (`OFX14_DRAWSUITE=1`: a stub in
   `ofx_test_host.h` that draws nothing, checks that each call has the draw context of the draw in progress and valid
@@ -2446,6 +2446,12 @@ with the SeExpr of the CMake build), in the Filter context:
   rotation, skew and scale, d the move of the center) at Scale 2, and stays as it was at Scale DBL_MAX / 2, where M d
   would overflow to infinity and the noise would be NaN
   ([#714](https://github.com/NatronGitHub/openfx-io/issues/714)).
+* **SeNoise handles**, versions 2 and 1, in Natron and in another host: opening or closing the Transform or the Color tab
+  in Natron sets no param (it marked the project as modified); in the other hosts, folding the Transform group sets its
+  Show Interact only. The transform's handles take the pen while its tab or group is open, the ramp's whenever there is a
+  ramp, even in a project saved with the ramp's Show Interact unchecked, and first where both are at the same place.
+* **rectangle hidden during a drag**: SeExpr's rectangle (its Region of Definition no longer Size) and SeGrain's (its
+  Sample disconnected), hidden during a drag while the pen moves or is pressed, then shown again: the drag doesn't go on.
 * **SeNoise out of range**, versions 2 and 1: where a noise coordinate would overflow SeExpr's int lattice index
   (`SeExpr/SeExprNoiseRange.h`), the noise is 0, so a Z0 of 1e15 renders the Noise type as 0.5 everywhere, and FBM
   sums only the octaves in range: with 1000 octaves (gain 1) on the 8x8 image of noise size 3, it renders as with 21

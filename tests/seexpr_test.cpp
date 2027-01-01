@@ -38,6 +38,9 @@
  *    after the block, so undoing a Reset Center left it false, and the next source reconnection re-centred again.
  *    Its new Translate, the old one plus M d - d (d the move of the center), is exact at Scale 2, and Translate is
  *    left as it is at Scale DBL_MAX / 2, where M d overflowed to infinity and the noise was NaN (#714).
+ *  - SeNoise's handles: opening a tab in Natron sets no param; the transform's handles are shown while its tab is open or
+ *    its group unfolded, the ramp's whenever there is a ramp.
+ *  - the rectangle of SeExpr and SeGrain, hidden during a drag and shown again: the drag doesn't go on.
  *  - the mask clamp: SeExpr and SeExprSimple 3, SeGrain and SeNoise 2 clamp the weight of the effect, Mix times the
  *    mask, to [0, 1], as the reference host (with Mix 0.5, a mask of 2 or more applies the effect fully, a negative
  *    mask not at all); their versions 2 (SeExpr, SeExprSimple) and 1 (SeGrain, SeNoise), kept for old projects, don't
@@ -590,11 +593,13 @@ userChangedParam(OfxPlugin* p,
     return instanceChanged(p, inst, paramName);
 }
 
-// An instance of SeNoise in the filter context, on an 8x8 Source: inst, whose descriptor is ctx
+// An instance of a plug-in in the filter context, on an 8x8 Source: inst, whose descriptor is ctx. loadParams sets the
+// params of ctx before the instance is created, as a host that loads a project
 bool
-createSeNoiseFilterInstance(OfxPlugin* p,
-                            Effect& ctx,
-                            Effect& inst)
+createFilterInstance(OfxPlugin* p,
+                     Effect& ctx,
+                     Effect& inst,
+                     const std::function<void(Effect&)>& loadParams = nullptr)
 {
     PropSet inArgs;
     pSetString(PH(&inArgs), kOfxImageEffectPropContext, 0, kOfxImageEffectContextFilter);
@@ -602,6 +607,9 @@ createSeNoiseFilterInstance(OfxPlugin* p,
         check(false, "describe in context");
 
         return false;
+    }
+    if (loadParams) {
+        loadParams(ctx);
     }
     const int W = 8, H8 = 8;
     Clip* src = ctx.clips[kOfxImageEffectSimpleSourceClipName];
@@ -628,7 +636,7 @@ testSeNoiseResetCenter(OfxPlugin* p)
 {
     std::printf("==== SeNoise, Reset Center: the center, translation and center-changed flag are set in one edit block ====\n");
     Effect ctx, inst;
-    if (!createSeNoiseFilterInstance(p, ctx, inst)) {
+    if (!createFilterInstance(p, ctx, inst)) {
         return;
     }
     // the user moves the center: the host sets it, then sends instanceChanged
@@ -660,6 +668,274 @@ testSeNoiseResetCenter(OfxPlugin* p)
     p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
 }
 
+// The overlay of an instance of a plug-in, and the actions of a pen on it, at a pixel scale of 1
+class TestOverlay {
+public:
+    TestOverlay(OfxPlugin* p,
+                Effect& ctx,
+                Effect& inst)
+        : _inst(&inst)
+    {
+        void* entry = nullptr;
+        pGetPointer(PH(&ctx.props), kOfxImageEffectPluginPropOverlayInteractV1, 0, &entry);
+        if (!entry) {
+            check(false, "%s has an overlay", p->pluginIdentifier);
+
+            return;
+        }
+        PropSet descriptor(PropSet::eInteract);
+        pSetPointer(PH(&_interact), kOfxPropEffectInstance, 0, _inst);
+        pSetDoubleN(PH(&_interact), kOfxInteractPropPixelScale, 2, kOne);
+        pSetDoubleN(PH(&_interact), kOfxInteractPropBackgroundColour, 3, kBlack);
+        pSetInt(PH(&_interact), kOfxInteractPropBitDepth, 0, 8);
+        pSetInt(PH(&_interact), kOfxInteractPropHasAlpha, 0, 0);
+        OfxPluginEntryPoint* const main = reinterpret_cast<OfxPluginEntryPoint*>(entry);
+        const bool created = ok(main(kOfxActionDescribe, &descriptor, nullptr, nullptr)) && ok(main(kOfxActionCreateInstance, &_interact, nullptr, nullptr));
+        check(created, "%s: create the overlay", p->pluginIdentifier);
+        if (created) {
+            _entry = main;
+        }
+    }
+
+    ~TestOverlay()
+    {
+        if (_entry) {
+            _entry(kOfxActionDestroyInstance, &_interact, nullptr, nullptr);
+        }
+    }
+
+    TestOverlay(const TestOverlay&) = delete;
+    TestOverlay& operator=(const TestOverlay&) = delete;
+
+    // kOfxInteractActionPenDown, kOfxInteractActionPenMotion or kOfxInteractActionPenUp at (x, y): is it trapped?
+    bool pen(const char* action,
+             double x,
+             double y)
+    {
+        if (!_entry) {
+            return false;
+        }
+        PropSet a;
+        const double position[2] = { x, y };
+        const int viewport[2] = { (int)x, (int)y };
+        pSetPointer(PH(&a), kOfxPropEffectInstance, 0, _inst);
+        pSetDouble(PH(&a), kOfxPropTime, 0, 0.);
+        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, kOne);
+        pSetDoubleN(PH(&a), kOfxInteractPropPixelScale, 2, kOne);
+        pSetDoubleN(PH(&a), kOfxInteractPropBackgroundColour, 3, kBlack);
+        pSetDoubleN(PH(&a), kOfxInteractPropPenPosition, 2, position);
+        pSetIntN(PH(&a), kOfxInteractPropPenViewportPosition, 2, viewport);
+        pSetDouble(PH(&a), kOfxInteractPropPenPressure, 0, std::strcmp(action, kOfxInteractActionPenUp) ? 1. : 0.);
+
+        return _entry(action, &_interact, PH(&a), nullptr) == kOfxStatOK; // (kOfxStatReplyDefault: not trapped)
+    }
+
+private:
+    static constexpr double kOne[2] = { 1., 1. };
+    static constexpr double kBlack[3] = { 0., 0., 0. };
+    Effect* _inst;
+    PropSet _interact { PropSet::eInteract };
+    OfxPluginEntryPoint* _entry = nullptr; // NULL: no overlay was created
+};
+
+// Whether the overlay takes a pen down at (x, y). The pen then moves by drag in x and y (0: it doesn't move) and goes up
+bool
+overlayTakesPen(OfxPlugin* p,
+                Effect& ctx,
+                Effect& inst,
+                double x,
+                double y,
+                double drag = 0.)
+{
+    TestOverlay overlay(p, ctx, inst);
+    const bool taken = overlay.pen(kOfxInteractActionPenDown, x, y);
+    if (drag != 0.) {
+        overlay.pen(kOfxInteractActionPenMotion, x + drag, y + drag);
+    }
+    overlay.pen(kOfxInteractActionPenUp, x + drag, y + drag);
+
+    return taken;
+}
+
+// SeNoise's handles in the Viewer. Opening a tab in Natron, which enables the page of the open tab only and sends
+// instanceChanged for it, sets no param (it marked the project as modified). The transform's handles are shown while its
+// tab is open, or in the other hosts while its group is unfolded. The ramp's are shown while there is a ramp,
+// whatever the tab or the group, and whatever its Show Interact, which the versions before 1.2 and 2.1 unchecked when the
+// Color tab or group was closed: a saved project has that value.
+void
+testSeNoiseHandles()
+{
+    int savedNatron = 0, savedOverlays = 0;
+    pGetInt(PH(&gHostProps), kNatronOfxHostIsNatron, 0, &savedNatron);
+    pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, &savedOverlays);
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, 1);
+    for (const int major : { 1, 2 }) {
+        for (const bool natron : { false, true }) {
+            std::printf("==== SeNoise %d, the handles, %s ====\n", major, natron ? "in Natron (tabs)" : "in another host (groups)");
+            pSetInt(PH(&gHostProps), kNatronOfxHostIsNatron, 0, natron ? 1 : 0);
+            OfxPlugin* p = findPlugin(kPluginIdentifierSeNoise, major);
+            if (!p) {
+                check(false, "SeNoise %d not found", major);
+                continue;
+            }
+            Effect ctx, inst;
+            p->setHost(&gOfxHost);
+            if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(ctx), nullptr, nullptr))) {
+                check(false, "load/describe");
+                continue;
+            }
+            // a project saved with a ramp by a version before 1.2 or 2.1: the ramp's Show Interact is visible and unchecked
+            const auto loadOldRamp = [](Effect& e) {
+                setOverrideInt(&e, "rampType", 0); // Linear
+                setOverrideInt(&e, "rampInteractOpen", 0);
+                pSetInt(PH(e.params["rampInteractOpen"].props), kOfxParamPropSecret, 0, 0);
+                pSetInt(PH(e.params["rampInteractOpen"].props), kOfxParamPropEnabled, 0, 1);
+            };
+            if (createFilterInstance(p, ctx, inst, loadOldRamp)) {
+                const char* const transform = natron ? "transformPage" : "transformGroup";
+                const char* const color = natron ? "colorPage" : "colorGroup";
+                check(ctx.params.count(transform) && ctx.params.count(color), "the params %s and %s", transform, color);
+                check(!ctx.params.count(natron ? "transformGroup" : "transformPage") && !ctx.params.count(natron ? "colorGroup" : "colorPage"),
+                      "%s", natron ? "no group" : "no other page");
+                const auto rampShowInteractHidden = [&ctx] {
+                    int secret = 0, enabled = 1;
+                    pGetInt(PH(ctx.params["rampInteractOpen"].props), kOfxParamPropSecret, 0, &secret);
+                    pGetInt(PH(ctx.params["rampInteractOpen"].props), kOfxParamPropEnabled, 0, &enabled);
+
+                    return secret && !enabled;
+                };
+                check(rampShowInteractHidden(), "the ramp's Show Interact, which isn't used, is hidden");
+                // the handles far from each other
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params[kParamTransformCenter]), 1000., 1000.);
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampPoint0"]), 3000., 3000.);
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampPoint1"]), 4000., 4000.);
+                check(ok(userChangedParam(p, inst, "rampType")), "instance changed (rampType)");
+                check(rampShowInteractHidden(), "and it stays hidden with a ramp");
+                const OfxParameterSuiteV1 saved = gParamSuite;
+                gParamSuite.paramSetValue = recSetValue;
+                // the user opens the tab, or folds or unfolds the group: does the plug-in set only the params expected?
+                const auto togglesSet = [&](const char* name, bool open, const std::vector<std::string>& expected) {
+                    gSetInsideEdit.clear();
+                    gSetOutsideEdit.clear();
+                    if (natron) {
+                        pSetInt(PH(ctx.params[name].props), kOfxParamPropEnabled, 0, open ? 1 : 0);
+                    }
+                    check(ok(userChangedParam(p, inst, name)), "instance changed (%s)", name);
+
+                    return gSetInsideEdit.empty() && (gSetOutsideEdit == expected);
+                };
+                const auto checkHandles = [&](const char* when, bool transformShown, bool rampShown) {
+                    check(overlayTakesPen(p, ctx, inst, 1000., 1000.) == transformShown, "%s: the transform's handles are %s", when, transformShown ? "shown" : "hidden");
+                    check(overlayTakesPen(p, ctx, inst, 3000., 3000.) == rampShown, "%s: the ramp's handles are %s", when, rampShown ? "shown" : "hidden");
+                };
+                // (in the other hosts, a fold sets Show Interact: the plug-in can't read the state of a group)
+                const std::vector<std::string> nothing, folds = natron ? nothing : std::vector<std::string>(1, "transformInteractOpen");
+                const char* const sets = natron ? "no param is set" : "only Show Interact is set";
+                if (natron) {
+                    check(togglesSet(transform, false, nothing), "the first tab open: no param is set");
+                }
+                checkHandles("at first", false, true);
+                check(togglesSet(transform, true, folds), "Transform open: %s", sets);
+                checkHandles("Transform open", true, true);
+                // a point of the ramp on the transform's center: the ramp takes the click
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampPoint0"]), 1000., 1000.);
+                gSetInsideEdit.clear();
+                gSetOutsideEdit.clear();
+                check(overlayTakesPen(p, ctx, inst, 1000., 1000., 50.), "the handles at the same place: the pen is taken");
+                std::vector<std::string> dragged(gSetInsideEdit);
+                dragged.insert(dragged.end(), gSetOutsideEdit.begin(), gSetOutsideEdit.end());
+                check(!dragged.empty() && (std::count(dragged.begin(), dragged.end(), "rampPoint0") == (std::ptrdiff_t)dragged.size()),
+                      "and it drags the ramp's point only");
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampPoint0"]), 3000., 3000.);
+                check(togglesSet(transform, false, folds), "Transform closed: %s", sets);
+                checkHandles("Transform closed", false, true);
+                check(togglesSet(color, true, nothing), "Color open: no param is set");
+                checkHandles("Color open", false, true);
+                check(togglesSet(color, false, nothing), "Color closed: no param is set");
+                checkHandles("Color closed", false, true);
+                gParamSuite = saved;
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampType"]), 5); // None
+                check(ok(userChangedParam(p, inst, "rampType")), "instance changed (rampType)");
+                checkHandles("Ramp Type None", false, false);
+                p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+            }
+            p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+        }
+    }
+    pSetInt(PH(&gHostProps), kNatronOfxHostIsNatron, 0, savedNatron);
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, savedOverlays);
+}
+
+// The rectangle of SeExpr (Region of Definition: Size) and SeGrain (its Sample connected), hidden during a drag, then
+// shown again: the drag doesn't go on, whether the pen moved or was pressed meanwhile
+void
+testHiddenRectangleDrag()
+{
+    int savedOverlays = 0;
+    pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, &savedOverlays);
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, 1);
+    for (const bool grain : { false, true }) {
+        const char* const name = grain ? "SeGrain" : "SeExpr";
+        OfxPlugin* p = findPlugin(grain ? kPluginIdentifierSeGrain : kPluginIdentifier, grain ? 2 : 3);
+        if (!p) {
+            check(false, "%s not found", name);
+            continue;
+        }
+        Effect ctx, inst;
+        p->setHost(&gOfxHost);
+        if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(ctx), nullptr, nullptr))) {
+            check(false, "%s: load/describe", name);
+            continue;
+        }
+        if (createFilterInstance(p, ctx, inst)) {
+            // as the user does: the host changes the param or the clip, then sends instanceChanged
+            const auto show = [&](bool shown) {
+                if (grain) {
+                    ctx.clips["Sample"]->connected = shown;
+                    if (shown) {
+                        setupClipImage(ctx.clips["Sample"], 8, 8, kOfxImageComponentRGBA, kOfxBitDepthFloat, false);
+                    }
+                    pSetInt(PH(&ctx.clips["Sample"]->props), kOfxImageClipPropConnected, 0, shown ? 1 : 0);
+                    check(ok(instanceChanged(p, inst, "Sample", kOfxChangeUserEdited, kOfxTypeClip)), "instance changed (Sample)");
+                } else {
+                    setOverrideInt(&ctx, "rod", shown ? 2 : 0); // Size, Union
+                    check(ok(userChangedParam(p, inst, "rod")), "instance changed (rod)");
+                }
+            };
+            const auto setRectangle = [&ctx] {
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["bottomLeft"]), 1000., 1000.);
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["size"]), 400., 400.);
+            };
+            for (const char* meanwhile : { "", kOfxInteractActionPenMotion, kOfxInteractActionPenDown }) {
+                const bool hidden = meanwhile[0] != 0;
+                std::printf("==== %s, a drag of the rectangle%s%s ====\n", name, hidden ? ", hidden meanwhile: " : "", meanwhile);
+                show(true);
+                setRectangle();
+                TestOverlay overlay(p, ctx, inst);
+                check(overlay.pen(kOfxInteractActionPenDown, 1200., 1200.), "the pen takes the center of the rectangle");
+                if (hidden) {
+                    show(false);
+                    check(!overlay.pen(meanwhile, 1210., 1210.), "hidden: the pen is not taken");
+                    show(true);
+                }
+                setRectangle(); // (connecting the Sample may set it)
+                const OfxParameterSuiteV1 saved = gParamSuite;
+                gParamSuite.paramSetValue = recSetValue;
+                gSetInsideEdit.clear();
+                gSetOutsideEdit.clear();
+                overlay.pen(kOfxInteractActionPenMotion, 1250., 1250.);
+                overlay.pen(kOfxInteractActionPenUp, 1250., 1250.);
+                gParamSuite = saved;
+                const bool moved = !gSetInsideEdit.empty() || !gSetOutsideEdit.empty();
+                check(moved == !hidden, "%s", hidden ? "shown again: the drag doesn't go on" : "the drag moves the rectangle");
+            }
+            p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+        }
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    }
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, savedOverlays);
+}
+
 // SeNoise's Reset Center changes Translate by M d - d, M = R(-rotate) Skew Scale and d the move of the center, so that
 // the noise doesn't move; for a scale near DBL_MAX, where M d would overflow (Translate +-inf, a NaN noise), it leaves
 // Translate as it is (#714)
@@ -671,7 +947,7 @@ testSeNoiseResetCenterTranslate(OfxPlugin* p)
         std::printf("==== SeNoise, Reset Center at Scale %g: %s ====\n", scale,
                     huge ? "Translate is left as it is (M d would overflow)" : "Translate becomes M d - d");
         Effect ctx, inst;
-        if (!createSeNoiseFilterInstance(p, ctx, inst)) {
+        if (!createFilterInstance(p, ctx, inst)) {
             return;
         }
         ParamRec* center = &ctx.params[kParamTransformCenter];
@@ -3795,6 +4071,8 @@ main(int /*argc*/,
     p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 
     testSeNoise();
+    testSeNoiseHandles();
+    testHiddenRectangleDrag();
     testSeNoiseSeGrainComponents();
     testSeNoiseRotation();
     testSeNoiseOutOfRange();
