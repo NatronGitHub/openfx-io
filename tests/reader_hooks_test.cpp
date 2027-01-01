@@ -81,6 +81,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -769,6 +770,73 @@ testFrameVarying(OfxPlugin* pDefault, OfxPlugin* pFrameVarying, const std::strin
             check(r.frameVarying() == 1, "default reader, video: frame varying = 1");
         } else {
             ++gFailures;
+        }
+    }
+}
+
+// 1a. An image sequence whose files do not exist yet is frame varying if First Frame and Last Frame differ: Natron then
+// sets the Original Range to (1, 1), and the output was declared not frame varying, so that the first frame was shown at
+// every time once the files were rendered (after a reload of the project, or after the user set Last Frame). The params
+// that decide are clip preferences slave params: the host asks again when one of them changes.
+void
+testFrameVaryingMissingFiles(OfxPlugin* pDefault, const std::string& prefix)
+{
+    std::printf("==== an image sequence whose files do not exist yet: kOfxImageEffectFrameVarying ====\n");
+    const auto fileAt = sequenceFileAt(prefix, "missing");
+    const struct {
+        const char* what;
+        int first, last, before, after; // before, after: 0 Hold, 1 Loop
+        int expected;
+    } cases[] = {
+        { "First Frame 5, Last Frame 7", 5, 7, 0, 0, 1 },
+        { "First Frame 5, Last Frame 5", 5, 5, 0, 0, 0 },
+        { "First Frame 5, Last Frame 5, Before Loop", 5, 5, 1, 0, 1 },
+        { "First Frame 5, Last Frame 5, After Loop", 5, 5, 0, 1, 1 },
+    };
+    for (const auto& c : cases) {
+        Reader r;
+        r.fileChangeReason = nullptr; // (a loaded project)
+        r.restore = [&c](Effect& ctx) {
+            auto& range = ctx.params["originalFrameRange"];
+            range.hasOv = true;
+            range.ov.i = { 1, 1 };
+            setParamInt(ctx, "firstFrame", c.first);
+            setParamInt(ctx, "lastFrame", c.last);
+            setParamInt(ctx, "startingTime", c.first);
+            setParamInt(ctx, "before", c.before);
+            setParamInt(ctx, "after", c.after);
+            setParamInt(ctx, kParamGuessedParamsName, 1);
+        };
+        if (!r.create(pDefault, fileAt(c.first), fileAt)) {
+            ++gFailures;
+            continue;
+        }
+        const int got = r.frameVarying();
+        check(got == c.expected, "%s: frame varying = %d, expected %d", c.what, got, c.expected);
+        if (c.expected == 0) {
+            // the user sets Last Frame: the host asks again, since it is a slave param
+            setParamInt(r.ctx, "lastFrame", 7);
+            check(r.frameVarying() == 1, "%s, then Last Frame 7: frame varying = 1", c.what);
+            // The slider of the other param keeps an ordered range, although the Original Range is (1, 1): it was 1001 to 1
+            // for Last Frame after First Frame 1001
+            auto checkSlider = [&](const char* edited, int value, const char* other, int min, int max) {
+                setParamInt(r.ctx, edited, value);
+                check(r.changed(edited), "instanceChanged(%s)", edited);
+                PropSet* props = r.ctx.params[other].props;
+                int gotMin = INT_MIN, gotMax = INT_MAX;
+                pGetInt(PH(props), kOfxParamPropDisplayMin, 0, &gotMin);
+                pGetInt(PH(props), kOfxParamPropDisplayMax, 0, &gotMax);
+                check((gotMin == min) && (gotMax == max), "%s set to %d: the slider of %s is %d to %d, expected %d to %d", edited, value, other, gotMin,
+                      gotMax, min, max);
+            };
+            checkSlider("firstFrame", 6, "lastFrame", 6, 7);
+            checkSlider("firstFrame", 1001, "lastFrame", 1001, 1001);
+            checkSlider("lastFrame", 1010, "firstFrame", 1, 1010);
+            checkSlider("lastFrame", -3, "firstFrame", -3, -3);
+        }
+        const std::vector<std::string>& params = r.ctx.props.props[kOfxImageEffectPropClipPreferencesSlaveParam].s;
+        for (const char* name : { "firstFrame", "before", "lastFrame", "after" }) {
+            check(std::find(params.begin(), params.end(), name) != params.end(), "%s is a clip preferences slave param", name);
         }
     }
 }
@@ -2646,6 +2714,7 @@ main(int argc, char** argv)
     }
 
     testFrameVarying(pDefault, pFrameVarying, still, video);
+    testFrameVaryingMissingFiles(pDefault, prefix);
     testClipPreferencesPar(pDefault, prefix);
     testIOUtility();
     testStartingTime(pDefault, prefix);
