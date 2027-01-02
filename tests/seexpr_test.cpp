@@ -671,13 +671,15 @@ testSeNoiseResetCenter(OfxPlugin* p)
 // The overlay of an instance of a plug-in, and the actions of a pen on it, at a pixel scale of 1
 class TestOverlay {
 public:
+    // version: kOfxImageEffectPluginPropOverlayInteractV1, or V2, which draws with the DrawSuite
     TestOverlay(OfxPlugin* p,
                 Effect& ctx,
-                Effect& inst)
+                Effect& inst,
+                const char* version = kOfxImageEffectPluginPropOverlayInteractV1)
         : _inst(&inst)
     {
         void* entry = nullptr;
-        pGetPointer(PH(&ctx.props), kOfxImageEffectPluginPropOverlayInteractV1, 0, &entry);
+        pGetPointer(PH(&ctx.props), version, 0, &entry);
         if (!entry) {
             check(false, "%s has an overlay", p->pluginIdentifier);
 
@@ -730,6 +732,35 @@ public:
         return _entry(action, &_interact, PH(&a), nullptr) == kOfxStatOK; // (kOfxStatReplyDefault: not trapped)
     }
 
+    // the colour that the host suggests for the overlay, none by default
+    void suggestColour(const OfxRGBColourD& c)
+    {
+        const double rgb[3] = { c.r, c.g, c.b };
+        pSetDoubleN(PH(&_interact), kOfxInteractPropSuggestedColour, 3, rgb);
+    }
+
+    // the colours that a draw of the V2 overlay sets
+    std::vector<OfxRGBAColourF> drawColours()
+    {
+        gDrawColours.clear();
+        if (!_entry) {
+            return gDrawColours;
+        }
+        PropSet a;
+        int drawContext = 0; // (only its address: the handle)
+        gDrawContext = reinterpret_cast<OfxDrawContextHandle>(&drawContext);
+        pSetPointer(PH(&a), kOfxPropEffectInstance, 0, _inst);
+        pSetPointer(PH(&a), kOfxInteractPropDrawContext, 0, gDrawContext);
+        pSetDouble(PH(&a), kOfxPropTime, 0, 0.);
+        pSetDoubleN(PH(&a), kOfxImageEffectPropRenderScale, 2, kOne);
+        pSetDoubleN(PH(&a), kOfxInteractPropPixelScale, 2, kOne);
+        pSetDoubleN(PH(&a), kOfxInteractPropBackgroundColour, 3, kBlack);
+        check(ok(_entry(kOfxInteractActionDraw, &_interact, PH(&a), nullptr)), "draw the overlay");
+        gDrawContext = nullptr;
+
+        return gDrawColours;
+    }
+
 private:
     static constexpr double kOne[2] = { 1., 1. };
     static constexpr double kBlack[3] = { 0., 0., 0. };
@@ -755,6 +786,58 @@ overlayTakesPen(OfxPlugin* p,
     overlay.pen(kOfxInteractActionPenUp, x + drag, y + drag);
 
     return taken;
+}
+
+// The colours of SeNoise's handles: the transform's are yellow where the host suggests no colour, and the ramp's are not;
+// the host's suggested colour wins.
+void
+testSeNoiseHandleColours()
+{
+    int savedOverlays = 0;
+    pGetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, &savedOverlays);
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, 1);
+    const bool savedDrawSuite = gDrawSuite;
+    gDrawSuite = true;
+    const auto count = [](const std::vector<OfxRGBAColourF>& colours, const OfxRGBColourD& c) {
+        return std::count_if(colours.begin(), colours.end(), [&c](const OfxRGBAColourF& d) {
+            return (d.r == (float)c.r) && (d.g == (float)c.g) && (d.b == (float)c.b);
+        });
+    };
+    const OfxRGBColourD yellow = { 1., 1., 0. }, blue = { 0., 0.25, 1. };
+    for (const int major : { 1, 2 }) {
+        std::printf("==== SeNoise %d, the colours of the handles ====\n", major);
+        OfxPlugin* p = findPlugin(kPluginIdentifierSeNoise, major);
+        if (!p) {
+            check(false, "SeNoise %d not found", major);
+            continue;
+        }
+        Effect ctx, inst;
+        p->setHost(&gOfxHost);
+        if (!ok(p->mainEntry(kOfxActionLoad, nullptr, nullptr, nullptr)) || !ok(p->mainEntry(kOfxActionDescribe, EH(ctx), nullptr, nullptr))) {
+            check(false, "load/describe");
+            continue;
+        }
+        if (createFilterInstance(p, ctx, inst)) {
+            for (const bool ramp : { false, true }) {
+                // one of the two overlays is shown
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["transformInteractOpen"]), ramp ? 0 : 1);
+                prmSetValue(reinterpret_cast<OfxParamHandle>(&ctx.params["rampType"]), ramp ? 0 : 5); // Linear, None
+                check(ok(userChangedParam(p, inst, "rampType")), "instance changed (rampType)");
+                const char* const name = ramp ? "ramp" : "transform";
+                TestOverlay overlay(p, ctx, inst, kOfxImageEffectPluginPropOverlayInteractV2);
+                std::vector<OfxRGBAColourF> colours = overlay.drawColours();
+                check(!colours.empty() && (count(colours, yellow) == (ramp ? 0 : (std::ptrdiff_t)colours.size())),
+                      "no suggested colour: the %s's handles are %s", name, ramp ? "not yellow" : "yellow");
+                overlay.suggestColour(blue);
+                colours = overlay.drawColours();
+                check((count(colours, blue) > 0) && (count(colours, yellow) == 0), "the %s's handles have the host's suggested colour", name);
+            }
+            p->mainEntry(kOfxActionDestroyInstance, EH(inst), nullptr, nullptr);
+        }
+        p->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+    }
+    gDrawSuite = savedDrawSuite;
+    pSetInt(PH(&gHostProps), kOfxImageEffectPropSupportsOverlays, 0, savedOverlays);
 }
 
 // SeNoise's handles in the Viewer. Opening a tab in Natron, which enables the page of the open tab only and sends
@@ -4104,6 +4187,7 @@ main(int /*argc*/,
 
     testSeNoise();
     testSeNoiseHandles();
+    testSeNoiseHandleColours();
     testHiddenRectangleDrag();
     testSeNoiseSeGrainComponents();
     testSeNoiseRotation();

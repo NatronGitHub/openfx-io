@@ -148,7 +148,7 @@ OFXS_NAMESPACE_ANONYMOUS_ENTER
 //              in libSeExpr)
 // versions 1.2 and 2.1: opening the Transform or the Color tab in Natron sets no param (it marked the project as
 //              modified); the ramp's handles are shown whenever there is a ramp, not only while the Color tab or group
-//              is open
+//              is open; the transform's handles are yellow where the host suggests no colour
 #define kPluginVersionMajor 2 // Incrementing this number means that you have broken backwards compatibility of the plug-in.
 #define kPluginVersionMinor 1 // Increment this when you have fixed a bug or made it faster.
 #define kPluginVersionMinorV1 2 // the minor version of version 1
@@ -1395,11 +1395,24 @@ public:
     }
 };
 
+// The transform's handles are yellow where the host suggests no colour: the light grey of the other overlays is hard to
+// see on grey noise.
+class SeNoiseTransformInteractHelper
+    : public TransformInteractHelper {
+public:
+    SeNoiseTransformInteractHelper(ImageEffect* effect,
+                                   Interact* interact)
+        : TransformInteractHelper(effect, interact)
+    {
+        setDefaultColour({ 1., 1., 0. });
+    }
+};
+
 // Draws with the DrawSuite when the host provides it: both helpers take the
 // draw mode of the interact being created (see ofxsOverlayDraw.h).
 // The ramp takes the clicks first, as in NoiseOFX: its points are smaller than the transform's handles.
 class SeNoiseOverlayDescriptorV2
-    : public DefaultEffectOverlayDescriptorV2<SeNoiseOverlayDescriptorV2, OverlayInteractFromHelpers2<SeNoiseRampInteractHelper, TransformInteractHelper>> {
+    : public DefaultEffectOverlayDescriptorV2<SeNoiseOverlayDescriptorV2, OverlayInteractFromHelpers2<SeNoiseRampInteractHelper, SeNoiseTransformInteractHelper>> {
 };
 
 mDeclarePluginFactoryVersioned(SeNoisePluginFactory, { ofxsThreadSuiteCheck(); }, {});

@@ -714,6 +714,7 @@ bool gDrawSuite = false;                     // OFX14_DRAWSUITE (read by initHos
 OfxDrawContextHandle gDrawContext = nullptr; // the context of the draw action in progress, if any
 int gDrawSuiteCalls = 0;                     // the valid calls
 int gDrawSuiteBadCalls = 0;                  // the others
+std::vector<OfxRGBAColourF> gDrawColours;    // the colours set by the valid calls
 inline OfxStatus drawCall(OfxDrawContextHandle c, bool valid = true)
 {
     if (!c || (c != gDrawContext)) { ++gDrawSuiteBadCalls; return kOfxStatFailed; }
@@ -727,7 +728,12 @@ OfxStatus dsGetColour(OfxDrawContextHandle c, OfxStandardColour which, OfxRGBACo
     if (st == kOfxStatOK) *colour = OfxRGBAColourF { 1.f, 1.f, 1.f, 1.f };
     return st;
 }
-OfxStatus dsSetColour(OfxDrawContextHandle c, const OfxRGBAColourF* colour) { return drawCall(c, colour != nullptr); }
+OfxStatus dsSetColour(OfxDrawContextHandle c, const OfxRGBAColourF* colour)
+{
+    const OfxStatus st = drawCall(c, colour != nullptr);
+    if (st == kOfxStatOK) gDrawColours.push_back(*colour);
+    return st;
+}
 OfxStatus dsSetLineWidth(OfxDrawContextHandle c, float) { return drawCall(c); }
 OfxStatus dsSetLineStipple(OfxDrawContextHandle c, OfxDrawLineStipplePattern p)
 { return drawCall(c, (p >= kOfxDrawLineStipplePatternSolid) && (p <= kOfxDrawLineStipplePatternDotDash)); }
